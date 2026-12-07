@@ -4,11 +4,10 @@
 //! or `--flamegraph <path>`, tracks per-file, per-chunk, and per-derivation inclusive
 //! and exclusive time, plus collapsed call stacks exportable to `.folded` or Speedscope JSON.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use jix_arena::Interner;
+use jix_arena::{FxHashMap, Interner};
 use jix_ir::{Chunk, ChunkId};
 
 use crate::source::{SourceId, SourceMap};
@@ -27,11 +26,10 @@ pub struct DrvProfileEntry {
     pub inclusive_ns: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ActiveFrame {
     chunk_id: ChunkId,
     source_id: SourceId,
-    label: String,
     enter: Instant,
     child_ns: u64,
 }
@@ -39,31 +37,44 @@ struct ActiveFrame {
 #[derive(Default)]
 pub struct EvalProfiler {
     frames: Vec<ActiveFrame>,
-    pub by_chunk: HashMap<ChunkId, StatBucket>,
-    pub by_file: HashMap<SourceId, StatBucket>,
-    /// Collapsed stack (`frame1;frame2;...`) -> exclusive microseconds.
-    pub folded_stacks: HashMap<String, u64>,
+    pub by_chunk: FxHashMap<ChunkId, StatBucket>,
+    pub by_file: FxHashMap<SourceId, StatBucket>,
+    /// Collapsed `ChunkId` stacks -> exclusive microseconds (populated only when `collect_stacks`).
+    pub folded_chunk_stacks: FxHashMap<Vec<ChunkId>, u64>,
     pub drv_entries: Vec<DrvProfileEntry>,
     pub total_calls: u64,
+    collect_stacks: bool,
 }
 
 impl EvalProfiler {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_stacks(false)
     }
 
-    pub fn enter_chunk(&mut self, chunk: &Chunk, sources: &SourceMap, interner: &Interner) {
+    pub fn with_stacks(collect_stacks: bool) -> Self {
+        Self {
+            frames: Vec::with_capacity(128),
+            by_chunk: FxHashMap::default(),
+            by_file: FxHashMap::default(),
+            folded_chunk_stacks: FxHashMap::default(),
+            drv_entries: Vec::new(),
+            total_calls: 0,
+            collect_stacks,
+        }
+    }
+
+    #[inline]
+    pub fn enter_chunk(&mut self, chunk_id: ChunkId, source_id: SourceId) {
         self.total_calls += 1;
-        let label = format_chunk_label(chunk, sources, interner);
         self.frames.push(ActiveFrame {
-            chunk_id: chunk.id,
-            source_id: chunk.source_id,
-            label,
+            chunk_id,
+            source_id,
             enter: Instant::now(),
             child_ns: 0,
         });
     }
 
+    #[inline]
     pub fn exit_chunk(&mut self) {
         let Some(frame) = self.frames.pop() else {
             return;
@@ -85,16 +96,17 @@ impl EvalProfiler {
         fb.inclusive_ns = fb.inclusive_ns.saturating_add(elapsed);
         fb.exclusive_ns = fb.exclusive_ns.saturating_add(excl);
 
-        // Record collapsed stack weight in microseconds (skip noise < 1us)
-        let excl_us = excl / 1_000;
-        if excl_us > 0 {
-            let mut key = String::with_capacity(self.frames.len() * 32 + frame.label.len());
-            for f in &self.frames {
-                key.push_str(&f.label);
-                key.push(';');
+        // Record collapsed ChunkId stack weight only when `--flamegraph` is active (skip noise < 1us).
+        if self.collect_stacks {
+            let excl_us = excl / 1_000;
+            if excl_us > 0 {
+                let mut key = Vec::with_capacity(self.frames.len() + 1);
+                for f in &self.frames {
+                    key.push(f.chunk_id);
+                }
+                key.push(frame.chunk_id);
+                *self.folded_chunk_stacks.entry(key).or_insert(0) += excl_us;
             }
-            key.push_str(&frame.label);
-            *self.folded_stacks.entry(key).or_insert(0) += excl_us;
         }
     }
 
@@ -202,9 +214,26 @@ impl EvalProfiler {
     }
 
     /// Export collapsed stacks (`.folded` format compatible with `flamegraph.pl`, `inferno`, Speedscope).
-    pub fn to_folded(&self) -> String {
-        let mut rows: Vec<(&String, &u64)> = self.folded_stacks.iter().collect();
-        rows.sort_by(|a, b| b.1.cmp(a.1));
+    pub fn to_folded(&self, chunks: &[Chunk], sources: &SourceMap, interner: &Interner) -> String {
+        let mut label_cache: FxHashMap<ChunkId, String> = FxHashMap::default();
+        let mut rows: Vec<(String, u64)> = Vec::with_capacity(self.folded_chunk_stacks.len());
+        for (stack, &weight) in &self.folded_chunk_stacks {
+            let mut key = String::with_capacity(stack.len() * 32);
+            for (i, &cid) in stack.iter().enumerate() {
+                if i > 0 {
+                    key.push(';');
+                }
+                let lbl = label_cache.entry(cid).or_insert_with(|| {
+                    chunks
+                        .get(cid as usize)
+                        .map(|ch| format_chunk_label(ch, sources, interner))
+                        .unwrap_or_else(|| format!("chunk#{cid}"))
+                });
+                key.push_str(lbl);
+            }
+            rows.push((key, weight));
+        }
+        rows.sort_by_key(|a| std::cmp::Reverse(a.1));
         let mut out = String::new();
         for (stack, weight) in rows {
             let _ = writeln!(out, "{stack} {weight}");
@@ -213,24 +242,33 @@ impl EvalProfiler {
     }
 
     /// Export native Speedscope JSON profile (drag-and-drop into https://www.speedscope.app/).
-    pub fn to_speedscope_json(&self) -> String {
-        let mut frame_ids: HashMap<String, usize> = HashMap::new();
+    pub fn to_speedscope_json(
+        &self,
+        chunks: &[Chunk],
+        sources: &SourceMap,
+        interner: &Interner,
+    ) -> String {
+        let mut frame_ids: FxHashMap<ChunkId, usize> = FxHashMap::default();
         let mut frames: Vec<String> = Vec::new();
         let mut samples: Vec<(Vec<usize>, u64)> = Vec::new();
         let mut total_us: u64 = 0;
 
-        for (stack_str, &weight) in &self.folded_stacks {
+        for (stack, &weight) in &self.folded_chunk_stacks {
             if weight == 0 {
                 continue;
             }
-            let mut idxs = Vec::new();
-            for part in stack_str.split(';') {
-                let id = if let Some(&existing) = frame_ids.get(part) {
+            let mut idxs = Vec::with_capacity(stack.len());
+            for &cid in stack {
+                let id = if let Some(&existing) = frame_ids.get(&cid) {
                     existing
                 } else {
                     let id = frames.len();
-                    frame_ids.insert(part.to_owned(), id);
-                    frames.push(part.to_owned());
+                    frame_ids.insert(cid, id);
+                    let lbl = chunks
+                        .get(cid as usize)
+                        .map(|ch| format_chunk_label(ch, sources, interner))
+                        .unwrap_or_else(|| format!("chunk#{cid}"));
+                    frames.push(lbl);
                     id
                 };
                 idxs.push(id);

@@ -18,8 +18,8 @@ mod vm;
 pub use builtins::BuiltinId;
 pub use config::JixConfig;
 pub use daemon::{
-    BuildOutcome, NixDaemonClient, PendingDrv, PendingStorePath, PendingTextFile, StoreUri,
-    build_derivation_via_daemon, build_derivation_with_store,
+    BuildOutcome, NixDaemonClient, PathInfo, PendingDrv, PendingStorePath, PendingTextFile,
+    StoreUri, build_derivation_via_daemon, build_derivation_with_store,
 };
 pub use drv_diff::{ParsedDrv, collect_drv_closure, diff_derivations, load_drv, parse_drv_aterm};
 pub use error::{EvalError, RuntimeErrorKind, StackFrameInfo};

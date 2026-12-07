@@ -99,6 +99,27 @@ impl<T> ArenaSlice<T> {
             _marker: PhantomData,
         }
     }
+
+    /// Return a zero-copy suffix subslice starting at `start` (`O(1)`, zero allocation).
+    /// Returns `None` if `start > self.len`.
+    #[inline]
+    pub fn slice_from(self, start: u32) -> Option<Self> {
+        if start > self.len {
+            return None;
+        }
+        let rem = self.len - start;
+        if rem == 0 {
+            return Some(Self::empty());
+        }
+        // SAFETY: `self.len > 0` and `start < self.len`, so `self.ptr` points to a valid
+        // contiguous arena allocation of `self.len` elements and `ptr.add(start)` is in-bounds.
+        let ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(start as usize)) };
+        Some(Self {
+            ptr,
+            len: rem,
+            _marker: PhantomData,
+        })
+    }
 }
 
 /// Region/bump allocator backing evaluation values, slices, and thunks.

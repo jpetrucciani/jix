@@ -22,6 +22,7 @@ jix-ir = { path = "../jix-ir" }
 jix-syntax = { path = "../jix-syntax" }
 jix-value = { path = "../jix-value" }
 jix-vm = { path = "../jix-vm" }
+mimalloc.workspace = true
 rayon.workspace = true
 rustyline.workspace = true
 serde.workspace = true

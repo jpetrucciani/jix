@@ -300,6 +300,11 @@ fn differential_regressions_and_edge_cases() {
         "({ a.${throw \"boom\"} = 1; b = 2; }).b",
         // Nix `$$` maximal-munch rule in strings (regression from nixpkgs libressl `$${ldLibPathEnvName}`)
         "let x = \"HI\"; in { dq = \"$${x}\"; dq3 = \"$$${x}\"; ind = ''$${x}''; ind3 = ''$$${x}''; }",
+        // Curried 2-arg foldl'/sort fast paths + lexical path normalization (NixOS voyager parity regressions)
+        "builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i * 2) 128)",
+        "builtins.sort (a: b: a < b) (builtins.genList (i: 128 - i) 64)",
+        "builtins.sort (a: b: a > b) (builtins.genList (i: i) 64)",
+        "builtins.pathExists (\"/etc/passwd/../passwd\")",
     ];
     for c in cases {
         assert_diff_eq(c);

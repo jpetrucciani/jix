@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, unit & E2E tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (--features jit)
+        run: cargo clippy --workspace --all-targets --features jit -- -D warnings
+
+      - name: Workspace unit tests & Lix/Snix E2E conformance
+        run: |
+          cargo test --workspace --exclude jix-cli
+          cargo test -p jix-cli --bin jix
+          cargo test -p jix-cli --test e2e_suites
+
+  nix:
+    name: Nix (flake build, LSP smoke test & differential tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build flake package (jix + jix-lsp + completions + direnvrc)
+        run: nix build .#default --print-build-logs
+
+      - name: Verify installed outputs
+        run: |
+          ./result/bin/jix --version
+          test -L ./result/bin/jix-lsp
+          test -f ./result/share/jix-direnv/direnvrc
+          printf 'Content-Length: 58\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            | ./result/bin/jix-lsp \
+            | grep -q '"documentFormattingProvider"'
+
+      - name: Differential tests against upstream nix-instantiate
+        run: nix develop -c cargo test -p jix-cli --test differential

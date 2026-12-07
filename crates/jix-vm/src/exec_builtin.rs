@@ -198,9 +198,9 @@ impl Vm {
             }
             BuiltinId::GenericClosure => {
                 let set = self.expect_attrset(args[0], span, source_id)?;
-                let start_key = self.interner.intern("startSet");
-                let op_key = self.interner.intern("operator");
-                let key_sym = self.interner.intern("key");
+                let start_key = self.syms.start_set;
+                let op_key = self.syms.operator;
+                let key_sym = self.syms.key;
 
                 let start_val = self.heap.attrset_get(set, start_key).ok_or_else(|| {
                     EvalError::runtime(
@@ -222,7 +222,14 @@ impl Vm {
                 let start_lid = self.expect_list(start_val, span, source_id)?;
                 let mut worklist: Vec<Value> = self.heap.list(start_lid).to_vec();
                 let mut result: Vec<Value> = Vec::new();
-                let mut seen_keys: Vec<Value> = Vec::new();
+                // O(1) hash fast paths for scalar keys (strings, ints, bools, null);
+                // `seen_other` handles compound/path/float keys with exact `values_equal` semantics.
+                let mut seen_strings: FxHashSet<StringId> = FxHashSet::default();
+                let mut seen_ints: FxHashSet<i64> = FxHashSet::default();
+                let mut seen_bools: u8 = 0;
+                let mut seen_null = false;
+                let mut seen_float = false;
+                let mut seen_other: Vec<Value> = Vec::new();
 
                 let mut idx = 0;
                 while idx < worklist.len() {
@@ -238,23 +245,86 @@ impl Vm {
                         )
                     })?;
                     let k = self.force(k)?;
-                    let mut dup = false;
-                    for &existing in &seen_keys {
-                        if self.values_equal(existing, k, span, source_id)? {
-                            dup = true;
-                            break;
+                    let dup = match k.tag() {
+                        ValueTag::String => {
+                            let (sid, _) = self.heap.get_string(k).unwrap();
+                            !seen_strings.insert(sid)
                         }
-                    }
+                        ValueTag::Int => {
+                            let n = self.heap.get_int(k).unwrap();
+                            if seen_ints.contains(&n) {
+                                true
+                            } else if seen_float {
+                                let mut found = false;
+                                for &existing in &seen_other {
+                                    if self.values_equal(existing, k, span, source_id)? {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if !found {
+                                    seen_ints.insert(n);
+                                }
+                                found
+                            } else {
+                                seen_ints.insert(n);
+                                false
+                            }
+                        }
+                        ValueTag::Bool => {
+                            let bit = if k.as_bool().unwrap() { 2 } else { 1 };
+                            if (seen_bools & bit) != 0 {
+                                true
+                            } else {
+                                seen_bools |= bit;
+                                false
+                            }
+                        }
+                        ValueTag::Null => {
+                            if seen_null {
+                                true
+                            } else {
+                                seen_null = true;
+                                false
+                            }
+                        }
+                        tag => {
+                            let mut found = false;
+                            if tag == ValueTag::Float {
+                                let f = k.as_float().unwrap();
+                                if f.fract() == 0.0
+                                    && f >= i64::MIN as f64
+                                    && f <= i64::MAX as f64
+                                    && seen_ints.contains(&(f as i64))
+                                {
+                                    found = true;
+                                }
+                            }
+                            if !found {
+                                for &existing in &seen_other {
+                                    if self.values_equal(existing, k, span, source_id)? {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !found {
+                                if tag == ValueTag::Float {
+                                    seen_float = true;
+                                }
+                                seen_other.push(k);
+                            }
+                            found
+                        }
+                    };
                     if dup {
                         continue;
                     }
-                    seen_keys.push(k);
                     result.push(item);
 
                     let next_list = self.call_value(op_val, item, span, source_id)?;
                     let next_lid = self.expect_list(next_list, span, source_id)?;
-                    let next_items: Vec<Value> = self.heap.list(next_lid).to_vec();
-                    worklist.extend(next_items);
+                    worklist.extend_from_slice(self.heap.list(next_lid));
                 }
 
                 Ok(Value::list(self.heap.alloc_list(&result)))
@@ -276,16 +346,15 @@ impl Vm {
             }
             BuiltinId::Tail => {
                 let lid = self.expect_list(args[0], span, source_id)?;
-                let items: Vec<Value> = self.heap.list(lid).to_vec();
-                if items.is_empty() {
-                    return Err(EvalError::runtime(
+                match self.heap.alloc_list_tail(lid) {
+                    Some(tail_id) => Ok(Value::list(tail_id)),
+                    None => Err(EvalError::runtime(
                         RuntimeErrorKind::Other,
                         "'tail' called on an empty list",
                         source_id,
                         span,
-                    ));
+                    )),
                 }
-                Ok(Value::list(self.heap.alloc_list(&items[1..])))
             }
             BuiltinId::Length => {
                 let lid = self.expect_list(args[0], span, source_id)?;
@@ -360,6 +429,10 @@ impl Vm {
             BuiltinId::ConcatLists => {
                 let lid = self.expect_list(args[0], span, source_id)?;
                 let len = self.heap.list(lid).len();
+                if len >= 64 {
+                    let elems = self.heap.list(lid).to_vec();
+                    self.speculative_parallel_force_values(&elems, 32);
+                }
                 let mut out = Vec::new();
                 for i in 0..len {
                     let elem = self.heap.list(lid)[i];
@@ -392,6 +465,76 @@ impl Vm {
                 let mut acc = args[1];
                 let lid = self.expect_list(args[2], span, source_id)?;
                 let len = self.heap.list(lid).len();
+
+                // Zero-init fast path for `a: b: a + b` / `a - b` / `a * b` (zero closure & vec allocs!)
+                if len >= 16
+                    && let Some(simple_op) = self.detect_simple_curried2_arith(op)
+                {
+                    let mut acc_forced = self.force(acc)?;
+                    let mut idx = 0usize;
+                    while idx < len {
+                        let Some(a) = acc_forced.as_inline_int() else {
+                            break;
+                        };
+                        let item = self.heap.list(lid)[idx];
+                        let iv = self.force(item)?;
+                        let Some(b) = iv.as_inline_int() else {
+                            break;
+                        };
+                        let res = match simple_op {
+                            SimpleBinArith::Add => a.checked_add(b),
+                            SimpleBinArith::Sub => a.checked_sub(b),
+                            SimpleBinArith::Mul => a.checked_mul(b),
+                        };
+                        let Some(next_v) = res.and_then(Value::try_inline_int) else {
+                            break;
+                        };
+                        acc_forced = next_v;
+                        idx += 1;
+                    }
+                    acc = acc_forced;
+                    for i in idx..len {
+                        let item = self.heap.list(lid)[i];
+                        let partial = self.call_value(op, acc, span, source_id)?;
+                        acc = self.call_value(partial, item, span, source_id)?;
+                        acc = self.force(acc)?;
+                    }
+                    return Ok(acc);
+                }
+
+                // General Cranelift JIT fast path for arbitrary multi-op numeric `a: b: body`
+                #[cfg(feature = "jit")]
+                if (len >= 16_384 || (len >= 256 && self.jit.is_some()))
+                    && let Some(c2) = self.try_get_curried2_jit(op)
+                    && !c2.inner.returns_bool
+                {
+                    let items = self.heap.list(lid).to_vec();
+                    let mut acc_forced = self.force(acc)?;
+                    let mut idx = 0usize;
+                    while idx < len {
+                        let Some(acc_int) = acc_forced.as_inline_int() else {
+                            break;
+                        };
+                        let item_val = self.force(items[idx])?;
+                        let Some(item_int) = item_val.as_inline_int() else {
+                            break;
+                        };
+                        let Some(next_int) = jix_jit::JitEngine::call_int2(c2, acc_int, item_int)
+                        else {
+                            break;
+                        };
+                        acc_forced = Value::int_inline(next_int);
+                        idx += 1;
+                    }
+                    acc = acc_forced;
+                    for &item in &items[idx..] {
+                        let partial = self.call_value(op, acc, span, source_id)?;
+                        acc = self.call_value(partial, item, span, source_id)?;
+                        acc = self.force(acc)?;
+                    }
+                    return Ok(acc);
+                }
+
                 for i in 0..len {
                     let item = self.heap.list(lid)[i];
                     let partial = self.call_value(op, acc, span, source_id)?;
@@ -404,6 +547,80 @@ impl Vm {
                 let cmp = self.force(args[0])?;
                 let lid = self.expect_list(args[1], span, source_id)?;
                 let mut items: Vec<Value> = self.heap.list(lid).to_vec();
+
+                // Zero-init fast path for `a: b: a < b` / `a > b` on inline integers (0 closure allocs!)
+                if items.len() >= 16
+                    && let Some(cmp_dir) = self.detect_simple_curried2_cmp(cmp)
+                {
+                    let mut all_ints = true;
+                    let mut forced_ints = Vec::with_capacity(items.len());
+                    for &it in &items {
+                        let fv = self.force(it)?;
+                        if let Some(n) = fv.as_inline_int() {
+                            forced_ints.push((n, fv));
+                        } else {
+                            all_ints = false;
+                            break;
+                        }
+                    }
+                    if all_ints {
+                        match cmp_dir {
+                            SimpleBinCmp::Lt => forced_ints.sort_by_key(|&(n, _)| n),
+                            SimpleBinCmp::Gt => {
+                                forced_ints.sort_by_key(|&(a, _)| std::cmp::Reverse(a));
+                            }
+                        }
+                        let sorted: Vec<Value> = forced_ints.into_iter().map(|(_, v)| v).collect();
+                        return Ok(Value::list(self.heap.alloc_list(&sorted)));
+                    }
+                }
+
+                #[cfg(feature = "jit")]
+                if (items.len() >= 2048 || (items.len() >= 128 && self.jit.is_some()))
+                    && let Some(c2) = self.try_get_curried2_jit(cmp)
+                    && c2.inner.returns_bool
+                {
+                    let mut all_ints = true;
+                    let mut forced_ints = Vec::with_capacity(items.len());
+                    for &it in &items {
+                        let fv = self.force(it)?;
+                        if let Some(n) = fv.as_inline_int() {
+                            forced_ints.push((n, fv));
+                        } else {
+                            all_ints = false;
+                            break;
+                        }
+                    }
+                    if all_ints {
+                        let mut deopt = false;
+                        forced_ints.sort_by(|&(a, _), &(b, _)| {
+                            if deopt {
+                                return std::cmp::Ordering::Equal;
+                            }
+                            match jix_jit::JitEngine::call_int2(c2, a, b) {
+                                Some(1) => std::cmp::Ordering::Less,
+                                Some(0) => match jix_jit::JitEngine::call_int2(c2, b, a) {
+                                    Some(1) => std::cmp::Ordering::Greater,
+                                    Some(0) => std::cmp::Ordering::Equal,
+                                    _ => {
+                                        deopt = true;
+                                        std::cmp::Ordering::Equal
+                                    }
+                                },
+                                _ => {
+                                    deopt = true;
+                                    std::cmp::Ordering::Equal
+                                }
+                            }
+                        });
+                        if !deopt {
+                            let sorted: Vec<Value> =
+                                forced_ints.into_iter().map(|(_, v)| v).collect();
+                            return Ok(Value::list(self.heap.alloc_list(&sorted)));
+                        }
+                    }
+                }
+
                 self.merge_sort(&mut items, cmp, span, source_id)?;
                 Ok(Value::list(self.heap.alloc_list(&items)))
             }
@@ -487,19 +704,168 @@ impl Vm {
             BuiltinId::ZipAttrsWith => {
                 let f = args[0];
                 let lid = self.expect_list(args[1], span, source_id)?;
-                let sets: Vec<Value> = self.heap.list(lid).to_vec();
-                let mut by_key: FxHashMap<StringId, Vec<Value>> = FxHashMap::default();
-                for s in sets {
+                let num_sets = self.heap.list(lid).len();
+                if num_sets == 0 {
+                    return Ok(Value::attrset(self.heap.alloc_attrset_sorted(&[])));
+                }
+                if num_sets == 1 {
+                    // Single-set fast path (very common in `lib/modules.nix`):
+                    // ZERO FxHashMap, ZERO sorting, ZERO per-key Vecs, ZERO key slice copy!
+                    let s0 = self.heap.list(lid)[0];
+                    let aid = self.expect_attrset(s0, span, source_id)?;
+                    let keys_slice = self.heap.attrset_keys_slice(aid);
+                    let len = keys_slice.len();
+                    let mut new_vals = Vec::with_capacity(len);
+                    for i in 0..len {
+                        let key = self.heap.attrset_keys(aid)[i];
+                        let val = self.heap.attrset_values(aid)[i];
+                        let list_val = Value::list(self.heap.alloc_list(&[val]));
+                        let thunk = self.make_call2_thunk(
+                            f,
+                            Value::string_plain(key),
+                            list_val,
+                            span,
+                            source_id,
+                        );
+                        new_vals.push(thunk);
+                    }
+                    return Ok(Value::attrset(
+                        self.heap.alloc_attrset_with_keys(keys_slice, &new_vals),
+                    ));
+                }
+                if num_sets == 2 {
+                    // Two-set sorted merge fast path: ZERO FxHashMap, ZERO per-key Vecs, ZERO final sort!
+                    let s0 = self.heap.list(lid)[0];
+                    let s1 = self.heap.list(lid)[1];
+                    let a = self.expect_attrset(s0, span, source_id)?;
+                    let b = self.expect_attrset(s1, span, source_id)?;
+                    let alen = self.heap.attrset_len(a);
+                    let blen = self.heap.attrset_len(b);
+                    let mut out_keys = Vec::with_capacity(alen + blen);
+                    let mut out_vals = Vec::with_capacity(alen + blen);
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while i < alen && j < blen {
+                        let ka = self.heap.attrset_keys(a)[i];
+                        let kb = self.heap.attrset_keys(b)[j];
+                        let (key, list_val) = if ka < kb {
+                            let va = self.heap.attrset_values(a)[i];
+                            i += 1;
+                            (ka, Value::list(self.heap.alloc_list(&[va])))
+                        } else if kb < ka {
+                            let vb = self.heap.attrset_values(b)[j];
+                            j += 1;
+                            (kb, Value::list(self.heap.alloc_list(&[vb])))
+                        } else {
+                            let va = self.heap.attrset_values(a)[i];
+                            let vb = self.heap.attrset_values(b)[j];
+                            i += 1;
+                            j += 1;
+                            (ka, Value::list(self.heap.alloc_list(&[va, vb])))
+                        };
+                        let thunk = self.make_call2_thunk(
+                            f,
+                            Value::string_plain(key),
+                            list_val,
+                            span,
+                            source_id,
+                        );
+                        out_keys.push(key);
+                        out_vals.push(thunk);
+                    }
+                    while i < alen {
+                        let key = self.heap.attrset_keys(a)[i];
+                        let va = self.heap.attrset_values(a)[i];
+                        i += 1;
+                        let list_val = Value::list(self.heap.alloc_list(&[va]));
+                        let thunk = self.make_call2_thunk(
+                            f,
+                            Value::string_plain(key),
+                            list_val,
+                            span,
+                            source_id,
+                        );
+                        out_keys.push(key);
+                        out_vals.push(thunk);
+                    }
+                    while j < blen {
+                        let key = self.heap.attrset_keys(b)[j];
+                        let vb = self.heap.attrset_values(b)[j];
+                        j += 1;
+                        let list_val = Value::list(self.heap.alloc_list(&[vb]));
+                        let thunk = self.make_call2_thunk(
+                            f,
+                            Value::string_plain(key),
+                            list_val,
+                            span,
+                            source_id,
+                        );
+                        out_keys.push(key);
+                        out_vals.push(thunk);
+                    }
+                    return Ok(Value::attrset(
+                        self.heap.alloc_attrset_soa(&out_keys, &out_vals),
+                    ));
+                }
+
+                // General path (`num_sets >= 3`): inline 1- and 2-element buckets avoid
+                // hundreds of thousands of tiny heap `Vec<Value>` allocations in NixOS modules!
+                enum ZipBucket {
+                    One(Value),
+                    Two(Value, Value),
+                    Many(Vec<Value>),
+                }
+
+                if num_sets >= 64 {
+                    let sets: Vec<Value> = self.heap.list(lid).to_vec();
+                    self.speculative_parallel_force_values(&sets, 32);
+                }
+                let mut set_ids = Vec::with_capacity(num_sets);
+                let mut max_keys = 0usize;
+                for i in 0..num_sets {
+                    let s = self.heap.list(lid)[i];
                     let aid = self.expect_attrset(s, span, source_id)?;
-                    for e in self.heap.attrset_entries_vec(aid) {
-                        by_key.entry(e.key).or_default().push(e.value);
+                    max_keys = max_keys.max(self.heap.attrset_len(aid));
+                    set_ids.push(aid);
+                }
+                let mut by_key: FxHashMap<StringId, ZipBucket> =
+                    FxHashMap::with_capacity_and_hasher(max_keys, FxBuildHasher);
+                for aid in set_ids {
+                    let keys = self.heap.attrset_keys(aid);
+                    let vals = self.heap.attrset_values(aid);
+                    for (&key, &val) in keys.iter().zip(vals.iter()) {
+                        match by_key.entry(key) {
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(ZipBucket::One(val));
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut e) => match e.get_mut()
+                            {
+                                ZipBucket::One(v0) => {
+                                    let v0 = *v0;
+                                    *e.get_mut() = ZipBucket::Two(v0, val);
+                                }
+                                ZipBucket::Two(v0, v1) => {
+                                    let (v0, v1) = (*v0, *v1);
+                                    *e.get_mut() = ZipBucket::Many(vec![v0, v1, val]);
+                                }
+                                ZipBucket::Many(v) => v.push(val),
+                            },
+                        }
                     }
                 }
                 let mut entries = Vec::with_capacity(by_key.len());
-                for (key, vals) in by_key {
-                    let name_val = Value::string_plain(key);
-                    let list_val = Value::list(self.heap.alloc_list(&vals));
-                    let thunk = self.make_call2_thunk(f, name_val, list_val, span, source_id);
+                for (key, bucket) in by_key {
+                    let list_id = match bucket {
+                        ZipBucket::One(v0) => self.heap.alloc_list(&[v0]),
+                        ZipBucket::Two(v0, v1) => self.heap.alloc_list(&[v0, v1]),
+                        ZipBucket::Many(vals) => self.heap.alloc_list(&vals),
+                    };
+                    let thunk = self.make_call2_thunk(
+                        f,
+                        Value::string_plain(key),
+                        Value::list(list_id),
+                        span,
+                        source_id,
+                    );
                     entries.push(AttrEntry { key, value: thunk });
                 }
                 Ok(Value::attrset(self.heap.alloc_attrset(entries)))
@@ -629,23 +995,38 @@ impl Vm {
             BuiltinId::RemoveAttrs => {
                 let aid = self.expect_attrset(args[0], span, source_id)?;
                 let lid = self.expect_list(args[1], span, source_id)?;
-                let len = self.heap.list(lid).len();
-                let mut remove_syms = Vec::with_capacity(len);
-                for i in 0..len {
-                    let rv = self.heap.list(lid)[i];
-                    let (k, _) = self.expect_string(rv, span, source_id)?;
-                    remove_syms.push(k);
+                let res = if let Some(cached) = self.remove_attrs_list_cache.get(&lid) {
+                    self.heap.attrset_remove_sorted(aid, cached)
+                } else {
+                    let len = self.heap.list(lid).len();
+                    let mut remove_syms = Vec::with_capacity(len);
+                    for i in 0..len {
+                        let rv = self.heap.list(lid)[i];
+                        let (k, _) = self.expect_string(rv, span, source_id)?;
+                        remove_syms.push(k);
+                    }
+                    remove_syms.sort_unstable();
+                    remove_syms.dedup();
+                    let res = self.heap.attrset_remove_sorted(aid, &remove_syms);
+                    if len >= 4 {
+                        self.remove_attrs_list_cache
+                            .insert(lid, remove_syms.into_boxed_slice());
+                    }
+                    res
+                };
+                if res != aid && self.has_attrset_origin(aid) {
+                    self.record_attrset_origin(res, crate::vm::AttrSetOrigin::derived(aid));
                 }
-                remove_syms.sort_unstable();
-                remove_syms.dedup();
-                Ok(Value::attrset(
-                    self.heap.attrset_remove_sorted(aid, &remove_syms),
-                ))
+                Ok(Value::attrset(res))
             }
             BuiltinId::IntersectAttrs => {
                 let a = self.expect_attrset(args[0], span, source_id)?;
                 let b = self.expect_attrset(args[1], span, source_id)?;
-                Ok(Value::attrset(self.heap.attrset_intersect(a, b)))
+                let res = self.heap.attrset_intersect(a, b);
+                if res != b && self.has_attrset_origin(b) {
+                    self.record_attrset_origin(res, crate::vm::AttrSetOrigin::derived(b));
+                }
+                Ok(Value::attrset(res))
             }
             BuiltinId::MapAttrs => {
                 let func = args[0];
@@ -684,7 +1065,7 @@ impl Vm {
                                 let res_aid = self.heap.alloc_attrset(entries);
                                 self.record_attrset_origin(
                                     res_aid,
-                                    crate::vm::AttrSetOrigin::FunctionArgs { chunk_id },
+                                    crate::vm::AttrSetOrigin::function_args(chunk_id),
                                 );
                                 Ok(Value::attrset(res_aid))
                             }
@@ -695,9 +1076,8 @@ impl Vm {
                         if let Some((bid, _)) = f.as_builtin()
                             && bid == BuiltinId::Derivation as u16
                         {
-                            let outputs_sym = self.interner.intern("outputs");
-                            let aid = self.heap.alloc_attrset(vec![AttrEntry {
-                                key: outputs_sym,
+                            let aid = self.heap.alloc_attrset_sorted(&[AttrEntry {
+                                key: self.syms.outputs,
                                 value: Value::bool(true),
                             }]);
                             Ok(Value::attrset(aid))
@@ -707,8 +1087,7 @@ impl Vm {
                     }
                     ValueTag::AttrSet => {
                         let aid = f.as_attrset().unwrap();
-                        let functor_sym = self.interner.intern("__functor");
-                        if let Some(functor) = self.heap.attrset_get(aid, functor_sym) {
+                        if let Some(functor) = self.heap.attrset_get(aid, self.syms.functor) {
                             let applied = self.call_value(functor, f, span, source_id)?;
                             self.exec_builtin(BuiltinId::FunctionArgs, &[applied], span, source_id)
                         } else {
@@ -750,19 +1129,45 @@ impl Vm {
                 Ok(self.heap.make_string(sid, ctx))
             }
             BuiltinId::ConcatStringsSep => {
-                let (sep, mut ctx) = self.expect_string_owned(args[0], span, source_id)?;
+                let (sep_sid, mut ctx) = self.expect_string(args[0], span, source_id)?;
                 let lid = self.expect_list(args[1], span, source_id)?;
-                let items: Vec<Value> = self.heap.list(lid).to_vec();
-                let mut out = String::new();
-                for (i, item) in items.into_iter().enumerate() {
+                let len = self.heap.list(lid).len();
+                let mut out = std::mem::take(&mut self.str_scratch);
+                out.clear();
+                let mut err = None;
+                for i in 0..len {
                     if i > 0 {
-                        out.push_str(&sep);
+                        out.push_str(self.interner.resolve(sep_sid));
                     }
-                    let (part, pctx) = self.coerce_to_string(item, false, span, source_id)?;
-                    out.push_str(&part);
-                    ctx = self.heap.contexts.merge(ctx, pctx);
+                    let item = self.heap.list(lid)[i];
+                    if let Some(sid) = item.as_plain_string() {
+                        out.push_str(self.interner.resolve(sid));
+                    } else if let Some((sid, pctx)) = self.heap.get_string(item) {
+                        out.push_str(self.interner.resolve(sid));
+                        ctx = self.heap.contexts.merge(ctx, pctx);
+                    } else {
+                        match self.coerce_to_string(item, false, span, source_id) {
+                            Ok((part, pctx)) => {
+                                out.push_str(&part);
+                                ctx = self.heap.contexts.merge(ctx, pctx);
+                            }
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    if out.capacity() <= 4096 {
+                        self.str_scratch = out;
+                    }
+                    return Err(e);
                 }
                 let sid = self.interner.intern(&out);
+                if out.capacity() <= 4096 {
+                    self.str_scratch = out;
+                }
                 Ok(self.heap.make_string(sid, ctx))
             }
             BuiltinId::ReplaceStrings => {
@@ -832,18 +1237,28 @@ impl Vm {
                 Ok(self.heap.make_string(sid, ctx))
             }
             BuiltinId::Match => {
-                let (pat, _) = self.expect_string_owned(args[0], span, source_id)?;
-                let (text, ctx) = self.expect_string_owned(args[1], span, source_id)?;
-                let anchored = format!("^(?:{pat})$");
-                let re = Regex::new(&anchored).map_err(|e| {
-                    EvalError::runtime(
-                        RuntimeErrorKind::Other,
-                        format!("invalid regular expression '{pat}': {e}"),
-                        source_id,
-                        span,
-                    )
-                })?;
-                if let Some(caps) = re.captures(&text) {
+                let (pat_sid, _) = self.expect_string(args[0], span, source_id)?;
+                let (text_sid, ctx) = self.expect_string(args[1], span, source_id)?;
+                let re = if let Some(cached) = self.regex_cache.get(&(pat_sid, true)) {
+                    std::sync::Arc::clone(cached)
+                } else {
+                    let pat = self.interner.resolve(pat_sid);
+                    let anchored = format!("^(?:{pat})$");
+                    let compiled = Regex::new(&anchored).map_err(|e| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            format!("invalid regular expression '{pat}': {e}"),
+                            source_id,
+                            span,
+                        )
+                    })?;
+                    let arc = std::sync::Arc::new(compiled);
+                    self.regex_cache
+                        .insert((pat_sid, true), std::sync::Arc::clone(&arc));
+                    arc
+                };
+                let text = self.interner.resolve(text_sid);
+                if let Some(caps) = re.captures(text) {
                     let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
                     for i in 1..caps.len() {
                         match caps.get(i) {
@@ -860,20 +1275,30 @@ impl Vm {
                 }
             }
             BuiltinId::Split => {
-                let (pat, _) = self.expect_string_owned(args[0], span, source_id)?;
-                let (text, ctx) = self.expect_string_owned(args[1], span, source_id)?;
-                let re = Regex::new(&pat).map_err(|e| {
-                    EvalError::runtime(
-                        RuntimeErrorKind::Other,
-                        format!("invalid regular expression '{pat}': {e}"),
-                        source_id,
-                        span,
-                    )
-                })?;
+                let (pat_sid, _) = self.expect_string(args[0], span, source_id)?;
+                let (text_sid, ctx) = self.expect_string(args[1], span, source_id)?;
+                let re = if let Some(cached) = self.regex_cache.get(&(pat_sid, false)) {
+                    std::sync::Arc::clone(cached)
+                } else {
+                    let pat = self.interner.resolve(pat_sid);
+                    let compiled = Regex::new(pat).map_err(|e| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            format!("invalid regular expression '{pat}': {e}"),
+                            source_id,
+                            span,
+                        )
+                    })?;
+                    let arc = std::sync::Arc::new(compiled);
+                    self.regex_cache
+                        .insert((pat_sid, false), std::sync::Arc::clone(&arc));
+                    arc
+                };
+                let text = self.interner.resolve(text_sid);
                 let mut out = Vec::new();
                 let mut last_end = 0usize;
                 let mut last_was_nonempty_at_end = false;
-                for caps in re.captures_iter(&text) {
+                for caps in re.captures_iter(text) {
                     let whole = caps.get(0).unwrap();
                     let before = self.interner.intern(&text[last_end..whole.start()]);
                     out.push(self.heap.make_string(before, ctx));
@@ -1273,6 +1698,10 @@ impl Vm {
             }
             BuiltinId::PathExists => {
                 let path = self.extract_fs_path(args[0], span, source_id)?;
+                if self.pure_eval && !self.allow_impure && !self.is_path_allowed_in_pure_eval(&path)
+                {
+                    return Ok(Value::bool(false));
+                }
                 Ok(Value::bool(self.vfs_path_exists(&path)))
             }
             BuiltinId::ReadFile => {
@@ -1666,7 +2095,109 @@ impl Vm {
             BuiltinId::FlakeRefToString => self.exec_flake_ref_to_string(args[0], span, source_id),
         }
     }
+}
 
+#[derive(Clone, Copy)]
+enum SimpleBinArith {
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy)]
+enum SimpleBinCmp {
+    Lt,
+    Gt,
+}
+
+impl Vm {
+    fn detect_curried2_inner_code(&self, func: Value) -> Option<&[jix_ir::Op]> {
+        let cid = func.as_closure()?;
+        if !self.heap.closure_with_stack(cid).is_empty()
+            || !self.heap.closure_upvalues(cid).is_empty()
+        {
+            return None;
+        }
+        let outer = self.chunks.get(self.heap.closure_chunk(cid) as usize)?;
+        if !matches!(outer.param, Some(jix_ir::ParamSpec::Simple(_))) {
+            return None;
+        }
+        let inner_id = match outer.code.as_slice() {
+            [
+                jix_ir::Op::MakeClosure {
+                    dst,
+                    chunk,
+                    upvalues_start: 0,
+                    upvalues_len: 1,
+                },
+                jix_ir::Op::Return { src },
+            ] if dst == src => *chunk,
+            [
+                jix_ir::Op::Move { dst: u, src: 0 },
+                jix_ir::Op::MakeClosure {
+                    dst,
+                    chunk,
+                    upvalues_start,
+                    upvalues_len: 1,
+                },
+                jix_ir::Op::Return { src },
+            ] if dst == src && u == upvalues_start => *chunk,
+            _ => return None,
+        };
+        let inner = self.chunks.get(inner_id as usize)?;
+        if !matches!(inner.param, Some(jix_ir::ParamSpec::Simple(_))) {
+            return None;
+        }
+        Some(inner.code.as_slice())
+    }
+
+    fn detect_simple_curried2_arith(&self, func: Value) -> Option<SimpleBinArith> {
+        let code = self.detect_curried2_inner_code(func)?;
+        match code {
+            [
+                jix_ir::Op::LoadUpvalue { dst: a, idx: 0 },
+                jix_ir::Op::Move { dst: b, src: 0 },
+                op,
+                jix_ir::Op::Return { src: r },
+            ] => match *op {
+                jix_ir::Op::Add { dst, lhs, rhs } if dst == *r && lhs == *a && rhs == *b => {
+                    Some(SimpleBinArith::Add)
+                }
+                jix_ir::Op::Sub { dst, lhs, rhs } if dst == *r && lhs == *a && rhs == *b => {
+                    Some(SimpleBinArith::Sub)
+                }
+                jix_ir::Op::Mul { dst, lhs, rhs } if dst == *r && lhs == *a && rhs == *b => {
+                    Some(SimpleBinArith::Mul)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn detect_simple_curried2_cmp(&self, func: Value) -> Option<SimpleBinCmp> {
+        let code = self.detect_curried2_inner_code(func)?;
+        match code {
+            [
+                jix_ir::Op::LoadUpvalue { dst: a, idx: 0 },
+                jix_ir::Op::Move { dst: b, src: 0 },
+                op,
+                jix_ir::Op::Return { src: r },
+            ] => match *op {
+                jix_ir::Op::Lt { dst, lhs, rhs } if dst == *r && lhs == *a && rhs == *b => {
+                    Some(SimpleBinCmp::Lt)
+                }
+                jix_ir::Op::Gt { dst, lhs, rhs } if dst == *r && lhs == *a && rhs == *b => {
+                    Some(SimpleBinCmp::Gt)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl Vm {
     fn merge_sort(
         &mut self,
         items: &mut [Value],
@@ -2473,14 +3004,14 @@ impl Vm {
             }
             ValueTag::String => {
                 let (sid, ctx) = self.heap.get_string(v).unwrap();
-                let p = PathBuf::from(self.interner.resolve(sid));
+                let p = PathBuf::from(normalize_path_str(self.interner.resolve(sid)));
                 self.ensure_ifd_realized(ctx, &p, span, source_id)?;
                 Ok(p)
             }
             ValueTag::AttrSet => {
                 // Support passing derivations (`outPath` / `__toString`) directly to `import`/`readFile` (IFD)!
                 let (s, ctx) = self.coerce_to_string_opts(v, false, false, span, source_id)?;
-                let p = PathBuf::from(s);
+                let p = PathBuf::from(normalize_path_str(&s));
                 self.ensure_ifd_realized(ctx, &p, span, source_id)?;
                 Ok(p)
             }
@@ -2647,7 +3178,7 @@ impl Vm {
 
         let store_dir = "/nix/store";
         let mut out_paths: BTreeMap<String, String> = BTreeMap::new();
-        let mut modulo_input_drvs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut modulo_input_drvs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut fods_modulo: Option<String> = None;
         let mut fod_aterm_algo: Option<String> = None;
         let mut fod_aterm_hex: Option<String> = None;
@@ -2679,21 +3210,22 @@ impl Vm {
                 env.insert(o.clone(), String::new());
             }
             for (child_drv, outs) in &input_drvs {
-                let key = self
+                let key: &str = self
                     .pending_drvs
                     .get(child_drv)
-                    .map(|d| d.modulo_hash.clone())
-                    .unwrap_or_else(|| child_drv.clone());
+                    .map(|d| d.modulo_hash.as_str())
+                    .unwrap_or(child_drv.as_str());
                 modulo_input_drvs
                     .entry(key)
                     .or_default()
-                    .extend(outs.iter().cloned());
+                    .extend(outs.iter().map(String::as_str));
             }
+            let empty_outs: Vec<(&str, &str, &str, &str)> = sorted_outputs
+                .iter()
+                .map(|o| (o.as_str(), "", "", ""))
+                .collect();
             let out_hash_modulo = hash_aterm_sha256(
-                &sorted_outputs
-                    .iter()
-                    .map(|o| (o.as_str(), "", "", ""))
-                    .collect::<Vec<_>>(),
+                &empty_outs,
                 &modulo_input_drvs,
                 &input_srcs,
                 &system,
@@ -2827,7 +3359,7 @@ impl Vm {
             return Err(self.type_err("a set", drv_attrs_val, span, source_id));
         };
 
-        let outputs_sym = self.interner.intern("outputs");
+        let outputs_sym = self.syms.outputs;
         let output_syms: Vec<StringId> =
             if let Some(ov) = self.heap.attrset_get(drv_aid, outputs_sym) {
                 let ov_forced = self.force(ov)?;
@@ -2850,7 +3382,7 @@ impl Vm {
                 }
                 syms
             } else {
-                vec![self.interner.intern("out")]
+                vec![self.syms.out]
             };
 
         let strict_thunk = self.make_call_thunk(
@@ -2859,13 +3391,13 @@ impl Vm {
             span,
             source_id,
         );
-        let drv_path_sym = self.interner.intern("drvPath");
-        let out_path_sym = self.interner.intern("outPath");
-        let type_sym = self.interner.intern("type");
-        let output_name_sym = self.interner.intern("outputName");
-        let all_sym = self.interner.intern("all");
-        let drv_attrs_sym = self.interner.intern("drvAttrs");
-        let drv_type_val = Value::string_plain(self.interner.intern("derivation"));
+        let drv_path_sym = self.syms.drv_path;
+        let out_path_sym = self.syms.out_path;
+        let type_sym = self.syms.r#type;
+        let output_name_sym = self.syms.output_name;
+        let all_sym = self.syms.all;
+        let drv_attrs_sym = self.syms.drv_attrs;
+        let drv_type_val = Value::string_plain(self.syms.derivation);
 
         let drv_path_thunk = self.make_call2_thunk(
             Value::builtin(BuiltinId::GetAttr as u16),
@@ -3058,10 +3590,10 @@ fn write_aterm_escaped<S: AtermSink>(sink: &mut S, s: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_aterm<S: AtermSink>(
+fn write_aterm<S: AtermSink, K: AsRef<str>, O: AsRef<str>>(
     sink: &mut S,
     outputs: &[(&str, &str, &str, &str)],
-    input_drvs: &BTreeMap<String, BTreeSet<String>>,
+    input_drvs: &BTreeMap<K, BTreeSet<O>>,
     input_srcs: &BTreeSet<String>,
     system: &str,
     builder: &str,
@@ -3089,13 +3621,13 @@ fn write_aterm<S: AtermSink>(
             sink.write_byte(b',');
         }
         sink.write_byte(b'(');
-        write_aterm_escaped(sink, drv);
+        write_aterm_escaped(sink, drv.as_ref());
         sink.write_str(",[");
         for (j, o) in outs.iter().enumerate() {
             if j > 0 {
                 sink.write_byte(b',');
             }
-            write_aterm_escaped(sink, o);
+            write_aterm_escaped(sink, o.as_ref());
         }
         sink.write_str("])");
     }
@@ -3151,9 +3683,9 @@ fn build_aterm(
     s
 }
 
-fn hash_aterm_sha256(
+fn hash_aterm_sha256<K: AsRef<str>, O: AsRef<str>>(
     outputs: &[(&str, &str, &str, &str)],
-    input_drvs: &BTreeMap<String, BTreeSet<String>>,
+    input_drvs: &BTreeMap<K, BTreeSet<O>>,
     input_srcs: &BTreeSet<String>,
     system: &str,
     builder: &str,

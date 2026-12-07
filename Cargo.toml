@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 
@@ -22,6 +22,7 @@ bumpalo = "3"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 lasso = { version = "0.7", features = ["multi-threaded"] }
+mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.12"
 rayon = "1.10"
 redb = "2"
@@ -33,5 +34,5 @@ sha2 = "0.10"
 thiserror = "2"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1

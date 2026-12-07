@@ -10,19 +10,22 @@
 
 Benchmarked on `x86_64-linux` against **upstream Nix 2.34.9** evaluating real-world `nixpkgs` + 17-input flake targets from `github:jpetrucciani/nix` (104 `pog` scripts, `calibre`, `nixpkgs` overlays, all verified **21/21 bit-for-bit identical `outPath`** across cold, `--daemon`, and `--cache`):
 
-| Workload                                       | Nix 2.34.9 |                       `jix` (cold) | `jix --daemon` _(first uncached expr!)_ | `jix --cache` _(warm L2)_ |
-| ---------------------------------------------- | ---------: | ---------------------------------: | --------------------------------------: | ------------------------: |
-| `getFlake` (17 locked inputs)                  |    56.0 ms |               **5.6 ms** _(10.0×)_ |                   **1.82 ms** _(30.8×)_ |     **1.20 ms** _(46.6×)_ |
-| `pkgs.hello.outPath`                           |   682.5 ms |             **206.8 ms** _(3.30×)_ |                     **3.0 ms** _(230×)_ |      **1.78 ms** _(383×)_ |
-| `pkgs.nix_hash`                                | 2,901.6 ms |           **1,034.8 ms** _(2.80×)_ |                   **2.9 ms** _(1,007×)_ |    **1.19 ms** _(2,431×)_ |
-| `ssh_pog_scripts`                              | 2,405.0 ms |           **1,128.4 ms** _(2.13×)_ |                     **5.4 ms** _(442×)_ |    **1.45 ms** _(1,654×)_ |
-| `nix_pog_scripts` (14 scripts, `${pkgs.path}`) | 3,450.1 ms |           **1,372.8 ms** _(2.51×)_ |                   **75.6 ms** _(45.7×)_ |    **2.00 ms** _(1,722×)_ |
-| `ALL 104 pog scripts`                          | 4,667.1 ms |           **1,675.0 ms** _(2.79×)_ |                    **32.4 ms** _(144×)_ |    **1.89 ms** _(2,474×)_ |
-| `check-pog-scripts` (104 scripts)              | 4,785.2 ms |           **1,746.8 ms** _(2.74×)_ |                   **52.9 ms** _(90.5×)_ |    **1.35 ms** _(3,541×)_ |
-| `pkgs.ebook_fixup` (`calibre` closure)         | 4,953.9 ms |           **1,793.1 ms** _(2.76×)_ |                  **300.8 ms** _(16.5×)_ |    **1.34 ms** _(3,696×)_ |
-| Dev-env (`default.nix` vs `nix-shell`)         | 6,075.0 ms |           **3,977.4 ms** _(1.53×)_ |                                       — |    **1.89 ms** _(3,216×)_ |
-| `jix cache-status hello` (792 outputs, HTTP/2) |          — | **3.47 s** _(724 remote narinfos)_ |                                       — |                         — |
-| `jix flake check --no-build -j 4` (22 checks)  |     ~80+ s | **19.5 s** _(warm per-worker VMs)_ |                                       — |                         — |
+| Workload                                              |  Nix 2.34.9 |                       `jix` (cold) | `jix --daemon` _(first uncached expr!)_ | `jix --cache` _(warm L2)_ |
+| ----------------------------------------------------- | ----------: | ---------------------------------: | --------------------------------------: | ------------------------: |
+| `getFlake` (17 locked inputs)                         |     56.0 ms |               **5.6 ms** _(10.0×)_ |                   **1.82 ms** _(30.8×)_ |     **1.20 ms** _(46.6×)_ |
+| `pkgs.hello.outPath`                                  |    676.0 ms |             **145.6 ms** _(4.64×)_ |                     **3.0 ms** _(225×)_ |      **1.78 ms** _(380×)_ |
+| `pkgs.nix_hash`                                       |  2,901.6 ms |           **1,034.8 ms** _(2.80×)_ |                   **2.9 ms** _(1,007×)_ |    **1.19 ms** _(2,431×)_ |
+| `ssh_pog_scripts`                                     |  2,405.0 ms |           **1,128.4 ms** _(2.13×)_ |                     **5.4 ms** _(442×)_ |    **1.45 ms** _(1,654×)_ |
+| `nix_pog_scripts` (14 scripts, `${pkgs.path}`)        |  3,450.1 ms |           **1,372.8 ms** _(2.51×)_ |                   **75.6 ms** _(45.7×)_ |    **2.00 ms** _(1,722×)_ |
+| `ALL 104 pog scripts`                                 |  3,884.4 ms |           **1,268.4 ms** _(3.06×)_ |                    **32.4 ms** _(120×)_ |    **1.89 ms** _(2,055×)_ |
+| `check-pog-scripts` (104 scripts)                     |  4,785.2 ms |           **1,746.8 ms** _(2.74×)_ |                   **52.9 ms** _(90.5×)_ |    **1.35 ms** _(3,541×)_ |
+| `pkgs.ebook_fixup` (`calibre` closure)                |  4,953.9 ms |           **1,793.1 ms** _(2.76×)_ |                  **300.8 ms** _(16.5×)_ |    **1.34 ms** _(3,696×)_ |
+| Full NixOS `voyager` `toplevel.drvPath` (18,425 drvs) | 10,156.6 ms |           **4,258.3 ms** _(2.39×)_ |                                       — |    **1.28 ms** _(7,935×)_ |
+| Dev-env (`default.nix` vs `nix-shell`)                |  6,185.0 ms |           **4,190.9 ms** _(1.48×)_ |                **1,289.3 ms** _(4.80×)_ |    **1.40 ms** _(4,418×)_ |
+| `jix cache-status hello` (792 outputs, HTTP/2)        |           — | **3.47 s** _(724 remote narinfos)_ |                                       — |                         — |
+| `jix diff-closures /run/current-system` (1,552 paths) |           — |     **0.38–0.50 s** _(native BFS)_ |                                       — |                         — |
+| `jix __complete-attr` (live flake `.#<Tab>`)          |           — |                                  — |        **3.1–5.6 ms** _(via warm jixd)_ |                         — |
+| `jix flake check --no-build -j 4` (22 checks)         |      ~80+ s | **19.5 s** _(warm per-worker VMs)_ |                                       — |                         — |
 
 - **Binary cache parity**: 100% identical `drvPath` & `outPath` hashes — your builds share `/nix/store`, `cache.nixos.org`, and Cachix seamlessly with upstream Nix users.
 - **Conformance**: **498 / 498** upstream Lix (`functional2/lang`) + Snix/Tvix (`nix_tests`, `snix_tests`) language conformance tests passing in `0.18s`, plus differential tests against `nix-instantiate`.
@@ -76,7 +79,7 @@ cargo build --release -p jix-cli --features jit
 
 ### 1. Instant `direnv` Drop-In Replacement (`use jix` & `use nix`)
 
-`jix print-dev-env --cache` evaluates flakes (`.#devShells.<sys>.default`), `shell.nix`, and `default.nix` (handling `pkgs.mkShell`, `pkgs.buildEnv`, `inputsFrom`, `packages`, `buildInputs`, `nativeBuildInputs`, transitive `nix-support/propagated-build-inputs`, `env`, `PKG_CONFIG_PATH`, `PYTHONPATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, and `shellHook`), realizes any missing inputs via `nix-daemon`, and caches the resulting bash environment in the lock-free L2 cache (**~1.88 ms** on cache hit — zero lag on `cd`!).
+`jix print-dev-env --cache` evaluates flakes (`.#devShells.<sys>.default`), `shell.nix`, and `default.nix` (handling `pkgs.mkShell`, `pkgs.buildEnv`, `inputsFrom`, `packages`, `buildInputs`, `nativeBuildInputs`, transitive `nix-support/propagated-build-inputs`, `env`, `PKG_CONFIG_PATH`, `PYTHONPATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, and `shellHook`), realizes any missing inputs via `nix-daemon`, **pins GC-safe indirect roots** in `.direnv/jix-gcroots/` via `wopAddIndirectRoot`, routes post-edit cache misses through warm `jixd` when running, and caches the resulting bash environment in the lock-free L2 cache (**~1.8 ms** on cache hit — zero lag on `cd`!).
 
 **Setup once:**
 
@@ -224,7 +227,7 @@ jix eval-jobs -j 8 .#packages.x86_64-linux
 ### 8. Interactive `jix repl` & Integrated `jix lsp` (with Live Evaluated Hover!)
 
 - **`jix repl`**: Persistent warm VM session with **Tab completion** (commands, file paths, builtins, keywords, local bindings, and live dotted attrsets like `pkgs.lib.<Tab>`), persistent history, `x = expr` bindings, `:l <nixpkgs>`, `:lf .` (load flake), `:env`, `:p` (strict print), `:t` (type), `:a` (list attrset keys), `:b` (build via `nix-daemon`), and `:diff a | b` (in-session semantic derivation diff).
-- **`jix lsp`**: Built-in JSON-RPC 2.0 Nix Language Server over stdio powered directly by `jix-syntax` and `jix-ir` — providing real-time parse & compile diagnostics, completions (builtins, globals, keywords, local bindings), document symbols, go-to-definition (local bindings & relative `.nix` imports), and **live evaluated hover** via running `jix daemon` (`jixd`) showing real types, `version`, `meta.description`, and `outPath` (with instant static fallback).
+- **`jix lsp` (also installed as `jix-lsp`)**: Built-in JSON-RPC 2.0 Nix Language Server over stdio powered directly by `jix-syntax` and `jix-ir` — providing real-time parse & compile diagnostics, **hover & completion docs for 120+ Nix builtins**, flake input jump-to-definition (`flake.nix` ↔ `flake.lock`), document formatting (`textDocument/formatting`), workspace-wide symbol search (`workspace/symbol`), document symbols, go-to-definition (local bindings & relative `.nix` imports), and **live evaluated hover** via running `jix daemon` (`jixd`) showing real types, `version`, `meta.description`, and `outPath` (with instant static fallback). Nix packages bundle a `jix-lsp` symlink for zero-wrapper VS Code (`"nix.serverPath": "jix-lsp"`) and Zed integration — see [docs/FEATURES.md](docs/FEATURES.md).
 
 ---
 
@@ -267,11 +270,13 @@ Built-in rules: `unused-let-binding`, `unused-lambda-param`, `redundant-rec`, `u
 
 ---
 
-### 12. Smart `jix flake update --why-changed`, `jix push`, & `nom`-Style Build Progress
+### 12. `jix rebuild`, `jix diff-closures`, `jix flake update --why-changed`, `jix push`, & Live `nom` TUI
 
+- **`jix rebuild [switch|boot|test|build|dry-build] --flake .#<host>`**: Full NixOS rebuild workflow with 100% bit-for-bit `toplevel` hash parity, optional pre-build `--diff` (`why-changed`) + `--cache-status`, live `nom` TUI build, post-build `diff-closures` summary, and `switch-to-configuration`.
+- **`jix diff-closures [old] <new>`**: `nvd`/`dix`-style closure package version diff (`[A]`/`[R]`/`[U]`/`[D]`/`[C]` + unpacked size delta) walked natively via `nix-daemon`.
 - **`jix flake update --why-changed`**: Snapshots your target derivation before running `nix flake update`, re-evaluates after, and runs our built-in semantic derivation diff so you see **exactly what will rebuild and why** before committing `flake.lock`.
 - **`jix push <target> --to ssh-ng://user@host`**: Checks `wopIsValidPath` on the remote store and streams missing closure paths in parallel via `wopAddToStore`.
-- **`nom`-style live build progress**: `jix build` decodes `nix-daemon` activity/phase events directly into crisp `⚙ building ...`, `↓ fetching ...`, `↳ phase: ...`, and `✓ built ... (1.4s)` progress lines.
+- **Live `nom`-style ANSI TUI**: `jix build` decodes `nix-daemon` activity/phase events directly into an in-place updating multi-line TTY dashboard (active build tree, spinner, phase & log tail, scrolling completed builds, plain fallback when piped).
 
 ---
 
@@ -279,7 +284,7 @@ Built-in rules: `unused-let-binding`, `unused-lambda-param`, `redundant-rec`, `u
 
 `jix` supports standard Nix CLI flags and configuration files out of the box:
 
-- **Commands**: `jix eval`, `jix build`, `jix run`, `jix shell`, `jix develop`, `jix print-dev-env`, `jix flake show|metadata|check|update`, `jix repl`, `jix lsp`, `jix watch`, `jix lint`, `jix size` / `bloat`, `jix why-depends`, `jix push` / `copy`, `jix eval-jobs`, `jix drv-diff` / `why-changed`, `jix cache-status`, `jix daemon`, `jix direnv-rc`, `jix completions`.
+- **Commands**: `jix eval`, `jix build`, `jix run`, `jix shell`, `jix develop`, `jix print-dev-env`, `jix rebuild`, `jix diff-closures`, `jix flake show|metadata|check|update`, `jix repl`, `jix lsp`, `jix watch`, `jix lint`, `jix size` / `bloat`, `jix why-depends`, `jix push` / `copy`, `jix eval-jobs`, `jix drv-diff` / `why-changed`, `jix cache-status`, `jix daemon`, `jix direnv-rc`, `jix completions` (with dynamic `.#<Tab>` flake attribute completion).
 - **Standard flags**: `--impure`, `--arg NAME EXPR`, `--argstr NAME VAL`, `--option KEY VAL`, `--override-input INPUT REF`, `--store URI`, `--show-trace`, `-I prefix=path`, `--strict`, `--json`, `--raw`, `--stats`.
 - **Remote Nix daemons**: Speaks native Nix worker protocol 1.35 (`0x0123`) over local Unix sockets (`daemon`, `unix:///...`) AND remote SSH (`--store ssh-ng://user@host[:port]`, `NIX_REMOTE=ssh-ng://...`).
 - **Fast daemon-backed store path lookups**: Uses `wopQueryPathInfo (26)` to look up NAR hashes of existing `/nix/store/` paths (e.g. `${pkgs.path}`) in ~0.2 ms instead of re-walking 200+ MB on disk, and direct `flake.lock` / pinned `fetchTarball` store-path resolution with zero subprocess spawns when already in `/nix/store`.

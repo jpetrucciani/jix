@@ -1,4 +1,4 @@
-// Audited unsafe crate — optional Tier 1 Cranelift JIT backend (see SPEC.md)
+// Audited unsafe crate — optional Tier 1 Cranelift JIT backend
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -10,26 +10,52 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use jix_ir::{Chunk, ChunkId, Constant, Op, ParamSpec};
 
-/// Compiled native function signature for pure `i64 -> i64` Nix closures.
+/// Compiled native function signature for pure integer/boolean Nix closures
+/// (supporting up to 4 captured integer upvalues and optional self-recursion).
 ///
-/// Arguments: `(arg: i64, out_result: *mut i64) -> u8`
+/// Arguments: `(arg: i64, upvals: *const i64, out_result: *mut i64) -> u8`
 /// Returns `1` on success (result stored in `*out_result`), or `0` on deopt/overflow
 /// (caller falls back transparently to the bytecode VM).
-pub type JitIntFn = unsafe extern "C" fn(i64, *mut i64) -> u8;
+pub type JitIntFn = unsafe extern "C" fn(i64, *const i64, *mut i64) -> u8;
 
-/// Metadata about a JIT-compiled closure chunk.
+/// Maximum captured integer upvalues passed into a JIT-compiled closure.
+pub const MAX_JIT_INT_UPVALS: usize = 4;
+
+/// Metadata about a JIT-compiled 1-arg closure chunk.
 #[derive(Clone, Copy, Debug)]
 pub struct CompiledIntFn {
     pub func: JitIntFn,
     /// Optional upvalue index that MUST point to this same closure (for self-recursion).
     pub self_upvalue_idx: Option<u16>,
+    /// Upvalue indices that must be forced inline integers (passed in `upvals[0..num_int_upvalues]`).
+    pub int_upvalue_indices: [u16; MAX_JIT_INT_UPVALS],
+    pub num_int_upvalues: u8,
+    /// Whether the returned `i64` represents a Nix `bool` (`0`/`1`) instead of an inline `int`.
+    pub returns_bool: bool,
 }
 
-/// Optional Cranelift JIT engine for compiling hot pure-integer Nix closures
-/// (such as `fib`, numeric loops, and recursive kernels) directly to native machine code.
+/// Metadata about a JIT-compiled 2-arg curried closure (`a: b: body`, e.g. `foldl'`/`sort`).
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledInt2Fn {
+    /// Compiled inner chunk (`arg = b`, `upvals[0] = a`).
+    pub inner: CompiledIntFn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegKind {
+    Unknown,
+    Int,
+    Bool,
+    SelfClosure,
+}
+
+/// Optional Cranelift JIT engine for compiling hot pure-integer/boolean Nix closures
+/// (such as `fib`, `foldl'` kernels, `sort` comparators, `filter`/`map` numeric lambdas,
+/// and recursive loops) directly to native machine code.
 pub struct JitEngine {
     module: JITModule,
     compiled: HashMap<ChunkId, Option<CompiledIntFn>>,
+    curried2: HashMap<ChunkId, Option<CompiledInt2Fn>>,
 }
 
 // SAFETY: Once finalized in `JITModule`, compiled native function pointers are
@@ -60,34 +86,66 @@ impl JitEngine {
         Ok(Self {
             module,
             compiled: HashMap::new(),
+            curried2: HashMap::new(),
         })
     }
 
-    /// Look up an already-compiled native function for `chunk_id` (read-only, thread-safe).
+    /// Look up an already-compiled native 1-arg function for `chunk_id` (read-only, thread-safe).
     #[inline]
     pub fn get(&self, chunk_id: ChunkId) -> Option<CompiledIntFn> {
         self.compiled.get(&chunk_id).copied().flatten()
     }
 
-    /// Invoke a compiled native `i64 -> i64` function safely.
-    /// Returns `Some(result)` on success (in 47-bit inline int range) or `None` to fall back to VM.
+    /// Look up an already-compiled native 2-arg curried function (`a: b: body`) by outer `chunk_id`.
+    #[inline]
+    pub fn get_curried2(&self, outer_chunk_id: ChunkId) -> Option<CompiledInt2Fn> {
+        self.curried2.get(&outer_chunk_id).copied().flatten()
+    }
+
+    /// Invoke a compiled native 1-arg function with zero captured integer upvalues.
     #[inline]
     pub fn call_int(compiled: CompiledIntFn, arg: i64) -> Option<i64> {
+        debug_assert_eq!(compiled.num_int_upvalues, 0);
+        Self::call_int_with_upvals(compiled, arg, &[])
+    }
+
+    /// Invoke a compiled native 1-arg function with captured integer upvalues.
+    /// Returns `Some(result)` on success (in 47-bit inline int range, or `0`/`1` for bools)
+    /// or `None` to fall back transparently to the bytecode VM.
+    #[inline]
+    pub fn call_int_with_upvals(compiled: CompiledIntFn, arg: i64, upvals: &[i64]) -> Option<i64> {
+        if upvals.len() < compiled.num_int_upvalues as usize {
+            return None;
+        }
         let mut out: i64 = 0;
-        // SAFETY: `compiled.func` was produced by Cranelift with exact `extern "C" fn(i64, *mut i64) -> u8`
-        // signature, finalized in `JITModule`, and `out` is a valid stack pointer.
-        let ok = unsafe { (compiled.func)(arg, &mut out as *mut i64) };
-        if ok != 0 && (jix_value::SMALL_INT_MIN..=jix_value::SMALL_INT_MAX).contains(&out) {
+        // SAFETY: `compiled.func` was produced by Cranelift with exact
+        // `extern "C" fn(i64, *const i64, *mut i64) -> u8` signature, finalized in `JITModule`,
+        // `upvals` has at least `num_int_upvalues` elements, and `out` is a valid stack pointer.
+        let ok = unsafe { (compiled.func)(arg, upvals.as_ptr(), &mut out as *mut i64) };
+        if ok == 0 {
+            return None;
+        }
+        if compiled.returns_bool
+            || (jix_value::SMALL_INT_MIN..=jix_value::SMALL_INT_MAX).contains(&out)
+        {
             Some(out)
         } else {
             None
         }
     }
 
-    /// Attempt to JIT-compile a hot bytecode `Chunk` into native `i64 -> i64` machine code.
+    /// Invoke a compiled 2-arg curried function `a: b: body` directly with zero closure allocation!
+    #[inline]
+    pub fn call_int2(compiled: CompiledInt2Fn, a: i64, b: i64) -> Option<i64> {
+        let upvals = [a];
+        Self::call_int_with_upvals(compiled.inner, b, &upvals)
+    }
+
+    /// Attempt to JIT-compile a hot bytecode `Chunk` into native machine code.
     ///
-    /// Returns `Some(CompiledIntFn)` if the chunk matches our pure integer/self-recursive
-    /// subset, or `None` if it uses non-numeric operations (memoized so we never retry).
+    /// Returns `Some(CompiledIntFn)` if the chunk matches our pure integer/boolean subset
+    /// (with up to 4 captured integer upvalues and optional self-recursion), or `None`
+    /// otherwise (memoized so we never retry).
     pub fn try_compile(&mut self, chunk: &Chunk) -> Option<CompiledIntFn> {
         if let Some(&cached) = self.compiled.get(&chunk.id) {
             return cached;
@@ -95,6 +153,125 @@ impl JitEngine {
         let result = self.compile_int_chunk(chunk);
         self.compiled.insert(chunk.id, result);
         result
+    }
+
+    /// Fast, allocation-free check whether `outer` + its inner chunk match the pure integer/bool
+    /// `a: b: body` subset BEFORE paying `JitEngine::new()` initialization cost.
+    pub fn is_curried2_candidate(outer: &Chunk, chunks: &[Chunk]) -> bool {
+        if !matches!(outer.param, Some(ParamSpec::Simple(_))) {
+            return false;
+        }
+        let inner_id = match outer.code.as_slice() {
+            [
+                Op::MakeClosure {
+                    dst,
+                    chunk,
+                    upvalues_start: 0,
+                    upvalues_len: 1,
+                },
+                Op::Return { src },
+            ] if dst == src => *chunk,
+            [
+                Op::Move { dst: u, src: 0 },
+                Op::MakeClosure {
+                    dst,
+                    chunk,
+                    upvalues_start,
+                    upvalues_len: 1,
+                },
+                Op::Return { src },
+            ] if dst == src && u == upvalues_start => *chunk,
+            _ => return false,
+        };
+        let Some(inner) = chunks.get(inner_id as usize) else {
+            return false;
+        };
+        if !matches!(inner.param, Some(ParamSpec::Simple(_))) || inner.code.is_empty() {
+            return false;
+        }
+        inner.code.iter().all(|op| {
+            matches!(
+                op,
+                Op::LoadInt { .. }
+                    | Op::LoadBool { .. }
+                    | Op::LoadConst { .. }
+                    | Op::LoadUpvalue { .. }
+                    | Op::Move { .. }
+                    | Op::Force { .. }
+                    | Op::Add { .. }
+                    | Op::Sub { .. }
+                    | Op::Mul { .. }
+                    | Op::Div { .. }
+                    | Op::Neg { .. }
+                    | Op::Not { .. }
+                    | Op::Eq { .. }
+                    | Op::Neq { .. }
+                    | Op::Lt { .. }
+                    | Op::Le { .. }
+                    | Op::Gt { .. }
+                    | Op::Ge { .. }
+                    | Op::Jump { .. }
+                    | Op::JumpIfFalse { .. }
+                    | Op::JumpIfTrue { .. }
+                    | Op::Return { .. }
+            )
+        })
+    }
+
+    /// Attempt to JIT-compile a 2-arg curried lambda `a: b: body` (`outer` creates inner closure
+    /// capturing `Local(0)` as its only upvalue) for direct native invocation in `foldl'`/`sort`.
+    pub fn try_compile_curried2(
+        &mut self,
+        outer: &Chunk,
+        chunks: &[Chunk],
+    ) -> Option<CompiledInt2Fn> {
+        if let Some(&cached) = self.curried2.get(&outer.id) {
+            return cached;
+        }
+        let result = self.compile_curried2_impl(outer, chunks);
+        self.curried2.insert(outer.id, result);
+        result
+    }
+
+    fn compile_curried2_impl(&mut self, outer: &Chunk, chunks: &[Chunk]) -> Option<CompiledInt2Fn> {
+        if !matches!(outer.param, Some(ParamSpec::Simple(_))) {
+            return None;
+        }
+        // Match either:
+        //   [MakeClosure { dst, chunk: inner, upvalues_start: 0, upvalues_len: 1 }, Return { src: dst }]
+        // or:
+        //   [Move { dst: u, src: 0 }, MakeClosure { dst, chunk: inner, upvalues_start: u, upvalues_len: 1 }, Return { src: dst }]
+        let inner_id = match outer.code.as_slice() {
+            [
+                Op::MakeClosure {
+                    dst,
+                    chunk,
+                    upvalues_start: 0,
+                    upvalues_len: 1,
+                },
+                Op::Return { src },
+            ] if dst == src => *chunk,
+            [
+                Op::Move { dst: u, src: 0 },
+                Op::MakeClosure {
+                    dst,
+                    chunk,
+                    upvalues_start,
+                    upvalues_len: 1,
+                },
+                Op::Return { src },
+            ] if dst == src && u == upvalues_start => *chunk,
+            _ => return None,
+        };
+        let inner_chunk = chunks.get(inner_id as usize)?;
+        let inner = self.try_compile(inner_chunk)?;
+        if inner.self_upvalue_idx.is_some()
+            || inner.num_int_upvalues != 1
+            || inner.int_upvalue_indices[0] != 0
+        {
+            return None;
+        }
+        Some(CompiledInt2Fn { inner })
     }
 
     fn compile_int_chunk(&mut self, chunk: &Chunk) -> Option<CompiledIntFn> {
@@ -106,42 +283,114 @@ impl JitEngine {
             return None;
         }
 
-        // Phase 1: Validate all opcodes & detect single self-recursive upvalue (if any).
+        // Phase 1a: Identify any upvalue used as a callee (must be at most 1 self-recursive upvalue).
         let mut self_upvalue_idx: Option<u16> = None;
-        let mut self_regs: BTreeSet<u16> = BTreeSet::new();
+        let mut upvalue_dests: HashMap<u16, u16> = HashMap::new(); // reg -> upvalue idx
+        for &op in &chunk.code {
+            match op {
+                Op::LoadUpvalue { dst, idx } => {
+                    upvalue_dests.insert(dst, idx);
+                }
+                Op::Move { dst, src } | Op::Force { dst, src } => {
+                    if let Some(&uv_idx) = upvalue_dests.get(&src) {
+                        upvalue_dests.insert(dst, uv_idx);
+                    } else {
+                        upvalue_dests.remove(&dst);
+                    }
+                }
+                Op::Call { callee, .. } | Op::TailCall { callee, .. } => {
+                    let uv_idx = *upvalue_dests.get(&callee)?;
+                    match self_upvalue_idx {
+                        None => self_upvalue_idx = Some(uv_idx),
+                        Some(prev) if prev == uv_idx => {}
+                        _ => return None,
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Phase 1b: Validate all opcodes, collect captured integer upvalues, infer return type.
+        let mut int_upvalue_indices = [0u16; MAX_JIT_INT_UPVALS];
+        let mut num_int_upvalues: u8 = 0;
+        let mut uv_to_slot: HashMap<u16, usize> = HashMap::new();
         let mut block_starts: BTreeSet<usize> = BTreeSet::new();
         block_starts.insert(0);
 
+        let num_regs = chunk.num_regs.max(1) as usize;
+        let mut reg_kinds = vec![RegKind::Unknown; num_regs];
+        reg_kinds[0] = RegKind::Int;
+        let mut inferred_return: Option<bool> = None; // Some(true) = Bool, Some(false) = Int
+
         for (pc, &op) in chunk.code.iter().enumerate() {
             match op {
-                Op::LoadInt { .. }
-                | Op::LoadBool { .. }
-                | Op::Move { .. }
-                | Op::Force { .. }
-                | Op::Add { .. }
-                | Op::Sub { .. }
-                | Op::Mul { .. }
-                | Op::Neg { .. }
-                | Op::Not { .. }
-                | Op::Eq { .. }
-                | Op::Neq { .. }
-                | Op::Lt { .. }
-                | Op::Le { .. }
-                | Op::Gt { .. }
-                | Op::Ge { .. }
-                | Op::Return { .. } => {}
-                Op::LoadConst { idx, .. } => {
+                Op::LoadInt { dst, .. } => reg_kinds[dst as usize] = RegKind::Int,
+                Op::LoadBool { dst, .. } => reg_kinds[dst as usize] = RegKind::Bool,
+                Op::LoadConst { dst, idx } => {
                     if !matches!(chunk.constants.get(idx as usize), Some(Constant::Int(_))) {
                         return None;
                     }
+                    reg_kinds[dst as usize] = RegKind::Int;
                 }
                 Op::LoadUpvalue { dst, idx } => {
-                    match self_upvalue_idx {
-                        None => self_upvalue_idx = Some(idx),
-                        Some(prev) if prev == idx => {}
-                        _ => return None, // Multiple distinct upvalues -> bail to VM
+                    if Some(idx) == self_upvalue_idx {
+                        reg_kinds[dst as usize] = RegKind::SelfClosure;
+                    } else {
+                        if let std::collections::hash_map::Entry::Vacant(e) = uv_to_slot.entry(idx)
+                        {
+                            let slot = num_int_upvalues as usize;
+                            if slot >= MAX_JIT_INT_UPVALS {
+                                return None;
+                            }
+                            int_upvalue_indices[slot] = idx;
+                            e.insert(slot);
+                            num_int_upvalues += 1;
+                        }
+                        reg_kinds[dst as usize] = RegKind::Int;
                     }
-                    self_regs.insert(dst);
+                }
+                Op::Move { dst, src } | Op::Force { dst, src } => {
+                    reg_kinds[dst as usize] = reg_kinds[src as usize];
+                }
+                Op::Add { dst, lhs, rhs }
+                | Op::Sub { dst, lhs, rhs }
+                | Op::Mul { dst, lhs, rhs }
+                | Op::Div { dst, lhs, rhs } => {
+                    if reg_kinds[lhs as usize] == RegKind::Bool
+                        || reg_kinds[rhs as usize] == RegKind::Bool
+                        || reg_kinds[lhs as usize] == RegKind::SelfClosure
+                        || reg_kinds[rhs as usize] == RegKind::SelfClosure
+                    {
+                        return None;
+                    }
+                    reg_kinds[dst as usize] = RegKind::Int;
+                }
+                Op::Neg { dst, src } => {
+                    if reg_kinds[src as usize] == RegKind::Bool
+                        || reg_kinds[src as usize] == RegKind::SelfClosure
+                    {
+                        return None;
+                    }
+                    reg_kinds[dst as usize] = RegKind::Int;
+                }
+                Op::Not { dst, src } => {
+                    if reg_kinds[src as usize] != RegKind::Bool {
+                        return None;
+                    }
+                    reg_kinds[dst as usize] = RegKind::Bool;
+                }
+                Op::Eq { dst, lhs, rhs }
+                | Op::Neq { dst, lhs, rhs }
+                | Op::Lt { dst, lhs, rhs }
+                | Op::Le { dst, lhs, rhs }
+                | Op::Gt { dst, lhs, rhs }
+                | Op::Ge { dst, lhs, rhs } => {
+                    if reg_kinds[lhs as usize] == RegKind::SelfClosure
+                        || reg_kinds[rhs as usize] == RegKind::SelfClosure
+                    {
+                        return None;
+                    }
+                    reg_kinds[dst as usize] = RegKind::Bool;
                 }
                 Op::Jump { offset } => {
                     let target = (pc as isize + 1 + offset as isize) as usize;
@@ -163,20 +412,45 @@ impl JitEngine {
                         block_starts.insert(pc + 1);
                     }
                 }
-                Op::Call { callee, .. } | Op::TailCall { callee, .. } => {
-                    // Only allow self-recursive calls where `callee` came from `self_upvalue_idx`
-                    if !self_regs.contains(&callee) {
+                Op::Call { dst, callee, .. } => {
+                    if reg_kinds[callee as usize] != RegKind::SelfClosure {
                         return None;
+                    }
+                    // Self-recursive calls return Int (recursive bool kernels fall back)
+                    reg_kinds[dst as usize] = RegKind::Int;
+                }
+                Op::TailCall { callee, .. } => {
+                    if reg_kinds[callee as usize] != RegKind::SelfClosure {
+                        return None;
+                    }
+                }
+                Op::Return { src } => {
+                    let is_bool = match reg_kinds[src as usize] {
+                        RegKind::Bool => true,
+                        RegKind::Int => false,
+                        _ => return None,
+                    };
+                    match inferred_return {
+                        None => inferred_return = Some(is_bool),
+                        Some(prev) if prev == is_bool => {}
+                        _ => return None,
                     }
                 }
                 _ => return None,
             }
         }
 
-        // Phase 2: Build Cranelift IR (`extern "C" fn(arg: i64, out_ptr: *mut i64) -> i8`)
+        let returns_bool = inferred_return?;
+        if returns_bool && self_upvalue_idx.is_some() {
+            // Keep recursive functions strictly int-returning for simplicity
+            return None;
+        }
+
+        // Phase 2: Build Cranelift IR (`extern "C" fn(arg: i64, upvals: *const i64, out_ptr: *mut i64) -> i8`)
         let ptr_ty = self.module.target_config().pointer_type();
         let mut sig = self.module.make_signature();
         sig.params.push(AbiParam::new(types::I64)); // arg
+        sig.params.push(AbiParam::new(ptr_ty)); // upvals
         sig.params.push(AbiParam::new(ptr_ty)); // out_ptr
         sig.returns.push(AbiParam::new(types::I8)); // ok (1 = ok, 0 = deopt)
 
@@ -194,23 +468,33 @@ impl JitEngine {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let self_ref = self.module.declare_func_in_func(func_id, builder.func);
 
-            // Create a Cranelift block for every bytecode block start
             let mut pc_to_block: HashMap<usize, cranelift_codegen::ir::Block> = HashMap::new();
             for &bpc in &block_starts {
                 pc_to_block.insert(bpc, builder.create_block());
             }
             let deopt_block = builder.create_block();
 
-            // Entry block receives `(arg, out_ptr)`
+            // Entry block receives `(arg, upvals_ptr, out_ptr)`
             let entry = pc_to_block[&0];
             builder.append_block_params_for_function_params(entry);
             builder.switch_to_block(entry);
 
             let arg_val = builder.block_params(entry)[0];
-            let out_ptr = builder.block_params(entry)[1];
+            let upvals_ptr = builder.block_params(entry)[1];
+            let out_ptr = builder.block_params(entry)[2];
 
-            // Declare SSA variables for every VM register
-            let num_regs = chunk.num_regs.max(1) as usize;
+            // Preload captured integer upvalues into SSA values at entry
+            let mut loaded_upvals = Vec::with_capacity(num_int_upvalues as usize);
+            for slot in 0..num_int_upvalues as usize {
+                let v = builder.ins().load(
+                    types::I64,
+                    cranelift_codegen::ir::MemFlags::trusted(),
+                    upvals_ptr,
+                    (slot * 8) as i32,
+                );
+                loaded_upvals.push(v);
+            }
+
             let zero = builder.ins().iconst(types::I64, 0);
             let mut vars = Vec::with_capacity(num_regs);
             for i in 0..num_regs {
@@ -220,7 +504,6 @@ impl JitEngine {
                 vars.push(v);
             }
 
-            // Stack slot for receiving recursive call results
             let call_out_slot =
                 builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
                     cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
@@ -259,9 +542,13 @@ impl JitEngine {
                             builder.def_var(vars[dst as usize], c);
                         }
                     }
-                    Op::LoadUpvalue { dst, .. } => {
-                        // Self-closure handle placeholder (unused arithmetically)
-                        builder.def_var(vars[dst as usize], zero);
+                    Op::LoadUpvalue { dst, idx } => {
+                        if let Some(&slot) = uv_to_slot.get(&idx) {
+                            builder.def_var(vars[dst as usize], loaded_upvals[slot]);
+                        } else {
+                            // Self-closure handle placeholder
+                            builder.def_var(vars[dst as usize], zero);
+                        }
                     }
                     Op::Move { dst, src } | Op::Force { dst, src } => {
                         let v = builder.use_var(vars[src as usize]);
@@ -293,6 +580,22 @@ impl JitEngine {
                         builder.ins().brif(overflow, deopt_block, &[], cont, &[]);
                         builder.switch_to_block(cont);
                         builder.def_var(vars[dst as usize], prod);
+                    }
+                    Op::Div { dst, lhs, rhs } => {
+                        let a = builder.use_var(vars[lhs as usize]);
+                        let b = builder.use_var(vars[rhs as usize]);
+                        let is_zero = builder.ins().icmp_imm(IntCC::Equal, b, 0);
+                        let check_ov = builder.create_block();
+                        builder.ins().brif(is_zero, deopt_block, &[], check_ov, &[]);
+                        builder.switch_to_block(check_ov);
+                        let is_min = builder.ins().icmp_imm(IntCC::Equal, a, i64::MIN);
+                        let is_neg1 = builder.ins().icmp_imm(IntCC::Equal, b, -1);
+                        let div_ov = builder.ins().band(is_min, is_neg1);
+                        let do_div = builder.create_block();
+                        builder.ins().brif(div_ov, deopt_block, &[], do_div, &[]);
+                        builder.switch_to_block(do_div);
+                        let q = builder.ins().sdiv(a, b);
+                        builder.def_var(vars[dst as usize], q);
                     }
                     Op::Neg { dst, src } => {
                         let a = builder.use_var(vars[src as usize]);
@@ -356,7 +659,7 @@ impl JitEngine {
                     }
                     Op::Call { dst, arg, .. } => {
                         let a = builder.use_var(vars[arg as usize]);
-                        let call = builder.ins().call(self_ref, &[a, call_out_ptr]);
+                        let call = builder.ins().call(self_ref, &[a, upvals_ptr, call_out_ptr]);
                         let ok = builder.inst_results(call)[0];
                         let ok_bool = builder.ins().icmp_imm(IntCC::NotEqual, ok, 0);
                         let cont = builder.create_block();
@@ -372,7 +675,7 @@ impl JitEngine {
                     }
                     Op::TailCall { arg, .. } => {
                         let a = builder.use_var(vars[arg as usize]);
-                        let call = builder.ins().call(self_ref, &[a, out_ptr]);
+                        let call = builder.ins().call(self_ref, &[a, upvals_ptr, out_ptr]);
                         let ok = builder.inst_results(call)[0];
                         builder.ins().return_(&[ok]);
                         terminated = true;
@@ -413,6 +716,9 @@ impl JitEngine {
         Some(CompiledIntFn {
             func,
             self_upvalue_idx,
+            int_upvalue_indices,
+            num_int_upvalues,
+            returns_bool,
         })
     }
 }
@@ -431,7 +737,6 @@ mod tests {
         let ast = parse(src).unwrap();
         let prog = compile(&ast, src, &interner, 0, 0, &[]).unwrap();
 
-        // Find the `fib` lambda chunk
         let fib_chunk = prog
             .chunks
             .iter()
@@ -442,9 +747,80 @@ mod tests {
         let compiled = jit
             .try_compile(fib_chunk)
             .expect("fib compiles to native code");
+        assert!(!compiled.returns_bool);
         assert_eq!(JitEngine::call_int(compiled, 0), Some(0));
         assert_eq!(JitEngine::call_int(compiled, 1), Some(1));
         assert_eq!(JitEngine::call_int(compiled, 10), Some(55));
         assert_eq!(JitEngine::call_int(compiled, 25), Some(75025));
+    }
+
+    #[test]
+    fn jit_compiles_upvalue_div_and_bool_predicates() {
+        let interner = Interner::new();
+        let src = "let k = 10; in x: (x / 2) < k";
+        let ast = parse(src).unwrap();
+        let prog = compile(&ast, src, &interner, 0, 0, &[]).unwrap();
+        let lambda = prog
+            .chunks
+            .iter()
+            .find(|c| matches!(c.param, Some(ParamSpec::Simple(_))))
+            .expect("lambda chunk");
+
+        let mut jit = JitEngine::new().expect("init jit");
+        let compiled = jit
+            .try_compile(lambda)
+            .expect("upvalue + div + bool predicate compiles");
+        assert!(compiled.returns_bool);
+        assert_eq!(compiled.num_int_upvalues, 1);
+        assert_eq!(
+            JitEngine::call_int_with_upvals(compiled, 18, &[10]),
+            Some(1)
+        );
+        assert_eq!(
+            JitEngine::call_int_with_upvals(compiled, 20, &[10]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn jit_compiles_curried_2arg_adder_and_comparator() {
+        let interner = Interner::new();
+        let mut jit = JitEngine::new().expect("init jit");
+
+        let src_add = "a: b: a + b";
+        let ast_add = parse(src_add).unwrap();
+        let prog_add = compile(&ast_add, src_add, &interner, 0, 0, &[]).unwrap();
+        let outer_add = prog_add
+            .chunks
+            .iter()
+            .find(|c| {
+                matches!(c.param, Some(ParamSpec::Simple(_)))
+                    && c.code.iter().any(|op| matches!(op, Op::MakeClosure { .. }))
+            })
+            .expect("outer curried adder");
+        let c_add = jit
+            .try_compile_curried2(outer_add, &prog_add.chunks)
+            .expect("curried adder compiles");
+        assert!(!c_add.inner.returns_bool);
+        assert_eq!(JitEngine::call_int2(c_add, 17, 25), Some(42));
+
+        let src_lt = "a: b: a < b";
+        let ast_lt = parse(src_lt).unwrap();
+        let prog_lt = compile(&ast_lt, src_lt, &interner, 0, 0, &[]).unwrap();
+        let mut jit_lt = JitEngine::new().expect("init jit");
+        let outer_lt = prog_lt
+            .chunks
+            .iter()
+            .find(|c| {
+                matches!(c.param, Some(ParamSpec::Simple(_)))
+                    && c.code.iter().any(|op| matches!(op, Op::MakeClosure { .. }))
+            })
+            .expect("outer curried lt");
+        let c_lt = jit_lt
+            .try_compile_curried2(outer_lt, &prog_lt.chunks)
+            .expect("curried comparator compiles");
+        assert!(c_lt.inner.returns_bool);
+        assert_eq!(JitEngine::call_int2(c_lt, 3, 5), Some(1));
+        assert_eq!(JitEngine::call_int2(c_lt, 5, 3), Some(0));
     }
 }

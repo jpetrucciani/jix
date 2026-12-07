@@ -1,9 +1,14 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::large_unopt_stack_frames)]
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod bloat;
 mod cache_status;
 mod ci_jobs;
+mod closure_diff;
+mod completions;
 mod devenv;
 mod diagnostics;
 mod diff;
@@ -12,10 +17,12 @@ mod flake_update;
 mod lint;
 mod lsp;
 mod push;
+mod rebuild;
 mod repl;
 mod watch;
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -201,6 +208,10 @@ enum Commands {
         #[arg(long)]
         cache: bool,
 
+        /// Evaluate cache misses through the resident warm `jix daemon` (`jixd`)
+        #[arg(long)]
+        daemon: bool,
+
         /// Add a Nix search path entry (`prefix=path` or `path`)
         #[arg(short = 'I')]
         include: Vec<String>,
@@ -214,6 +225,10 @@ enum Commands {
         /// Enable lock-free L2 dev-env cache (~1-2 ms on cache hit!)
         #[arg(long)]
         cache: bool,
+
+        /// Evaluate cache misses through the resident warm `jix daemon` (`jixd`)
+        #[arg(long)]
+        daemon: bool,
 
         /// Print cache/eval timing to stderr
         #[arg(long)]
@@ -231,6 +246,14 @@ enum Commands {
     Completions {
         /// Target shell (`bash`, `zsh`, `fish`, `elvish`, `powershell`)
         shell: clap_complete::Shell,
+    },
+
+    /// Hidden dynamic flake attribute completion helper invoked by shell completion hooks
+    #[command(name = "__complete-attr", hide = true)]
+    CompleteAttr {
+        /// Partial installable prefix (e.g. `.#pac`, `nixpkgs#hel`)
+        #[arg(default_value = "", allow_hyphen_values = true)]
+        prefix: String,
     },
 
     /// Manage the resident warm `nixpkgs` evaluator server (`jixd`)
@@ -259,6 +282,78 @@ enum Commands {
         /// Maximum recursive DAG diff depth
         #[arg(long, default_value_t = 8)]
         max_depth: usize,
+
+        /// Add a Nix search path entry (`prefix=path` or `path`)
+        #[arg(short = 'I')]
+        include: Vec<String>,
+    },
+
+    /// Compare package versions and sizes between two closures (`nvd`/`dix`-style; defaults old to `/run/current-system` if one target is given)
+    DiffClosures {
+        /// First store path / installable / `.nix` / `.drv` (or new target when only one argument is passed)
+        target_a: String,
+
+        /// Second store path / installable / `.nix` / `.drv` (if omitted, diffs `/run/current-system` -> `target_a`)
+        target_b: Option<String>,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Add a Nix search path entry (`prefix=path` or `path`)
+        #[arg(short = 'I')]
+        include: Vec<String>,
+    },
+
+    /// Rebuild and optionally activate a NixOS system configuration (`switch`, `boot`, `test`, `build`, `dry-build`)
+    Rebuild {
+        /// Rebuild action (`switch`, `boot`, `test`, `build`, `dry-build`)
+        #[arg(value_enum, default_value_t = rebuild::RebuildAction::Build)]
+        action: rebuild::RebuildAction,
+
+        /// Flake reference (e.g. `.#voyager`, `/etc/nixos#host`, or `.` to auto-detect hostname)
+        #[arg(long, default_value = ".")]
+        flake: String,
+
+        /// Show semantic derivation diff against `/run/current-system` before building
+        #[arg(long, visible_alias = "why-changed")]
+        diff: bool,
+
+        /// Preview local/remote binary cache status before building
+        #[arg(long)]
+        cache_status: bool,
+
+        /// Build and diff without activating via `switch-to-configuration`
+        #[arg(long)]
+        no_activate: bool,
+
+        /// Evaluate, diff, and print activation commands without building or modifying the system
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Use `sudo` when activating (`switch`/`boot`/`test`; defaults to true when not root)
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        sudo: Option<bool>,
+
+        /// Do not use `sudo` even when not root
+        #[arg(long, conflicts_with = "sudo")]
+        no_sudo: bool,
+
+        /// Enable persistent L1.5 bytecode cache
+        #[arg(long)]
+        cache: bool,
+
+        /// Evaluate through the resident warm `jix daemon` (`jixd`) when applicable
+        #[arg(long)]
+        daemon: bool,
+
+        /// Do not create a `./result` symlink for `build`
+        #[arg(long)]
+        no_link: bool,
+
+        /// Path of the output symlink for `build` (defaults to `./result`)
+        #[arg(short = 'o', long, default_value = "result")]
+        out_link: PathBuf,
 
         /// Add a Nix search path entry (`prefix=path` or `path`)
         #[arg(short = 'I')]
@@ -319,6 +414,10 @@ enum Commands {
         /// Polling interval in milliseconds
         #[arg(long, default_value_t = 250, global = true)]
         interval_ms: u64,
+
+        /// Route watch evaluations through the resident warm `jix daemon` (`jixd`)
+        #[arg(long, global = true)]
+        daemon: bool,
 
         /// Add a Nix search path entry (`prefix=path` or `path`)
         #[arg(short = 'I', global = true)]
@@ -601,6 +700,11 @@ fn apply_cli_overrides(
     for pair in options.as_chunks::<2>().0 {
         let [k, v] = pair;
         match k.as_str() {
+            "pure-eval" => {
+                if v == "false" || v == "0" {
+                    vm.allow_impure = true;
+                }
+            }
             "store" => vm.config.store = Some(v.clone()),
             "max-jobs" => vm.config.max_jobs = v.parse().ok(),
             "cores" => vm.config.cores = v.parse().ok(),
@@ -795,6 +899,9 @@ fn apply_cli_overrides_pairs(
         vm.config.store = Some(s.to_owned());
     }
     for (k, v) in options {
+        if k == "pure-eval" && (v == "false" || v == "0") {
+            vm.allow_impure = true;
+        }
         vm.config.apply_option(k, v);
     }
     for (inp, fref) in override_inputs {
@@ -837,9 +944,9 @@ fn finish_profiling(vm: &mut Vm, profile: bool, flamegraph: Option<&Path>) {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
             {
-                prof.to_speedscope_json()
+                prof.to_speedscope_json(&vm.chunks, &vm.sources, &vm.interner)
             } else {
-                prof.to_folded()
+                prof.to_folded(&vm.chunks, &vm.sources, &vm.interner)
             };
             if let Err(e) = std::fs::write(fg_path, content) {
                 eprintln!(
@@ -893,12 +1000,27 @@ fn run_shell_with_env(
 }
 
 fn main() -> ExitCode {
+    // BusyBox-style `jix-lsp` dispatch so editors expecting a single binary path
+    // (such as VS Code's `jnoortheen.nix-ide` `"nix.serverPath": "jix-lsp"`) work directly.
+    if let Some(arg0) = std::env::args_os().next()
+        && Path::new(&arg0)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s == "jix-lsp" || s == "jix-lsp.exe")
+    {
+        return lsp::run_lsp();
+    }
+
     let cli = Cli::parse();
     let store_override = cli.store.as_deref();
     let show_trace = cli.show_trace;
     let nix_args = cli.nix_args;
     let nix_argstrs = cli.nix_argstrs;
-    let cli_options = cli.options;
+    let mut cli_options = cli.options;
+    if cli.impure {
+        cli_options.push("pure-eval".to_owned());
+        cli_options.push("false".to_owned());
+    }
     let cli_override_inputs = cli.override_inputs;
 
     match cli.command {
@@ -1014,7 +1136,7 @@ fn main() -> ExitCode {
             let mut vm = Vm::new();
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
             if profile || flamegraph.is_some() {
-                vm.enable_profiling();
+                vm.enable_profiling_with_stacks(flamegraph.is_some());
             }
             if let Some((ref db, _)) = cache_handle {
                 vm.enable_vfs_tracing();
@@ -1323,6 +1445,7 @@ fn main() -> ExitCode {
             target,
             command,
             cache,
+            daemon,
             include,
         } => {
             let cfg = JixConfig::load();
@@ -1332,6 +1455,7 @@ fn main() -> ExitCode {
             match devenv::compute_dev_env(
                 target.as_deref(),
                 use_cache,
+                daemon,
                 &cfg,
                 &cache_db_path(&cfg),
                 store_override,
@@ -1359,6 +1483,7 @@ fn main() -> ExitCode {
         Commands::PrintDevEnv {
             target,
             cache,
+            daemon,
             stats,
             include,
         } => {
@@ -1370,6 +1495,7 @@ fn main() -> ExitCode {
             match devenv::compute_dev_env(
                 target.as_deref(),
                 use_cache,
+                daemon,
                 &cfg,
                 &cache_db_path(&cfg),
                 store_override,
@@ -1407,14 +1533,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
 
-        Commands::Completions { shell } => {
-            use std::io::Write;
-            let mut cmd = Cli::command();
-            let mut buf = Vec::new();
-            clap_complete::generate(shell, &mut cmd, "jix", &mut buf);
-            let _ = std::io::stdout().write_all(&buf);
-            ExitCode::SUCCESS
-        }
+        Commands::Completions { shell } => completions::run_completions(shell, &mut Cli::command()),
+
+        Commands::CompleteAttr { prefix } => completions::run_complete_attr(&prefix),
 
         Commands::Daemon { action } => {
             #[cfg(not(unix))]
@@ -1443,6 +1564,7 @@ fn main() -> ExitCode {
                                 apply_cli_overrides_pairs,
                                 apply_includes,
                                 apply_cli_func_args_pairs,
+                                extract_drv_paths,
                             ) {
                                 Ok(()) => ExitCode::SUCCESS,
                                 Err(e) => {
@@ -1623,6 +1745,109 @@ fn main() -> ExitCode {
             }
         }
 
+        Commands::DiffClosures {
+            target_a,
+            target_b,
+            json,
+            include,
+        } => {
+            let (raw_a, raw_b) = match target_b {
+                Some(b) => (target_a, b),
+                None => (closure_diff::DEFAULT_SYSTEM_PATH.to_owned(), target_a),
+            };
+            let mut vm = Vm::new();
+            apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
+            apply_includes(&mut vm, include);
+
+            let (label_a, entries_a) = match closure_diff::resolve_target_closure(
+                &mut vm,
+                &raw_a,
+                store_override,
+                eval_build_target,
+                extract_drv_paths,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    eprintln!("error resolving first closure '{raw_a}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (label_b, entries_b) = match closure_diff::resolve_target_closure(
+                &mut vm,
+                &raw_b,
+                store_override,
+                eval_build_target,
+                extract_drv_paths,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    eprintln!("error resolving second closure '{raw_b}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let report =
+                closure_diff::compute_closure_diff(&label_a, &label_b, &entries_a, &entries_b);
+            if json {
+                match closure_diff::format_closure_diff_json(&report) {
+                    Ok(s) => print!("{s}"),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                let use_color = std::io::stdout().is_terminal();
+                print!("{}", closure_diff::format_closure_diff(&report, use_color));
+            }
+            std::mem::forget(vm);
+            ExitCode::SUCCESS
+        }
+
+        Commands::Rebuild {
+            action,
+            flake,
+            diff,
+            cache_status,
+            no_activate,
+            dry_run,
+            sudo,
+            no_sudo,
+            cache,
+            daemon,
+            no_link,
+            out_link,
+            include,
+        } => {
+            let cfg = JixConfig::load();
+            let opts = rebuild::RebuildOptions {
+                action,
+                flake,
+                diff,
+                cache_status,
+                no_activate,
+                dry_run,
+                sudo,
+                no_sudo,
+                cache,
+                daemon,
+                no_link,
+                out_link,
+                include,
+                store_override: store_override.map(str::to_owned),
+                show_trace,
+                cli_options: to_pairs(&cli_options),
+                cli_override_inputs: to_pairs(&cli_override_inputs),
+            };
+            rebuild::run_rebuild(
+                opts,
+                &cache_db_path(&cfg),
+                apply_cli_overrides_pairs,
+                apply_includes,
+                extract_drv_paths,
+            )
+        }
+
         Commands::CacheStatus {
             target,
             expr,
@@ -1693,6 +1918,7 @@ fn main() -> ExitCode {
         Commands::Watch {
             mode,
             interval_ms,
+            daemon,
             include,
         } => {
             let opt_pairs = to_pairs(&cli_options);
@@ -1709,6 +1935,7 @@ fn main() -> ExitCode {
                     target.as_deref(),
                     expr.as_deref(),
                     interval_ms,
+                    daemon,
                     store_override,
                     &opt_pairs,
                     &ov_pairs,
@@ -1724,6 +1951,7 @@ fn main() -> ExitCode {
                     target.as_deref(),
                     expr.as_deref(),
                     interval_ms,
+                    daemon,
                     store_override,
                     &opt_pairs,
                     &ov_pairs,
@@ -1738,6 +1966,7 @@ fn main() -> ExitCode {
                     Some(&flake_ref),
                     None,
                     interval_ms,
+                    daemon,
                     store_override,
                     &opt_pairs,
                     &ov_pairs,
@@ -2082,6 +2311,98 @@ mod tests {
                 out.contains("completions"),
                 "completion output missing 'completions'"
             );
+            assert!(
+                out.contains("diff-closures"),
+                "completion output missing 'diff-closures'"
+            );
+            assert!(
+                out.contains("rebuild"),
+                "completion output missing 'rebuild'"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_parses_diff_closures_and_rebuild_variants() {
+        // Single-target diff-closures defaults old to /run/current-system at runtime
+        let cli = Cli::try_parse_from(["jix", "diff-closures", "./result", "--json"]).unwrap();
+        match cli.command {
+            Commands::DiffClosures {
+                target_a,
+                target_b,
+                json,
+                ..
+            } => {
+                assert_eq!(target_a, "./result");
+                assert_eq!(target_b, None);
+                assert!(json);
+            }
+            _ => panic!("expected DiffClosures"),
+        }
+
+        // Rebuild default action is Build
+        let cli = Cli::try_parse_from(["jix", "rebuild", "--flake", ".#voyager"]).unwrap();
+        match cli.command {
+            Commands::Rebuild {
+                action,
+                flake,
+                sudo,
+                ..
+            } => {
+                assert_eq!(action, rebuild::RebuildAction::Build);
+                assert_eq!(flake, ".#voyager");
+                assert_eq!(sudo, None);
+            }
+            _ => panic!("expected Rebuild"),
+        }
+
+        // Rebuild switch with --why-changed, --cache-status, --dry-run, --sudo
+        let cli = Cli::try_parse_from([
+            "jix",
+            "rebuild",
+            "switch",
+            "--flake",
+            ".#voyager",
+            "--why-changed",
+            "--cache-status",
+            "--dry-run",
+            "--sudo",
+            "--cache",
+            "--daemon",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Rebuild {
+                action,
+                diff,
+                cache_status,
+                dry_run,
+                sudo,
+                cache,
+                daemon,
+                ..
+            } => {
+                assert_eq!(action, rebuild::RebuildAction::Switch);
+                assert!(diff);
+                assert!(cache_status);
+                assert!(dry_run);
+                assert_eq!(sudo, Some(true));
+                assert!(cache);
+                assert!(daemon);
+            }
+            _ => panic!("expected Rebuild"),
+        }
+
+        // Rebuild dry-build
+        let cli = Cli::try_parse_from(["jix", "rebuild", "dry-build", "--no-sudo"]).unwrap();
+        match cli.command {
+            Commands::Rebuild {
+                action, no_sudo, ..
+            } => {
+                assert_eq!(action, rebuild::RebuildAction::DryBuild);
+                assert!(no_sudo);
+            }
+            _ => panic!("expected Rebuild"),
         }
     }
 }

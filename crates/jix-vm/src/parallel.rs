@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jix_arena::{FxHashMap, StringId};
-use jix_ir::{Chunk, ChunkId, Constant, Op};
+use jix_ir::{Chunk, ChunkId, Constant, Op, ParamSpec};
 use jix_value::{ClosureId, FrozenHeap, ThunkClaim, ThunkId, Value, ValueTag};
 use rayon::prelude::*;
 
@@ -13,6 +13,9 @@ enum ParUpvalues {
 
 /// Speculatively evaluate a batch of independent thunks in parallel across `rayon` workers
 /// using our formally verified single-word `AtomicU64` thunk state machine (`tla/ThunkForce.tla`).
+///
+/// Any thunk that needs heap allocation, I/O, or encounters an error is safely reset back to
+/// `Unevaluated` for deterministic single-threaded evaluation by the main VM.
 pub fn parallel_force_thunks(
     frozen: FrozenHeap<'_>,
     chunks: &[Chunk],
@@ -38,12 +41,11 @@ pub fn parallel_force_thunks(
     });
 }
 
-fn is_self_contained(v: Value) -> bool {
-    v.is_null()
-        || v.as_bool().is_some()
-        || v.as_inline_int().is_some()
-        || v.as_float().is_some()
-        || v.as_plain_string().is_some()
+/// Any value returned by `ParWorker` is either an inline primitive or an existing immutable
+/// `FrozenHeap` object (since `ParWorker` never allocates), as long as it is already in WHNF.
+#[inline]
+fn is_valid_whnf(v: Value) -> bool {
+    !v.is_thunk()
 }
 
 struct ParWorker<'a> {
@@ -73,7 +75,7 @@ impl<'a> ParWorker<'a> {
             .run_chunk(chunk_id, ParUpvalues::Thunk(tid), None)
             .and_then(|v| self.force(v))
         {
-            Some(whnf) if is_self_contained(whnf) => {
+            Some(whnf) if is_valid_whnf(whnf) => {
                 self.frozen.finish_thunk(tid, whnf);
                 Some(whnf)
             }
@@ -98,6 +100,90 @@ impl<'a> ParWorker<'a> {
         if v.is_thunk() { self.force(v) } else { Some(v) }
     }
 
+    #[cfg(feature = "jit")]
+    fn try_call_jit(&mut self, cid: ClosureId, next_chunk: ChunkId, arg: Value) -> Option<Value> {
+        let jit_eng = self.jit?;
+        let cfn = jit_eng.get(next_chunk)?;
+        let arg_forced = if arg.is_thunk() {
+            self.force(arg)?
+        } else {
+            arg
+        };
+        let arg_int = arg_forced.as_inline_int()?;
+        let uvs = self.frozen.closure_upvalues(cid);
+
+        if let Some(uv_idx) = cfn.self_upvalue_idx {
+            let uv = uvs[uv_idx as usize];
+            let resolved = if uv.is_thunk() { self.force(uv)? } else { uv };
+            if resolved.as_closure() != Some(cid) {
+                return None;
+            }
+        }
+
+        let mut int_upvals = [0i64; jix_jit::MAX_JIT_INT_UPVALS];
+        for i in 0..cfn.num_int_upvalues as usize {
+            let uv_idx = cfn.int_upvalue_indices[i] as usize;
+            let uv = uvs[uv_idx];
+            let forced = if uv.is_thunk() { self.force(uv)? } else { uv };
+            int_upvals[i] = forced.as_inline_int()?;
+        }
+
+        let res = jix_jit::JitEngine::call_int_with_upvals(
+            cfn,
+            arg_int,
+            &int_upvals[..cfn.num_int_upvalues as usize],
+        )?;
+        if cfn.returns_bool {
+            Some(Value::bool(res != 0))
+        } else {
+            Some(Value::int_inline(res))
+        }
+    }
+
+    fn bind_call_arg(&mut self, base: usize, chunk: &Chunk, arg: Value) -> bool {
+        match &chunk.param {
+            None => true,
+            Some(ParamSpec::Simple(_)) => {
+                if chunk.num_regs > 0 {
+                    self.reg_stack[base] = arg;
+                }
+                true
+            }
+            Some(ParamSpec::Pattern {
+                bind,
+                formals,
+                ellipsis,
+            }) => {
+                let Some(forced) = self.force(arg) else {
+                    return false;
+                };
+                let Some(aid) = forced.as_attrset() else {
+                    return false;
+                };
+                // Only fast-path when no unexpected extra keys & no default expressions needed
+                let mut reg = 0usize;
+                if bind.is_some() {
+                    self.reg_stack[base] = forced;
+                    reg = 1;
+                }
+                let mut matched = 0usize;
+                for formal in formals {
+                    if let Some(val) = self.frozen.attrset_get(aid, formal.name) {
+                        self.reg_stack[base + reg] = val;
+                        matched += 1;
+                    } else if formal.has_default {
+                        // Bail to main VM when defaults need evaluation
+                        return false;
+                    } else {
+                        return false;
+                    }
+                    reg += 1;
+                }
+                *ellipsis || matched == self.frozen.attrset_len(aid)
+            }
+        }
+    }
+
     fn run_chunk(
         &mut self,
         mut chunk_id: ChunkId,
@@ -108,9 +194,10 @@ impl<'a> ParWorker<'a> {
         let num_regs = self.chunks[chunk_id as usize].num_regs as usize;
         self.reg_stack.resize(base + num_regs, Value::null());
         if let Some(a) = arg
-            && num_regs > 0
+            && !self.bind_call_arg(base, &self.chunks[chunk_id as usize], a)
         {
-            self.reg_stack[base] = a;
+            self.reg_stack.truncate(base);
+            return None;
         }
 
         let mut pc: usize = 0;
@@ -241,9 +328,37 @@ impl<'a> ParWorker<'a> {
                     let Some(b) = v.as_bool() else { break None };
                     self.reg_stack[base + dst as usize] = Value::bool(!b);
                 }
-                Op::Eq { dst, lhs, rhs }
-                | Op::Neq { dst, lhs, rhs }
-                | Op::Lt { dst, lhs, rhs }
+                Op::Eq { dst, lhs, rhs } | Op::Neq { dst, lhs, rhs } => {
+                    let (Some(a), Some(b)) = (self.force_reg(base, lhs), self.force_reg(base, rhs))
+                    else {
+                        break None;
+                    };
+                    let eq = if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
+                        x == y
+                    } else if let (Some(x), Some(y)) = (a.as_bool(), b.as_bool()) {
+                        x == y
+                    } else if let (Some(x), Some(y)) = (a.as_plain_string(), b.as_plain_string()) {
+                        x == y
+                    } else if a.is_null() && b.is_null() {
+                        true
+                    } else if a.tag() != b.tag()
+                        && matches!(
+                            a.tag(),
+                            ValueTag::Null | ValueTag::Bool | ValueTag::Int | ValueTag::String
+                        )
+                        && matches!(
+                            b.tag(),
+                            ValueTag::Null | ValueTag::Bool | ValueTag::Int | ValueTag::String
+                        )
+                    {
+                        false
+                    } else {
+                        break None;
+                    };
+                    let res = if matches!(op, Op::Eq { .. }) { eq } else { !eq };
+                    self.reg_stack[base + dst as usize] = Value::bool(res);
+                }
+                Op::Lt { dst, lhs, rhs }
                 | Op::Le { dst, lhs, rhs }
                 | Op::Gt { dst, lhs, rhs }
                 | Op::Ge { dst, lhs, rhs } => {
@@ -255,8 +370,6 @@ impl<'a> ParWorker<'a> {
                         break None;
                     };
                     let res = match op {
-                        Op::Eq { .. } => x == y,
-                        Op::Neq { .. } => x != y,
                         Op::Lt { .. } => x < y,
                         Op::Le { .. } => x <= y,
                         Op::Gt { .. } => x > y,
@@ -276,6 +389,23 @@ impl<'a> ParWorker<'a> {
                         break None;
                     };
                     self.reg_stack[base + dst as usize] = val;
+                }
+                Op::TryAttrSelect {
+                    dst,
+                    set,
+                    key,
+                    on_missing,
+                } => {
+                    let Some(sv) = self.force_reg(base, set) else {
+                        break None;
+                    };
+                    if let Some(aid) = sv.as_attrset()
+                        && let Some(val) = self.frozen.attrset_get(aid, key)
+                    {
+                        self.reg_stack[base + dst as usize] = val;
+                    } else {
+                        pc = (pc as isize + on_missing as isize) as usize;
+                    }
                 }
                 Op::Jump { offset } => {
                     pc = (pc as isize + offset as isize) as usize;
@@ -313,24 +443,9 @@ impl<'a> ParWorker<'a> {
                     let a = self.reg_stack[base + arg as usize];
 
                     #[cfg(feature = "jit")]
-                    if let (Some(jit_eng), Some(arg_int)) = (self.jit, a.as_inline_int())
-                        && let Some(cfn) = jit_eng.get(next_chunk)
-                    {
-                        let self_ok = match cfn.self_upvalue_idx {
-                            None => true,
-                            Some(uv_idx) => {
-                                let uv = self.frozen.closure_upvalues(cid)[uv_idx as usize];
-                                let Some(resolved) = self.force(uv) else {
-                                    break None;
-                                };
-                                resolved.as_closure() == Some(cid)
-                            }
-                        };
-                        if self_ok && let Some(res_int) = jix_jit::JitEngine::call_int(cfn, arg_int)
-                        {
-                            self.reg_stack[base + dst as usize] = Value::int_inline(res_int);
-                            continue;
-                        }
+                    if let Some(jit_val) = self.try_call_jit(cid, next_chunk, a) {
+                        self.reg_stack[base + dst as usize] = jit_val;
+                        continue;
                     }
 
                     let Some(val) = self.run_chunk(next_chunk, ParUpvalues::Closure(cid), Some(a))
@@ -354,29 +469,14 @@ impl<'a> ParWorker<'a> {
                     let a = self.reg_stack[base + arg as usize];
 
                     #[cfg(feature = "jit")]
-                    if let (Some(jit_eng), Some(arg_int)) = (self.jit, a.as_inline_int())
-                        && let Some(cfn) = jit_eng.get(next_chunk)
-                    {
-                        let self_ok = match cfn.self_upvalue_idx {
-                            None => true,
-                            Some(uv_idx) => {
-                                let uv = self.frozen.closure_upvalues(cid)[uv_idx as usize];
-                                let Some(resolved) = self.force(uv) else {
-                                    break None;
-                                };
-                                resolved.as_closure() == Some(cid)
-                            }
-                        };
-                        if self_ok && let Some(res_int) = jix_jit::JitEngine::call_int(cfn, arg_int)
-                        {
-                            break Some(Value::int_inline(res_int));
-                        }
+                    if let Some(jit_val) = self.try_call_jit(cid, next_chunk, a) {
+                        break Some(jit_val);
                     }
 
                     let next_regs = self.chunks[next_chunk as usize].num_regs as usize;
                     self.reg_stack.resize(base + next_regs, Value::null());
-                    if next_regs > 0 {
-                        self.reg_stack[base] = a;
+                    if !self.bind_call_arg(base, &self.chunks[next_chunk as usize], a) {
+                        break None;
                     }
                     chunk_id = next_chunk;
                     upvalues = ParUpvalues::Closure(cid);

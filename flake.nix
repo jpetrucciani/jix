@@ -26,6 +26,8 @@
         nativeBuildInputs = [ pkgs.installShellFiles ];
 
         postInstall = ''
+          ln -s jix $out/bin/jix-lsp
+
           mkdir -p $out/share/jix-direnv
           $out/bin/jix direnv-rc > $out/share/jix-direnv/direnvrc
           substituteInPlace $out/share/jix-direnv/direnvrc \

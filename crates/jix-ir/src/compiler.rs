@@ -474,6 +474,28 @@ impl<'a> Compiler<'a> {
         None
     }
 
+    /// Pure read-only check: does `name` resolve lexically (local/upvalue) or as a global
+    /// (i.e. NOT via dynamic `with` lookup and NOT undefined)?
+    fn is_lexical_or_global_var(&self, name: &str) -> bool {
+        let Some(sym) = self.interner.get(name) else {
+            return false;
+        };
+        self.fns.iter().rev().any(|f| f.lookup_local(sym).is_some())
+            || self.base_globals.contains(&sym)
+            || self.extra_globals.contains(&sym)
+    }
+
+    /// Pure read-only check: can `expr` be evaluated lazily with ZERO sub-thunk allocations?
+    fn is_lazy_cheap_operand(&self, expr: ExprId) -> bool {
+        if is_trivially_whnf(self.ast, expr) {
+            return true;
+        }
+        if let Expr::Ident(id_span) = self.ast.expr(expr) {
+            return self.is_lexical_or_global_var(id_span.slice(self.src));
+        }
+        false
+    }
+
     /// Compile an expression lazily (into a thunk unless strictly needed, trivially WHNF, or simple local/upvalue).
     fn compile_lazy(&mut self, expr: ExprId, dst: Reg) -> Result<(), CompileError> {
         let span = self.ast.span(expr);
@@ -502,6 +524,43 @@ impl<'a> Compiler<'a> {
                     // Must stay lazy because resolving `with` forces the `with` env!
                 }
             }
+        }
+        // Fast path: small list literal whose elements all compile with zero sub-thunks
+        // (e.g. `[ x ]`, `[ a b ]`) is already WHNF and cheaper than a wrapper thunk!
+        if let Expr::List(r) = self.ast.expr(expr)
+            && r.len <= 8
+            && self
+                .ast
+                .expr_list(r)
+                .iter()
+                .all(|&e| self.is_lazy_cheap_operand(e))
+        {
+            return self.compile_expr(expr, dst);
+        }
+        // Fast path: small non-rec static attrset whose bindings all compile with zero sub-thunks
+        // (e.g. `{ _type = "if"; inherit condition content; }`, `{ file = ...; value = ...; }`).
+        if let Expr::AttrSet {
+            is_rec: false,
+            is_legacy_let: false,
+            bindings,
+        } = self.ast.expr(expr)
+            && bindings.len <= 8
+            && self.ast.bindings(bindings).iter().all(|b| match *b {
+                Binding::Attr { path, value, .. } => {
+                    matches!(self.ast.attr_segments(path), [AttrSegment::Ident(_)])
+                        && self.is_lazy_cheap_operand(value)
+                }
+                Binding::Inherit {
+                    from: None, attrs, ..
+                } => {
+                    self.ast.attr_segments(attrs).iter().all(|seg| {
+                        matches!(seg, AttrSegment::Ident(s) if self.is_lexical_or_global_var(s.slice(self.src)))
+                    })
+                }
+                Binding::Inherit { from: Some(_), .. } => false,
+            })
+        {
+            return self.compile_expr(expr, dst);
         }
 
         let (chunk, upvalues) =
@@ -547,6 +606,12 @@ impl<'a> Compiler<'a> {
                 param: Param::Ident(p_span),
                 body,
             } => is_param_strict(self.ast, self.src, p_span.slice(self.src), body),
+            // Pattern lambdas (`{ a, b ? ..., ... }: body`) always force their argument
+            // immediately to validate that it is an attribute set (`Op::CheckAttrSet`).
+            Expr::Lambda {
+                param: Param::Pattern { .. },
+                ..
+            } => true,
             Expr::Select {
                 target,
                 path,
@@ -572,6 +637,8 @@ impl<'a> Compiler<'a> {
                                 | "typeOf"
                                 | "toJSON"
                                 | "fromJSON"
+                                | "fromTOML"
+                                | "toXML"
                                 | "isNull"
                                 | "isInt"
                                 | "isBool"
@@ -595,6 +662,17 @@ impl<'a> Compiler<'a> {
                                 | "hasContext"
                                 | "getContext"
                                 | "functionArgs"
+                                | "derivation"
+                                | "derivationStrict"
+                                | "readDir"
+                                | "readFile"
+                                | "readFileType"
+                                | "pathExists"
+                                | "import"
+                                | "genericClosure"
+                                | "storePath"
+                                | "parseFlakeRef"
+                                | "flakeRefToString"
                         );
                     }
                 }

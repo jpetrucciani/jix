@@ -646,6 +646,10 @@ fn eval_flake_dir_with_inputs(
     span: Span,
     source_id: SourceId,
 ) -> Result<Value, EvalError> {
+    vm.pure_eval = true;
+    if !vm.allowed_pure_roots.contains(&info.path) {
+        vm.allowed_pure_roots.push(info.path.clone());
+    }
     if explicit_inputs.is_none()
         && let Some(&cached) = vm.flake_cache.get(&info.path)
     {

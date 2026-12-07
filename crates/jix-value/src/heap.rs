@@ -171,6 +171,16 @@ impl ValueHeap {
         unsafe { self.arena.get_slice(slice) }
     }
 
+    /// Return `tail` of a non-empty list in `O(1)` with ZERO element copies or heap allocations!
+    #[inline]
+    pub fn alloc_list_tail(&mut self, id: ListId) -> Option<ListId> {
+        let slice = self.lists[id.0 as usize];
+        let tail = slice.slice_from(1)?;
+        let tail_id = ListId(self.lists.len() as u32);
+        self.lists.push(tail);
+        Some(tail_id)
+    }
+
     // --- SoA AttrSets (zero HashMap, zero Drop, shared immutable key slices!) ---
 
     /// Allocate an attrset from unsorted entries. Sorts by `StringId` into SoA slices.
@@ -342,6 +352,40 @@ impl ValueHeap {
         self.attrset_get_with_idx(id, key)
     }
 
+    /// 2-entry Polymorphic Inline Cache (PIC) lookup: probes two recent slot indices before
+    /// falling back to linear scan / binary search. Handles 2-shape polymorphic Nix sites
+    /// (such as `lib/modules.nix` and `nixpkgs` overlays) without cache thrashing.
+    #[inline]
+    pub fn attrset_get_pic(
+        &self,
+        id: AttrSetId,
+        key: StringId,
+        ic: &mut (u16, u16),
+    ) -> Option<Value> {
+        let set = self.attrsets[id.0 as usize];
+        // SAFETY: `set.keys` and `set.values` were allocated from `self.arena`.
+        let keys = unsafe { self.arena.get_slice(set.keys) };
+        let i0 = ic.0 as usize;
+        if keys.get(i0) == Some(&key) {
+            let vals = unsafe { self.arena.get_slice(set.values) };
+            return Some(vals[i0]);
+        }
+        let i1 = ic.1 as usize;
+        if i1 != i0 && keys.get(i1) == Some(&key) {
+            // Promote secondary hit to primary slot
+            ic.1 = ic.0;
+            ic.0 = i1 as u16;
+            let vals = unsafe { self.arena.get_slice(set.values) };
+            return Some(vals[i1]);
+        }
+        let (idx, val) = self.attrset_get_with_idx(id, key)?;
+        if idx <= u16::MAX as usize {
+            ic.1 = ic.0;
+            ic.0 = idx as u16;
+        }
+        Some(val)
+    }
+
     #[inline]
     pub fn attrset_get(&self, id: AttrSetId, key: StringId) -> Option<Value> {
         self.attrset_get_with_idx(id, key).map(|(_, v)| v)
@@ -380,6 +424,73 @@ impl ValueHeap {
                 });
                 return id;
             }
+        }
+
+        // Fast path: small overlay (`rk.len() <= 64`) on a much larger base (`prev // overlay`),
+        // e.g. nixpkgs overlays on 30k-key `pkgs`: binary-search `rk` in narrowing `lk[lo..]`
+        // and bulk-memcpy chunks instead of a 30k-iteration 3-way branch loop!
+        if rk.len() <= 64 && lk.len() >= rk.len() * 16 {
+            let mut positions = [(0usize, false); 64];
+            let mut lo = 0usize;
+            let mut all_exist = true;
+            for (j, &k) in rk.iter().enumerate() {
+                match lk[lo..].binary_search(&k) {
+                    Ok(rel) => {
+                        let pos = lo + rel;
+                        positions[j] = (pos, true);
+                        lo = pos + 1;
+                    }
+                    Err(rel) => {
+                        let pos = lo + rel;
+                        positions[j] = (pos, false);
+                        lo = pos;
+                        all_exist = false;
+                    }
+                }
+            }
+            if all_exist {
+                // Single memcpy of values + patch overridden slots + ZERO key allocation!
+                self.scratch_vals.clear();
+                self.scratch_vals.extend_from_slice(lv);
+                for (j, &(pos, _)) in positions[..rk.len()].iter().enumerate() {
+                    self.scratch_vals[pos] = rv[j];
+                }
+                let vals_slice = self.arena.alloc_slice_copy(&self.scratch_vals);
+                let id = AttrSetId(self.attrsets.len() as u32);
+                self.attrsets.push(AttrSet {
+                    keys: lset.keys,
+                    values: vals_slice,
+                });
+                return id;
+            }
+            // Chunked memcpy of untouched ranges in `lk`/`lv` interleaved with `rk`/`rv`.
+            let cap = lk.len() + rk.len();
+            self.scratch_keys.clear();
+            self.scratch_vals.clear();
+            self.scratch_keys.reserve(cap);
+            self.scratch_vals.reserve(cap);
+            let mut prev = 0usize;
+            for (j, &(pos, existed)) in positions[..rk.len()].iter().enumerate() {
+                if pos > prev {
+                    self.scratch_keys.extend_from_slice(&lk[prev..pos]);
+                    self.scratch_vals.extend_from_slice(&lv[prev..pos]);
+                }
+                self.scratch_keys.push(rk[j]);
+                self.scratch_vals.push(rv[j]);
+                prev = if existed { pos + 1 } else { pos };
+            }
+            if prev < lk.len() {
+                self.scratch_keys.extend_from_slice(&lk[prev..]);
+                self.scratch_vals.extend_from_slice(&lv[prev..]);
+            }
+            let keys_slice = self.arena.alloc_slice_copy(&self.scratch_keys);
+            let vals_slice = self.arena.alloc_slice_copy(&self.scratch_vals);
+            let id = AttrSetId(self.attrsets.len() as u32);
+            self.attrsets.push(AttrSet {
+                keys: keys_slice,
+                values: vals_slice,
+            });
+            return id;
         }
 
         self.scratch_keys.clear();
@@ -451,17 +562,57 @@ impl ValueHeap {
 
         self.scratch_keys.clear();
         self.scratch_vals.clear();
-        let (mut i, mut j) = (0, 0);
-        while i < ak.len() && j < bk.len() {
-            if ak[i] < bk[j] {
-                i += 1;
-            } else if bk[j] < ak[i] {
-                j += 1;
-            } else {
-                self.scratch_keys.push(bk[j]);
-                self.scratch_vals.push(bv[j]);
-                i += 1;
-                j += 1;
+
+        if ak.len().saturating_mul(16) < bk.len() {
+            // `callPackage` hot path: small `fargs` (~8 keys) intersected with huge `pkgs` (~30k keys).
+            // O(|a| log |b|) narrowing binary search instead of scanning all 30k keys!
+            let mut lo = 0usize;
+            for &k in ak {
+                if lo >= bk.len() {
+                    break;
+                }
+                match bk[lo..].binary_search(&k) {
+                    Ok(rel) => {
+                        let pos = lo + rel;
+                        self.scratch_keys.push(k);
+                        self.scratch_vals.push(bv[pos]);
+                        lo = pos + 1;
+                    }
+                    Err(rel) => {
+                        lo += rel;
+                    }
+                }
+            }
+        } else if bk.len().saturating_mul(16) < ak.len() {
+            let mut lo = 0usize;
+            for (j, &k) in bk.iter().enumerate() {
+                if lo >= ak.len() {
+                    break;
+                }
+                match ak[lo..].binary_search(&k) {
+                    Ok(rel) => {
+                        self.scratch_keys.push(k);
+                        self.scratch_vals.push(bv[j]);
+                        lo += rel + 1;
+                    }
+                    Err(rel) => {
+                        lo += rel;
+                    }
+                }
+            }
+        } else {
+            let (mut i, mut j) = (0, 0);
+            while i < ak.len() && j < bk.len() {
+                if ak[i] < bk[j] {
+                    i += 1;
+                } else if bk[j] < ak[i] {
+                    j += 1;
+                } else {
+                    self.scratch_keys.push(bk[j]);
+                    self.scratch_vals.push(bv[j]);
+                    i += 1;
+                    j += 1;
+                }
             }
         }
         let keys_slice = self.arena.alloc_slice_copy(&self.scratch_keys);
@@ -497,30 +648,88 @@ impl ValueHeap {
         self.scratch_keys.reserve(keys.len());
         self.scratch_vals.reserve(vals.len());
 
-        let (mut i, mut j) = (0, 0);
         let mut removed_any = false;
-        while i < keys.len() && j < remove_sorted.len() {
-            if keys[i] < remove_sorted[j] {
-                self.scratch_keys.push(keys[i]);
-                self.scratch_vals.push(vals[i]);
-                i += 1;
-            } else if remove_sorted[j] < keys[i] {
-                j += 1;
-            } else {
-                removed_any = true;
-                i += 1;
-                j += 1;
+        if keys.len().saturating_mul(4) < remove_sorted.len() {
+            // Small attrset (e.g. 10-key drv attrs) with large removal list (~50 keys in make-derivation):
+            // binary-search each attr key in narrowing `remove_sorted[lo..]`.
+            let mut lo = 0usize;
+            for (i, &k) in keys.iter().enumerate() {
+                if lo >= remove_sorted.len() {
+                    self.scratch_keys.extend_from_slice(&keys[i..]);
+                    self.scratch_vals.extend_from_slice(&vals[i..]);
+                    break;
+                }
+                match remove_sorted[lo..].binary_search(&k) {
+                    Ok(rel) => {
+                        removed_any = true;
+                        lo += rel + 1;
+                    }
+                    Err(rel) => {
+                        self.scratch_keys.push(k);
+                        self.scratch_vals.push(vals[i]);
+                        lo += rel;
+                    }
+                }
             }
-        }
-        if !removed_any && j == remove_sorted.len() {
-            return aid;
-        }
-        if i < keys.len() {
-            self.scratch_keys.extend_from_slice(&keys[i..]);
-            self.scratch_vals.extend_from_slice(&vals[i..]);
-        }
-        if !removed_any {
-            return aid;
+            if !removed_any {
+                return aid;
+            }
+        } else if remove_sorted.len() <= 32 && keys.len() >= remove_sorted.len() * 16 {
+            // Removing a few keys from a huge attrset: binary-search + chunked memcpy!
+            let mut prev = 0usize;
+            let mut lo = 0usize;
+            for &rk in remove_sorted {
+                if lo >= keys.len() {
+                    break;
+                }
+                match keys[lo..].binary_search(&rk) {
+                    Ok(rel) => {
+                        let pos = lo + rel;
+                        if pos > prev {
+                            self.scratch_keys.extend_from_slice(&keys[prev..pos]);
+                            self.scratch_vals.extend_from_slice(&vals[prev..pos]);
+                        }
+                        removed_any = true;
+                        prev = pos + 1;
+                        lo = pos + 1;
+                    }
+                    Err(rel) => {
+                        lo += rel;
+                    }
+                }
+            }
+            if !removed_any {
+                return aid;
+            }
+            if prev < keys.len() {
+                self.scratch_keys.extend_from_slice(&keys[prev..]);
+                self.scratch_vals.extend_from_slice(&vals[prev..]);
+            }
+        } else {
+            let (mut i, mut j) = (0, 0);
+            while i < keys.len() && j < remove_sorted.len() {
+                if keys[i] < remove_sorted[j] {
+                    self.scratch_keys.push(keys[i]);
+                    self.scratch_vals.push(vals[i]);
+                    i += 1;
+                } else if remove_sorted[j] < keys[i] {
+                    j += 1;
+                } else {
+                    removed_any = true;
+                    i += 1;
+                    j += 1;
+                }
+            }
+            if !removed_any && j == remove_sorted.len() {
+                return aid;
+            }
+            if i < keys.len() {
+                self.scratch_keys.extend_from_slice(&keys[i..]);
+                self.scratch_vals.extend_from_slice(&vals[i..]);
+            }
+            if !removed_any {
+                return aid;
+            }
         }
         let keys_slice = self.arena.alloc_slice_copy(&self.scratch_keys);
         let vals_slice = self.arena.alloc_slice_copy(&self.scratch_vals);
@@ -702,6 +911,50 @@ impl ValueHeap {
         unsafe { self.arena.get(boxed) }.reset_on_error();
     }
 
+    /// Single-threaded non-atomic thunk claim fast path (`&mut self` proves no parallel workers!).
+    #[inline]
+    pub fn try_claim_thunk_unsync(&mut self, id: ThunkId, tid: u64) -> ThunkClaim<'_> {
+        let boxed = self.thunks[id.0 as usize];
+        // SAFETY: `boxed` was allocated from `self.arena`, and `&mut self` proves exclusivity.
+        let thunk = unsafe { self.arena.get(boxed) };
+        match unsafe { thunk.try_claim_unsync(tid) } {
+            ClaimOutcome::AlreadyEvaluated(v) => ThunkClaim::AlreadyEvaluated(v),
+            ClaimOutcome::Claimed {
+                chunk_id,
+                upvalues,
+                with_stack,
+            } => {
+                // SAFETY: `upvalues` and `with_stack` were allocated from `self.arena`.
+                let upvalues = unsafe { self.arena.get_slice(upvalues) };
+                let with_stack = unsafe { self.arena.get_slice(with_stack) };
+                ThunkClaim::Claimed {
+                    chunk_id,
+                    upvalues,
+                    with_stack,
+                }
+            }
+            ClaimOutcome::Cycle => ThunkClaim::Cycle,
+            ClaimOutcome::Blackholed => ThunkClaim::Blackholed,
+            ClaimOutcome::Contended { .. } => ThunkClaim::Contended,
+        }
+    }
+
+    /// Single-threaded non-atomic thunk finish fast path (`&mut self` proves exclusivity).
+    #[inline]
+    pub fn finish_thunk_unsync(&mut self, id: ThunkId, val: Value) {
+        let boxed = self.thunks[id.0 as usize];
+        // SAFETY: `boxed` was allocated from `self.arena`, and `&mut self` proves exclusivity.
+        unsafe { self.arena.get(boxed).finish_unsync(val) };
+    }
+
+    /// Single-threaded non-atomic thunk error-reset fast path (`&mut self` proves exclusivity).
+    #[inline]
+    pub fn reset_thunk_on_error_unsync(&mut self, id: ThunkId) {
+        let boxed = self.thunks[id.0 as usize];
+        // SAFETY: `boxed` was allocated from `self.arena`, and `&mut self` proves exclusivity.
+        unsafe { self.arena.get(boxed).reset_on_error_unsync() };
+    }
+
     // --- Partial Builtins ---
 
     pub fn alloc_partial_builtin(&mut self, builtin_id: u16, args: &[Value]) -> PartialBuiltinId {
@@ -782,6 +1035,11 @@ impl<'a> FrozenHeap<'a> {
     #[inline]
     pub fn list(self, id: ListId) -> &'a [Value] {
         self.heap.list(id)
+    }
+
+    #[inline]
+    pub fn attrset_len(self, id: AttrSetId) -> usize {
+        self.heap.attrsets[id.0 as usize].len()
     }
 
     #[inline]

@@ -27,6 +27,26 @@ pub enum DaemonRequest {
         options: Vec<(String, String)>,
         override_inputs: Vec<(String, String)>,
     },
+    DevEnv {
+        cwd: String,
+        resolved_target: String,
+        use_cache: bool,
+        store_override: Option<String>,
+        include: Vec<String>,
+        options: Vec<(String, String)>,
+        override_inputs: Vec<(String, String)>,
+    },
+    WatchEval {
+        cwd: String,
+        target: Option<String>,
+        expr: Option<String>,
+        strict: bool,
+        json: bool,
+        raw: bool,
+        include: Vec<String>,
+        options: Vec<(String, String)>,
+        override_inputs: Vec<(String, String)>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +69,19 @@ pub enum DaemonResponse {
         stdout: String,
         stderr: String,
         eval_ms: f64,
+    },
+    DevEnvResult {
+        ok: bool,
+        result: Option<crate::devenv::DevEnvResult>,
+        stderr: String,
+        eval_ms: f64,
+    },
+    WatchEvalResult {
+        ok: bool,
+        stdout: String,
+        stderr: String,
+        eval_ms: f64,
+        mutable_paths: Vec<String>,
     },
 }
 
@@ -147,6 +180,10 @@ pub mod unix {
             &[(String, String)],
             &[(String, String)],
         ) -> Result<jix_value::Value, jix_vm::EvalError>,
+        extract_drv_fn: impl Fn(
+            &mut Vm,
+            jix_value::Value,
+        ) -> Result<(String, String, Option<String>), String>,
     ) -> Result<(), String> {
         if let Some(parent) = sock.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -321,6 +358,181 @@ pub mod unix {
                         let _ = writeln!(writer, "{s}");
                     }
                     // Auto-recycle the append-only VM arena cleanly between requests if RSS exceeds cap!
+                    if max_rss_mb > 0 && current_rss_mb() >= max_rss_mb as f64 {
+                        vm = make_fresh_vm(false);
+                        vm_recycles += 1;
+                    }
+                }
+                DaemonRequest::DevEnv {
+                    cwd,
+                    resolved_target,
+                    use_cache,
+                    store_override,
+                    include,
+                    options,
+                    override_inputs,
+                } => {
+                    requests_served += 1;
+                    let t0 = Instant::now();
+                    let cwd_path = PathBuf::from(&cwd);
+                    vm.reset_for_next_request(cwd_path.clone());
+                    apply_overrides_fn(
+                        &mut vm,
+                        store_override.as_deref(),
+                        &options,
+                        &override_inputs,
+                    );
+                    apply_includes_fn(&mut vm, include);
+                    if use_cache {
+                        vm.enable_vfs_tracing();
+                    }
+
+                    let resp = match crate::devenv::compute_dev_env_in_vm(
+                        &mut vm,
+                        &cwd_path,
+                        &resolved_target,
+                        cache_path,
+                        store_override.as_deref(),
+                        false,
+                        &extract_drv_fn,
+                    ) {
+                        Ok(result) => {
+                            if use_cache
+                                && let Some(vfs) = vm.take_vfs_trace()
+                                && let Ok(db) = EvalCache::open(cache_path)
+                            {
+                                let key = EvalCache::make_key(
+                                    &format!("devenv:{resolved_target}"),
+                                    false,
+                                    false,
+                                    true,
+                                );
+                                crate::devenv::commit_cached_dev_env(&db, &key, &result, vfs);
+                            }
+                            DaemonResponse::DevEnvResult {
+                                ok: true,
+                                result: Some(result),
+                                stderr: String::new(),
+                                eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            }
+                        }
+                        Err(e) => DaemonResponse::DevEnvResult {
+                            ok: false,
+                            result: None,
+                            stderr: format!("error: {e}\n"),
+                            eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        },
+                    };
+                    if let Ok(s) = serde_json::to_string(&resp) {
+                        let _ = writeln!(writer, "{s}");
+                    }
+                    if max_rss_mb > 0 && current_rss_mb() >= max_rss_mb as f64 {
+                        vm = make_fresh_vm(false);
+                        vm_recycles += 1;
+                    }
+                }
+                DaemonRequest::WatchEval {
+                    cwd,
+                    target,
+                    expr,
+                    strict,
+                    json,
+                    raw,
+                    include,
+                    options,
+                    override_inputs,
+                } => {
+                    requests_served += 1;
+                    let t0 = Instant::now();
+                    vm.reset_for_next_request(PathBuf::from(&cwd));
+                    apply_overrides_fn(&mut vm, None, &options, &override_inputs);
+                    apply_includes_fn(&mut vm, include);
+                    vm.enable_vfs_tracing();
+
+                    let val_res = if let Some(ref e) = expr {
+                        vm.eval_str(e)
+                    } else if let Some(ref t) = target {
+                        if let Some(inst) = parse_installable(t) {
+                            eval_installable(&mut vm, &inst, false)
+                        } else {
+                            let p = Path::new(t);
+                            let full = if p.is_absolute() {
+                                p.to_path_buf()
+                            } else {
+                                PathBuf::from(&cwd).join(p)
+                            };
+                            vm.eval_file(&full)
+                        }
+                    } else {
+                        vm.eval_file(&PathBuf::from(&cwd).join("default.nix"))
+                    };
+
+                    let mutable_paths: Vec<String> = vm
+                        .take_vfs_trace()
+                        .map(|vfs| {
+                            crate::watch::collect_mutable_paths(&vfs)
+                                .into_iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let resp = match val_res {
+                        Err(e) => DaemonResponse::WatchEvalResult {
+                            ok: false,
+                            stdout: String::new(),
+                            stderr: format!("error: {e}\n"),
+                            eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            mutable_paths,
+                        },
+                        Ok(val) => {
+                            if raw {
+                                if let Some((sid, _)) = vm.heap.get_string(val) {
+                                    DaemonResponse::WatchEvalResult {
+                                        ok: true,
+                                        stdout: vm.interner.resolve(sid).to_owned(),
+                                        stderr: String::new(),
+                                        eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                        mutable_paths,
+                                    }
+                                } else {
+                                    DaemonResponse::WatchEvalResult {
+                                        ok: false,
+                                        stdout: String::new(),
+                                        stderr: "error: `--raw` requires a string result\n"
+                                            .to_owned(),
+                                        eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                        mutable_paths,
+                                    }
+                                }
+                            } else {
+                                let formatted = if json {
+                                    vm.format_json(val)
+                                } else {
+                                    vm.format_value(val, strict)
+                                };
+                                match formatted {
+                                    Ok(s) => DaemonResponse::WatchEvalResult {
+                                        ok: true,
+                                        stdout: format!("{s}\n"),
+                                        stderr: String::new(),
+                                        eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                        mutable_paths,
+                                    },
+                                    Err(e) => DaemonResponse::WatchEvalResult {
+                                        ok: false,
+                                        stdout: String::new(),
+                                        stderr: format!("error: {e}\n"),
+                                        eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                        mutable_paths,
+                                    },
+                                }
+                            }
+                        }
+                    };
+                    if let Ok(s) = serde_json::to_string(&resp) {
+                        let _ = writeln!(writer, "{s}");
+                    }
                     if max_rss_mb > 0 && current_rss_mb() >= max_rss_mb as f64 {
                         vm = make_fresh_vm(false);
                         vm_recycles += 1;

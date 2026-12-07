@@ -10,7 +10,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::io::{IsTerminal, Write as IoWrite};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use jix_cache::EvalCache;
 use jix_vm::{
@@ -64,7 +66,7 @@ const SKIP_ENV_KEYS: &[&str] = &[
     "extraOutputsToInstall",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DevEnvResult {
     pub bash_script: String,
     pub bin_dirs: Vec<PathBuf>,
@@ -73,67 +75,90 @@ pub struct DevEnvResult {
     pub from_cache: bool,
 }
 
-/// Resolve and evaluate a dev environment target (flake ref, `shell.nix`, or `default.nix`),
-/// realizing any missing input store paths via `nix-daemon`, and return an eval-able bash script
-/// plus structured `PATH` / env vars for `jix develop` and `direnv`.
+fn is_quiet_env() -> bool {
+    std::env::var("JIX_QUIET").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn display_target_label(resolved_target: &str, cwd: &Path) -> String {
+    let cwd_str = cwd.to_string_lossy();
+    if let Some(rest) = resolved_target.strip_prefix(cwd_str.as_ref()) {
+        if rest.is_empty() {
+            return ".".to_owned();
+        }
+        if let Some(stripped) = rest.strip_prefix('/') {
+            return stripped.to_owned();
+        }
+        if rest.starts_with('#') {
+            return format!(".{rest}");
+        }
+    }
+    resolved_target.to_owned()
+}
+
+fn short_drv_name(drv_path: &str) -> &str {
+    let base = drv_path.rsplit('/').next().unwrap_or(drv_path);
+    let no_hash = if base.len() > 33 && base.as_bytes()[32] == b'-' {
+        &base[33..]
+    } else {
+        base
+    };
+    no_hash.strip_suffix(".drv").unwrap_or(no_hash)
+}
+
+fn format_duration_short(d: Duration) -> String {
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 1000.0 {
+        format!("{ms:.0}ms")
+    } else {
+        format!("{:.2}s", d.as_secs_f64())
+    }
+}
+
+fn emit_status_inline(msg: &str) {
+    let mut err = std::io::stderr();
+    if err.is_terminal() {
+        let _ = write!(err, "\r\x1b[2K{msg}");
+    } else {
+        let _ = writeln!(err, "{msg}");
+    }
+    let _ = err.flush();
+}
+
+fn finish_status_line(msg: &str) {
+    let mut err = std::io::stderr();
+    if err.is_terminal() {
+        let _ = writeln!(err, "\r\x1b[2K{msg}");
+    } else {
+        let _ = writeln!(err, "{msg}");
+    }
+    let _ = err.flush();
+}
+
+/// Evaluate a dev environment inside an existing (potentially warm `jixd`) `Vm`,
+/// realize missing inputs, pin GC-safe indirect roots, and return `DevEnvResult`.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_dev_env(
-    target: Option<&str>,
-    use_cache: bool,
-    _cfg: &JixConfig,
+pub fn compute_dev_env_in_vm(
+    vm: &mut Vm,
+    cwd: &Path,
+    resolved_target: &str,
     cache_path: &Path,
     store_override: Option<&str>,
-    cli_options: &[(String, String)],
-    cli_override_inputs: &[(String, String)],
-    includes: &[String],
+    show_progress: bool,
     extract_drv_fn: impl Fn(
         &mut Vm,
         jix_value::Value,
     ) -> Result<(String, String, Option<String>), String>,
-    apply_overrides_fn: impl Fn(&mut Vm, Option<&str>, &[(String, String)], &[(String, String)]),
-    apply_includes_fn: impl Fn(&mut Vm, Vec<String>),
 ) -> Result<DevEnvResult, String> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let resolved_target = resolve_dev_target(target, &cwd);
-
-    // 1. Lock-free L2 cache fast path (~1-2 ms!)
-    let cache_handle = if use_cache {
-        let key = EvalCache::make_key(&format!("devenv:{resolved_target}"), false, false, true);
-        if let Ok(db) = EvalCache::open(cache_path) {
-            if let Ok(Some(cached_json)) = db.lookup(&key)
-                && let Ok(cached) = serde_json::from_str::<CachedDevEnv>(&cached_json)
-            {
-                return Ok(DevEnvResult {
-                    bash_script: cached.bash_script,
-                    bin_dirs: cached.bin_dirs.into_iter().map(PathBuf::from).collect(),
-                    exported_vars: cached.exported_vars,
-                    shell_hook: cached.shell_hook,
-                    from_cache: true,
-                });
-            }
-            Some((db, key))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // 2. Evaluate target in VM with VFS tracing + L1.5 cache
-    let mut vm = Vm::new();
-    apply_overrides_fn(&mut vm, store_override, cli_options, cli_override_inputs);
-    if let Some((ref db, _)) = cache_handle {
-        vm.enable_vfs_tracing();
-        if vm.config.enable_l15_cache {
-            vm.attach_l15_cache(db);
-        }
+    let t_start = Instant::now();
+    let label = display_target_label(resolved_target, cwd);
+    if show_progress {
+        emit_status_inline(&format!("jix: evaluating {label}..."));
     }
-    apply_includes_fn(&mut vm, includes.to_vec());
 
-    let val = if let Some(inst) = parse_installable(&resolved_target) {
-        eval_devshell_installable(&mut vm, &inst)?
+    let val = if let Some(inst) = parse_installable(resolved_target) {
+        eval_devshell_installable(vm, &inst)?
     } else {
-        let path = PathBuf::from(&resolved_target);
+        let path = PathBuf::from(resolved_target);
         let mut v = vm.eval_file(&path).map_err(|e| e.to_string())?;
         // Auto-call top-level `{ pkgs ? ... }: ...` functions with `{}` (matching `nix-shell`)
         if v.tag() == jix_value::ValueTag::Closure {
@@ -176,7 +201,7 @@ pub fn compute_dev_env(
         };
 
         collect_list_drvs(
-            &mut vm,
+            vm,
             aid,
             &[
                 "nativeBuildInputs",
@@ -202,7 +227,7 @@ pub fn compute_dev_env(
                     && let Some(sub_aid) = iv.as_attrset()
                 {
                     collect_list_drvs(
-                        &mut vm,
+                        vm,
                         sub_aid,
                         &[
                             "nativeBuildInputs",
@@ -251,8 +276,8 @@ pub fn compute_dev_env(
     }
 
     // Also inspect the top-level derivation's own ATerm env for custom env vars (like `mkShell { FOO = "bar"; }`)
-    if let Ok((drv_path, _out_path, _)) = extract_drv_fn(&mut vm, val)
-        && let Ok(parsed) = load_drv(&vm, &drv_path)
+    if let Ok((drv_path, _out_path, _)) = extract_drv_fn(vm, val)
+        && let Ok(parsed) = load_drv(vm, &drv_path)
     {
         for (k, v) in &parsed.env {
             if !SKIP_ENV_KEYS.contains(&k.as_str()) && is_valid_shell_ident(k) {
@@ -270,7 +295,7 @@ pub fn compute_dev_env(
         // If no explicit list attrs were found (e.g. custom derivation), fall back to `inputDrvs`
         if input_drvs_to_realize.is_empty() {
             for dep_drv in parsed.input_drvs.keys() {
-                if let Ok(dep_parsed) = load_drv(&vm, dep_drv)
+                if let Ok(dep_parsed) = load_drv(vm, dep_drv)
                     && let Some((op, _, _)) = dep_parsed.outputs.get("out")
                 {
                     input_drvs_to_realize.push((dep_drv.clone(), op.clone()));
@@ -279,13 +304,10 @@ pub fn compute_dev_env(
         }
     }
 
-    // Flush L1.5 bytecode before building/realizing
-    if let Some((ref db, _)) = cache_handle {
-        vm.flush_l15_cache(db);
-    }
-
-    // Realize missing inputs via `nix-daemon` (fast-path checks validity on a single daemon connection first!)
+    // Pre-check all input derivations on a single `nix-daemon` connection first so we know
+    // up front how many missing inputs need realization (and can report `[k/N]` + live nom TUI).
     let mut seen_drvs = BTreeSet::new();
+    let mut missing_drvs: Vec<(String, String)> = Vec::new();
     let mut daemon_check = NixDaemonClient::connect_configured(store_override, &vm.config).ok();
     for (dp, op) in input_drvs_to_realize {
         if !seen_drvs.insert(dp.clone()) {
@@ -301,18 +323,34 @@ pub fn compute_dev_env(
             false
         };
 
-        let out_path = if already_valid {
-            op
+        if already_valid {
+            realized_store_paths.insert(op);
         } else {
-            // Drop check client before build so we don't hold two connections unnecessarily
-            daemon_check = None;
-            match build_derivation_with_store(&vm, &dp, "out", &op, store_override, false) {
-                Ok(o) => o.output_path,
+            missing_drvs.push((dp, op));
+        }
+    }
+
+    if !missing_drvs.is_empty() {
+        // Drop check client before building so we don't hold two connections unnecessarily.
+        daemon_check = None;
+        let total = missing_drvs.len();
+        if show_progress {
+            finish_status_line(&format!(
+                "jix: realizing {total} missing devShell input{}...",
+                if total == 1 { "" } else { "s" }
+            ));
+        }
+        for (idx, (dp, op)) in missing_drvs.into_iter().enumerate() {
+            if show_progress {
+                eprintln!("jix: [{}/{}] {}", idx + 1, total, short_drv_name(&dp));
+            }
+            match build_derivation_with_store(vm, &dp, "out", &op, store_override, show_progress) {
+                Ok(o) => {
+                    realized_store_paths.insert(o.output_path);
+                }
                 Err(_) => continue,
             }
-        };
-
-        realized_store_paths.insert(out_path.clone());
+        }
     }
 
     // BFS transitive `nix-support/propagated-build-inputs` & `propagated-native-build-inputs`
@@ -377,6 +415,22 @@ pub fn compute_dev_env(
         }
     }
 
+    // Pin indirect GC roots (just like `nix-direnv`) so `nix-collect-garbage` never deletes cached devShell inputs!
+    if !realized_store_paths.is_empty() {
+        let gc_dir = gc_roots_dir_for(cwd, resolved_target, cache_path);
+        let symlinks = write_gc_root_symlinks(&gc_dir, &realized_store_paths);
+        if !symlinks.is_empty() {
+            let mut client = daemon_check
+                .take()
+                .or_else(|| NixDaemonClient::connect_configured(store_override, &vm.config).ok());
+            if let Some(ref mut c) = client {
+                for link in &symlinks {
+                    let _ = c.add_indirect_root(&link.to_string_lossy());
+                }
+            }
+        }
+    }
+
     // Record all realized store paths as VFS deps so GC invalidates the cached dev-env automatically!
     if let Some(ref mut vfs) = vm.vfs_trace {
         for sp in &realized_store_paths {
@@ -394,24 +448,19 @@ pub fn compute_dev_env(
         shell_hook.as_deref(),
     );
 
-    if let Some((db, key)) = cache_handle
-        && let Some(vfs) = vm.take_vfs_trace()
-    {
-        let cached = CachedDevEnv {
-            bash_script: bash_script.clone(),
-            bin_dirs: bin_dirs
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
-            exported_vars: exported_vars.clone(),
-            shell_hook: shell_hook.clone(),
-        };
-        if let Ok(json) = serde_json::to_string(&cached) {
-            let _ = db.commit(&key, &vfs.into_entry(json));
-        }
+    if show_progress {
+        finish_status_line(&format!(
+            "jix: dev-env ready in {} ({} store path{}, GC-rooted)",
+            format_duration_short(t_start.elapsed()),
+            realized_store_paths.len(),
+            if realized_store_paths.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
     }
 
-    std::mem::forget(vm);
     Ok(DevEnvResult {
         bash_script,
         bin_dirs,
@@ -419,6 +468,222 @@ pub fn compute_dev_env(
         shell_hook,
         from_cache: false,
     })
+}
+
+/// Resolve and evaluate a dev environment target (flake ref, `shell.nix`, or `default.nix`),
+/// realizing any missing input store paths via `nix-daemon`, pinning GC-safe indirect roots,
+/// and returning an eval-able bash script plus structured `PATH` / env vars.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_dev_env(
+    target: Option<&str>,
+    use_cache: bool,
+    use_daemon: bool,
+    cfg: &JixConfig,
+    cache_path: &Path,
+    store_override: Option<&str>,
+    cli_options: &[(String, String)],
+    cli_override_inputs: &[(String, String)],
+    includes: &[String],
+    extract_drv_fn: impl Fn(
+        &mut Vm,
+        jix_value::Value,
+    ) -> Result<(String, String, Option<String>), String>,
+    apply_overrides_fn: impl Fn(&mut Vm, Option<&str>, &[(String, String)], &[(String, String)]),
+    apply_includes_fn: impl Fn(&mut Vm, Vec<String>),
+) -> Result<DevEnvResult, String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let resolved_target = resolve_dev_target(target, &cwd);
+
+    // 1. Lock-free L2 cache fast path (~1-2 ms!)
+    let cache_handle = if use_cache {
+        let key = EvalCache::make_key(&format!("devenv:{resolved_target}"), false, false, true);
+        if let Ok(db) = EvalCache::open(cache_path) {
+            if let Ok(Some(cached_json)) = db.lookup(&key)
+                && let Ok(cached) = serde_json::from_str::<CachedDevEnv>(&cached_json)
+            {
+                return Ok(DevEnvResult {
+                    bash_script: cached.bash_script,
+                    bin_dirs: cached.bin_dirs.into_iter().map(PathBuf::from).collect(),
+                    exported_vars: cached.exported_vars,
+                    shell_hook: cached.shell_hook,
+                    from_cache: true,
+                });
+            }
+            Some((db, key))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let show_progress = !is_quiet_env();
+    let target_label = display_target_label(&resolved_target, &cwd);
+
+    // 2. Resident `jixd` fast path on L2 cache miss (~50-150ms instead of ~3.9s!):
+    // Used when `--daemon` or `use-daemon = true`, OR opportunistically if `jixd` is already running!
+    #[cfg(unix)]
+    {
+        let sock = crate::eval_daemon::default_socket_path();
+        let want_daemon = use_daemon || cfg.use_daemon;
+        let daemon_ready = if want_daemon {
+            crate::eval_daemon::unix::ensure_daemon_running(&sock).is_ok()
+        } else {
+            sock.exists()
+                && crate::eval_daemon::unix::send_request(
+                    &sock,
+                    &crate::eval_daemon::DaemonRequest::Ping,
+                )
+                .is_ok()
+        };
+        if daemon_ready {
+            let t_daemon = Instant::now();
+            if show_progress {
+                emit_status_inline(&format!("jix: evaluating {target_label} (via jixd)..."));
+            }
+            let req = crate::eval_daemon::DaemonRequest::DevEnv {
+                cwd: cwd.to_string_lossy().into_owned(),
+                resolved_target: resolved_target.clone(),
+                use_cache,
+                store_override: store_override.map(ToOwned::to_owned),
+                include: includes.to_vec(),
+                options: cli_options.to_vec(),
+                override_inputs: cli_override_inputs.to_vec(),
+            };
+            if let Ok(crate::eval_daemon::DaemonResponse::DevEnvResult {
+                ok: true,
+                result: Some(res),
+                ..
+            }) = crate::eval_daemon::unix::send_request(&sock, &req)
+            {
+                if show_progress {
+                    finish_status_line(&format!(
+                        "jix: dev-env ready in {} ({} bin dir{}, via jixd)",
+                        format_duration_short(t_daemon.elapsed()),
+                        res.bin_dirs.len(),
+                        if res.bin_dirs.len() == 1 { "" } else { "s" }
+                    ));
+                }
+                return Ok(res);
+            }
+        }
+    }
+
+    // 3. Local VM fallback with VFS tracing + L1.5 cache
+    let mut vm = Vm::new();
+    apply_overrides_fn(&mut vm, store_override, cli_options, cli_override_inputs);
+    if let Some((ref db, _)) = cache_handle {
+        vm.enable_vfs_tracing();
+        if vm.config.enable_l15_cache {
+            vm.attach_l15_cache(db);
+        }
+    }
+    apply_includes_fn(&mut vm, includes.to_vec());
+
+    let result = compute_dev_env_in_vm(
+        &mut vm,
+        &cwd,
+        &resolved_target,
+        cache_path,
+        store_override,
+        show_progress,
+        extract_drv_fn,
+    )?;
+
+    // Flush L1.5 bytecode & commit L2 dev-env cache
+    if let Some((db, key)) = cache_handle {
+        vm.flush_l15_cache(&db);
+        if let Some(vfs) = vm.take_vfs_trace() {
+            commit_cached_dev_env(&db, &key, &result, vfs);
+        }
+    }
+
+    std::mem::forget(vm);
+    Ok(result)
+}
+
+pub fn commit_cached_dev_env(
+    db: &EvalCache,
+    key: &str,
+    result: &DevEnvResult,
+    vfs: jix_cache::TracedVfs,
+) {
+    let cached = CachedDevEnv {
+        bash_script: result.bash_script.clone(),
+        bin_dirs: result
+            .bin_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        exported_vars: result.exported_vars.clone(),
+        shell_hook: result.shell_hook.clone(),
+    };
+    if let Ok(json) = serde_json::to_string(&cached) {
+        let _ = db.commit(key, &vfs.into_entry(json));
+    }
+}
+
+/// Choose the GC root symlink directory: `.direnv/jix-gcroots/` when inside a `direnv` project,
+/// otherwise `<cache_dir>/gcroots/<hash_of_target>/`.
+pub(crate) fn gc_roots_dir_for(cwd: &Path, resolved_target: &str, cache_path: &Path) -> PathBuf {
+    let direnv_dir = cwd.join(".direnv");
+    if direnv_dir.is_dir() {
+        return direnv_dir.join("jix-gcroots");
+    }
+    let key = EvalCache::make_key(&format!("gcroot:{resolved_target}"), false, false, true);
+    let short = &key[..16.min(key.len())];
+    cache_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join("gcroots")
+        .join(short)
+}
+
+/// Write symlinks for every realized `/nix/store/...` path into `gc_dir` and prune stale symlinks
+/// from previous generations so old devShells become eligible for garbage collection.
+pub(crate) fn write_gc_root_symlinks(
+    gc_dir: &Path,
+    store_paths: &BTreeSet<String>,
+) -> Vec<PathBuf> {
+    if std::fs::create_dir_all(gc_dir).is_err() {
+        return Vec::new();
+    }
+    let mut desired: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for sp in store_paths {
+        let Some(base) = Path::new(sp).file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        desired.insert(base.to_owned(), PathBuf::from(sp));
+    }
+
+    // Prune stale symlinks no longer in this devShell
+    if let Ok(entries) = std::fs::read_dir(gc_dir) {
+        for ent in entries.flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if !desired.contains_key(&fname) {
+                let _ = std::fs::remove_file(ent.path());
+            }
+        }
+    }
+
+    let mut created = Vec::with_capacity(desired.len());
+    #[cfg(unix)]
+    for (fname, target) in desired {
+        let link = gc_dir.join(fname);
+        if let Ok(existing) = std::fs::read_link(&link)
+            && existing == target
+        {
+            created.push(link);
+            continue;
+        }
+        let _ = std::fs::remove_file(&link);
+        if std::os::unix::fs::symlink(&target, &link).is_ok() {
+            created.push(link);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = desired;
+    created
 }
 
 /// Resolve a flake installable following upstream `nix develop` / `use flake` precedence:
@@ -696,4 +961,70 @@ if [[ "${JIX_OVERRIDE_DIRENV:-0}" == "1" ]]; then
   }
 fi
 "#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gc_roots_create_and_prune_stale_symlinks() {
+        let base = std::env::temp_dir().join(format!("jix-gcroot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let direnv = base.join(".direnv");
+        std::fs::create_dir_all(&direnv).unwrap();
+
+        let gc_dir = gc_roots_dir_for(&base, "default.nix", Path::new("/tmp/cache.redb"));
+        assert_eq!(gc_dir, direnv.join("jix-gcroots"));
+
+        let mut set1 = BTreeSet::new();
+        set1.insert("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a".to_owned());
+        set1.insert("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b".to_owned());
+        let links1 = write_gc_root_symlinks(&gc_dir, &set1);
+        assert_eq!(links1.len(), 2);
+        assert!(
+            gc_dir
+                .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a")
+                .symlink_metadata()
+                .is_ok()
+        );
+
+        let mut set2 = BTreeSet::new();
+        set2.insert("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b".to_owned());
+        set2.insert("/nix/store/cccccccccccccccccccccccccccccccc-pkg-c".to_owned());
+        let links2 = write_gc_root_symlinks(&gc_dir, &set2);
+        assert_eq!(links2.len(), 2);
+        assert!(
+            gc_dir
+                .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a")
+                .symlink_metadata()
+                .is_err(),
+            "stale symlink should be pruned"
+        );
+        assert!(
+            gc_dir
+                .join("cccccccccccccccccccccccccccccccc-pkg-c")
+                .symlink_metadata()
+                .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn progress_formatting_helpers() {
+        let cwd = Path::new("/home/user/proj");
+        assert_eq!(
+            display_target_label("/home/user/proj/default.nix", cwd),
+            "default.nix"
+        );
+        assert_eq!(display_target_label("/home/user/proj#", cwd), ".#");
+        assert_eq!(display_target_label("/home/user/proj#dev", cwd), ".#dev");
+        assert_eq!(
+            short_drv_name("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-openssl-3.5.9.drv"),
+            "openssl-3.5.9"
+        );
+        assert_eq!(format_duration_short(Duration::from_millis(185)), "185ms");
+        assert_eq!(format_duration_short(Duration::from_millis(1420)), "1.42s");
+    }
 }

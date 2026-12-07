@@ -6,28 +6,31 @@ Beyond matching upstream Nix 2.34's `drvPath` & `outPath` hashes bit-for-bit at 
 
 ## Table of Contents
 
-1. [Instant `direnv` Integration (`use jix`, `use nix`, `use flake`)](#1-instant-direnv-integration)
-2. [Live `nom`-Style Build Progress (`jix build`)](#2-live-nom-style-build-progress)
-3. [Interactive `jix repl` with Tab Completion & History](#3-interactive-jix-repl-with-tab-completion--history)
-4. [Shell Tab Completions (`jix completions`)](#4-shell-tab-completions)
-5. [Resident Warm Evaluator Daemon (`jix daemon` / `jixd`)](#5-resident-warm-evaluator-daemon)
-6. [Pre-Build Binary Cache Preview (`jix cache-status`)](#6-pre-build-binary-cache-preview)
-7. [Pre-Build Closure Bloat & Dependency Explorer (`jix size` & `jix why-depends`)](#7-pre-build-closure-bloat--dependency-explorer)
-8. [Semantic Derivation Diff (`jix why-changed` / `jix drv-diff`)](#8-semantic-derivation-diff)
-9. [Smart `jix flake update --why-changed`](#9-smart-jix-flake-update---why-changed)
-10. [Multi-Core `jix flake check -j` & Built-In `jix eval-jobs`](#10-multi-core-jix-flake-check--j--jix-eval-jobs)
-11. [Dependency-Aware Live Watch Mode (`jix watch`)](#11-dependency-aware-live-watch-mode)
-12. [Integrated Nix Language Server (`jix lsp`) with Live Hover](#12-integrated-nix-language-server-with-live-hover)
-13. [Static & Performance Linter (`jix lint`)](#13-static--performance-linter)
-14. [Evaluator Profiler & Flamegraphs (`--profile` / `--flamegraph`)](#14-evaluator-profiler--flamegraphs)
-15. [Parallel Store Pusher (`jix push`) & Remote `ssh-ng://` Daemons](#15-parallel-store-pusher--remote-daemons)
-16. [Rust-Grade Diagnostics & Configuration](#16-rust-grade-diagnostics--configuration)
+1. [Instant `direnv` Integration (`use jix`, GC-Safe Roots, `jixd` Miss Acceleration)](#1-instant-direnv-integration)
+2. [Live `nom`-Style ANSI TUI Build Dashboard (`jix build`)](#2-live-nom-style-build-progress)
+3. [Closure Package Version Diff (`jix diff-closures`) & `jix rebuild`](#3-closure-diff--jix-rebuild)
+4. [Interactive `jix repl` with Tab Completion & History](#4-interactive-jix-repl-with-tab-completion--history)
+5. [Dynamic Shell Tab Completions (`jix completions`)](#5-shell-tab-completions)
+6. [Resident Warm Evaluator Daemon (`jix daemon` / `jixd`)](#6-resident-warm-evaluator-daemon)
+7. [Pre-Build Binary Cache Preview (`jix cache-status`)](#7-pre-build-binary-cache-preview)
+8. [Pre-Build Closure Bloat & Dependency Explorer (`jix size` & `jix why-depends`)](#8-pre-build-closure-bloat--dependency-explorer)
+9. [Semantic Derivation Diff (`jix why-changed` / `jix drv-diff`)](#9-semantic-derivation-diff)
+10. [Smart `jix flake update --why-changed`](#10-smart-jix-flake-update---why-changed)
+11. [Multi-Core `jix flake check -j` & Built-In `jix eval-jobs`](#11-multi-core-jix-flake-check--j--jix-eval-jobs)
+12. [Dependency-Aware Live Watch Mode (`jix watch`)](#12-dependency-aware-live-watch-mode)
+13. [Integrated Nix Language Server (`jix lsp`) with 120 Builtin Docs, Formatting & Live Hover](#13-integrated-nix-language-server-with-live-hover)
+14. [Static & Performance Linter (`jix lint`)](#14-static--performance-linter)
+15. [Evaluator Profiler & Flamegraphs (`--profile` / `--flamegraph`)](#15-evaluator-profiler--flamegraphs)
+16. [Parallel Store Pusher (`jix push`) & Remote `ssh-ng://` Daemons](#16-parallel-store-pusher--remote-daemons)
+17. [Rust-Grade Diagnostics & Configuration](#17-rust-grade-diagnostics--configuration)
 
 ---
 
 ## 1. Instant `direnv` Integration
 
-`jix print-dev-env --cache` evaluates flakes (`.#devShells.<system>.default`), `shell.nix`, and `default.nix` (`pkgs.mkShell`, `pkgs.buildEnv`, `inputsFrom`, `packages`, `buildInputs`, `nativeBuildInputs`, transitive `propagated-build-inputs`, `env`, `PKG_CONFIG_PATH`, `PYTHONPATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, and `shellHook`), realizes missing inputs through `nix-daemon`, and caches the resulting bash environment in a lock-free atomic L2 cache (**~1.8 ms** on warm hit with zero disk writes).
+`jix print-dev-env --cache` evaluates flakes (`.#devShells.<system>.default`), `shell.nix`, and `default.nix` (`pkgs.mkShell`, `pkgs.buildEnv`, `inputsFrom`, `packages`, `buildInputs`, `nativeBuildInputs`, transitive `propagated-build-inputs`, `env`, `PKG_CONFIG_PATH`, `PYTHONPATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, and `shellHook`), realizes missing inputs through `nix-daemon`, **pins GC-safe indirect roots** in `.direnv/jix-gcroots/` via `wopAddIndirectRoot` (pruning stale roots on rebuild so `nix-collect-garbage` never deletes cached shells), and caches the resulting bash environment in a lock-free atomic L2 cache (**~1.8 ms** on warm hit with zero disk writes).
+
+On an L2 cache miss (after editing `default.nix` or `flake.nix`), passing `--daemon` (or simply having `jix daemon` running) routes the evaluation through the warm resident `jixd` VM, turning post-edit reloads from seconds into milliseconds!
 
 ### Setup
 
@@ -74,19 +77,15 @@ jix develop --cache -c cargo test
 
 ## 2. Live `nom`-Style Build Progress
 
-`jix build` (and `:b` inside `jix repl`) speaks Nix worker protocol 1.35 directly to `nix-daemon` and decodes structured daemon activity events (`STDERR_START_ACTIVITY`, `STDERR_STOP_ACTIVITY`, `STDERR_RESULT` `SetPhase` & `BuildLogLine`) into clean, `nix-output-monitor`-style progress output on `stderr` automatically — no wrapper pipe needed!
+`jix build` (and `:b` inside `jix repl`, plus `jix rebuild`) speaks Nix worker protocol 1.35 directly to `nix-daemon` and decodes structured daemon activity events (`STDERR_START_ACTIVITY`, `STDERR_STOP_ACTIVITY`, `STDERR_RESULT` `SetPhase` & `BuildLogLine`) into an **in-place multi-line ANSI TUI dashboard** on TTY `stderr` (animated spinner, elapsed time, active builds/fetches tree, live phase & width-truncated log tail, with completed lines scrolling cleanly above the dashboard), and automatically falls back to clean zero-ANSI plain lines when piped.
 
 ### What It Looks Like
 
 ```text
-  ↓ fetching bash-5.2p37...
   ✓ fetched bash-5.2p37 (0.41s)
-  ⚙ building my-app-0.1.0...
-    ↳ my-app-0.1.0: unpackPhase
-    ↳ my-app-0.1.0: buildPhase
-    │ Compiling my-app v0.1.0
-    ↳ my-app-0.1.0: installPhase
-  ✓ built my-app-0.1.0 (1.84s)
+  ⠋ 00:02  ⚙ active 1 · ✓ built 0 · ↓ fetched 1
+  ├─ ⚙ my-app-0.1.0 [buildPhase] (1.8s)
+  │    Compiling my-app v0.1.0
 ```
 
 > **Note:** If the target's output path is already valid in `/nix/store`, `jix build` takes an instant fast path (`wopIsValidPath`) and skips calling the daemon, so you won't see build progress lines for already-cached derivations.
@@ -112,7 +111,41 @@ Or build an uncached `stdenv.mkDerivation` package (e.g. `jix build .#myPackage`
 
 ---
 
-## 3. Interactive `jix repl` with Tab Completion & History
+## 3. Closure Diff & `jix rebuild`
+
+### `jix diff-closures` (`nvd` / `dix`-Style Package Version Diff)
+
+Walks full runtime closures natively via `nix-daemon` (`wopQueryPathInfo` BFS with exact NAR sizes), parses store-path `(pname, version)` pairs, and prints Added `[A]`, Removed `[R]`, Upgraded `[U]`, Downgraded `[D]`, Changed `[C]`, and Rebuilt package deltas plus unpacked closure size diff:
+
+```bash
+# Compare two system profiles, derivations, or flake installables:
+jix diff-closures /run/current-system ./result
+
+# Omit the first argument to diff `/run/current-system` against a target:
+jix diff-closures ./result
+jix diff-closures --json /run/current-system ./result
+```
+
+### `jix rebuild` (Fast All-in-One NixOS Rebuild)
+
+Combines fast `jix` evaluation (100% bit-for-bit NixOS `toplevel` hash parity!), optional pre-build `why-changed` derivation diff & `cache-status` preview, live `nom` TUI build, post-build `diff-closures` package summary, and `switch-to-configuration` activation:
+
+```bash
+# Evaluate, preview cache, build with live TUI, and show package version diff (no activation):
+jix rebuild build --flake . --cache-status
+
+# Full switch with pre-build derivation diff & post-build package diff:
+jix rebuild switch --flake .#voyager --diff --cache-status
+
+# Dry-run: evaluate + diff + print exact activation commands without touching the system:
+jix rebuild switch --flake . --dry-run
+```
+
+Supports `switch`, `boot`, `test`, `build` (default), and `dry-build`, hostname auto-detection for `--flake .`, `--no-activate`, `--sudo` / `--no-sudo`, `--cache`, and `--daemon`.
+
+---
+
+## 4. Interactive `jix repl` with Tab Completion & History
 
 `jix repl` runs a persistent warm `Vm` with full readline line editing, persistent history (`~/.local/share/jix/repl_history`), matching-bracket highlighting, inline history hints, and **context-aware Tab completion**:
 
@@ -140,9 +173,9 @@ Non-TTY / piped stdin (`echo '1 + 1' | jix repl`) automatically falls back to a 
 
 ---
 
-## 4. Shell Tab Completions
+## 5. Shell Tab Completions
 
-Generate tab completions for `bash`, `zsh`, `fish`, `elvish`, or `powershell`:
+Generate tab completions for `bash`, `zsh`, `fish`, `elvish`, or `powershell` — including **dynamic live flake attribute completion** (`jix build .#<Tab>`, `jix eval .#packages.x86_64-linux.<Tab>`, `jix rebuild switch --flake .#<Tab>`) backed by `jix __complete-attr` (routing through warm `jixd` when running, falling back to lazy local attrset-spine evaluation):
 
 ```bash
 # Bash
@@ -159,7 +192,7 @@ When installed from the Nix flake (`github:jpetrucciani/jix`) or `github:jpetruc
 
 ---
 
-## 5. Resident Warm Evaluator Daemon
+## 6. Resident Warm Evaluator Daemon
 
 `jix daemon` (`jixd`) keeps immutable `/nix/store/` imports, evaluated flakes, NAR hashes, and compiled bytecode hot in RAM over a Unix socket (`$XDG_RUNTIME_DIR/jixd.sock`), while evicting mutable workspace files between requests.
 
@@ -182,7 +215,7 @@ Set `use-daemon = true` in `~/.config/jix/jix.conf` to route `jix eval` through 
 
 ---
 
-## 6. Pre-Build Binary Cache Preview
+## 7. Pre-Build Binary Cache Preview
 
 Before kicking off a large build, see what is already local, what will substitute from binary caches (with download & unpacked sizes), and what must compile locally:
 
@@ -201,7 +234,7 @@ jix cache-status (792 total outputs in closure)
 
 ---
 
-## 7. Pre-Build Closure Bloat & Dependency Explorer
+## 8. Pre-Build Closure Bloat & Dependency Explorer
 
 Inspect closure sizes and dependency chains **before downloading or building anything**, walking the `.drv` DAG and combining local store metadata with remote `.narinfo` sizes:
 
@@ -216,7 +249,7 @@ jix size --json .#default
 
 ---
 
-## 8. Semantic Derivation Diff
+## 9. Semantic Derivation Diff
 
 Pinpoint why two derivations produce different hashes in a single shared VM (evaluating `nixpkgs` only once!) without needing to materialize `.drv` files to `/nix/store`:
 
@@ -234,7 +267,7 @@ Filters out cascading store-path hash renames to highlight the exact `env`, `arg
 
 ---
 
-## 9. Smart `jix flake update --why-changed`
+## 10. Smart `jix flake update --why-changed`
 
 Snapshot your target derivation before running `nix flake update`, re-evaluate afterward, and print a semantic derivation diff so you see **exactly what will rebuild and why** before committing `flake.lock`:
 
@@ -245,7 +278,7 @@ jix flake update --why-changed .#nixosConfigurations.myhost.config.system.build.
 
 ---
 
-## 10. Multi-Core `jix flake check -j` & `jix eval-jobs`
+## 11. Multi-Core `jix flake check -j` & `jix eval-jobs`
 
 Evaluate flake checks or package matrices across CPU cores using warm per-worker VMs:
 
@@ -262,12 +295,13 @@ jix eval-jobs -j 8 .#packages.x86_64-linux
 
 ---
 
-## 11. Dependency-Aware Live Watch Mode
+## 12. Dependency-Aware Live Watch Mode
 
-`jix watch` records the **exact** mutable local files read by your evaluation via `TracedVfs` (ignoring immutable `/nix/store/`), watches only those dependencies, and re-runs on every save:
+`jix watch` records the **exact** mutable local files read by your evaluation via `TracedVfs` (ignoring immutable `/nix/store/`), watches only those dependencies, and re-runs on every save using a **persistent warm in-process `Vm`** (or `--daemon` via `jixd`) so immutable `/nix/store/` imports stay hot in RAM across edits:
 
 ```bash
 jix watch eval .#myAttr --json
+jix watch --daemon eval .#myAttr --json
 jix watch build .#myPkg
 jix watch check . --no-build -j 4
 jix watch --interval-ms 150 eval -E 'import ./expr.nix'
@@ -275,20 +309,51 @@ jix watch --interval-ms 150 eval -E 'import ./expr.nix'
 
 ---
 
-## 12. Integrated Nix Language Server with Live Hover
+## 13. Integrated Nix Language Server with Live Hover
 
 `jix lsp` runs a JSON-RPC 2.0 Nix Language Server over `stdio` powered by `jix-syntax` and `jix-ir`:
 
-- Real-time parse & compile diagnostics with exact spans
-- Completions for builtins, globals, keywords, and local bindings
-- Document symbols & go-to-definition (local bindings and relative `.nix` imports)
+- **Real-time parse & compile diagnostics** with exact spans
+- **120+ Builtin hover & completion docs**: Nix type signatures, concise descriptions, and examples for `builtins.<name>` and top-level builtins (`import`, `map`, `derivation`, `fetchTarball`, etc.)
+- **Flake input jump-to-definition**: jumps from `inputs.<name>` or `outputs = { self, <name>, ... }:` in any `.nix` file to `flake.nix`, and from `flake.nix` declarations directly to the matching resolved node in `flake.lock`
+- **Document formatting (`textDocument/formatting`)**: delegates to `nixfmt` / `nixpkgs-fmt` / `alejandra` when on `PATH`, with a clean built-in fallback
+- **Workspace-wide symbol search (`workspace/symbol`)**: indexes `.nix` files across the workspace for instant cross-file navigation
 - **Live evaluated hover**: when `jix daemon` (`jixd`) is running, hovering expressions evaluates them in ~2–5 ms to show real types, `version`, `meta.description`, and `outPath` (with instant static fallback when offline)
 
-Configure your editor (Neovim `lspconfig`, Helix, Zed, VS Code) to launch `jix lsp` for `.nix` files.
+Configure your editor to launch `jix lsp` (or the bundled `jix-lsp` symlink) for `.nix` files:
+
+**Zed (`~/.config/zed/settings.json`):**
+
+```json
+{
+  "languages": {
+    "Nix": {
+      "language_servers": ["nixd", "!nil"]
+    }
+  },
+  "lsp": {
+    "nixd": {
+      "binary": {
+        "path": "jix",
+        "arguments": ["lsp"]
+      }
+    }
+  }
+}
+```
+
+**VS Code (`settings.json` with `jnoortheen.nix-ide`):**
+
+```json
+{
+  "nix.enableLanguageServer": true,
+  "nix.serverPath": "jix-lsp"
+}
+```
 
 ---
 
-## 13. Static & Performance Linter
+## 14. Static & Performance Linter
 
 Fast AST-based Nix linter (`~2 ms` per repo) with `ariadne` source spans and CI modes:
 
@@ -310,7 +375,7 @@ Built-in rules:
 
 ---
 
-## 14. Evaluator Profiler & Flamegraphs
+## 15. Evaluator Profiler & Flamegraphs
 
 Zero overhead when disabled; full visibility when hunting slow evaluations or NixOS module blowups:
 
@@ -327,7 +392,7 @@ jix eval --flamegraph eval.json .#myPackage.outPath
 
 ---
 
-## 15. Parallel Store Pusher & Remote Daemons
+## 16. Parallel Store Pusher & Remote Daemons
 
 Push closures directly to remote stores over native worker protocol 1.35 (`wopIsValidPath` + parallel `wopAddToStore`):
 
@@ -341,7 +406,7 @@ Any command (`eval`, `build`, `develop`, `repl`, `cache-status`) also accepts `-
 
 ---
 
-## 16. Rust-Grade Diagnostics & Configuration
+## 17. Rust-Grade Diagnostics & Configuration
 
 - **Fuzzy suggestions**: `attribute 'helo' missing` → `Help: did you mean 'hello'?`
 - **Cycle visualizer**: infinite recursion errors render the unwound cycle ring (`┌─▶ ... └─▶ ...`) with file & line spans.

@@ -38,24 +38,32 @@ struct PathStamp {
 }
 
 /// Run dependency-aware live watch loop until interrupted (Ctrl-C).
+///
+/// Keeps a resident warm `Vm` (or routes through `jixd` when `--daemon` / running daemon is
+/// available) so immutable `/nix/store/` imports, flakes, and bytecode stay hot in RAM while
+/// mutable workspace files are re-read cleanly on every save.
 #[allow(clippy::too_many_arguments)]
 pub fn run_watch(
     mode: WatchMode,
     target: Option<&str>,
     expr: Option<&str>,
     interval_ms: u64,
+    use_daemon: bool,
     store_override: Option<&str>,
     options: &[(String, String)],
     override_inputs: &[(String, String)],
     includes: &[String],
 ) -> ExitCode {
     let poll_interval = Duration::from_millis(interval_ms.max(50));
+    let mut warm_vm: Option<Vm> = None;
 
     let mut watched: BTreeSet<PathBuf> = BTreeSet::new();
     let (_, initial_deps) = run_once(
         &mode,
         target,
         expr,
+        use_daemon,
+        &mut warm_vm,
         store_override,
         options,
         override_inputs,
@@ -99,6 +107,8 @@ pub fn run_watch(
             &mode,
             target,
             expr,
+            use_daemon,
+            &mut warm_vm,
             store_override,
             options,
             override_inputs,
@@ -122,12 +132,44 @@ pub fn run_watch(
     }
 }
 
+/// Prepare or reuse the warm in-process `Vm` (recycling if arena exceeds 1 GiB).
+fn prepare_warm_vm<'a>(
+    slot: &'a mut Option<Vm>,
+    store_override: Option<&str>,
+    options: &[(String, String)],
+    override_inputs: &[(String, String)],
+    includes: &[String],
+) -> &'a mut Vm {
+    let should_recycle = slot
+        .as_ref()
+        .is_some_and(|v| v.heap.stats().arena_bytes > 1024 * 1024 * 1024);
+    if should_recycle {
+        *slot = None;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match slot {
+        Some(vm) => {
+            vm.reset_for_next_request(cwd);
+            apply_vm_config(vm, store_override, options, override_inputs, includes);
+            vm
+        }
+        None => {
+            let mut vm = Vm::new();
+            apply_vm_config(&mut vm, store_override, options, override_inputs, includes);
+            *slot = Some(vm);
+            slot.as_mut().unwrap()
+        }
+    }
+}
+
 /// Execute one pass of `mode` with VFS tracing enabled and return `(succeeded, mutable_paths)`.
 #[allow(clippy::too_many_arguments)]
 fn run_once(
     mode: &WatchMode,
     target: Option<&str>,
     expr: Option<&str>,
+    use_daemon: bool,
+    warm_vm: &mut Option<Vm>,
     store_override: Option<&str>,
     options: &[(String, String)],
     override_inputs: &[(String, String)],
@@ -136,11 +178,66 @@ fn run_once(
     let t0 = Instant::now();
     match mode {
         WatchMode::Eval { strict, json, raw } => {
-            let mut vm = Vm::new();
-            apply_vm_config(&mut vm, store_override, options, override_inputs, includes);
+            #[cfg(unix)]
+            {
+                let cfg = JixConfig::load();
+                let sock = crate::eval_daemon::default_socket_path();
+                let want_daemon = use_daemon || cfg.use_daemon;
+                let daemon_ready = if want_daemon {
+                    crate::eval_daemon::unix::ensure_daemon_running(&sock).is_ok()
+                } else {
+                    sock.exists()
+                        && crate::eval_daemon::unix::send_request(
+                            &sock,
+                            &crate::eval_daemon::DaemonRequest::Ping,
+                        )
+                        .is_ok()
+                };
+                if daemon_ready {
+                    let cwd = std::env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                        .to_string_lossy()
+                        .into_owned();
+                    let req = crate::eval_daemon::DaemonRequest::WatchEval {
+                        cwd,
+                        target: target.map(ToOwned::to_owned),
+                        expr: expr.map(ToOwned::to_owned),
+                        strict: *strict,
+                        json: *json,
+                        raw: *raw,
+                        include: includes.to_vec(),
+                        options: options.to_vec(),
+                        override_inputs: override_inputs.to_vec(),
+                    };
+                    if let Ok(crate::eval_daemon::DaemonResponse::WatchEvalResult {
+                        ok,
+                        stdout,
+                        stderr,
+                        eval_ms,
+                        mutable_paths,
+                    }) = crate::eval_daemon::unix::send_request(&sock, &req)
+                    {
+                        if !stdout.is_empty() {
+                            print!("{stdout}");
+                        }
+                        if !stderr.is_empty() {
+                            eprint!("{stderr}");
+                        }
+                        eprintln!(
+                            "[jix watch] eval {} in {eval_ms:.1}ms (via jixd)",
+                            if ok { "succeeded" } else { "failed" }
+                        );
+                        let deps: BTreeSet<PathBuf> =
+                            mutable_paths.into_iter().map(PathBuf::from).collect();
+                        return (ok, deps);
+                    }
+                }
+            }
+
+            let vm = prepare_warm_vm(warm_vm, store_override, options, override_inputs, includes);
             vm.enable_vfs_tracing();
 
-            let res = eval_target(&mut vm, target, expr, false);
+            let res = eval_target(vm, target, expr, false);
             let deps = vm
                 .take_vfs_trace()
                 .map(|vfs| collect_mutable_paths(&vfs))
@@ -168,33 +265,31 @@ fn run_once(
                                 true
                             }
                             Err(e) => {
-                                crate::diagnostics::render_error(&vm, &e);
+                                crate::diagnostics::render_error(vm, &e);
                                 false
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    crate::diagnostics::render_error(&vm, &e);
+                    crate::diagnostics::render_error(vm, &e);
                     false
                 }
             };
 
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[jix watch] eval {} in {ms:.1}ms",
+                "[jix watch] eval {} in {ms:.1}ms (warm vm)",
                 if ok { "succeeded" } else { "failed" }
             );
-            std::mem::forget(vm);
             (ok, deps)
         }
 
         WatchMode::Build { no_link, out_link } => {
-            let mut vm = Vm::new();
-            apply_vm_config(&mut vm, store_override, options, override_inputs, includes);
+            let vm = prepare_warm_vm(warm_vm, store_override, options, override_inputs, includes);
             vm.enable_vfs_tracing();
 
-            let val_res = eval_target(&mut vm, target, expr, true);
+            let val_res = eval_target(vm, target, expr, true);
             let deps = vm
                 .take_vfs_trace()
                 .map(|vfs| collect_mutable_paths(&vfs))
@@ -202,17 +297,17 @@ fn run_once(
 
             let ok = match val_res {
                 Err(e) => {
-                    crate::diagnostics::render_error(&vm, &e);
+                    crate::diagnostics::render_error(vm, &e);
                     false
                 }
-                Ok(val) => match extract_drv_and_out(&mut vm, val) {
+                Ok(val) => match extract_drv_and_out(vm, val) {
                     Err(msg) => {
                         eprintln!("error: {msg}");
                         false
                     }
                     Ok((drv_path, out_path)) => {
                         match build_derivation_with_store(
-                            &vm,
+                            vm,
                             &drv_path,
                             "out",
                             &out_path,
@@ -245,7 +340,6 @@ fn run_once(
                 "[jix watch] build {} in {ms:.1}ms",
                 if ok { "succeeded" } else { "failed" }
             );
-            std::mem::forget(vm);
             (ok, deps)
         }
 

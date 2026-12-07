@@ -32,11 +32,48 @@ enum FrameUpvalues {
     Thunk(ThunkId),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum AttrSetOrigin {
-    None,
-    Static { chunk_id: ChunkId, keys_const: u32 },
-    FunctionArgs { chunk_id: ChunkId },
+/// Compact 8-byte bit-packed provenance of an `AttrSet` for `builtins.unsafeGetAttrPos`.
+///
+/// Encoding:
+/// - `0`: `None`
+/// - low 2 bits `0b01`: `Static { chunk_id: bits 32..64, keys_const: bits 2..32 }`
+/// - low 3 bits `0b010`: `FunctionArgs { chunk_id: bits 32..64 }`
+/// - low 3 bits `0b110`: `Derived { parent: bits 32..64 }` (`removeAttrs` / `intersectAttrs`)
+/// - low 2 bits `0b11`: `Update { left: bits 2..33 (31 bits), right: bits 33..64 (31 bits) }`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttrSetOrigin(u64);
+
+impl AttrSetOrigin {
+    pub(crate) const NONE: Self = Self(0);
+
+    #[inline]
+    pub(crate) fn static_lit(chunk_id: ChunkId, keys_const: u32) -> Self {
+        debug_assert!(keys_const < (1 << 30));
+        Self(((chunk_id as u64) << 32) | (((keys_const as u64) & 0x3FFF_FFFF) << 2) | 0b01)
+    }
+
+    #[inline]
+    pub(crate) fn function_args(chunk_id: ChunkId) -> Self {
+        Self(((chunk_id as u64) << 32) | 0b010)
+    }
+
+    #[inline]
+    pub(crate) fn derived(parent: AttrSetId) -> Self {
+        Self(((parent.0 as u64) << 32) | 0b110)
+    }
+
+    #[inline]
+    pub(crate) fn update(left: AttrSetId, right: AttrSetId) -> Self {
+        if left.0 >= (1 << 31) || right.0 >= (1 << 31) {
+            return Self::NONE;
+        }
+        Self(((right.0 as u64) << 33) | ((left.0 as u64) << 2) | 0b11)
+    }
+
+    #[inline]
+    pub(crate) fn is_none(self) -> bool {
+        self.0 == 0
+    }
 }
 
 #[derive(Clone)]
@@ -94,6 +131,15 @@ pub(crate) struct WellKnownSyms {
     pub structured_attrs: StringId,
     pub r#type: StringId,
     pub derivation: StringId,
+    pub outputs: StringId,
+    pub out: StringId,
+    pub drv_path: StringId,
+    pub output_name: StringId,
+    pub all: StringId,
+    pub drv_attrs: StringId,
+    pub start_set: StringId,
+    pub operator: StringId,
+    pub key: StringId,
 }
 
 impl WellKnownSyms {
@@ -124,6 +170,15 @@ impl WellKnownSyms {
             structured_attrs: interner.intern("__structuredAttrs"),
             r#type: interner.intern("type"),
             derivation: interner.intern("derivation"),
+            outputs: interner.intern("outputs"),
+            out: interner.intern("out"),
+            drv_path: interner.intern("drvPath"),
+            output_name: interner.intern("outputName"),
+            all: interner.intern("all"),
+            drv_attrs: interner.intern("drvAttrs"),
+            start_set: interner.intern("startSet"),
+            operator: interner.intern("operator"),
+            key: interner.intern("key"),
         }
     }
 
@@ -154,10 +209,12 @@ pub struct Vm {
     pub profile: VmProfile,
     pub config: JixConfig,
     pub(crate) syms: WellKnownSyms,
-    /// Single flat inline-cache array indexed by `chunk_ic_base[chunk_id] + ic_slot`
-    /// (zero per-chunk Vec allocations).
-    ic_table: Vec<usize>,
+    /// Single flat 2-entry polymorphic inline-cache array indexed by `chunk_ic_base[chunk_id] + ic_slot`
+    /// (4 bytes/slot, zero per-chunk Vec allocations).
+    ic_table: Vec<(u16, u16)>,
     chunk_ic_base: Vec<usize>,
+    /// Direct-mapped 2-entry PIC table for `Op::TryAttrSelect` (`a.b or c`, `a ? b`) fitting in 8 KiB L1 cache.
+    try_ic: Box<[(u16, u16); 2048]>,
     /// Flat per-constant cache of arena-interned `ArenaSlice<StringId>` for `Op::MakeStaticAttrSet`
     /// so repeated evaluations of static `{ ... }` literals copy ZERO key bytes!
     key_slice_cache: Vec<KeySliceEntry>,
@@ -186,6 +243,18 @@ pub struct Vm {
     chunk_scopes: Vec<Option<Rc<FxHashMap<StringId, Value>>>>,
     /// Optional per-`AttrSetId` origin metadata for `builtins.unsafeGetAttrPos`.
     pub(crate) attrset_origins: Vec<AttrSetOrigin>,
+    /// Compiled regex cache keyed by `(pattern_sid, anchored)` for `builtins.match` / `builtins.split`.
+    pub(crate) regex_cache: FxHashMap<(StringId, bool), std::sync::Arc<regex::Regex>>,
+    /// Cached sorted `StringId` lists for repeated `builtins.removeAttrs` calls (e.g. `make-derivation`).
+    pub(crate) remove_attrs_list_cache: FxHashMap<ListId, Box<[StringId]>>,
+    /// Reusable scratch `String` for `Op::ConcatStrings` and `ConcatStringsSep` (taken/restored for reentrancy).
+    pub(crate) str_scratch: String,
+    /// True during flake evaluation unless `allow_impure` (`--impure`) is set.
+    pub pure_eval: bool,
+    /// Set by `--impure` to allow filesystem probes outside `/nix/store/` and flake roots.
+    pub allow_impure: bool,
+    /// Local flake source directories allowed during pure evaluation.
+    pub allowed_pure_roots: Vec<PathBuf>,
     /// Recorded `.drv` ATerms evaluated in this VM session (for `jix build` via `nix-daemon`).
     pub pending_drvs: FxHashMap<String, PendingDrv>,
     /// Recorded `builtins.toFile` artifacts (for `jix build` via `nix-daemon`).
@@ -209,7 +278,7 @@ pub struct Vm {
     call_counts: Vec<u32>,
     /// Optional Tier 1 Cranelift JIT compiler (lazily initialized on first hot function!).
     #[cfg(feature = "jit")]
-    jit: Option<jix_jit::JitEngine>,
+    pub(crate) jit: Option<jix_jit::JitEngine>,
     #[cfg(feature = "jit")]
     jit_init_attempted: bool,
 }
@@ -248,6 +317,7 @@ impl Vm {
             syms,
             ic_table: Vec::new(),
             chunk_ic_base: Vec::new(),
+            try_ic: Box::new([(0, 0); 2048]),
             key_slice_cache: Vec::new(),
             chunk_const_base: Vec::new(),
             base_globals,
@@ -266,6 +336,12 @@ impl Vm {
             flake_input_overrides: BTreeMap::new(),
             chunk_scopes: Vec::new(),
             attrset_origins: Vec::new(),
+            regex_cache: FxHashMap::default(),
+            remove_attrs_list_cache: FxHashMap::default(),
+            str_scratch: String::with_capacity(256),
+            pure_eval: false,
+            allow_impure: false,
+            allowed_pure_roots: Vec::new(),
             pending_drvs: FxHashMap::default(),
             pending_text_files: FxHashMap::default(),
             nar_path_cache: FxHashMap::default(),
@@ -296,7 +372,11 @@ impl Vm {
     }
 
     pub fn enable_profiling(&mut self) {
-        self.profiler = Some(EvalProfiler::new());
+        self.profiler = Some(EvalProfiler::with_stacks(false));
+    }
+
+    pub fn enable_profiling_with_stacks(&mut self, collect_stacks: bool) {
+        self.profiler = Some(EvalProfiler::with_stacks(collect_stacks));
     }
 
     pub fn take_profiler(&mut self) -> Option<EvalProfiler> {
@@ -385,6 +465,9 @@ impl Vm {
         self.with_base = 0;
         self.with_slice_cache = None;
         self.flake_input_overrides.clear();
+        self.pure_eval = false;
+        self.allow_impure = false;
+        self.allowed_pure_roots.clear();
         self.vfs_trace = None;
         self.profiler = None;
         self.profile = VmProfile::default();
@@ -968,7 +1051,7 @@ impl Vm {
             let ic_len = ch.num_ic_slots as usize;
             let ic_base = self.ic_table.len();
             self.chunk_ic_base.push(ic_base);
-            self.ic_table.resize(ic_base + ic_len, 0);
+            self.ic_table.resize(ic_base + ic_len, (0, 0));
 
             let const_len = ch.constants.len();
             let const_base = self.key_slice_cache.len();
@@ -1020,11 +1103,12 @@ impl Vm {
         })
     }
 
-    /// Force a `Value` to Weak Head Normal Form (WHNF) via the lock-free `Thunk` state machine.
+    /// Force a `Value` to Weak Head Normal Form (WHNF) via the single-threaded unsync
+    /// `Thunk` fast path (zero `lock cmpxchg` atomic barriers while `&mut self` is held).
     #[inline]
     pub fn force(&mut self, mut val: Value) -> Result<Value, EvalError> {
         while let Some(tid) = val.as_thunk() {
-            let chunk_id = match self.heap.try_claim_thunk(tid, self.thread_id) {
+            let chunk_id = match self.heap.try_claim_thunk_unsync(tid, self.thread_id) {
                 ThunkClaim::AlreadyEvaluated(v) => return Ok(v),
                 ThunkClaim::Claimed { chunk_id, .. } => chunk_id,
                 ThunkClaim::Cycle | ThunkClaim::Blackholed => {
@@ -1042,24 +1126,37 @@ impl Vm {
                 }
             };
 
-            match self.run_chunk(chunk_id, FrameUpvalues::Thunk(tid), None) {
+            let eval_res = if chunk_id == self.call1_thunk_chunk {
+                let uvs = self.heap.thunk_upvalues(tid);
+                let (func, arg) = (uvs[0], uvs[1]);
+                self.call_value(func, arg, Span::default(), 0)
+            } else if chunk_id == self.call2_thunk_chunk {
+                let uvs = self.heap.thunk_upvalues(tid);
+                let (func, arg1, arg2) = (uvs[0], uvs[1], uvs[2]);
+                self.call_value(func, arg1, Span::default(), 0)
+                    .and_then(|partial| self.call_value(partial, arg2, Span::default(), 0))
+            } else {
+                self.run_chunk(chunk_id, FrameUpvalues::Thunk(tid), None)
+            };
+
+            match eval_res {
                 Ok(v) => {
                     let whnf = if v.is_thunk() {
                         match self.force(v) {
                             Ok(w) => w,
                             Err(e) => {
-                                self.heap.reset_thunk_on_error(tid);
+                                self.heap.reset_thunk_on_error_unsync(tid);
                                 return Err(e);
                             }
                         }
                     } else {
                         v
                     };
-                    self.heap.finish_thunk(tid, whnf);
+                    self.heap.finish_thunk_unsync(tid, whnf);
                     val = whnf;
                 }
                 Err(mut e) => {
-                    self.heap.reset_thunk_on_error(tid);
+                    self.heap.reset_thunk_on_error_unsync(tid);
                     if let EvalError::Runtime {
                         kind: RuntimeErrorKind::InfiniteRecursion,
                         ref mut source_id,
@@ -1146,13 +1243,66 @@ impl Vm {
                     return Ok(val);
                 }
                 let vals: Vec<Value> = self.heap.attrset_values(aid).to_vec();
-                for v in vals {
-                    self.deep_force_rec(v, visited_sets, visited_lists)?;
+                if vals.len() >= 32 {
+                    self.deep_force_rec(vals[0], visited_sets, visited_lists)?;
+                    self.speculative_parallel_force_values(&vals[1..], 32);
+                    for &v in &vals[1..] {
+                        self.deep_force_rec(v, visited_sets, visited_lists)?;
+                    }
+                } else {
+                    for v in vals {
+                        self.deep_force_rec(v, visited_sets, visited_lists)?;
+                    }
                 }
             }
             _ => {}
         }
         Ok(val)
+    }
+
+    /// Speculatively evaluate unevaluated thunks in `vals` in parallel across `rayon` workers
+    /// when enough thunks are present to amortize thread-pool wakeup.
+    pub(crate) fn speculative_parallel_force_values(&self, vals: &[Value], min_thunks: usize) {
+        if vals.len() < min_thunks {
+            return;
+        }
+        let pending_thunks: Vec<ThunkId> = vals.iter().filter_map(|v| v.as_thunk()).collect();
+        if pending_thunks.len() >= min_thunks {
+            let frozen = self.heap.freeze();
+            parallel_force_thunks(
+                frozen,
+                &self.chunks,
+                &self.globals,
+                &pending_thunks,
+                #[cfg(feature = "jit")]
+                self.jit.as_ref(),
+            );
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn try_get_curried2_jit(&mut self, func: Value) -> Option<jix_jit::CompiledInt2Fn> {
+        let cid = func.as_closure()?;
+        if !self.heap.closure_with_stack(cid).is_empty()
+            || !self.heap.closure_upvalues(cid).is_empty()
+        {
+            return None;
+        }
+        let outer_id = self.heap.closure_chunk(cid);
+        if let Some(cached) = self.jit.as_ref().and_then(|j| j.get_curried2(outer_id)) {
+            return Some(cached);
+        }
+        let outer = &self.chunks[outer_id as usize];
+        // Cheap static shape guard: NEVER initialize Cranelift for non-numeric nixpkgs combinators!
+        if !jix_jit::JitEngine::is_curried2_candidate(outer, &self.chunks) {
+            return None;
+        }
+        if !self.jit_init_attempted {
+            self.jit_init_attempted = true;
+            self.jit = jix_jit::JitEngine::new().ok();
+        }
+        let jit = self.jit.as_mut()?;
+        jit.try_compile_curried2(outer, &self.chunks)
     }
 
     pub(crate) fn make_call_thunk(
@@ -1224,11 +1374,7 @@ impl Vm {
 
         let profiling = self.profiler.is_some();
         if let Some(ref mut prof) = self.profiler {
-            prof.enter_chunk(
-                &self.chunks[chunk_id as usize],
-                &self.sources,
-                &self.interner,
-            );
+            prof.enter_chunk(chunk_id, source_id);
         }
         let result = self.exec_loop(chunk_id, source_id, base, frame_upvalues);
         if profiling && let Some(ref mut prof) = self.profiler {
@@ -1485,6 +1631,11 @@ impl Vm {
                     let b = self.reg_stack[base + rhs as usize];
                     if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
                         self.reg_stack[base + dst as usize] = Value::bool(x == y);
+                    } else if let (Some(sa), Some(sb)) = (a.as_plain_string(), b.as_plain_string())
+                    {
+                        self.reg_stack[base + dst as usize] = Value::bool(sa == sb);
+                    } else if let (Some(ba), Some(bb)) = (a.as_bool(), b.as_bool()) {
+                        self.reg_stack[base + dst as usize] = Value::bool(ba == bb);
                     } else {
                         let span = self.chunks[chunk_id as usize].spans[op_pc];
                         let eq = self.values_equal(a, b, span, source_id)?;
@@ -1496,6 +1647,11 @@ impl Vm {
                     let b = self.reg_stack[base + rhs as usize];
                     if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
                         self.reg_stack[base + dst as usize] = Value::bool(x != y);
+                    } else if let (Some(sa), Some(sb)) = (a.as_plain_string(), b.as_plain_string())
+                    {
+                        self.reg_stack[base + dst as usize] = Value::bool(sa != sb);
+                    } else if let (Some(ba), Some(bb)) = (a.as_bool(), b.as_bool()) {
+                        self.reg_stack[base + dst as usize] = Value::bool(ba != bb);
                     } else {
                         let span = self.chunks[chunk_id as usize].spans[op_pc];
                         let eq = self.values_equal(a, b, span, source_id)?;
@@ -1549,8 +1705,10 @@ impl Vm {
 
                 // --- Strings & Paths ---
                 Op::ConcatStrings { dst, start, len } => {
-                    let mut buf = String::new();
+                    let mut buf = std::mem::take(&mut self.str_scratch);
+                    buf.clear();
                     let mut ctx = 0u32;
+                    let mut err = None;
                     for i in 0..len as usize {
                         let v = self.reg_stack[base + start as usize + i];
                         if let Some(sid) = v.as_plain_string() {
@@ -1560,12 +1718,28 @@ impl Vm {
                             ctx = self.heap.contexts.merge(ctx, pctx);
                         } else {
                             let span = self.chunks[chunk_id as usize].spans[op_pc];
-                            let (part, pctx) = self.coerce_to_string(v, false, span, source_id)?;
-                            buf.push_str(&part);
-                            ctx = self.heap.contexts.merge(ctx, pctx);
+                            match self.coerce_to_string(v, false, span, source_id) {
+                                Ok((part, pctx)) => {
+                                    buf.push_str(&part);
+                                    ctx = self.heap.contexts.merge(ctx, pctx);
+                                }
+                                Err(e) => {
+                                    err = Some(e);
+                                    break;
+                                }
+                            }
                         }
                     }
+                    if let Some(e) = err {
+                        if buf.capacity() <= 4096 {
+                            self.str_scratch = buf;
+                        }
+                        return Err(e);
+                    }
                     let sid = self.interner.intern(&buf);
+                    if buf.capacity() <= 4096 {
+                        self.str_scratch = buf;
+                    }
                     self.reg_stack[base + dst as usize] = self.heap.make_string(sid, ctx);
                 }
                 Op::ConcatPaths {
@@ -1668,13 +1842,17 @@ impl Vm {
                             .alloc_attrset_with_keys_permuted(*keys, vals, perm),
                         KeySliceEntry::Uninit => unreachable!(),
                     };
-                    self.record_attrset_origin(
-                        aid,
-                        AttrSetOrigin::Static {
-                            chunk_id,
-                            keys_const,
-                        },
-                    );
+                    if self
+                        .sources
+                        .get(source_id)
+                        .and_then(|f| f.path.as_ref())
+                        .is_some()
+                    {
+                        self.record_attrset_origin(
+                            aid,
+                            AttrSetOrigin::static_lit(chunk_id, keys_const),
+                        );
+                    }
                     self.reg_stack[base + dst as usize] = Value::attrset(aid);
                 }
                 Op::MakeDynAttrSet {
@@ -1708,10 +1886,11 @@ impl Vm {
                         }
                     };
                     let ic_idx = self.chunk_ic_base[chunk_id as usize] + ic_slot as usize;
-                    let hint = self.ic_table[ic_idx];
-                    match self.heap.attrset_get_cached(aid, key, hint) {
-                        Some((matched_idx, val)) => {
-                            self.ic_table[ic_idx] = matched_idx;
+                    match self
+                        .heap
+                        .attrset_get_pic(aid, key, &mut self.ic_table[ic_idx])
+                    {
+                        Some(val) => {
                             self.reg_stack[base + dst as usize] = val;
                         }
                         None => {
@@ -1763,10 +1942,16 @@ impl Vm {
                 } => {
                     let sv = self.reg_stack[base + set as usize];
                     let set_val = if sv.is_thunk() { self.force(sv)? } else { sv };
-                    if let Some(aid) = set_val.as_attrset()
-                        && let Some(val) = self.heap.attrset_get(aid, key)
-                    {
-                        self.reg_stack[base + dst as usize] = val;
+                    if let Some(aid) = set_val.as_attrset() {
+                        let tic_idx = ((chunk_id as usize).wrapping_mul(31) ^ op_pc) & 2047;
+                        if let Some(val) =
+                            self.heap
+                                .attrset_get_pic(aid, key, &mut self.try_ic[tic_idx])
+                        {
+                            self.reg_stack[base + dst as usize] = val;
+                        } else {
+                            pc = (pc as isize + on_missing as isize) as usize;
+                        }
                     } else {
                         pc = (pc as isize + on_missing as isize) as usize;
                     }
@@ -1813,6 +1998,12 @@ impl Vm {
                         }
                     };
                     let merged = self.heap.attrset_update(l, r);
+                    if merged != l
+                        && merged != r
+                        && (self.has_attrset_origin(l) || self.has_attrset_origin(r))
+                    {
+                        self.record_attrset_origin(merged, AttrSetOrigin::update(l, r));
+                    }
                     self.profile.update_calls += 1;
                     self.reg_stack[base + dst as usize] = Value::attrset(merged);
                 }
@@ -2081,10 +2272,33 @@ impl Vm {
                                     resolved.as_closure() == Some(cid)
                                 }
                             };
-                            if self_ok
-                                && let Some(res_int) = jix_jit::JitEngine::call_int(cfn, arg_int)
-                            {
-                                return Ok(Value::int_inline(res_int));
+                            if self_ok {
+                                let mut int_upvals = [0i64; jix_jit::MAX_JIT_INT_UPVALS];
+                                let mut upvals_ok = true;
+                                for i in 0..cfn.num_int_upvalues as usize {
+                                    let uv_idx = cfn.int_upvalue_indices[i] as usize;
+                                    let uv = self.heap.closure_upvalues(cid)[uv_idx];
+                                    let forced = if uv.is_thunk() { self.force(uv)? } else { uv };
+                                    if let Some(n) = forced.as_inline_int() {
+                                        int_upvals[i] = n;
+                                    } else {
+                                        upvals_ok = false;
+                                        break;
+                                    }
+                                }
+                                if upvals_ok
+                                    && let Some(res) = jix_jit::JitEngine::call_int_with_upvals(
+                                        cfn,
+                                        arg_int,
+                                        &int_upvals[..cfn.num_int_upvalues as usize],
+                                    )
+                                {
+                                    return Ok(if cfn.returns_bool {
+                                        Value::bool(res != 0)
+                                    } else {
+                                        Value::int_inline(res)
+                                    });
+                                }
                             }
                         }
                     }
@@ -2950,10 +3164,30 @@ impl Vm {
         ))
     }
 
+    #[inline]
+    pub(crate) fn is_path_allowed_in_pure_eval(&self, path: &Path) -> bool {
+        if path.starts_with("/nix/store") {
+            return true;
+        }
+        self.allowed_pure_roots
+            .iter()
+            .any(|root| path.starts_with(root))
+    }
+
+    #[inline]
+    pub(crate) fn has_attrset_origin(&self, aid: AttrSetId) -> bool {
+        !self
+            .attrset_origins
+            .get(aid.0 as usize)
+            .copied()
+            .unwrap_or(AttrSetOrigin::NONE)
+            .is_none()
+    }
+
     pub(crate) fn record_attrset_origin(&mut self, aid: AttrSetId, origin: AttrSetOrigin) {
         let idx = aid.0 as usize;
         if self.attrset_origins.len() <= idx {
-            self.attrset_origins.resize(idx + 1, AttrSetOrigin::None);
+            self.attrset_origins.resize(idx + 1, AttrSetOrigin::NONE);
         }
         self.attrset_origins[idx] = origin;
     }
@@ -2996,67 +3230,85 @@ impl Vm {
         Value::attrset(self.heap.alloc_attrset(entries))
     }
 
-    pub(crate) fn lookup_attr_pos(&mut self, aid: AttrSetId, key: StringId) -> Value {
-        let origin = self
-            .attrset_origins
-            .get(aid.0 as usize)
-            .copied()
-            .unwrap_or(AttrSetOrigin::None);
-        match origin {
-            AttrSetOrigin::None => Value::null(),
-            AttrSetOrigin::Static {
-                chunk_id,
-                keys_const,
-            } => {
-                let ch = &self.chunks[chunk_id as usize];
-                let source_id = ch.source_id;
-                // Upstream Nix `unsafeGetAttrPos` returns `null` for inline `--expr` strings
-                // (only file-backed sources carry a `Pos` file path).
-                if self
-                    .sources
-                    .get(source_id)
-                    .and_then(|f| f.path.as_ref())
-                    .is_none()
-                {
-                    return Value::null();
-                }
-                let found_span = if let Some(Constant::KeyList(ks)) =
-                    ch.constants.get(keys_const as usize)
-                    && let Some(pos_idx) = ks.iter().position(|&k| k == key)
-                    && let Some((_, spans)) = ch.key_spans.iter().find(|&&(c, _)| c == keys_const)
-                {
-                    spans.get(pos_idx).copied()
-                } else {
-                    None
-                };
-                match found_span {
-                    Some(sp) => self.make_pos_attrset(source_id, sp),
-                    None => Value::null(),
-                }
+    pub(crate) fn lookup_attr_pos(&mut self, mut aid: AttrSetId, key: StringId) -> Value {
+        for _ in 0..256 {
+            let raw = self
+                .attrset_origins
+                .get(aid.0 as usize)
+                .copied()
+                .unwrap_or(AttrSetOrigin::NONE)
+                .0;
+            if raw == 0 {
+                return Value::null();
             }
-            AttrSetOrigin::FunctionArgs { chunk_id } => {
-                let ch = &self.chunks[chunk_id as usize];
-                let source_id = ch.source_id;
-                if self
-                    .sources
-                    .get(source_id)
-                    .and_then(|f| f.path.as_ref())
-                    .is_none()
-                {
-                    return Value::null();
+            match raw & 0b11 {
+                0b11 => {
+                    let left = AttrSetId(((raw >> 2) & 0x7FFF_FFFF) as u32);
+                    let right = AttrSetId((raw >> 33) as u32);
+                    aid = if self.heap.attrset_get(right, key).is_some() {
+                        right
+                    } else {
+                        left
+                    };
                 }
-                let found_span = if let Some(jix_ir::ParamSpec::Pattern { formals, .. }) = &ch.param
-                {
-                    formals.iter().find(|f| f.name == key).map(|f| f.span)
-                } else {
-                    None
-                };
-                match found_span {
-                    Some(sp) => self.make_pos_attrset(source_id, sp),
-                    None => Value::null(),
+                0b10 if (raw & 0b100) != 0 => {
+                    aid = AttrSetId((raw >> 32) as u32);
                 }
+                0b01 => {
+                    let chunk_id = (raw >> 32) as ChunkId;
+                    let keys_const = ((raw >> 2) & 0x3FFF_FFFF) as u32;
+                    let ch = &self.chunks[chunk_id as usize];
+                    let source_id = ch.source_id;
+                    if self
+                        .sources
+                        .get(source_id)
+                        .and_then(|f| f.path.as_ref())
+                        .is_none()
+                    {
+                        return Value::null();
+                    }
+                    let found_span = if let Some(Constant::KeyList(ks)) =
+                        ch.constants.get(keys_const as usize)
+                        && let Some(pos_idx) = ks.iter().position(|&k| k == key)
+                        && let Some((_, spans)) =
+                            ch.key_spans.iter().find(|&&(c, _)| c == keys_const)
+                    {
+                        spans.get(pos_idx).copied()
+                    } else {
+                        None
+                    };
+                    return match found_span {
+                        Some(sp) => self.make_pos_attrset(source_id, sp),
+                        None => Value::null(),
+                    };
+                }
+                0b10 => {
+                    let chunk_id = (raw >> 32) as ChunkId;
+                    let ch = &self.chunks[chunk_id as usize];
+                    let source_id = ch.source_id;
+                    if self
+                        .sources
+                        .get(source_id)
+                        .and_then(|f| f.path.as_ref())
+                        .is_none()
+                    {
+                        return Value::null();
+                    }
+                    let found_span =
+                        if let Some(jix_ir::ParamSpec::Pattern { formals, .. }) = &ch.param {
+                            formals.iter().find(|f| f.name == key).map(|f| f.span)
+                        } else {
+                            None
+                        };
+                    return match found_span {
+                        Some(sp) => self.make_pos_attrset(source_id, sp),
+                        None => Value::null(),
+                    };
+                }
+                _ => return Value::null(),
             }
         }
+        Value::null()
     }
 
     // --- Type Expectation Helpers ---

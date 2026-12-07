@@ -65,7 +65,7 @@ pub enum ClaimOutcome {
 }
 
 /// Compact body fields of a `Thunk`: packs `(chunk_id: u32, uv_len: u16, ws_len: u16)`
-/// into a single 8-byte word, shrinking `size_of::<Thunk>()` from 56 bytes to 40 bytes!
+/// into a single 8-byte word (24 bytes total).
 #[derive(Clone, Copy)]
 struct ThunkBody {
     chunk_id: u32,
@@ -75,6 +75,15 @@ struct ThunkBody {
     with_ptr: NonNull<Value>,
 }
 
+/// Union overlaying `body` (live while `Unevaluated` / `Evaluating`) and `result`
+/// (live once `Evaluated`), shrinking `size_of::<Thunk>()` from 40 bytes to 32 bytes
+/// (exact half cache-line!).
+#[derive(Clone, Copy)]
+union ThunkPayload {
+    body: ThunkBody,
+    result: Value,
+}
+
 /// Heap-allocated lazy thunk with a formally verified single-word packed
 /// `AtomicU64` `(owner_tid << 2 | state)` state machine (`tla/ThunkForce.tla`).
 ///
@@ -82,14 +91,14 @@ struct ThunkBody {
 /// (`state == Evaluating <=> owner != 0`) with zero torn windows.
 pub struct Thunk {
     state_and_owner: AtomicU64,
-    body: UnsafeCell<ThunkBody>,
-    result: UnsafeCell<Value>,
+    payload: UnsafeCell<ThunkPayload>,
 }
 
-const _: () = assert!(std::mem::size_of::<Thunk>() == 40);
+const _: () = assert!(std::mem::size_of::<Thunk>() == 32);
 
-// SAFETY: Access to `body` and `result` is strictly synchronized by
-// `state_and_owner` Acquire/Release atomic transitions.
+// SAFETY: Access to `payload` (`body` before `Evaluated`, `result` once `Evaluated`)
+// is strictly synchronized by `state_and_owner` Acquire/Release atomic transitions
+// (or exclusive `&mut ValueHeap` access on the single-threaded fast path).
 unsafe impl Send for Thunk {}
 unsafe impl Sync for Thunk {}
 
@@ -101,14 +110,15 @@ impl Thunk {
         debug_assert!(uv_len <= u16::MAX as u32 && ws_len <= u16::MAX as u32);
         Self {
             state_and_owner: AtomicU64::new(pack_state_owner(ThunkState::Unevaluated, 0)),
-            body: UnsafeCell::new(ThunkBody {
-                chunk_id,
-                upvalues_len: uv_len as u16,
-                with_len: ws_len as u16,
-                upvalues_ptr,
-                with_ptr,
+            payload: UnsafeCell::new(ThunkPayload {
+                body: ThunkBody {
+                    chunk_id,
+                    upvalues_len: uv_len as u16,
+                    with_len: ws_len as u16,
+                    upvalues_ptr,
+                    with_ptr,
+                },
             }),
-            result: UnsafeCell::new(Value::null()),
         }
     }
 
@@ -131,12 +141,14 @@ impl Thunk {
         // SAFETY: Called only on a freshly allocated Unevaluated placeholder before
         // any concurrent claim can observe it.
         unsafe {
-            *self.body.get() = ThunkBody {
-                chunk_id,
-                upvalues_len: uv_len as u16,
-                with_len: ws_len as u16,
-                upvalues_ptr,
-                with_ptr,
+            *self.payload.get() = ThunkPayload {
+                body: ThunkBody {
+                    chunk_id,
+                    upvalues_len: uv_len as u16,
+                    with_len: ws_len as u16,
+                    upvalues_ptr,
+                    with_ptr,
+                },
             };
         }
     }
@@ -153,20 +165,100 @@ impl Thunk {
 
     #[inline]
     pub fn upvalues_slice(&self) -> ArenaSlice<Value> {
-        // SAFETY: Upvalues are immutable after initialization/publication.
+        debug_assert!(self.state() != ThunkState::Evaluated);
+        // SAFETY: Upvalues are live and immutable until `finish()` transitions to `Evaluated`.
         unsafe {
-            let b = *self.body.get();
+            let b = (*self.payload.get()).body;
             ArenaSlice::from_raw_parts(b.upvalues_ptr, b.upvalues_len as u32)
         }
     }
 
     #[inline]
     pub fn with_stack_slice(&self) -> ArenaSlice<Value> {
-        // SAFETY: `with_stack` is immutable after initialization/publication.
+        debug_assert!(self.state() != ThunkState::Evaluated);
+        // SAFETY: `with_stack` is live and immutable until `finish()` transitions to `Evaluated`.
         unsafe {
-            let b = *self.body.get();
+            let b = (*self.payload.get()).body;
             ArenaSlice::from_raw_parts(b.with_ptr, b.with_len as u32)
         }
+    }
+
+    /// Single-threaded fast-path claim using `Relaxed` load/store (zero `lock cmpxchg`!).
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive access to the heap (no concurrent worker threads
+    /// accessing this thunk), e.g. by holding `&mut ValueHeap`.
+    #[inline]
+    pub unsafe fn try_claim_unsync(&self, tid: u64) -> ClaimOutcome {
+        debug_assert!(
+            tid != 0 && (tid >> 62) == 0,
+            "thread ID must be non-zero 62-bit"
+        );
+        let word = self.state_and_owner.load(Ordering::Relaxed);
+        match unpack_state(word) {
+            ThunkState::Evaluated => {
+                // SAFETY: `Evaluated` guarantees `payload.result` is initialized.
+                let val = unsafe { (*self.payload.get()).result };
+                ClaimOutcome::AlreadyEvaluated(val)
+            }
+            ThunkState::Unevaluated => {
+                self.state_and_owner.store(
+                    pack_state_owner(ThunkState::Evaluating, tid),
+                    Ordering::Relaxed,
+                );
+                // SAFETY: `Unevaluated` guarantees `payload.body` is initialized.
+                let (chunk_id, upvalues, with_stack) = unsafe {
+                    let b = (*self.payload.get()).body;
+                    (
+                        b.chunk_id,
+                        ArenaSlice::from_raw_parts(b.upvalues_ptr, b.upvalues_len as u32),
+                        ArenaSlice::from_raw_parts(b.with_ptr, b.with_len as u32),
+                    )
+                };
+                ClaimOutcome::Claimed {
+                    chunk_id,
+                    upvalues,
+                    with_stack,
+                }
+            }
+            ThunkState::Evaluating => {
+                self.state_and_owner.store(
+                    pack_state_owner(ThunkState::Blackhole, 0),
+                    Ordering::Relaxed,
+                );
+                ClaimOutcome::Cycle
+            }
+            ThunkState::Blackhole => ClaimOutcome::Blackholed,
+        }
+    }
+
+    /// Single-threaded fast-path result publication (zero `Release` fence!).
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive access to the heap and that state is `Evaluating`.
+    #[inline]
+    pub unsafe fn finish_unsync(&self, val: Value) {
+        debug_assert!(!val.is_thunk(), "thunk result must be forced to WHNF");
+        // SAFETY: Exclusive access while transitioning `Evaluating -> Evaluated`.
+        unsafe {
+            *self.payload.get() = ThunkPayload { result: val };
+        }
+        self.state_and_owner.store(
+            pack_state_owner(ThunkState::Evaluated, 0),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Single-threaded fast-path reset on catchable error.
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive access to the heap and that `finish` was not called.
+    #[inline]
+    pub unsafe fn reset_on_error_unsync(&self) {
+        self.state_and_owner.store(
+            pack_state_owner(ThunkState::Unevaluated, 0),
+            Ordering::Relaxed,
+        );
     }
 
     /// Attempt to read the cached value or atomically claim ownership to evaluate this thunk.
@@ -184,7 +276,7 @@ impl Thunk {
         // Fast path: already evaluated -> zero locks, single Acquire load.
         if state == ThunkState::Evaluated {
             // SAFETY: `Evaluated` is published with `Release` after writing `result`.
-            let val = unsafe { *self.result.get() };
+            let val = unsafe { (*self.payload.get()).result };
             return ClaimOutcome::AlreadyEvaluated(val);
         }
 
@@ -197,9 +289,9 @@ impl Thunk {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    // SAFETY: Body fields are immutable once published.
+                    // SAFETY: Body fields are immutable once published until `finish()`.
                     let (chunk_id, upvalues, with_stack) = unsafe {
-                        let b = *self.body.get();
+                        let b = (*self.payload.get()).body;
                         (
                             b.chunk_id,
                             ArenaSlice::from_raw_parts(b.upvalues_ptr, b.upvalues_len as u32),
@@ -226,7 +318,7 @@ impl Thunk {
         match unpack_state(word) {
             ThunkState::Evaluated => {
                 // SAFETY: `Evaluated` is published with `Release` after writing `result`.
-                let val = unsafe { *self.result.get() };
+                let val = unsafe { (*self.payload.get()).result };
                 ClaimOutcome::AlreadyEvaluated(val)
             }
             ThunkState::Blackhole => ClaimOutcome::Blackholed,
@@ -272,7 +364,7 @@ impl Thunk {
         debug_assert!(!val.is_thunk(), "thunk result must be forced to WHNF");
         // SAFETY: Only the owning thread calls `finish` while state is `Evaluating`.
         unsafe {
-            *self.result.get() = val;
+            *self.payload.get() = ThunkPayload { result: val };
         }
         self.state_and_owner.store(
             pack_state_owner(ThunkState::Evaluated, 0),
