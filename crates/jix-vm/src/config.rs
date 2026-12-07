@@ -1,0 +1,262 @@
+//! Configuration loader for `/etc/nix/nix.conf`, `~/.config/nix/nix.conf`, `NIX_CONFIG`,
+//! plus `jix`-specific `/etc/nix/jix.conf` & `~/.config/jix/jix.conf` (`#![forbid(unsafe_code)]`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Unified runtime configuration loaded from `nix.conf` + `jix.conf` + environment variables.
+#[derive(Clone, Debug)]
+pub struct JixConfig {
+    // --- Standard Nix options (from `nix.conf` / `NIX_CONFIG`) ---
+    pub store: Option<String>,
+    pub system: Option<String>,
+    pub nix_path: Vec<String>,
+    pub substituters: Vec<String>,
+    pub extra_substituters: Vec<String>,
+    pub max_jobs: Option<u64>,
+    pub cores: Option<u64>,
+    pub builders: Option<String>,
+    pub flake_registry: Option<String>,
+    pub allow_import_from_derivation: bool,
+    pub raw_nix_settings: BTreeMap<String, String>,
+
+    // --- `jix`-specific options (from `/etc/nix/jix.conf` & `~/.config/jix/jix.conf`) ---
+    pub enable_cache: bool,
+    pub enable_l15_cache: bool,
+    pub use_daemon: bool,
+    pub cache_dir: Option<PathBuf>,
+    pub default_nixpkgs: Option<PathBuf>,
+}
+
+impl Default for JixConfig {
+    fn default() -> Self {
+        Self {
+            store: None,
+            system: None,
+            nix_path: Vec::new(),
+            substituters: Vec::new(),
+            extra_substituters: Vec::new(),
+            max_jobs: None,
+            cores: None,
+            builders: None,
+            flake_registry: None,
+            allow_import_from_derivation: true,
+            raw_nix_settings: BTreeMap::new(),
+            enable_cache: false,
+            enable_l15_cache: true,
+            use_daemon: false,
+            cache_dir: None,
+            default_nixpkgs: None,
+        }
+    }
+}
+
+impl JixConfig {
+    /// Load configuration in standard precedence order (later overrides earlier):
+    /// 1. `/etc/nix/nix.conf`
+    /// 2. `~/.config/nix/nix.conf`
+    /// 3. `NIX_CONFIG` environment variable
+    /// 4. `/etc/nix/jix.conf`
+    /// 5. `~/.config/jix/jix.conf`
+    /// 6. Explicit env vars (`NIX_REMOTE`, `JIX_CACHE_DIR`)
+    pub fn load() -> Self {
+        let mut cfg = Self::default();
+        let home = std::env::var("HOME").ok().map(PathBuf::from);
+        let xdg = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config")));
+
+        cfg.load_nix_conf_file(Path::new("/etc/nix/nix.conf"));
+        if let Some(ref dir) = xdg {
+            cfg.load_nix_conf_file(&dir.join("nix/nix.conf"));
+        }
+        if let Ok(env_conf) = std::env::var("NIX_CONFIG") {
+            cfg.parse_nix_conf_str(&env_conf, None);
+        }
+
+        cfg.load_jix_conf_file(Path::new("/etc/nix/jix.conf"));
+        if let Some(ref dir) = xdg {
+            cfg.load_jix_conf_file(&dir.join("jix/jix.conf"));
+        }
+
+        if let Ok(remote) = std::env::var("NIX_REMOTE")
+            && !remote.trim().is_empty()
+        {
+            cfg.store = Some(remote.trim().to_owned());
+        }
+        if let Ok(cdir) = std::env::var("JIX_CACHE_DIR")
+            && !cdir.trim().is_empty()
+        {
+            cfg.cache_dir = Some(PathBuf::from(cdir.trim()));
+        }
+
+        cfg
+    }
+
+    pub fn apply_option(&mut self, k: &str, v: &str) {
+        match k {
+            "store" => self.store = Some(v.to_owned()),
+            "max-jobs" => self.max_jobs = v.parse().ok(),
+            "cores" => self.cores = v.parse().ok(),
+            "builders" => self.builders = Some(v.to_owned()),
+            "default-nixpkgs" => self.default_nixpkgs = Some(PathBuf::from(v)),
+            "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
+            "enable-cache" => self.enable_cache = matches!(v, "true" | "1" | "yes"),
+            "extra-substituters" => {
+                self.extra_substituters
+                    .extend(v.split_whitespace().map(str::to_owned));
+            }
+            "substituters" => {
+                self.substituters = v.split_whitespace().map(str::to_owned).collect();
+            }
+            _ => {
+                self.raw_nix_settings.insert(k.to_owned(), v.to_owned());
+            }
+        }
+    }
+
+    fn load_nix_conf_file(&mut self, path: &Path) {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            self.parse_nix_conf_str(&text, path.parent());
+        }
+    }
+
+    fn load_jix_conf_file(&mut self, path: &Path) {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            self.parse_jix_conf_str(&text);
+        }
+    }
+
+    pub fn parse_nix_conf_str(&mut self, text: &str, base_dir: Option<&Path>) {
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(inc) = line
+                .strip_prefix("include ")
+                .or_else(|| line.strip_prefix("!include "))
+            {
+                let inc_path = Path::new(inc.trim());
+                let full = if inc_path.is_absolute() {
+                    inc_path.to_path_buf()
+                } else if let Some(b) = base_dir {
+                    b.join(inc_path)
+                } else {
+                    inc_path.to_path_buf()
+                };
+                self.load_nix_conf_file(&full);
+                continue;
+            }
+            let Some((raw_k, raw_v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = raw_k.trim();
+            let v = raw_v.trim();
+            self.raw_nix_settings.insert(k.to_owned(), v.to_owned());
+            match k {
+                "store" => self.store = Some(v.to_owned()),
+                "system" => self.system = Some(v.to_owned()),
+                "nix-path" => {
+                    self.nix_path = v.split_whitespace().map(str::to_owned).collect();
+                }
+                "extra-nix-path" => {
+                    self.nix_path
+                        .extend(v.split_whitespace().map(str::to_owned));
+                }
+                "substituters" => {
+                    self.substituters = v.split_whitespace().map(str::to_owned).collect();
+                }
+                "extra-substituters" => {
+                    self.extra_substituters
+                        .extend(v.split_whitespace().map(str::to_owned));
+                }
+                "max-jobs" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        self.max_jobs = Some(n);
+                    }
+                }
+                "cores" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        self.cores = Some(n);
+                    }
+                }
+                "builders" => self.builders = Some(v.to_owned()),
+                "flake-registry" => self.flake_registry = Some(v.to_owned()),
+                "allow-import-from-derivation" => {
+                    self.allow_import_from_derivation = matches!(v, "true" | "1" | "yes");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn parse_jix_conf_str(&mut self, text: &str) {
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = raw_k.trim();
+            let v = raw_v.trim();
+            match k {
+                "cache" | "l2-cache" => self.enable_cache = matches!(v, "true" | "1" | "yes"),
+                "l15-cache" | "bytecode-cache" => {
+                    self.enable_l15_cache = matches!(v, "true" | "1" | "yes")
+                }
+                "daemon" | "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
+                "cache-dir" => self.cache_dir = Some(PathBuf::from(v)),
+                "default-nixpkgs" => self.default_nixpkgs = Some(PathBuf::from(v)),
+                "store" => self.store = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_nix_and_jix_conf() {
+        let mut cfg = JixConfig::default();
+        cfg.parse_nix_conf_str(
+            r#"
+            # standard nix.conf
+            substituters = https://cache.nixos.org
+            extra-substituters = https://nix-community.cachix.org
+            max-jobs = 8
+            cores = 4
+            store = ssh-ng://builder@remote-host
+            allow-import-from-derivation = false
+            "#,
+            None,
+        );
+        assert_eq!(cfg.substituters, vec!["https://cache.nixos.org"]);
+        assert_eq!(
+            cfg.extra_substituters,
+            vec!["https://nix-community.cachix.org"]
+        );
+        assert_eq!(cfg.max_jobs, Some(8));
+        assert_eq!(cfg.cores, Some(4));
+        assert_eq!(cfg.store.as_deref(), Some("ssh-ng://builder@remote-host"));
+        assert!(!cfg.allow_import_from_derivation);
+
+        cfg.parse_jix_conf_str(
+            r#"
+            cache = true
+            default-nixpkgs = /etc/nixpkgs-path
+            "#,
+        );
+        assert!(cfg.enable_cache);
+        assert_eq!(
+            cfg.default_nixpkgs,
+            Some(PathBuf::from("/etc/nixpkgs-path"))
+        );
+    }
+}

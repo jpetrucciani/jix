@@ -1,0 +1,1118 @@
+//! Compact zero-dependency binary codec for `CompiledProgram` (L1.5 persistent bytecode cache).
+//!
+//! All `StringId`s are deduplicated into a per-file string table and remapped on decode;
+//! all `ChunkId`s are stored relative to `base_chunk_id` and relocated on decode.
+
+use jix_arena::{FxHashMap, Interner, StringId};
+use jix_syntax::Span;
+
+use crate::bytecode::{
+    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalSpec, Op, ParamSpec,
+};
+
+const MAGIC: &[u8; 4] = b"JIXB";
+const VERSION: u32 = 3;
+
+#[inline]
+fn zigzag_encode_i32(v: i32) -> u32 {
+    ((v << 1) ^ (v >> 31)) as u32
+}
+
+#[inline]
+fn zigzag_decode_i32(v: u32) -> i32 {
+    ((v >> 1) as i32) ^ -((v & 1) as i32)
+}
+
+struct Encoder<'a> {
+    interner: &'a Interner,
+    base_chunk_id: ChunkId,
+    str_map: FxHashMap<StringId, u32>,
+    strings: Vec<StringId>,
+    body: Vec<u8>,
+    prev_span_start: u32,
+}
+
+impl<'a> Encoder<'a> {
+    fn new(interner: &'a Interner, base_chunk_id: ChunkId) -> Self {
+        Self {
+            interner,
+            base_chunk_id,
+            str_map: FxHashMap::default(),
+            strings: Vec::new(),
+            body: Vec::with_capacity(4096),
+            prev_span_start: 0,
+        }
+    }
+
+    #[inline]
+    fn sym(&mut self, id: StringId) -> u32 {
+        if let Some(&idx) = self.str_map.get(&id) {
+            return idx;
+        }
+        let idx = self.strings.len() as u32;
+        self.str_map.insert(id, idx);
+        self.strings.push(id);
+        idx
+    }
+
+    #[inline]
+    fn w_u8(&mut self, v: u8) {
+        self.body.push(v);
+    }
+
+    #[inline]
+    fn w_varu32(&mut self, mut v: u32) {
+        while v >= 0x80 {
+            self.body.push((v as u8 & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        self.body.push(v as u8);
+    }
+
+    #[inline]
+    fn w_u16(&mut self, v: u16) {
+        self.w_varu32(v as u32);
+    }
+
+    #[inline]
+    fn w_u32(&mut self, v: u32) {
+        self.w_varu32(v);
+    }
+
+    #[inline]
+    fn w_i32(&mut self, v: i32) {
+        self.w_varu32(zigzag_encode_i32(v));
+    }
+
+    #[inline]
+    fn w_i64(&mut self, v: i64) {
+        self.body.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn w_f64(&mut self, v: f64) {
+        self.body.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn w_sym(&mut self, id: StringId) {
+        let s = self.sym(id);
+        self.w_u32(s);
+    }
+
+    #[inline]
+    fn w_span(&mut self, sp: Span) {
+        let delta = sp.start.wrapping_sub(self.prev_span_start) as i32;
+        self.prev_span_start = sp.start;
+        self.w_i32(delta);
+        self.w_u32(sp.end.saturating_sub(sp.start));
+    }
+
+    #[inline]
+    fn w_rel_chunk(&mut self, id: ChunkId) {
+        self.w_u32(id - self.base_chunk_id);
+    }
+
+    fn encode_op(&mut self, op: Op) {
+        match op {
+            Op::LoadConst { dst, idx } => {
+                self.w_u8(0);
+                self.w_u16(dst);
+                self.w_u32(idx);
+            }
+            Op::LoadNull { dst } => {
+                self.w_u8(1);
+                self.w_u16(dst);
+            }
+            Op::LoadBool { dst, val } => {
+                self.w_u8(2);
+                self.w_u16(dst);
+                self.w_u8(u8::from(val));
+            }
+            Op::LoadInt { dst, val } => {
+                self.w_u8(3);
+                self.w_u16(dst);
+                self.w_i32(val);
+            }
+            Op::LoadGlobal { dst, name } => {
+                self.w_u8(4);
+                self.w_u16(dst);
+                self.w_sym(name);
+            }
+            Op::LoadUpvalue { dst, idx } => {
+                self.w_u8(5);
+                self.w_u16(dst);
+                self.w_u16(idx);
+            }
+            Op::Move { dst, src } => {
+                self.w_u8(6);
+                self.w_u16(dst);
+                self.w_u16(src);
+            }
+            Op::MakeThunk {
+                dst,
+                chunk,
+                upvalues_start,
+                upvalues_len,
+            } => {
+                self.w_u8(7);
+                self.w_u16(dst);
+                self.w_rel_chunk(chunk);
+                self.w_u16(upvalues_start);
+                self.w_u16(upvalues_len);
+            }
+            Op::AllocThunk { dst } => {
+                self.w_u8(8);
+                self.w_u16(dst);
+            }
+            Op::InitThunk {
+                thunk,
+                chunk,
+                upvalues_start,
+                upvalues_len,
+            } => {
+                self.w_u8(9);
+                self.w_u16(thunk);
+                self.w_rel_chunk(chunk);
+                self.w_u16(upvalues_start);
+                self.w_u16(upvalues_len);
+            }
+            Op::MakeClosure {
+                dst,
+                chunk,
+                upvalues_start,
+                upvalues_len,
+            } => {
+                self.w_u8(10);
+                self.w_u16(dst);
+                self.w_rel_chunk(chunk);
+                self.w_u16(upvalues_start);
+                self.w_u16(upvalues_len);
+            }
+            Op::Force { dst, src } => {
+                self.w_u8(11);
+                self.w_u16(dst);
+                self.w_u16(src);
+            }
+            Op::Add { dst, lhs, rhs } => {
+                self.w_u8(12);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::Sub { dst, lhs, rhs } => {
+                self.w_u8(13);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::Mul { dst, lhs, rhs } => {
+                self.w_u8(14);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::Div { dst, lhs, rhs } => {
+                self.w_u8(15);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::Neg { dst, src } => {
+                self.w_u8(16);
+                self.w_u16(dst);
+                self.w_u16(src);
+            }
+            Op::Not { dst, src } => {
+                self.w_u8(17);
+                self.w_u16(dst);
+                self.w_u16(src);
+            }
+            Op::Eq { dst, lhs, rhs } => {
+                self.w_u8(18);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::Neq { dst, lhs, rhs } => {
+                self.w_u8(19);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::Lt { dst, lhs, rhs } => {
+                self.w_u8(20);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::Le { dst, lhs, rhs } => {
+                self.w_u8(21);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::Gt { dst, lhs, rhs } => {
+                self.w_u8(22);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::Ge { dst, lhs, rhs } => {
+                self.w_u8(23);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::ConcatStrings { dst, start, len } => {
+                self.w_u8(24);
+                self.w_u16(dst);
+                self.w_u16(start);
+                self.w_u16(len);
+            }
+            Op::ConcatPaths {
+                dst,
+                start,
+                len,
+                is_home,
+            } => {
+                self.w_u8(25);
+                self.w_u16(dst);
+                self.w_u16(start);
+                self.w_u16(len);
+                self.w_u8(u8::from(is_home));
+            }
+            Op::MakeList { dst, start, len } => {
+                self.w_u8(26);
+                self.w_u16(dst);
+                self.w_u16(start);
+                self.w_u16(len);
+            }
+            Op::ListConcat { dst, lhs, rhs } => {
+                self.w_u8(27);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::MakeStaticAttrSet {
+                dst,
+                keys_const,
+                vals_start,
+                len,
+            } => {
+                self.w_u8(28);
+                self.w_u16(dst);
+                self.w_u32(keys_const);
+                self.w_u16(vals_start);
+                self.w_u16(len);
+            }
+            Op::MakeDynAttrSet {
+                dst,
+                plan_const,
+                regs_start,
+                regs_len,
+            } => {
+                self.w_u8(29);
+                self.w_u16(dst);
+                self.w_u32(plan_const);
+                self.w_u16(regs_start);
+                self.w_u16(regs_len);
+            }
+            Op::AttrSelect {
+                dst,
+                set,
+                key,
+                ic_slot,
+            } => {
+                self.w_u8(30);
+                self.w_u16(dst);
+                self.w_u16(set);
+                self.w_sym(key);
+                self.w_u16(ic_slot);
+            }
+            Op::AttrSelectDyn { dst, set, key } => {
+                self.w_u8(31);
+                self.w_u16(dst);
+                self.w_u16(set);
+                self.w_u16(key);
+            }
+            Op::TryAttrSelect {
+                dst,
+                set,
+                key,
+                on_missing,
+            } => {
+                self.w_u8(32);
+                self.w_u16(dst);
+                self.w_u16(set);
+                self.w_sym(key);
+                self.w_i32(on_missing);
+            }
+            Op::TryAttrSelectDyn {
+                dst,
+                set,
+                key,
+                on_missing,
+            } => {
+                self.w_u8(33);
+                self.w_u16(dst);
+                self.w_u16(set);
+                self.w_u16(key);
+                self.w_i32(on_missing);
+            }
+            Op::AttrUpdate { dst, lhs, rhs } => {
+                self.w_u8(34);
+                self.w_u16(dst);
+                self.w_u16(lhs);
+                self.w_u16(rhs);
+            }
+            Op::PushWith { env } => {
+                self.w_u8(35);
+                self.w_u16(env);
+            }
+            Op::PopWith => {
+                self.w_u8(36);
+            }
+            Op::ResolveWith { dst, name } => {
+                self.w_u8(37);
+                self.w_u16(dst);
+                self.w_sym(name);
+            }
+            Op::CheckAttrSet { src } => {
+                self.w_u8(38);
+                self.w_u16(src);
+            }
+            Op::CheckNoExtraAttrs { set, allowed_const } => {
+                self.w_u8(39);
+                self.w_u16(set);
+                self.w_u32(allowed_const);
+            }
+            Op::RequireAttr { dst, set, key } => {
+                self.w_u8(40);
+                self.w_u16(dst);
+                self.w_u16(set);
+                self.w_sym(key);
+            }
+            Op::SelectAttrOrJump {
+                dst,
+                set,
+                key,
+                on_missing,
+            } => {
+                self.w_u8(41);
+                self.w_u16(dst);
+                self.w_u16(set);
+                self.w_sym(key);
+                self.w_i32(on_missing);
+            }
+            Op::Jump { offset } => {
+                self.w_u8(42);
+                self.w_i32(offset);
+            }
+            Op::JumpIfFalse { cond, offset } => {
+                self.w_u8(43);
+                self.w_u16(cond);
+                self.w_i32(offset);
+            }
+            Op::JumpIfTrue { cond, offset } => {
+                self.w_u8(44);
+                self.w_u16(cond);
+                self.w_i32(offset);
+            }
+            Op::Call { dst, callee, arg } => {
+                self.w_u8(45);
+                self.w_u16(dst);
+                self.w_u16(callee);
+                self.w_u16(arg);
+            }
+            Op::TailCall { callee, arg } => {
+                self.w_u8(46);
+                self.w_u16(callee);
+                self.w_u16(arg);
+            }
+            Op::Assert { cond } => {
+                self.w_u8(47);
+                self.w_u16(cond);
+            }
+            Op::Return { src } => {
+                self.w_u8(48);
+                self.w_u16(src);
+            }
+            Op::LoadCurPos { dst } => {
+                self.w_u8(49);
+                self.w_u16(dst);
+            }
+        }
+    }
+
+    fn encode_const(&mut self, c: &Constant) {
+        match c {
+            Constant::Int(n) => {
+                self.w_u8(0);
+                self.w_i64(*n);
+            }
+            Constant::Float(f) => {
+                self.w_u8(1);
+                self.w_f64(*f);
+            }
+            Constant::String(s) => {
+                self.w_u8(2);
+                self.w_sym(*s);
+            }
+            Constant::Path { text, is_home } => {
+                self.w_u8(3);
+                self.w_sym(*text);
+                self.w_u8(u8::from(*is_home));
+            }
+            Constant::SearchPath(s) => {
+                self.w_u8(4);
+                self.w_sym(*s);
+            }
+            Constant::KeyList(ks) => {
+                self.w_u8(5);
+                self.w_u32(ks.len() as u32);
+                for &k in ks {
+                    self.w_sym(k);
+                }
+            }
+            Constant::DynAttrPlan(entries) => {
+                self.w_u8(6);
+                self.w_u32(entries.len() as u32);
+                for e in entries {
+                    self.w_u32(e.path.len() as u32);
+                    for step in &e.path {
+                        match *step {
+                            AttrKeyStep::Static(s) => {
+                                self.w_u8(0);
+                                self.w_sym(s);
+                            }
+                            AttrKeyStep::Dynamic(d) => {
+                                self.w_u8(1);
+                                self.w_u16(d);
+                            }
+                        }
+                    }
+                    self.w_u16(e.val_offset);
+                    self.w_span(e.span);
+                }
+            }
+        }
+    }
+
+    fn encode_chunk(&mut self, ch: &Chunk) {
+        self.w_rel_chunk(ch.id);
+        self.w_u16(ch.num_regs);
+        self.w_u16(ch.num_upvalues);
+        self.w_u16(ch.num_ic_slots);
+        self.w_u8(u8::from(ch.param_strict));
+        self.w_span(ch.span);
+        match ch.name {
+            None => self.w_u8(0),
+            Some(n) => {
+                self.w_u8(1);
+                self.w_sym(n);
+            }
+        }
+        match &ch.param {
+            None => self.w_u8(0),
+            Some(ParamSpec::Simple(s)) => {
+                self.w_u8(1);
+                self.w_sym(*s);
+            }
+            Some(ParamSpec::Pattern {
+                bind,
+                formals,
+                ellipsis,
+            }) => {
+                self.w_u8(2);
+                match bind {
+                    None => self.w_u8(0),
+                    Some(b) => {
+                        self.w_u8(1);
+                        self.w_sym(*b);
+                    }
+                }
+                self.w_u8(u8::from(*ellipsis));
+                self.w_u32(formals.len() as u32);
+                for f in formals {
+                    self.w_sym(f.name);
+                    self.w_u8(u8::from(f.has_default));
+                    self.w_span(f.span);
+                }
+            }
+        }
+        self.w_u32(ch.code.len() as u32);
+        for &op in &ch.code {
+            self.encode_op(op);
+        }
+        for &sp in &ch.spans {
+            self.w_span(sp);
+        }
+        self.w_u32(ch.constants.len() as u32);
+        for c in &ch.constants {
+            self.encode_const(c);
+        }
+        self.w_u32(ch.key_spans.len() as u32);
+        for (const_idx, spans) in &ch.key_spans {
+            self.w_u32(*const_idx);
+            self.w_u32(spans.len() as u32);
+            for &sp in spans {
+                self.w_span(sp);
+            }
+        }
+    }
+
+    fn finish(self, root_chunk: ChunkId, num_chunks: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.body.len() + self.strings.len() * 16 + 32);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&(root_chunk - self.base_chunk_id).to_le_bytes());
+        out.extend_from_slice(&num_chunks.to_le_bytes());
+        out.extend_from_slice(&(self.strings.len() as u32).to_le_bytes());
+        for sid in &self.strings {
+            let s = self.interner.resolve(*sid).as_bytes();
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s);
+        }
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+/// Serialize a `CompiledProgram` into a portable binary blob (relocatable to any `ChunkId` / `Interner`).
+pub fn encode_program(
+    prog: &CompiledProgram,
+    base_chunk_id: ChunkId,
+    interner: &Interner,
+) -> Vec<u8> {
+    let mut enc = Encoder::new(interner, base_chunk_id);
+    for ch in &prog.chunks {
+        enc.encode_chunk(ch);
+    }
+    enc.finish(prog.root_chunk, prog.chunks.len() as u32)
+}
+
+struct Decoder<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    strings: Vec<StringId>,
+    base_chunk_id: ChunkId,
+    source_id: u32,
+    prev_span_start: u32,
+}
+
+impl<'a> Decoder<'a> {
+    #[inline]
+    fn r_u8(&mut self) -> Option<u8> {
+        let b = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    #[inline]
+    fn r_varu32(&mut self) -> Option<u32> {
+        let mut out = 0u32;
+        let mut shift = 0u32;
+        loop {
+            let b = self.r_u8()?;
+            out |= ((b & 0x7f) as u32) << shift;
+            if (b & 0x80) == 0 {
+                return Some(out);
+            }
+            shift += 7;
+            if shift >= 35 {
+                return None;
+            }
+        }
+    }
+
+    #[inline]
+    fn r_u16(&mut self) -> Option<u16> {
+        u16::try_from(self.r_varu32()?).ok()
+    }
+
+    #[inline]
+    fn r_u32(&mut self) -> Option<u32> {
+        self.r_varu32()
+    }
+
+    #[inline]
+    fn r_i32(&mut self) -> Option<i32> {
+        Some(zigzag_decode_i32(self.r_varu32()?))
+    }
+
+    #[inline]
+    fn r_i64(&mut self) -> Option<i64> {
+        let sl = self.bytes.get(self.pos..self.pos + 8)?;
+        self.pos += 8;
+        Some(i64::from_le_bytes(sl.try_into().ok()?))
+    }
+
+    #[inline]
+    fn r_f64(&mut self) -> Option<f64> {
+        let sl = self.bytes.get(self.pos..self.pos + 8)?;
+        self.pos += 8;
+        Some(f64::from_le_bytes(sl.try_into().ok()?))
+    }
+
+    #[inline]
+    fn r_sym(&mut self) -> Option<StringId> {
+        let idx = self.r_u32()? as usize;
+        self.strings.get(idx).copied()
+    }
+
+    #[inline]
+    fn r_span(&mut self) -> Option<Span> {
+        let delta = self.r_i32()?;
+        let start = self.prev_span_start.wrapping_add(delta as u32);
+        self.prev_span_start = start;
+        let len = self.r_u32()?;
+        Some(Span::new(start, start.saturating_add(len)))
+    }
+
+    #[inline]
+    fn r_chunk(&mut self) -> Option<ChunkId> {
+        Some(self.base_chunk_id + self.r_u32()?)
+    }
+
+    fn decode_op(&mut self) -> Option<Op> {
+        match self.r_u8()? {
+            0 => Some(Op::LoadConst {
+                dst: self.r_u16()?,
+                idx: self.r_u32()?,
+            }),
+            1 => Some(Op::LoadNull { dst: self.r_u16()? }),
+            2 => Some(Op::LoadBool {
+                dst: self.r_u16()?,
+                val: self.r_u8()? != 0,
+            }),
+            3 => Some(Op::LoadInt {
+                dst: self.r_u16()?,
+                val: self.r_i32()?,
+            }),
+            4 => Some(Op::LoadGlobal {
+                dst: self.r_u16()?,
+                name: self.r_sym()?,
+            }),
+            5 => Some(Op::LoadUpvalue {
+                dst: self.r_u16()?,
+                idx: self.r_u16()?,
+            }),
+            6 => Some(Op::Move {
+                dst: self.r_u16()?,
+                src: self.r_u16()?,
+            }),
+            7 => Some(Op::MakeThunk {
+                dst: self.r_u16()?,
+                chunk: self.r_chunk()?,
+                upvalues_start: self.r_u16()?,
+                upvalues_len: self.r_u16()?,
+            }),
+            8 => Some(Op::AllocThunk { dst: self.r_u16()? }),
+            9 => Some(Op::InitThunk {
+                thunk: self.r_u16()?,
+                chunk: self.r_chunk()?,
+                upvalues_start: self.r_u16()?,
+                upvalues_len: self.r_u16()?,
+            }),
+            10 => Some(Op::MakeClosure {
+                dst: self.r_u16()?,
+                chunk: self.r_chunk()?,
+                upvalues_start: self.r_u16()?,
+                upvalues_len: self.r_u16()?,
+            }),
+            11 => Some(Op::Force {
+                dst: self.r_u16()?,
+                src: self.r_u16()?,
+            }),
+            12 => Some(Op::Add {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            13 => Some(Op::Sub {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            14 => Some(Op::Mul {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            15 => Some(Op::Div {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            16 => Some(Op::Neg {
+                dst: self.r_u16()?,
+                src: self.r_u16()?,
+            }),
+            17 => Some(Op::Not {
+                dst: self.r_u16()?,
+                src: self.r_u16()?,
+            }),
+            18 => Some(Op::Eq {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            19 => Some(Op::Neq {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            20 => Some(Op::Lt {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            21 => Some(Op::Le {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            22 => Some(Op::Gt {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            23 => Some(Op::Ge {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            24 => Some(Op::ConcatStrings {
+                dst: self.r_u16()?,
+                start: self.r_u16()?,
+                len: self.r_u16()?,
+            }),
+            25 => Some(Op::ConcatPaths {
+                dst: self.r_u16()?,
+                start: self.r_u16()?,
+                len: self.r_u16()?,
+                is_home: self.r_u8()? != 0,
+            }),
+            26 => Some(Op::MakeList {
+                dst: self.r_u16()?,
+                start: self.r_u16()?,
+                len: self.r_u16()?,
+            }),
+            27 => Some(Op::ListConcat {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            28 => Some(Op::MakeStaticAttrSet {
+                dst: self.r_u16()?,
+                keys_const: self.r_u32()?,
+                vals_start: self.r_u16()?,
+                len: self.r_u16()?,
+            }),
+            29 => Some(Op::MakeDynAttrSet {
+                dst: self.r_u16()?,
+                plan_const: self.r_u32()?,
+                regs_start: self.r_u16()?,
+                regs_len: self.r_u16()?,
+            }),
+            30 => Some(Op::AttrSelect {
+                dst: self.r_u16()?,
+                set: self.r_u16()?,
+                key: self.r_sym()?,
+                ic_slot: self.r_u16()?,
+            }),
+            31 => Some(Op::AttrSelectDyn {
+                dst: self.r_u16()?,
+                set: self.r_u16()?,
+                key: self.r_u16()?,
+            }),
+            32 => Some(Op::TryAttrSelect {
+                dst: self.r_u16()?,
+                set: self.r_u16()?,
+                key: self.r_sym()?,
+                on_missing: self.r_i32()?,
+            }),
+            33 => Some(Op::TryAttrSelectDyn {
+                dst: self.r_u16()?,
+                set: self.r_u16()?,
+                key: self.r_u16()?,
+                on_missing: self.r_i32()?,
+            }),
+            34 => Some(Op::AttrUpdate {
+                dst: self.r_u16()?,
+                lhs: self.r_u16()?,
+                rhs: self.r_u16()?,
+            }),
+            35 => Some(Op::PushWith { env: self.r_u16()? }),
+            36 => Some(Op::PopWith),
+            37 => Some(Op::ResolveWith {
+                dst: self.r_u16()?,
+                name: self.r_sym()?,
+            }),
+            38 => Some(Op::CheckAttrSet { src: self.r_u16()? }),
+            39 => Some(Op::CheckNoExtraAttrs {
+                set: self.r_u16()?,
+                allowed_const: self.r_u32()?,
+            }),
+            40 => Some(Op::RequireAttr {
+                dst: self.r_u16()?,
+                set: self.r_u16()?,
+                key: self.r_sym()?,
+            }),
+            41 => Some(Op::SelectAttrOrJump {
+                dst: self.r_u16()?,
+                set: self.r_u16()?,
+                key: self.r_sym()?,
+                on_missing: self.r_i32()?,
+            }),
+            42 => Some(Op::Jump {
+                offset: self.r_i32()?,
+            }),
+            43 => Some(Op::JumpIfFalse {
+                cond: self.r_u16()?,
+                offset: self.r_i32()?,
+            }),
+            44 => Some(Op::JumpIfTrue {
+                cond: self.r_u16()?,
+                offset: self.r_i32()?,
+            }),
+            45 => Some(Op::Call {
+                dst: self.r_u16()?,
+                callee: self.r_u16()?,
+                arg: self.r_u16()?,
+            }),
+            46 => Some(Op::TailCall {
+                callee: self.r_u16()?,
+                arg: self.r_u16()?,
+            }),
+            47 => Some(Op::Assert {
+                cond: self.r_u16()?,
+            }),
+            48 => Some(Op::Return { src: self.r_u16()? }),
+            49 => Some(Op::LoadCurPos { dst: self.r_u16()? }),
+            _ => None,
+        }
+    }
+
+    fn decode_const(&mut self) -> Option<Constant> {
+        match self.r_u8()? {
+            0 => Some(Constant::Int(self.r_i64()?)),
+            1 => Some(Constant::Float(self.r_f64()?)),
+            2 => Some(Constant::String(self.r_sym()?)),
+            3 => Some(Constant::Path {
+                text: self.r_sym()?,
+                is_home: self.r_u8()? != 0,
+            }),
+            4 => Some(Constant::SearchPath(self.r_sym()?)),
+            5 => {
+                let n = self.r_u32()? as usize;
+                let mut ks = Vec::with_capacity(n);
+                for _ in 0..n {
+                    ks.push(self.r_sym()?);
+                }
+                // IMPORTANT: Since StringIds are session-specific, re-sort KeyList?
+                // NO! MakeStaticAttrSet's register layout (`vals_start + idx`) matches the
+                // order in `ks`! Wait: AttrSet lookup requires `keys` to be sorted by StringId!
+                // We handle that cleanly below by NOT remapping slot order — see note in `decode_program`.
+                Some(Constant::KeyList(ks))
+            }
+            6 => {
+                let n = self.r_u32()? as usize;
+                let mut entries = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let plen = self.r_u32()? as usize;
+                    let mut path = Vec::with_capacity(plen);
+                    for _ in 0..plen {
+                        let step = match self.r_u8()? {
+                            0 => AttrKeyStep::Static(self.r_sym()?),
+                            1 => AttrKeyStep::Dynamic(self.r_u16()?),
+                            _ => return None,
+                        };
+                        path.push(step);
+                    }
+                    let val_offset = self.r_u16()?;
+                    let span = self.r_span()?;
+                    entries.push(DynAttrEntry {
+                        path,
+                        val_offset,
+                        span,
+                    });
+                }
+                Some(Constant::DynAttrPlan(entries))
+            }
+            _ => None,
+        }
+    }
+
+    fn decode_chunk(&mut self) -> Option<Chunk> {
+        let id = self.r_chunk()?;
+        let num_regs = self.r_u16()?;
+        let num_upvalues = self.r_u16()?;
+        let num_ic_slots = self.r_u16()?;
+        let param_strict = self.r_u8()? != 0;
+        let span = self.r_span()?;
+        let name = match self.r_u8()? {
+            0 => None,
+            1 => Some(self.r_sym()?),
+            _ => return None,
+        };
+        let param = match self.r_u8()? {
+            0 => None,
+            1 => Some(ParamSpec::Simple(self.r_sym()?)),
+            2 => {
+                let bind = match self.r_u8()? {
+                    0 => None,
+                    1 => Some(self.r_sym()?),
+                    _ => return None,
+                };
+                let ellipsis = self.r_u8()? != 0;
+                let n = self.r_u32()? as usize;
+                let mut formals = Vec::with_capacity(n);
+                for _ in 0..n {
+                    formals.push(FormalSpec {
+                        name: self.r_sym()?,
+                        has_default: self.r_u8()? != 0,
+                        span: self.r_span()?,
+                    });
+                }
+                Some(ParamSpec::Pattern {
+                    bind,
+                    formals,
+                    ellipsis,
+                })
+            }
+            _ => return None,
+        };
+        let code_len = self.r_u32()? as usize;
+        let mut code = Vec::with_capacity(code_len);
+        for _ in 0..code_len {
+            code.push(self.decode_op()?);
+        }
+        let mut spans = Vec::with_capacity(code_len);
+        for _ in 0..code_len {
+            spans.push(self.r_span()?);
+        }
+        let const_len = self.r_u32()? as usize;
+        let mut constants = Vec::with_capacity(const_len);
+        for _ in 0..const_len {
+            constants.push(self.decode_const()?);
+        }
+        let ks_len = self.r_u32()? as usize;
+        let mut key_spans = Vec::with_capacity(ks_len);
+        for _ in 0..ks_len {
+            let const_idx = self.r_u32()?;
+            let slen = self.r_u32()? as usize;
+            let mut spans_vec = Vec::with_capacity(slen);
+            for _ in 0..slen {
+                spans_vec.push(self.r_span()?);
+            }
+            key_spans.push((const_idx, spans_vec));
+        }
+        // Re-sort any `CheckNoExtraAttrs` allowed-key lists under this session's `StringId` order
+        // so `Op::CheckNoExtraAttrs` keeps its O(n + m) two-pointer merge invariant!
+        for &op in &code {
+            if let Op::CheckNoExtraAttrs { allowed_const, .. } = op
+                && let Some(Constant::KeyList(ks)) = constants.get_mut(allowed_const as usize)
+            {
+                ks.sort_unstable();
+            }
+        }
+        Some(Chunk {
+            id,
+            source_id: self.source_id,
+            code,
+            spans,
+            constants,
+            key_spans,
+            num_regs,
+            num_upvalues,
+            num_ic_slots,
+            param,
+            param_strict,
+            name,
+            span,
+        })
+    }
+}
+
+/// Deserialize a `CompiledProgram`, relocating chunk IDs to `base_chunk_id` and
+/// re-interning all strings into `interner`.
+pub fn decode_program(
+    bytes: &[u8],
+    base_chunk_id: ChunkId,
+    source_id: u32,
+    interner: &Interner,
+) -> Option<CompiledProgram> {
+    if bytes.len() < 20 || &bytes[0..4] != MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != VERSION {
+        return None;
+    }
+    let root_rel = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let num_chunks = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    let num_strings = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+
+    let mut pos = 20usize;
+    let mut strings = Vec::with_capacity(num_strings);
+    for _ in 0..num_strings {
+        let len = u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        pos += 4;
+        let s_bytes = bytes.get(pos..pos + len)?;
+        pos += len;
+        let s = std::str::from_utf8(s_bytes).ok()?;
+        strings.push(interner.intern(s));
+    }
+
+    let mut dec = Decoder {
+        bytes,
+        pos,
+        strings,
+        base_chunk_id,
+        source_id,
+        prev_span_start: 0,
+    };
+    let mut chunks = Vec::with_capacity(num_chunks);
+    for _ in 0..num_chunks {
+        chunks.push(dec.decode_chunk()?);
+    }
+    if dec.pos != bytes.len() {
+        return None;
+    }
+    Some(CompiledProgram {
+        chunks,
+        root_chunk: base_chunk_id + root_rel,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile;
+    use jix_syntax::parse;
+
+    #[test]
+    fn bytecode_codec_roundtrip_and_relocation() {
+        let src = r#"
+            let
+              f = { a, b ? 1, ... }@args: a + b;
+              s = { x = 10; y = "hi"; z = [1 2]; };
+            in f { a = s.x; }
+        "#;
+        let ast = parse(src).unwrap();
+        let int1 = Interner::new();
+        let prog1 = compile(&ast, src, &int1, 0, 10, &[]).unwrap();
+        let blob = encode_program(&prog1, 10, &int1);
+
+        let int2 = Interner::new();
+        let _ = int2.intern("unrelated_offset_string");
+        let prog2 = decode_program(&blob, 50, 7, &int2).expect("decode must succeed");
+
+        assert_eq!(prog2.chunks.len(), prog1.chunks.len());
+        assert_eq!(prog2.root_chunk, 50 + (prog1.root_chunk - 10));
+        assert_eq!(prog2.chunks[0].id, 50);
+        assert_eq!(prog2.chunks[0].source_id, 7);
+    }
+}

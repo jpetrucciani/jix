@@ -1,0 +1,10 @@
+[package]
+name = "jix-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jix-arena = { path = "../jix-arena" }
+jix-syntax = { path = "../jix-syntax" }
+thiserror.workspace = true

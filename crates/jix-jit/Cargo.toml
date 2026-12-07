@@ -1,0 +1,18 @@
+[package]
+name = "jix-jit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranelift-codegen = "0.116"
+cranelift-frontend = "0.116"
+cranelift-jit = "0.116"
+cranelift-module = "0.116"
+cranelift-native = "0.116"
+jix-ir = { path = "../jix-ir" }
+jix-value = { path = "../jix-value" }
+
+[dev-dependencies]
+jix-arena = { path = "../jix-arena" }
+jix-syntax = { path = "../jix-syntax" }

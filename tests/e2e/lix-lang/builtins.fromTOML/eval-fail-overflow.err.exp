@@ -1,0 +1,15 @@
+error:
+       … while calling the 'fromTOML' builtin
+         at /pwd/in.nix:1:1:
+            1| builtins.fromTOML ''attr = 9223372036854775808''
+             | ^
+            2|
+
+       error: while parsing TOML: 
+        ● TOML parse error at line 1, column 8
+        │   |
+        │ 1 | attr = 9223372036854775808
+        │   |        ^^^^^^^^^^^^^^^^^^^
+        │ u64 value was too large
+        ╰ lix/lix-rs/src/toml.rs:5
+       

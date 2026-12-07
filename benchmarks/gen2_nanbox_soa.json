@@ -1,0 +1,65 @@
+{
+  "fib-25": {
+    "nix_ms": 98.36,
+    "jix_ms": 15.29,
+    "jix_min_ms": 15.09,
+    "speedup": 6.43,
+    "match": true
+  },
+  "list-pipeline": {
+    "nix_ms": 48.99,
+    "jix_ms": 7.04,
+    "jix_min_ms": 6.99,
+    "speedup": 6.96,
+    "match": true
+  },
+  "attrset-heavy": {
+    "nix_ms": 51.96,
+    "jix_ms": 5.34,
+    "jix_min_ms": 4.49,
+    "speedup": 9.73,
+    "match": true
+  },
+  "string-json": {
+    "nix_ms": 45.46,
+    "jix_ms": 7.92,
+    "jix_min_ms": 4.02,
+    "speedup": 5.74,
+    "match": true
+  },
+  "nixpkgs-lib": {
+    "nix_ms": 53.02,
+    "jix_ms": 9.62,
+    "jix_min_ms": 8.36,
+    "speedup": 5.51,
+    "match": true
+  },
+  "nixpkgs-evalModules": {
+    "nix_ms": 58.21,
+    "jix_ms": 13.23,
+    "jix_min_ms": 12.14,
+    "speedup": 4.4,
+    "match": true
+  },
+  "nixpkgs-hello-name": {
+    "nix_ms": 224.97,
+    "jix_ms": 171.68,
+    "jix_min_ms": 141.88,
+    "speedup": 1.31,
+    "match": true
+  },
+  "nixpkgs-hello-outPath": {
+    "nix_ms": 391.58,
+    "jix_ms": 379.99,
+    "jix_min_ms": 362.58,
+    "speedup": 1.03,
+    "match": true
+  },
+  "parallel-fanout": {
+    "nix_ms": 139.76,
+    "jix_ms": 39.65,
+    "jix_min_ms": 34.11,
+    "speedup": 3.53,
+    "match": true
+  }
+}

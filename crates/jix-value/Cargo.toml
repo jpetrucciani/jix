@@ -1,0 +1,9 @@
+[package]
+name = "jix-value"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jix-arena = { path = "../jix-arena" }
+parking_lot.workspace = true

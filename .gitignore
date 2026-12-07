@@ -1,0 +1,17 @@
+# Build & Nix outputs
+/result*
+.direnv/
+.env
+/tmp
+
+# Rust
+debug/
+target/
+**/*.rs.bk
+*.pdb
+
+# Local caches, traces & profiler outputs
+*.db
+*.redb
+*.folded
+tla/*_trace.jsonl

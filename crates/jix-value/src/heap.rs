@@ -1,0 +1,1027 @@
+use jix_arena::{ArenaBox, ArenaSlice, BumpArena, StringId};
+
+use crate::attrset::{AttrEntry, AttrSet, Closure, LINEAR_SCAN_THRESHOLD, PartialBuiltin};
+use crate::context::StringContextTable;
+use crate::thunk::{ClaimOutcome, Thunk};
+use crate::value::{
+    AttrSetId, BigIntId, ClosureId, CtxStringId, ListId, PartialBuiltinId, PathId, ThunkId, Value,
+};
+
+/// Evaluation heap combining a `BumpArena` for zero-GC region allocation,
+/// compact SoA `AttrSet`s with zero `HashMap` drop overhead,
+/// handle tables for safe `#![forbid(unsafe_code)]` access from `jix-vm`,
+/// and an out-of-band `StringContextTable`.
+pub struct ValueHeap {
+    arena: BumpArena,
+    pub contexts: StringContextTable,
+    big_ints: Vec<i64>,
+    ctx_strings: Vec<(StringId, u32)>,
+    paths: Vec<ArenaSlice<u8>>,
+    lists: Vec<ArenaSlice<Value>>,
+    attrsets: Vec<AttrSet>,
+    closures: Vec<Closure>,
+    thunks: Vec<ArenaBox<Thunk>>,
+    partials: Vec<PartialBuiltin>,
+    /// Reusable scratch buffers to avoid heap `Vec` malloc/free on `//`, `++`,
+    /// `intersectAttrs`, `removeAttrs`, and `alloc_attrset_sorted`.
+    scratch_keys: Vec<StringId>,
+    scratch_vals: Vec<Value>,
+}
+
+impl Default for ValueHeap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ValueHeap {
+    pub fn new() -> Self {
+        Self {
+            arena: BumpArena::new(),
+            contexts: StringContextTable::new(),
+            big_ints: Vec::new(),
+            ctx_strings: Vec::new(),
+            paths: Vec::new(),
+            lists: Vec::new(),
+            attrsets: Vec::new(),
+            closures: Vec::new(),
+            thunks: Vec::new(),
+            partials: Vec::new(),
+            scratch_keys: Vec::with_capacity(64),
+            scratch_vals: Vec::with_capacity(64),
+        }
+    }
+
+    pub fn with_capacity(arena_bytes: usize) -> Self {
+        Self {
+            arena: BumpArena::with_capacity(arena_bytes),
+            contexts: StringContextTable::new(),
+            big_ints: Vec::new(),
+            ctx_strings: Vec::new(),
+            paths: Vec::new(),
+            lists: Vec::new(),
+            attrsets: Vec::new(),
+            closures: Vec::new(),
+            thunks: Vec::new(),
+            partials: Vec::new(),
+            scratch_keys: Vec::with_capacity(64),
+            scratch_vals: Vec::with_capacity(64),
+        }
+    }
+
+    // --- NaN-boxed Int & String helpers ---
+
+    /// Construct a `Value` for any `i64` (inline 47-bit fast path; rare >47-bit boxed).
+    #[inline]
+    pub fn make_int(&mut self, n: i64) -> Value {
+        if let Some(v) = Value::try_inline_int(n) {
+            v
+        } else {
+            let id = BigIntId(self.big_ints.len() as u32);
+            self.big_ints.push(n);
+            Value::big_int(id)
+        }
+    }
+
+    /// Extract full `i64` from a `Value` (inline fast path or boxed lookup).
+    #[inline]
+    pub fn get_int(&self, v: Value) -> Option<i64> {
+        if let Some(n) = v.as_inline_int() {
+            Some(n)
+        } else {
+            v.as_big_int().map(|id| self.big_ints[id.0 as usize])
+        }
+    }
+
+    /// Construct a string `Value` (inline fast path when `ctx_id == 0`).
+    #[inline]
+    pub fn make_string(&mut self, id: StringId, ctx_id: u32) -> Value {
+        if ctx_id == 0 {
+            Value::string_plain(id)
+        } else {
+            let cid = CtxStringId(self.ctx_strings.len() as u32);
+            self.ctx_strings.push((id, ctx_id));
+            Value::string_with_ctx(cid)
+        }
+    }
+
+    /// Extract `(StringId, ctx_id)` from a string `Value`.
+    #[inline]
+    pub fn get_string(&self, v: Value) -> Option<(StringId, u32)> {
+        if let Some(sid) = v.as_plain_string() {
+            Some((sid, 0))
+        } else {
+            v.as_ctx_string()
+                .map(|cid| self.ctx_strings[cid.0 as usize])
+        }
+    }
+
+    // --- Paths ---
+
+    pub fn alloc_path(&mut self, path: &str) -> PathId {
+        let slice = self.arena.alloc_str(path);
+        let id = PathId(self.paths.len() as u32);
+        self.paths.push(slice);
+        id
+    }
+
+    #[inline]
+    pub fn path(&self, id: PathId) -> &str {
+        let slice = self.paths[id.0 as usize];
+        // SAFETY: `slice` was allocated via `self.arena.alloc_str`.
+        unsafe { self.arena.get_str(slice) }
+    }
+
+    // --- Lists ---
+
+    pub fn alloc_list(&mut self, elems: &[Value]) -> ListId {
+        let slice = self.arena.alloc_slice_copy(elems);
+        let id = ListId(self.lists.len() as u32);
+        self.lists.push(slice);
+        id
+    }
+
+    /// Concatenate two lists (`l1 ++ l2`) using the reusable scratch buffer (zero heap `Vec` allocs).
+    pub fn alloc_list_concat(&mut self, l1: ListId, l2: ListId) -> ListId {
+        let s1_handle = self.lists[l1.0 as usize];
+        let s2_handle = self.lists[l2.0 as usize];
+        if s1_handle.is_empty() {
+            return l2;
+        }
+        if s2_handle.is_empty() {
+            return l1;
+        }
+        self.scratch_vals.clear();
+        // SAFETY: handles were allocated from `self.arena`.
+        let s1 = unsafe { self.arena.get_slice(s1_handle) };
+        let s2 = unsafe { self.arena.get_slice(s2_handle) };
+        self.scratch_vals.reserve(s1.len() + s2.len());
+        self.scratch_vals.extend_from_slice(s1);
+        self.scratch_vals.extend_from_slice(s2);
+        let slice = self.arena.alloc_slice_copy(&self.scratch_vals);
+        let id = ListId(self.lists.len() as u32);
+        self.lists.push(slice);
+        id
+    }
+
+    #[inline]
+    pub fn list(&self, id: ListId) -> &[Value] {
+        let slice = self.lists[id.0 as usize];
+        // SAFETY: `slice` was allocated from `self.arena`.
+        unsafe { self.arena.get_slice(slice) }
+    }
+
+    // --- SoA AttrSets (zero HashMap, zero Drop, shared immutable key slices!) ---
+
+    /// Allocate an attrset from unsorted entries. Sorts by `StringId` into SoA slices.
+    pub fn alloc_attrset(&mut self, mut entries: Vec<AttrEntry>) -> AttrSetId {
+        entries.sort_unstable_by_key(|e| e.key);
+        self.alloc_attrset_sorted(&entries)
+    }
+
+    /// Allocate an attrset from already `StringId`-sorted `AttrEntry` slice (reusing scratch buffers).
+    pub fn alloc_attrset_sorted(&mut self, entries: &[AttrEntry]) -> AttrSetId {
+        if entries.is_empty() {
+            let id = AttrSetId(self.attrsets.len() as u32);
+            self.attrsets.push(AttrSet {
+                keys: ArenaSlice::empty(),
+                values: ArenaSlice::empty(),
+            });
+            return id;
+        }
+        self.scratch_keys.clear();
+        self.scratch_vals.clear();
+        self.scratch_keys.reserve(entries.len());
+        self.scratch_vals.reserve(entries.len());
+        for e in entries {
+            self.scratch_keys.push(e.key);
+            self.scratch_vals.push(e.value);
+        }
+        let keys_slice = self.arena.alloc_slice_copy(&self.scratch_keys);
+        let vals_slice = self.arena.alloc_slice_copy(&self.scratch_vals);
+        let id = AttrSetId(self.attrsets.len() as u32);
+        self.attrsets.push(AttrSet {
+            keys: keys_slice,
+            values: vals_slice,
+        });
+        id
+    }
+
+    /// Intern a sorted key slice into the arena once so repeated `MakeStaticAttrSet` executions
+    /// can share the exact `ArenaSlice<StringId>` with zero key copying.
+    #[inline]
+    pub fn intern_key_slice(&mut self, keys: &[StringId]) -> ArenaSlice<StringId> {
+        self.arena.alloc_slice_copy(keys)
+    }
+
+    /// Return the underlying immutable `ArenaSlice<StringId>` for sharing across attrsets
+    /// with identical shapes (e.g. `builtins.mapAttrs`, key-preserving `//`).
+    #[inline]
+    pub fn attrset_keys_slice(&self, id: AttrSetId) -> ArenaSlice<StringId> {
+        self.attrsets[id.0 as usize].keys
+    }
+
+    /// Allocate an attrset reusing an existing immutable `ArenaSlice<StringId>` (zero key copy!).
+    #[inline]
+    pub fn alloc_attrset_with_keys(
+        &mut self,
+        keys: ArenaSlice<StringId>,
+        values: &[Value],
+    ) -> AttrSetId {
+        debug_assert_eq!(keys.len(), values.len());
+        let vals_slice = self.arena.alloc_slice_copy(values);
+        let id = AttrSetId(self.attrsets.len() as u32);
+        self.attrsets.push(AttrSet {
+            keys,
+            values: vals_slice,
+        });
+        id
+    }
+
+    /// Allocate an attrset reusing a sorted `ArenaSlice<StringId>`, reordering `values` by `perm`
+    /// (used for L1.5 cached `MakeStaticAttrSet` chunks when session `StringId` order differs).
+    pub fn alloc_attrset_with_keys_permuted(
+        &mut self,
+        keys: ArenaSlice<StringId>,
+        values: &[Value],
+        perm: &[u16],
+    ) -> AttrSetId {
+        debug_assert_eq!(keys.len(), perm.len());
+        self.scratch_vals.clear();
+        self.scratch_vals.reserve(perm.len());
+        for &src_idx in perm {
+            self.scratch_vals.push(values[src_idx as usize]);
+        }
+        let vals_slice = self.arena.alloc_slice_copy(&self.scratch_vals);
+        let id = AttrSetId(self.attrsets.len() as u32);
+        self.attrsets.push(AttrSet {
+            keys,
+            values: vals_slice,
+        });
+        id
+    }
+
+    /// Direct zero-copy SoA attrset allocation from parallel `StringId`-sorted keys and values!
+    #[inline]
+    pub fn alloc_attrset_soa(&mut self, keys: &[StringId], values: &[Value]) -> AttrSetId {
+        debug_assert_eq!(keys.len(), values.len());
+        let keys_slice = self.arena.alloc_slice_copy(keys);
+        let vals_slice = self.arena.alloc_slice_copy(values);
+        let id = AttrSetId(self.attrsets.len() as u32);
+        self.attrsets.push(AttrSet {
+            keys: keys_slice,
+            values: vals_slice,
+        });
+        id
+    }
+
+    #[inline]
+    pub fn attrset_keys(&self, id: AttrSetId) -> &[StringId] {
+        let set = self.attrsets[id.0 as usize];
+        // SAFETY: `set.keys` was allocated from `self.arena`.
+        unsafe { self.arena.get_slice(set.keys) }
+    }
+
+    #[inline]
+    pub fn attrset_values(&self, id: AttrSetId) -> &[Value] {
+        let set = self.attrsets[id.0 as usize];
+        // SAFETY: `set.values` was allocated from `self.arena`.
+        unsafe { self.arena.get_slice(set.values) }
+    }
+
+    /// Return a `Vec<AttrEntry>` snapshot (for builtins that mutate `self` while iterating).
+    pub fn attrset_entries_vec(&self, id: AttrSetId) -> Vec<AttrEntry> {
+        let keys = self.attrset_keys(id);
+        let vals = self.attrset_values(id);
+        keys.iter()
+            .zip(vals.iter())
+            .map(|(&key, &value)| AttrEntry { key, value })
+            .collect()
+    }
+
+    #[inline]
+    pub fn attrset_len(&self, id: AttrSetId) -> usize {
+        self.attrsets[id.0 as usize].len()
+    }
+
+    /// Cache-line linear scan (< 16 keys) or branchless binary search (>= 16 keys) over `u32` keys.
+    #[inline]
+    pub fn attrset_get_with_idx(&self, id: AttrSetId, key: StringId) -> Option<(usize, Value)> {
+        let set = self.attrsets[id.0 as usize];
+        // SAFETY: `set.keys` and `set.values` were allocated from `self.arena` with equal lengths.
+        let keys = unsafe { self.arena.get_slice(set.keys) };
+        let vals = unsafe { self.arena.get_slice(set.values) };
+        if keys.len() < LINEAR_SCAN_THRESHOLD {
+            for (i, &k) in keys.iter().enumerate() {
+                if k == key {
+                    return Some((i, vals[i]));
+                }
+            }
+            None
+        } else {
+            let idx = keys.binary_search(&key).ok()?;
+            Some((idx, vals[idx]))
+        }
+    }
+
+    /// Fast inline-cached lookup: probes `hint_idx` first (1 `u32` compare!).
+    #[inline]
+    pub fn attrset_get_cached(
+        &self,
+        id: AttrSetId,
+        key: StringId,
+        hint_idx: usize,
+    ) -> Option<(usize, Value)> {
+        let set = self.attrsets[id.0 as usize];
+        // SAFETY: `set.keys` and `set.values` were allocated from `self.arena`.
+        let keys = unsafe { self.arena.get_slice(set.keys) };
+        if keys.get(hint_idx) == Some(&key) {
+            let vals = unsafe { self.arena.get_slice(set.values) };
+            return Some((hint_idx, vals[hint_idx]));
+        }
+        self.attrset_get_with_idx(id, key)
+    }
+
+    #[inline]
+    pub fn attrset_get(&self, id: AttrSetId, key: StringId) -> Option<Value> {
+        self.attrset_get_with_idx(id, key).map(|(_, v)| v)
+    }
+
+    /// Merge two attrsets (`lhs // rhs`, right-biased) in O(n + m) with ZERO heap `Vec`
+    /// allocations, reusing `lhs.keys` when `rhs` adds no new keys!
+    pub fn attrset_update(&mut self, lhs: AttrSetId, rhs: AttrSetId) -> AttrSetId {
+        let lset = self.attrsets[lhs.0 as usize];
+        let rset = self.attrsets[rhs.0 as usize];
+        if lset.is_empty() {
+            return rhs;
+        }
+        if rset.is_empty() {
+            return lhs;
+        }
+        // SAFETY: slices were allocated from `self.arena`.
+        let lk = unsafe { self.arena.get_slice(lset.keys) };
+        let rk = unsafe { self.arena.get_slice(rset.keys) };
+        let lv = unsafe { self.arena.get_slice(lset.values) };
+        let rv = unsafe { self.arena.get_slice(rset.values) };
+
+        // Fast path: single-key override on an existing key (e.g. `pkgs // { foo = bar; }`)
+        // -> single memcpy of values + ZERO key allocation!
+        if rk.len() == 1 {
+            let target = rk[0];
+            if let Ok(pos) = lk.binary_search(&target) {
+                self.scratch_vals.clear();
+                self.scratch_vals.extend_from_slice(lv);
+                self.scratch_vals[pos] = rv[0];
+                let vals_slice = self.arena.alloc_slice_copy(&self.scratch_vals);
+                let id = AttrSetId(self.attrsets.len() as u32);
+                self.attrsets.push(AttrSet {
+                    keys: lset.keys,
+                    values: vals_slice,
+                });
+                return id;
+            }
+        }
+
+        self.scratch_keys.clear();
+        self.scratch_vals.clear();
+        let cap = lk.len() + rk.len();
+        self.scratch_keys.reserve(cap);
+        self.scratch_vals.reserve(cap);
+
+        let mut keys_unchanged = true;
+        let (mut i, mut j) = (0, 0);
+        while i < lk.len() && j < rk.len() {
+            if lk[i] < rk[j] {
+                self.scratch_keys.push(lk[i]);
+                self.scratch_vals.push(lv[i]);
+                i += 1;
+            } else if rk[j] < lk[i] {
+                keys_unchanged = false;
+                self.scratch_keys.push(rk[j]);
+                self.scratch_vals.push(rv[j]);
+                j += 1;
+            } else {
+                // Right-hand side overrides left-hand side.
+                self.scratch_keys.push(rk[j]);
+                self.scratch_vals.push(rv[j]);
+                i += 1;
+                j += 1;
+            }
+        }
+        if i < lk.len() {
+            self.scratch_keys.extend_from_slice(&lk[i..]);
+            self.scratch_vals.extend_from_slice(&lv[i..]);
+        }
+        if j < rk.len() {
+            keys_unchanged = false;
+            self.scratch_keys.extend_from_slice(&rk[j..]);
+            self.scratch_vals.extend_from_slice(&rv[j..]);
+        }
+
+        let keys_slice = if keys_unchanged {
+            lset.keys
+        } else {
+            self.arena.alloc_slice_copy(&self.scratch_keys)
+        };
+        let vals_slice = self.arena.alloc_slice_copy(&self.scratch_vals);
+        let id = AttrSetId(self.attrsets.len() as u32);
+        self.attrsets.push(AttrSet {
+            keys: keys_slice,
+            values: vals_slice,
+        });
+        id
+    }
+
+    /// Set intersection (`builtins.intersectAttrs a b`, values from `b`) using scratch buffers.
+    pub fn attrset_intersect(&mut self, a: AttrSetId, b: AttrSetId) -> AttrSetId {
+        let aset = self.attrsets[a.0 as usize];
+        let bset = self.attrsets[b.0 as usize];
+        if aset.is_empty() || bset.is_empty() {
+            let id = AttrSetId(self.attrsets.len() as u32);
+            self.attrsets.push(AttrSet {
+                keys: ArenaSlice::empty(),
+                values: ArenaSlice::empty(),
+            });
+            return id;
+        }
+        // SAFETY: slices were allocated from `self.arena`.
+        let ak = unsafe { self.arena.get_slice(aset.keys) };
+        let bk = unsafe { self.arena.get_slice(bset.keys) };
+        let bv = unsafe { self.arena.get_slice(bset.values) };
+
+        self.scratch_keys.clear();
+        self.scratch_vals.clear();
+        let (mut i, mut j) = (0, 0);
+        while i < ak.len() && j < bk.len() {
+            if ak[i] < bk[j] {
+                i += 1;
+            } else if bk[j] < ak[i] {
+                j += 1;
+            } else {
+                self.scratch_keys.push(bk[j]);
+                self.scratch_vals.push(bv[j]);
+                i += 1;
+                j += 1;
+            }
+        }
+        let keys_slice = self.arena.alloc_slice_copy(&self.scratch_keys);
+        let vals_slice = self.arena.alloc_slice_copy(&self.scratch_vals);
+        let id = AttrSetId(self.attrsets.len() as u32);
+        self.attrsets.push(AttrSet {
+            keys: keys_slice,
+            values: vals_slice,
+        });
+        id
+    }
+
+    /// Remove a list of keys (`builtins.removeAttrs set keys`) using scratch buffers.
+    /// `remove_sorted` must be sorted ascending by `StringId`.
+    pub fn attrset_remove_sorted(
+        &mut self,
+        aid: AttrSetId,
+        remove_sorted: &[StringId],
+    ) -> AttrSetId {
+        if remove_sorted.is_empty() {
+            return aid;
+        }
+        let set = self.attrsets[aid.0 as usize];
+        if set.is_empty() {
+            return aid;
+        }
+        // SAFETY: slices were allocated from `self.arena`.
+        let keys = unsafe { self.arena.get_slice(set.keys) };
+        let vals = unsafe { self.arena.get_slice(set.values) };
+
+        self.scratch_keys.clear();
+        self.scratch_vals.clear();
+        self.scratch_keys.reserve(keys.len());
+        self.scratch_vals.reserve(vals.len());
+
+        let (mut i, mut j) = (0, 0);
+        let mut removed_any = false;
+        while i < keys.len() && j < remove_sorted.len() {
+            if keys[i] < remove_sorted[j] {
+                self.scratch_keys.push(keys[i]);
+                self.scratch_vals.push(vals[i]);
+                i += 1;
+            } else if remove_sorted[j] < keys[i] {
+                j += 1;
+            } else {
+                removed_any = true;
+                i += 1;
+                j += 1;
+            }
+        }
+        if !removed_any && j == remove_sorted.len() {
+            return aid;
+        }
+        if i < keys.len() {
+            self.scratch_keys.extend_from_slice(&keys[i..]);
+            self.scratch_vals.extend_from_slice(&vals[i..]);
+        }
+        if !removed_any {
+            return aid;
+        }
+        let keys_slice = self.arena.alloc_slice_copy(&self.scratch_keys);
+        let vals_slice = self.arena.alloc_slice_copy(&self.scratch_vals);
+        let id = AttrSetId(self.attrsets.len() as u32);
+        self.attrsets.push(AttrSet {
+            keys: keys_slice,
+            values: vals_slice,
+        });
+        id
+    }
+
+    // --- Closures ---
+
+    /// Intern a slice of `Value`s into the arena (used to share `with_stack` across thousands of thunks!).
+    #[inline]
+    pub fn intern_value_slice(&mut self, vals: &[Value]) -> ArenaSlice<Value> {
+        self.arena.alloc_slice_copy(vals)
+    }
+
+    pub fn alloc_closure(
+        &mut self,
+        chunk_id: u32,
+        upvalues: &[Value],
+        with_stack: &[Value],
+    ) -> ClosureId {
+        let with_stack = self.arena.alloc_slice_copy(with_stack);
+        self.alloc_closure_with_slice(chunk_id, upvalues, with_stack)
+    }
+
+    #[inline]
+    pub fn alloc_closure_with_slice(
+        &mut self,
+        chunk_id: u32,
+        upvalues: &[Value],
+        with_stack: ArenaSlice<Value>,
+    ) -> ClosureId {
+        let upvalues = self.arena.alloc_slice_copy(upvalues);
+        let id = ClosureId(self.closures.len() as u32);
+        self.closures
+            .push(Closure::new(chunk_id, upvalues, with_stack));
+        id
+    }
+
+    #[inline]
+    pub fn closure_chunk(&self, id: ClosureId) -> u32 {
+        self.closures[id.0 as usize].chunk_id
+    }
+
+    #[inline]
+    pub fn closure_upvalues(&self, id: ClosureId) -> &[Value] {
+        let slice = self.closures[id.0 as usize].upvalues_slice();
+        // SAFETY: `slice` was allocated from `self.arena`.
+        unsafe { self.arena.get_slice(slice) }
+    }
+
+    #[inline]
+    pub fn closure_with_stack(&self, id: ClosureId) -> &[Value] {
+        let slice = self.closures[id.0 as usize].with_stack_slice();
+        // SAFETY: `slice` was allocated from `self.arena`.
+        unsafe { self.arena.get_slice(slice) }
+    }
+
+    // --- Thunks ---
+
+    pub fn alloc_thunk(
+        &mut self,
+        chunk_id: u32,
+        upvalues: &[Value],
+        with_stack: &[Value],
+    ) -> ThunkId {
+        let with_stack = self.arena.alloc_slice_copy(with_stack);
+        self.alloc_thunk_with_slice(chunk_id, upvalues, with_stack)
+    }
+
+    #[inline]
+    pub fn alloc_thunk_with_slice(
+        &mut self,
+        chunk_id: u32,
+        upvalues: &[Value],
+        with_stack: ArenaSlice<Value>,
+    ) -> ThunkId {
+        let upvalues = self.arena.alloc_slice_copy(upvalues);
+        let boxed = self.arena.alloc(Thunk::new(chunk_id, upvalues, with_stack));
+        let id = ThunkId(self.thunks.len() as u32);
+        self.thunks.push(boxed);
+        id
+    }
+
+    /// Allocate an uninitialized thunk handle for recursive `let`/`rec` bindings.
+    pub fn alloc_placeholder_thunk(&mut self) -> ThunkId {
+        let boxed = self.arena.alloc(Thunk::placeholder());
+        let id = ThunkId(self.thunks.len() as u32);
+        self.thunks.push(boxed);
+        id
+    }
+
+    /// Initialize a placeholder thunk with its bytecode chunk and captured environment.
+    pub fn init_thunk(
+        &mut self,
+        id: ThunkId,
+        chunk_id: u32,
+        upvalues: &[Value],
+        with_stack: &[Value],
+    ) {
+        let with_stack = self.arena.alloc_slice_copy(with_stack);
+        self.init_thunk_with_slice(id, chunk_id, upvalues, with_stack);
+    }
+
+    #[inline]
+    pub fn init_thunk_with_slice(
+        &mut self,
+        id: ThunkId,
+        chunk_id: u32,
+        upvalues: &[Value],
+        with_stack: ArenaSlice<Value>,
+    ) {
+        let upvalues = self.arena.alloc_slice_copy(upvalues);
+        let boxed = self.thunks[id.0 as usize];
+        // SAFETY: `boxed` was allocated from `self.arena`.
+        let thunk = unsafe { self.arena.get(boxed) };
+        thunk.init_body(chunk_id, upvalues, with_stack);
+    }
+
+    /// Safe thunk claim wrapper returning slices owned by `self`.
+    #[inline]
+    pub fn try_claim_thunk(&self, id: ThunkId, tid: u64) -> ThunkClaim<'_> {
+        let boxed = self.thunks[id.0 as usize];
+        // SAFETY: `boxed` was allocated from `self.arena`.
+        let thunk = unsafe { self.arena.get(boxed) };
+        match thunk.try_claim(tid) {
+            ClaimOutcome::AlreadyEvaluated(v) => ThunkClaim::AlreadyEvaluated(v),
+            ClaimOutcome::Claimed {
+                chunk_id,
+                upvalues,
+                with_stack,
+            } => {
+                // SAFETY: `upvalues` and `with_stack` were allocated from `self.arena`.
+                let upvalues = unsafe { self.arena.get_slice(upvalues) };
+                let with_stack = unsafe { self.arena.get_slice(with_stack) };
+                ThunkClaim::Claimed {
+                    chunk_id,
+                    upvalues,
+                    with_stack,
+                }
+            }
+            ClaimOutcome::Cycle => ThunkClaim::Cycle,
+            ClaimOutcome::Blackholed => ThunkClaim::Blackholed,
+            ClaimOutcome::Contended { .. } => ThunkClaim::Contended,
+        }
+    }
+
+    #[inline]
+    pub fn thunk_upvalues(&self, id: ThunkId) -> &[Value] {
+        let boxed = self.thunks[id.0 as usize];
+        // SAFETY: `boxed` and its `upvalues` slice were allocated from `self.arena`.
+        let slice = unsafe { self.arena.get(boxed).upvalues_slice() };
+        unsafe { self.arena.get_slice(slice) }
+    }
+
+    #[inline]
+    pub fn thunk_with_stack(&self, id: ThunkId) -> &[Value] {
+        let boxed = self.thunks[id.0 as usize];
+        // SAFETY: `boxed` and its `with_stack` slice were allocated from `self.arena`.
+        let slice = unsafe { self.arena.get(boxed).with_stack_slice() };
+        unsafe { self.arena.get_slice(slice) }
+    }
+
+    #[inline]
+    pub fn finish_thunk(&self, id: ThunkId, val: Value) {
+        let boxed = self.thunks[id.0 as usize];
+        // SAFETY: `boxed` was allocated from `self.arena`.
+        unsafe { self.arena.get(boxed) }.finish(val);
+    }
+
+    #[inline]
+    pub fn reset_thunk_on_error(&self, id: ThunkId) {
+        let boxed = self.thunks[id.0 as usize];
+        // SAFETY: `boxed` was allocated from `self.arena`.
+        unsafe { self.arena.get(boxed) }.reset_on_error();
+    }
+
+    // --- Partial Builtins ---
+
+    pub fn alloc_partial_builtin(&mut self, builtin_id: u16, args: &[Value]) -> PartialBuiltinId {
+        let slice = self.arena.alloc_slice_copy(args);
+        let id = PartialBuiltinId(self.partials.len() as u32);
+        self.partials.push(PartialBuiltin {
+            builtin_id,
+            args: slice,
+        });
+        id
+    }
+
+    #[inline]
+    pub fn partial_builtin_args(&self, id: PartialBuiltinId) -> &[Value] {
+        let slice = self.partials[id.0 as usize].args;
+        // SAFETY: `slice` was allocated from `self.arena`.
+        unsafe { self.arena.get_slice(slice) }
+    }
+
+    /// Arena memory footprint in bytes.
+    pub fn arena_bytes(&self) -> usize {
+        self.arena.allocated_bytes()
+    }
+
+    /// Snapshot of object counts and arena footprint for profiling/reporting.
+    pub fn stats(&self) -> HeapStats {
+        HeapStats {
+            arena_bytes: self.arena.allocated_bytes(),
+            paths: self.paths.len(),
+            lists: self.lists.len(),
+            attrsets: self.attrsets.len(),
+            closures: self.closures.len(),
+            thunks: self.thunks.len(),
+            partials: self.partials.len(),
+        }
+    }
+    /// Borrow a read-only `Sync` view of this heap for lock-free parallel thunk forcing.
+    ///
+    /// While `FrozenHeap<'_>` is alive, Rust's borrow checker prevents any mutable
+    /// access (`&mut ValueHeap`) to the underlying `BumpArena`.
+    #[inline]
+    pub fn freeze(&self) -> FrozenHeap<'_> {
+        FrozenHeap { heap: self }
+    }
+}
+
+/// Read-only `Sync` view of `ValueHeap` safe to share across `rayon` worker threads.
+///
+/// Only exposes immutable slice/object readers and lock-free atomic `Thunk` transitions.
+/// Because `&ValueHeap` is immutably borrowed for `'a`, no thread can call `BumpArena::alloc`
+/// on the parent heap while workers run.
+#[derive(Clone, Copy)]
+pub struct FrozenHeap<'a> {
+    heap: &'a ValueHeap,
+}
+
+// SAFETY: `FrozenHeap` only exposes immutable readers over completed bump allocations
+// and atomic `Acquire`/`Release` transitions on `Thunk::state_and_owner`.
+unsafe impl Sync for FrozenHeap<'_> {}
+unsafe impl Send for FrozenHeap<'_> {}
+
+impl<'a> FrozenHeap<'a> {
+    #[inline]
+    pub fn get_int(self, v: Value) -> Option<i64> {
+        self.heap.get_int(v)
+    }
+
+    #[inline]
+    pub fn get_string(self, v: Value) -> Option<(StringId, u32)> {
+        self.heap.get_string(v)
+    }
+
+    #[inline]
+    pub fn path(self, id: PathId) -> &'a str {
+        self.heap.path(id)
+    }
+
+    #[inline]
+    pub fn list(self, id: ListId) -> &'a [Value] {
+        self.heap.list(id)
+    }
+
+    #[inline]
+    pub fn attrset_get(self, id: AttrSetId, key: StringId) -> Option<Value> {
+        self.heap.attrset_get(id, key)
+    }
+
+    #[inline]
+    pub fn closure_chunk(self, id: ClosureId) -> u32 {
+        self.heap.closure_chunk(id)
+    }
+
+    #[inline]
+    pub fn closure_upvalues(self, id: ClosureId) -> &'a [Value] {
+        self.heap.closure_upvalues(id)
+    }
+
+    #[inline]
+    pub fn closure_with_stack(self, id: ClosureId) -> &'a [Value] {
+        self.heap.closure_with_stack(id)
+    }
+
+    #[inline]
+    pub fn try_claim_thunk(self, id: ThunkId, tid: u64) -> ThunkClaim<'a> {
+        self.heap.try_claim_thunk(id, tid)
+    }
+
+    #[inline]
+    pub fn thunk_upvalues(self, id: ThunkId) -> &'a [Value] {
+        self.heap.thunk_upvalues(id)
+    }
+
+    #[inline]
+    pub fn thunk_with_stack(self, id: ThunkId) -> &'a [Value] {
+        self.heap.thunk_with_stack(id)
+    }
+
+    #[inline]
+    pub fn finish_thunk(self, id: ThunkId, val: Value) {
+        self.heap.finish_thunk(id, val);
+    }
+
+    #[inline]
+    pub fn reset_thunk_on_error(self, id: ThunkId) {
+        self.heap.reset_thunk_on_error(id);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeapStats {
+    pub arena_bytes: usize,
+    pub paths: usize,
+    pub lists: usize,
+    pub attrsets: usize,
+    pub closures: usize,
+    pub thunks: usize,
+    pub partials: usize,
+}
+
+/// Safe view of a thunk claim outcome with lifetime-bound slices.
+#[derive(Debug)]
+pub enum ThunkClaim<'a> {
+    AlreadyEvaluated(Value),
+    Claimed {
+        chunk_id: u32,
+        upvalues: &'a [Value],
+        with_stack: &'a [Value],
+    },
+    Cycle,
+    Blackholed,
+    Contended,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::ContextElement;
+    use jix_arena::Interner;
+
+    #[test]
+    fn value_nan_boxing_8_bytes_and_roundtrips() {
+        assert_eq!(std::mem::size_of::<Value>(), 8);
+        let mut heap = ValueHeap::new();
+        assert!(Value::null().is_null());
+        assert_eq!(Value::bool(true).as_bool(), Some(true));
+        assert_eq!(Value::bool(false).as_bool(), Some(false));
+
+        // Inline 47-bit signed ints (positive, negative, boundaries)
+        for n in [
+            0,
+            1,
+            -1,
+            42,
+            -42,
+            i32::MIN as i64,
+            i32::MAX as i64,
+            crate::SMALL_INT_MIN,
+            crate::SMALL_INT_MAX,
+        ] {
+            let v = heap.make_int(n);
+            assert_eq!(v.as_inline_int(), Some(n));
+            assert_eq!(heap.get_int(v), Some(n));
+        }
+        // Full 64-bit boxed ints (beyond i47)
+        for n in [
+            i64::MIN,
+            i64::MAX,
+            crate::SMALL_INT_MIN - 1,
+            crate::SMALL_INT_MAX + 1,
+        ] {
+            let v = heap.make_int(n);
+            assert_eq!(v.as_inline_int(), None);
+            assert_eq!(heap.get_int(v), Some(n));
+        }
+
+        // Floats including negative zero, infinities, NaN
+        for f in [0.0, -0.0, 3.25, -1e100, f64::INFINITY, f64::NEG_INFINITY] {
+            let v = Value::float(f);
+            assert_eq!(v.as_float(), Some(f));
+        }
+        assert!(Value::float(f64::NAN).as_float().unwrap().is_nan());
+    }
+
+    #[test]
+    fn attrset_soa_small_large_and_update() {
+        let interner = Interner::new();
+        let mut heap = ValueHeap::new();
+
+        let ka = interner.intern("a");
+        let kb = interner.intern("b");
+        let kc = interner.intern("c");
+
+        let s1 = heap.alloc_attrset(vec![
+            AttrEntry {
+                key: kb,
+                value: Value::int_inline(2),
+            },
+            AttrEntry {
+                key: ka,
+                value: Value::int_inline(1),
+            },
+        ]);
+        let s2 = heap.alloc_attrset(vec![
+            AttrEntry {
+                key: kb,
+                value: Value::int_inline(20),
+            },
+            AttrEntry {
+                key: kc,
+                value: Value::int_inline(30),
+            },
+        ]);
+        let merged = heap.attrset_update(s1, s2);
+
+        assert_eq!(heap.get_int(heap.attrset_get(merged, ka).unwrap()), Some(1));
+        assert_eq!(
+            heap.get_int(heap.attrset_get(merged, kb).unwrap()),
+            Some(20)
+        );
+        assert_eq!(
+            heap.get_int(heap.attrset_get(merged, kc).unwrap()),
+            Some(30)
+        );
+
+        // Large attrset (>= 16 keys) uses binary search on SoA keys
+        let mut large_entries = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..64 {
+            let k = interner.intern(&format!("key_{i}"));
+            keys.push(k);
+            large_entries.push(AttrEntry {
+                key: k,
+                value: Value::int_inline(i),
+            });
+        }
+        let large = heap.alloc_attrset(large_entries);
+        for (i, &k) in keys.iter().enumerate() {
+            assert_eq!(
+                heap.get_int(heap.attrset_get(large, k).unwrap()),
+                Some(i as i64)
+            );
+        }
+    }
+
+    #[test]
+    fn thunk_lifecycle_and_cycle_detection() {
+        let mut heap = ValueHeap::new();
+        let t = heap.alloc_thunk(7, &[Value::int_inline(99)], &[]);
+
+        match heap.try_claim_thunk(t, 1) {
+            ThunkClaim::Claimed {
+                chunk_id, upvalues, ..
+            } => {
+                assert_eq!(chunk_id, 7);
+                assert_eq!(upvalues[0].as_inline_int(), Some(99));
+            }
+            other => panic!("expected Claimed, got {other:?}"),
+        }
+
+        assert!(matches!(heap.try_claim_thunk(t, 1), ThunkClaim::Cycle));
+        assert!(matches!(heap.try_claim_thunk(t, 1), ThunkClaim::Blackholed));
+
+        heap.reset_thunk_on_error(t);
+        assert!(matches!(
+            heap.try_claim_thunk(t, 1),
+            ThunkClaim::Claimed { .. }
+        ));
+        heap.finish_thunk(t, Value::int_inline(123));
+
+        match heap.try_claim_thunk(t, 1) {
+            ThunkClaim::AlreadyEvaluated(v) => assert_eq!(v.as_inline_int(), Some(123)),
+            other => panic!("expected AlreadyEvaluated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn string_context_dedup_and_merge() {
+        let interner = Interner::new();
+        let mut heap = ValueHeap::new();
+        let p1 = interner.intern("/nix/store/aaa-foo");
+        let p2 = interner.intern("/nix/store/bbb-bar");
+
+        let c1 = heap.contexts.single(ContextElement::Plain(p1));
+        let c2 = heap.contexts.single(ContextElement::Plain(p2));
+        let c1_dup = heap.contexts.single(ContextElement::Plain(p1));
+        assert_eq!(c1, c1_dup);
+        assert_eq!(heap.contexts.merge(0, c1), c1);
+        assert_eq!(heap.contexts.merge(c1, 0), c1);
+        assert_eq!(heap.contexts.merge(c1, c1), c1);
+
+        let merged = heap.contexts.merge(c1, c2);
+        assert_eq!(heap.contexts.get(merged).len(), 2);
+
+        // Verify NaN-boxed plain vs ctx string roundtrip
+        let plain = heap.make_string(p1, 0);
+        assert_eq!(plain.as_plain_string(), Some(p1));
+        assert_eq!(heap.get_string(plain), Some((p1, 0)));
+
+        let with_ctx = heap.make_string(p1, merged);
+        assert_eq!(with_ctx.as_plain_string(), None);
+        assert_eq!(heap.get_string(with_ctx), Some((p1, merged)));
+    }
+}

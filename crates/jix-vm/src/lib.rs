@@ -1,0 +1,33 @@
+#![forbid(unsafe_code)]
+
+mod builtins;
+mod config;
+mod daemon;
+pub mod drv_diff;
+mod error;
+mod exec_builtin;
+mod flake;
+mod format;
+mod nar;
+mod parallel;
+pub mod profiler;
+mod source;
+pub mod toml;
+mod vm;
+
+pub use builtins::BuiltinId;
+pub use config::JixConfig;
+pub use daemon::{
+    BuildOutcome, NixDaemonClient, PendingDrv, PendingStorePath, PendingTextFile, StoreUri,
+    build_derivation_via_daemon, build_derivation_with_store,
+};
+pub use drv_diff::{ParsedDrv, collect_drv_closure, diff_derivations, load_drv, parse_drv_aterm};
+pub use error::{EvalError, RuntimeErrorKind, StackFrameInfo};
+pub use flake::{
+    FlakeMetadata, FlakeSourceInfo, Installable, eval_flake, eval_installable, format_flake_show,
+    inspect_flake_metadata, parse_installable, resolve_flake_source, split_attr_path,
+};
+pub use format::{format_nix_value, json_to_value, value_to_json};
+pub use profiler::EvalProfiler;
+pub use source::{SourceFile, SourceId, SourceMap};
+pub use vm::{Vm, detect_current_system};

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jix-arena",
+    "crates/jix-value",
+    "crates/jix-syntax",
+    "crates/jix-ir",
+    "crates/jix-vm",
+    "crates/jix-cache",
+    "crates/jix-jit",
+    "crates/jix-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+ariadne = "0.5"
+bumpalo = "3"
+clap = { version = "4", features = ["derive"] }
+lasso = { version = "0.7", features = ["multi-threaded"] }
+parking_lot = "0.12"
+rayon = "1.10"
+redb = "2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

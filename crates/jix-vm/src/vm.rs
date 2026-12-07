@@ -1,0 +1,3337 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use jix_arena::{ArenaSlice, FxHashMap, FxHashSet, Interner, StringId};
+use jix_cache::{EvalCache, L15Reader, TracedVfs};
+use jix_ir::{
+    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, Op, compile_with_globals,
+    decode_program, default_globals, encode_program,
+};
+use jix_syntax::{Span, parse};
+use jix_value::{
+    AttrEntry, AttrSetId, ClosureId, ContextElement, ListId, ThunkClaim, ThunkId, Value, ValueHeap,
+    ValueTag,
+};
+
+use crate::builtins::{BuiltinId, DERIVATION_NIX, FETCHURL_NIX};
+use crate::config::JixConfig;
+use crate::daemon::{PendingDrv, PendingStorePath, PendingTextFile};
+use crate::error::{EvalError, RuntimeErrorKind, StackFrameInfo};
+use crate::exec_builtin::resolve_search_entry;
+use crate::format::{format_nix_value, value_to_json};
+use crate::parallel::parallel_force_thunks;
+use crate::profiler::EvalProfiler;
+use crate::source::{SourceId, SourceMap};
+
+#[derive(Clone, Copy)]
+enum FrameUpvalues {
+    None,
+    Closure(ClosureId),
+    Thunk(ThunkId),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AttrSetOrigin {
+    None,
+    Static { chunk_id: ChunkId, keys_const: u32 },
+    FunctionArgs { chunk_id: ChunkId },
+}
+
+#[derive(Clone)]
+enum KeySliceEntry {
+    Uninit,
+    Sorted(ArenaSlice<StringId>),
+    Permuted {
+        keys: ArenaSlice<StringId>,
+        perm: Box<[u16]>,
+    },
+}
+
+/// Lightweight per-file phase breakdown counters (negligible overhead; ~200 files/eval).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VmProfile {
+    pub files_loaded: u32,
+    pub io_ns: u64,
+    pub parse_ns: u64,
+    pub compile_ns: u64,
+    pub readdir_calls: u32,
+    pub readdir_ns: u64,
+    pub drv_calls: u32,
+    pub drv_ns: u64,
+    pub update_calls: u32,
+    pub update_ns: u64,
+    pub l15_bc_hits: u32,
+    pub l15_rd_hits: u32,
+}
+
+/// Pre-interned well-known Nix attribute and type names (zero `ThreadedRodeo` lookups on hot paths).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WellKnownSyms {
+    pub functor: StringId,
+    pub name: StringId,
+    pub value: StringId,
+    pub success: StringId,
+    pub right: StringId,
+    pub wrong: StringId,
+    pub out_path: StringId,
+    pub to_string: StringId,
+    pub ty_null: StringId,
+    pub ty_bool: StringId,
+    pub ty_int: StringId,
+    pub ty_float: StringId,
+    pub ty_string: StringId,
+    pub ty_path: StringId,
+    pub ty_list: StringId,
+    pub ty_set: StringId,
+    pub ty_lambda: StringId,
+    pub dir_directory: StringId,
+    pub dir_regular: StringId,
+    pub dir_symlink: StringId,
+    pub dir_unknown: StringId,
+    pub ignore_nulls: StringId,
+    pub structured_attrs: StringId,
+    pub r#type: StringId,
+    pub derivation: StringId,
+}
+
+impl WellKnownSyms {
+    fn new(interner: &Interner) -> Self {
+        Self {
+            functor: interner.intern("__functor"),
+            name: interner.intern("name"),
+            value: interner.intern("value"),
+            success: interner.intern("success"),
+            right: interner.intern("right"),
+            wrong: interner.intern("wrong"),
+            out_path: interner.intern("outPath"),
+            to_string: interner.intern("__toString"),
+            ty_null: interner.intern("null"),
+            ty_bool: interner.intern("bool"),
+            ty_int: interner.intern("int"),
+            ty_float: interner.intern("float"),
+            ty_string: interner.intern("string"),
+            ty_path: interner.intern("path"),
+            ty_list: interner.intern("list"),
+            ty_set: interner.intern("set"),
+            ty_lambda: interner.intern("lambda"),
+            dir_directory: interner.intern("directory"),
+            dir_regular: interner.intern("regular"),
+            dir_symlink: interner.intern("symlink"),
+            dir_unknown: interner.intern("unknown"),
+            ignore_nulls: interner.intern("ignoreNulls"),
+            structured_attrs: interner.intern("__structuredAttrs"),
+            r#type: interner.intern("type"),
+            derivation: interner.intern("derivation"),
+        }
+    }
+
+    #[inline]
+    pub fn type_name_sym(self, tag: ValueTag) -> StringId {
+        match tag {
+            ValueTag::Null => self.ty_null,
+            ValueTag::Bool => self.ty_bool,
+            ValueTag::Int => self.ty_int,
+            ValueTag::Float => self.ty_float,
+            ValueTag::String => self.ty_string,
+            ValueTag::Path => self.ty_path,
+            ValueTag::List => self.ty_list,
+            ValueTag::AttrSet => self.ty_set,
+            ValueTag::Closure | ValueTag::Builtin => self.ty_lambda,
+            ValueTag::Thunk => self.ty_null,
+        }
+    }
+}
+
+/// Register-based Nix bytecode VM with flat IC table, VFS tracing, and
+/// lock-free parallel thunk forcing.
+pub struct Vm {
+    pub interner: Interner,
+    pub heap: ValueHeap,
+    pub sources: SourceMap,
+    pub chunks: Vec<Chunk>,
+    pub profile: VmProfile,
+    pub config: JixConfig,
+    pub(crate) syms: WellKnownSyms,
+    /// Single flat inline-cache array indexed by `chunk_ic_base[chunk_id] + ic_slot`
+    /// (zero per-chunk Vec allocations).
+    ic_table: Vec<usize>,
+    chunk_ic_base: Vec<usize>,
+    /// Flat per-constant cache of arena-interned `ArenaSlice<StringId>` for `Op::MakeStaticAttrSet`
+    /// so repeated evaluations of static `{ ... }` literals copy ZERO key bytes!
+    key_slice_cache: Vec<KeySliceEntry>,
+    chunk_const_base: Vec<usize>,
+    base_globals: FxHashSet<StringId>,
+    globals: FxHashMap<StringId, Value>,
+    reg_stack: Vec<Value>,
+    with_stack: Vec<Value>,
+    with_base: usize,
+    /// Cached arena slice for `with_stack[with_base..]` so thousands of thunks inside
+    /// `with pkgs; { ... }` share ONE `ArenaSlice<Value>` with zero arena copying!
+    with_slice_cache: Option<ArenaSlice<Value>>,
+    nix_path: Vec<(String, PathBuf)>,
+    base_dir: PathBuf,
+    thread_id: u64,
+    /// Cached chunks for synthetic helper thunks (e.g. lazy `map` / `mapAttrs` call thunks).
+    call1_thunk_chunk: ChunkId,
+    call2_thunk_chunk: ChunkId,
+    /// Cache of imported file evaluations by canonical path (when no extra scopedImport vars).
+    import_cache: FxHashMap<PathBuf, Value>,
+    /// Cache of evaluated flakes by canonical directory path.
+    pub(crate) flake_cache: FxHashMap<PathBuf, Value>,
+    /// CLI `--override-input <name> <flake-ref>` overrides.
+    pub flake_input_overrides: BTreeMap<String, String>,
+    /// Optional lexical `scopedImport` global overrides attached per-chunk (zero overhead when empty).
+    chunk_scopes: Vec<Option<Rc<FxHashMap<StringId, Value>>>>,
+    /// Optional per-`AttrSetId` origin metadata for `builtins.unsafeGetAttrPos`.
+    pub(crate) attrset_origins: Vec<AttrSetOrigin>,
+    /// Recorded `.drv` ATerms evaluated in this VM session (for `jix build` via `nix-daemon`).
+    pub pending_drvs: FxHashMap<String, PendingDrv>,
+    /// Recorded `builtins.toFile` artifacts (for `jix build` via `nix-daemon`).
+    pub pending_text_files: FxHashMap<String, PendingTextFile>,
+    /// Cache of NAR-hashed `(fs_path, custom_name) -> /nix/store/...` paths (avoids re-hashing
+    /// files like `source-stdenv.sh` / `default-builder.sh` 782 times per nixpkgs eval!).
+    pub(crate) nar_path_cache: FxHashMap<(PathBuf, Option<String>), String>,
+    /// Map from NAR store path -> source filesystem path (and optional filter allow-list)
+    /// for `jix build` `wopAddToStore` upload if missing from `/nix/store`.
+    pub pending_store_paths: FxHashMap<String, PendingStorePath>,
+    /// Optional VFS file/dir read tracer for persistent `jix-cache` (`--cache`).
+    pub vfs_trace: Option<TracedVfs>,
+    /// Optional L1.5 persistent immutable `/nix/store/` bytecode & `readDir` cache reader.
+    pub(crate) l15_reader: Option<L15Reader>,
+    pub(crate) l15_pending_bc: Vec<(String, Vec<u8>)>,
+    pub(crate) l15_pending_rd: Vec<(String, Vec<(String, u8)>)>,
+    /// Optional low-overhead profiler & flamegraph recorder (`--profile` / `--flamegraph`).
+    pub profiler: Option<EvalProfiler>,
+    /// Per-chunk call counter for optional Tier 1 Cranelift JIT profiling.
+    #[cfg(feature = "jit")]
+    call_counts: Vec<u32>,
+    /// Optional Tier 1 Cranelift JIT compiler (lazily initialized on first hot function!).
+    #[cfg(feature = "jit")]
+    jit: Option<jix_jit::JitEngine>,
+    #[cfg(feature = "jit")]
+    jit_init_attempted: bool,
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Vm {
+    pub fn new() -> Self {
+        let config = JixConfig::load();
+        let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let interner = Interner::new();
+        let base_globals = default_globals(&interner);
+        let syms = WellKnownSyms::new(&interner);
+        let mut nix_path = parse_nix_path_env();
+        // Append any `nix-path` entries configured in `nix.conf` that aren't already present
+        for entry in &config.nix_path {
+            if let Some((prefix, path)) = entry.split_once('=') {
+                if !nix_path.iter().any(|(p, _)| p == prefix) {
+                    nix_path.push((prefix.to_owned(), PathBuf::from(path)));
+                }
+            } else {
+                nix_path.push((String::new(), PathBuf::from(entry)));
+            }
+        }
+        let mut vm = Self {
+            interner,
+            heap: ValueHeap::new(),
+            sources: SourceMap::new(),
+            chunks: Vec::new(),
+            profile: VmProfile::default(),
+            config,
+            syms,
+            ic_table: Vec::new(),
+            chunk_ic_base: Vec::new(),
+            key_slice_cache: Vec::new(),
+            chunk_const_base: Vec::new(),
+            base_globals,
+            globals: FxHashMap::default(),
+            reg_stack: Vec::with_capacity(4096),
+            with_stack: Vec::new(),
+            with_base: 0,
+            with_slice_cache: None,
+            nix_path,
+            base_dir,
+            thread_id: 1,
+            call1_thunk_chunk: 0,
+            call2_thunk_chunk: 0,
+            import_cache: FxHashMap::default(),
+            flake_cache: FxHashMap::default(),
+            flake_input_overrides: BTreeMap::new(),
+            chunk_scopes: Vec::new(),
+            attrset_origins: Vec::new(),
+            pending_drvs: FxHashMap::default(),
+            pending_text_files: FxHashMap::default(),
+            nar_path_cache: FxHashMap::default(),
+            pending_store_paths: FxHashMap::default(),
+            vfs_trace: None,
+            l15_reader: None,
+            l15_pending_bc: Vec::new(),
+            l15_pending_rd: Vec::new(),
+            profiler: None,
+            #[cfg(feature = "jit")]
+            call_counts: Vec::new(),
+            #[cfg(feature = "jit")]
+            jit: None,
+            #[cfg(feature = "jit")]
+            jit_init_attempted: false,
+        };
+        vm.init_helper_chunks();
+        vm.init_globals();
+        vm
+    }
+
+    pub fn enable_vfs_tracing(&mut self) {
+        self.vfs_trace = Some(TracedVfs::new());
+    }
+
+    pub fn take_vfs_trace(&mut self) -> Option<TracedVfs> {
+        self.vfs_trace.take()
+    }
+
+    pub fn enable_profiling(&mut self) {
+        self.profiler = Some(EvalProfiler::new());
+    }
+
+    pub fn take_profiler(&mut self) -> Option<EvalProfiler> {
+        self.profiler.take()
+    }
+
+    pub fn cached_import_count(&self) -> usize {
+        self.import_cache.len()
+    }
+
+    pub fn cached_flake_count(&self) -> usize {
+        self.flake_cache.len()
+    }
+
+    /// Bind a global variable in this VM (used by interactive `jix repl` bindings like `x = 1`).
+    pub fn define_global(&mut self, name: &str, val: Value) {
+        let sym = self.interner.intern(name);
+        self.globals.insert(sym, val);
+        if !self.base_globals.contains(&sym) {
+            self.base_globals.insert(sym);
+        }
+    }
+
+    /// Reset transient per-request state for the resident eval server (`jix daemon`),
+    /// preserving all immutable `/nix/store/` `import_cache`, `flake_cache`, `nar_path_cache`,
+    /// and compiled chunks hot in RAM while evicting mutable workspace entries.
+    pub fn reset_for_next_request(&mut self, cwd: PathBuf) {
+        self.base_dir = cwd;
+        self.reg_stack.clear();
+        self.with_stack.clear();
+        self.with_base = 0;
+        self.with_slice_cache = None;
+        self.flake_input_overrides.clear();
+        self.vfs_trace = None;
+        self.profiler = None;
+        self.profile = VmProfile::default();
+        self.import_cache
+            .retain(|p, _| p.to_string_lossy().starts_with("/nix/store/"));
+        self.flake_cache
+            .retain(|p, _| p.to_string_lossy().starts_with("/nix/store/"));
+        self.nar_path_cache
+            .retain(|(p, _), _| p.to_string_lossy().starts_with("/nix/store/"));
+    }
+
+    /// Attach an L1.5 immutable `/nix/store/` bytecode & `readDir` cache reader.
+    pub fn attach_l15_cache(&mut self, cache: &EvalCache) {
+        self.l15_reader = cache.open_l15_reader();
+    }
+
+    /// Flush any newly compiled `/nix/store/` bytecode & `readDir` entries into `redb` in ONE txn.
+    pub fn flush_l15_cache(&mut self, cache: &EvalCache) {
+        // Release the open `redb::ReadTransaction` BEFORE starting write transactions
+        // (and before `std::mem::forget(vm)`) so `redb` can reclaim MVCC pages cleanly!
+        self.l15_reader = None;
+        if !self.l15_pending_bc.is_empty() || !self.l15_pending_rd.is_empty() {
+            let _ = cache.commit_l15_batch(&self.l15_pending_bc, &self.l15_pending_rd);
+            self.l15_pending_bc.clear();
+            self.l15_pending_rd.clear();
+        }
+    }
+
+    /// Return the configured `NIX_PATH` search entries.
+    pub fn nix_path(&self) -> &[(String, PathBuf)] {
+        &self.nix_path
+    }
+
+    /// Resolve `NIX_PATH`'s `nixpkgs=` entry (or `jix.conf`'s `default-nixpkgs`) to its canonical path.
+    pub fn default_nixpkgs_path(&self) -> Option<PathBuf> {
+        for (prefix, path) in &self.nix_path {
+            if prefix == "nixpkgs" {
+                return Some(path.canonicalize().unwrap_or_else(|_| path.clone()));
+            }
+        }
+        self.config
+            .default_nixpkgs
+            .as_ref()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+    }
+
+    /// Realize any derivation referenced in `ctx` when performing Import From Derivation (IFD).
+    pub(crate) fn ensure_ifd_realized(
+        &self,
+        ctx: u32,
+        target_path: &Path,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<(), EvalError> {
+        if ctx == 0 || target_path.exists() {
+            return Ok(());
+        }
+        let elems = self.heap.contexts.get(ctx);
+        for &el in elems {
+            if let ContextElement::DrvOutput { drv_path, output } = el {
+                if !self.config.allow_import_from_derivation {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!(
+                            "cannot build '{}' during evaluation because 'allow-import-from-derivation' is disabled",
+                            self.interner.resolve(drv_path)
+                        ),
+                        source_id,
+                        span,
+                    ));
+                }
+                let dp = self.interner.resolve(drv_path);
+                let out_name = self.interner.resolve(output);
+                let expected = self
+                    .pending_drvs
+                    .get(dp)
+                    .and_then(|d| d.outputs.get(out_name))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                crate::daemon::build_derivation_via_daemon(self, dp, out_name, expected, false)
+                    .map_err(|e| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!("IFD realization of '{dp}' failed: {e}"),
+                            source_id,
+                            span,
+                        )
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Transparently remap a virtual interpolated `/nix/store/<pending-hash>-<name>/subpath`
+    /// back to its real local `fs_path/subpath` when not yet uploaded to `/nix/store`.
+    pub(crate) fn remap_pending_store_path(&self, path: &Path) -> PathBuf {
+        if !path.exists()
+            && let Some(s) = path.to_str()
+            && let Some(rest) = s.strip_prefix("/nix/store/")
+            && let Some((root_name, subpath)) = match rest.split_once('/') {
+                Some((r, sub)) => Some((r, Some(sub))),
+                None => Some((rest, None)),
+            }
+        {
+            let store_root = format!("/nix/store/{root_name}");
+            if let Some(pending) = self.pending_store_paths.get(&store_root) {
+                return match subpath {
+                    Some(sub) => pending.fs_path.join(sub),
+                    None => pending.fs_path.clone(),
+                };
+            }
+        }
+        path.to_path_buf()
+    }
+
+    pub(crate) fn vfs_read_to_string(&mut self, path: &Path) -> std::io::Result<String> {
+        let p = self.remap_pending_store_path(path);
+        if let Some(ref mut vfs) = self.vfs_trace {
+            vfs.read_to_string(&p)
+        } else {
+            std::fs::read_to_string(&p)
+        }
+    }
+
+    pub(crate) fn vfs_read_bytes(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let p = self.remap_pending_store_path(path);
+        if let Some(ref mut vfs) = self.vfs_trace {
+            vfs.read_bytes(&p)
+        } else {
+            std::fs::read(&p)
+        }
+    }
+
+    pub(crate) fn vfs_path_exists(&mut self, path: &Path) -> bool {
+        let p = self.remap_pending_store_path(path);
+        if let Some(ref mut vfs) = self.vfs_trace {
+            vfs.path_exists(&p)
+        } else {
+            p.exists()
+        }
+    }
+
+    pub(crate) fn vfs_read_dir(&mut self, path: &Path) -> std::io::Result<Vec<(String, String)>> {
+        let p = self.remap_pending_store_path(path);
+        if let Some(ref mut vfs) = self.vfs_trace {
+            vfs.read_dir_entries(&p)
+        } else {
+            let rd = std::fs::read_dir(&p)?;
+            let mut entries = Vec::new();
+            for entry in rd {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let ft = entry.file_type()?;
+                let kind = if ft.is_dir() {
+                    "directory"
+                } else if ft.is_symlink() {
+                    "symlink"
+                } else if ft.is_file() {
+                    "regular"
+                } else {
+                    "unknown"
+                };
+                entries.push((name, kind.to_owned()));
+            }
+            Ok(entries)
+        }
+    }
+
+    pub fn add_search_path(&mut self, prefix: String, path: PathBuf) {
+        self.nix_path.insert(0, (prefix, path));
+    }
+
+    pub fn set_base_dir(&mut self, dir: PathBuf) {
+        self.base_dir = dir;
+    }
+
+    fn init_helper_chunks(&mut self) {
+        let synthetic_src = self.sources.add("<builtin>", None, String::new());
+        let span = Span::default();
+
+        // call1_thunk_chunk: returns (upvalue[0] upvalue[1])
+        let id1 = self.chunks.len() as ChunkId;
+        let mut c1 = Chunk::new(id1, synthetic_src, span);
+        c1.num_regs = 2;
+        c1.num_upvalues = 2;
+        c1.emit(Op::LoadUpvalue { dst: 0, idx: 0 }, span);
+        c1.emit(Op::LoadUpvalue { dst: 1, idx: 1 }, span);
+        c1.emit(
+            Op::Call {
+                dst: 0,
+                callee: 0,
+                arg: 1,
+            },
+            span,
+        );
+        c1.emit(Op::Return { src: 0 }, span);
+        self.chunks.push(c1);
+        self.chunk_ic_base.push(self.ic_table.len());
+        self.chunk_const_base.push(self.key_slice_cache.len());
+        #[cfg(feature = "jit")]
+        self.call_counts.push(0);
+        self.call1_thunk_chunk = id1;
+
+        // call2_thunk_chunk: returns ((upvalue[0] upvalue[1]) upvalue[2])
+        let id2 = self.chunks.len() as ChunkId;
+        let mut c2 = Chunk::new(id2, synthetic_src, span);
+        c2.num_regs = 3;
+        c2.num_upvalues = 3;
+        c2.emit(Op::LoadUpvalue { dst: 0, idx: 0 }, span);
+        c2.emit(Op::LoadUpvalue { dst: 1, idx: 1 }, span);
+        c2.emit(
+            Op::Call {
+                dst: 0,
+                callee: 0,
+                arg: 1,
+            },
+            span,
+        );
+        c2.emit(Op::LoadUpvalue { dst: 2, idx: 2 }, span);
+        c2.emit(
+            Op::Call {
+                dst: 0,
+                callee: 0,
+                arg: 2,
+            },
+            span,
+        );
+        c2.emit(Op::Return { src: 0 }, span);
+        self.chunks.push(c2);
+        self.chunk_ic_base.push(self.ic_table.len());
+        self.chunk_const_base.push(self.key_slice_cache.len());
+        #[cfg(feature = "jit")]
+        self.call_counts.push(0);
+        self.call2_thunk_chunk = id2;
+    }
+
+    fn init_globals(&mut self) {
+        // Basic constants
+        let k_true = self.interner.intern("true");
+        let k_false = self.interner.intern("false");
+        let k_null = self.interner.intern("null");
+        self.globals.insert(k_true, Value::bool(true));
+        self.globals.insert(k_false, Value::bool(false));
+        self.globals.insert(k_null, Value::null());
+
+        let mut builtins_entries: Vec<AttrEntry> = Vec::with_capacity(BuiltinId::ALL.len() + 10);
+        builtins_entries.push(AttrEntry {
+            key: k_true,
+            value: Value::bool(true),
+        });
+        builtins_entries.push(AttrEntry {
+            key: k_false,
+            value: Value::bool(false),
+        });
+        builtins_entries.push(AttrEntry {
+            key: k_null,
+            value: Value::null(),
+        });
+
+        for &bid in BuiltinId::ALL {
+            let name = bid.name();
+            let sym = self.interner.intern(name);
+            let val = Value::builtin(bid as u16);
+            builtins_entries.push(AttrEntry {
+                key: sym,
+                value: val,
+            });
+
+            // Register legacy `__<name>` global aliases
+            let dunder = self.interner.intern(&format!("__{name}"));
+            self.globals.insert(dunder, val);
+        }
+
+        // Builtin metadata attributes
+        let current_sys = detect_current_system();
+        let sys_val = Value::string_plain(self.interner.intern(&current_sys));
+        let ver_val = Value::string_plain(self.interner.intern("2.24.0-jix"));
+        let lang_ver = Value::int_inline(6);
+        let store_dir = Value::string_plain(self.interner.intern("/nix/store"));
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let cur_time = self.heap.make_int(now_secs);
+
+        // `builtins.nixPath`
+        let prefix_sym = self.interner.intern("prefix");
+        let path_sym = self.interner.intern("path");
+        let nix_path_items: Vec<Value> = self
+            .nix_path
+            .iter()
+            .map(|(pref, p)| {
+                let pref_v = Value::string_plain(self.interner.intern(pref));
+                let path_v = Value::string_plain(self.interner.intern(&p.to_string_lossy()));
+                Value::attrset(self.heap.alloc_attrset(vec![
+                    AttrEntry {
+                        key: prefix_sym,
+                        value: pref_v,
+                    },
+                    AttrEntry {
+                        key: path_sym,
+                        value: path_v,
+                    },
+                ]))
+            })
+            .collect();
+        let nix_path_val = Value::list(self.heap.alloc_list(&nix_path_items));
+
+        for (name, val) in [
+            ("currentSystem", sys_val),
+            ("currentTime", cur_time),
+            ("nixVersion", ver_val),
+            ("langVersion", lang_ver),
+            ("storeDir", store_dir),
+            ("nixPath", nix_path_val),
+        ] {
+            let sym = self.interner.intern(name);
+            builtins_entries.push(AttrEntry {
+                key: sym,
+                value: val,
+            });
+            let dunder = self.interner.intern(&format!("__{name}"));
+            self.globals.insert(dunder, val);
+        }
+
+        // Top-level global functions available without `builtins.` prefix
+        for bid in [
+            BuiltinId::Abort,
+            BuiltinId::BaseNameOf,
+            BuiltinId::DerivationStrict,
+            BuiltinId::DirOf,
+            BuiltinId::FetchGit,
+            BuiltinId::FetchTarball,
+            BuiltinId::FetchTree,
+            BuiltinId::FromTOML,
+            BuiltinId::Import,
+            BuiltinId::IsNull,
+            BuiltinId::Map,
+            BuiltinId::Placeholder,
+            BuiltinId::RemoveAttrs,
+            BuiltinId::ScopedImport,
+            BuiltinId::Throw,
+            BuiltinId::ToString,
+        ] {
+            let sym = self.interner.intern(bid.name());
+            self.globals.insert(sym, Value::builtin(bid as u16));
+        }
+
+        // Create `builtins` attrset first (without self-ref and `derivation`, then add both)
+        let builtins_sym = self.interner.intern("builtins");
+        let temp_set = self.heap.alloc_attrset(builtins_entries.clone());
+        self.globals.insert(builtins_sym, Value::attrset(temp_set));
+
+        // Native Rust `derivation` wrapper (semantically identical to `<nix/derivation.nix>`,
+        // zero interpreted wrapper overhead & single-pass attrset construction!).
+        let drv_fn = Value::builtin(BuiltinId::Derivation as u16);
+        let drv_sym = self.interner.intern("derivation");
+        self.globals.insert(drv_sym, drv_fn);
+        builtins_entries.push(AttrEntry {
+            key: drv_sym,
+            value: drv_fn,
+        });
+
+        // Finalize `builtins` with self-reference (`builtins.builtins`) via a lazy thunk!
+        let self_thunk = self.heap.alloc_placeholder_thunk();
+        builtins_entries.push(AttrEntry {
+            key: builtins_sym,
+            value: Value::thunk(self_thunk),
+        });
+        let final_builtins = Value::attrset(self.heap.alloc_attrset(builtins_entries));
+        self.heap.finish_thunk(self_thunk, final_builtins);
+        self.globals.insert(builtins_sym, final_builtins);
+    }
+
+    /// Evaluate a Nix expression string and return its WHNF `Value`.
+    pub fn eval_str(&mut self, src: &str) -> Result<Value, EvalError> {
+        self.eval_str_named("<string>", src)
+    }
+
+    pub fn eval_str_named(&mut self, name: &str, src: &str) -> Result<Value, EvalError> {
+        let source_id = self.sources.add(name, None, src.to_owned());
+        let chunk_id = self.compile_source(source_id, &[], None)?;
+        let val = self.run_chunk(chunk_id, FrameUpvalues::None, None)?;
+        self.force(val)
+    }
+
+    /// Evaluate a Nix file on disk and return its WHNF `Value`.
+    pub fn eval_file(&mut self, path: &Path) -> Result<Value, EvalError> {
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let file_path = if canon.is_dir() {
+            canon.join("default.nix")
+        } else {
+            canon
+        };
+        let text = self.vfs_read_to_string(&file_path).map_err(|e| {
+            EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!("cannot read '{}': {e}", file_path.display()),
+                0,
+                Span::default(),
+            )
+        })?;
+        let source_id = self.sources.add(
+            file_path.to_string_lossy().into_owned(),
+            Some(file_path),
+            text,
+        );
+        let chunk_id = self.compile_source(source_id, &[], None)?;
+        let val = self.run_chunk(chunk_id, FrameUpvalues::None, None)?;
+        self.force(val)
+    }
+
+    pub(crate) fn import_file(
+        &mut self,
+        path: &Path,
+        extra_scope: &[(StringId, Value)],
+        span: Span,
+        caller_source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        // Handle built-in virtual `<nix/...>` files (upstream Nix corepkgs).
+        if let Some(s) = path.to_str()
+            && let Some(virtual_src) = match s {
+                "<nix/fetchurl.nix>" => Some(FETCHURL_NIX),
+                "<nix/derivation.nix>" => Some(DERIVATION_NIX),
+                _ => None,
+            }
+        {
+            if extra_scope.is_empty()
+                && let Some(&cached) = self.import_cache.get(path)
+            {
+                return self.force(cached);
+            }
+            let val = self.eval_str_named(s, virtual_src)?;
+            if extra_scope.is_empty() {
+                self.import_cache.insert(path.to_path_buf(), val);
+            }
+            return Ok(val);
+        }
+
+        let remapped = self.remap_pending_store_path(path);
+        let resolved = if remapped.is_dir() {
+            remapped.join("default.nix")
+        } else {
+            remapped
+        };
+        let canon = resolved.canonicalize().unwrap_or(resolved);
+
+        if extra_scope.is_empty()
+            && let Some(&cached) = self.import_cache.get(&canon)
+        {
+            return self.force(cached);
+        }
+
+        let canon_str = canon.to_string_lossy().into_owned();
+        let is_immutable_store = extra_scope.is_empty() && canon_str.starts_with("/nix/store/");
+
+        // L1.5 persistent bytecode cache fast path for immutable `/nix/store/` files
+        // (including `NIX_PATH`'s `nixpkgs=` and locked flake inputs!): skips I/O, parse, AND compile!
+        let chunk_id = if is_immutable_store
+            && let Some(ref reader) = self.l15_reader
+            && let Some(blob) = reader.get_bytecode(&canon_str)
+        {
+            let source_id = self
+                .sources
+                .add(canon_str.clone(), Some(canon.clone()), String::new());
+            let base_chunk_id = self.chunks.len() as ChunkId;
+            if let Some(prog) = decode_program(&blob, base_chunk_id, source_id, &self.interner) {
+                if let Some(ref mut vfs) = self.vfs_trace {
+                    vfs.record_immutable_store_file(&canon);
+                }
+                self.profile.l15_bc_hits += 1;
+                self.profile.files_loaded += 1;
+                self.load_compiled_program(prog)
+            } else {
+                // Corrupt/version-mismatched blob: fall through to fresh compile.
+                let t_io = std::time::Instant::now();
+                let text = self.vfs_read_to_string(&canon).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!("cannot import '{}': {e}", canon.display()),
+                        caller_source_id,
+                        span,
+                    )
+                })?;
+                self.profile.io_ns += t_io.elapsed().as_nanos() as u64;
+                self.profile.files_loaded += 1;
+                let source_id = self
+                    .sources
+                    .add(canon_str.clone(), Some(canon.clone()), text);
+                self.compile_source(source_id, &[], Some(canon_str))?
+            }
+        } else {
+            let t_io = std::time::Instant::now();
+            let text = self.vfs_read_to_string(&canon).map_err(|e| {
+                EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("cannot import '{}': {e}", canon.display()),
+                    caller_source_id,
+                    span,
+                )
+            })?;
+            self.profile.io_ns += t_io.elapsed().as_nanos() as u64;
+            self.profile.files_loaded += 1;
+            let source_id = self
+                .sources
+                .add(canon_str.clone(), Some(canon.clone()), text);
+            let extra_names: Vec<StringId> = extra_scope.iter().map(|&(k, _)| k).collect();
+            let cache_key = if is_immutable_store && self.l15_reader.is_some() {
+                Some(canon_str)
+            } else {
+                None
+            };
+            let base_chunk_before = self.chunks.len();
+            let cid = self.compile_source(source_id, &extra_names, cache_key)?;
+            if !extra_scope.is_empty() {
+                let mut scope_map = FxHashMap::default();
+                for &(k, v) in extra_scope {
+                    scope_map.insert(k, v);
+                }
+                let rc = Rc::new(scope_map);
+                if self.chunk_scopes.len() < self.chunks.len() {
+                    self.chunk_scopes.resize(self.chunks.len(), None);
+                }
+                for slot in &mut self.chunk_scopes[base_chunk_before..self.chunks.len()] {
+                    *slot = Some(Rc::clone(&rc));
+                }
+            }
+            cid
+        };
+
+        let val = self
+            .run_chunk(chunk_id, FrameUpvalues::None, None)
+            .and_then(|v| self.force(v))?;
+        if extra_scope.is_empty() {
+            self.import_cache.insert(canon, val);
+        }
+        Ok(val)
+    }
+
+    fn compile_source(
+        &mut self,
+        source_id: SourceId,
+        extra_globals: &[StringId],
+        l15_cache_key: Option<String>,
+    ) -> Result<ChunkId, EvalError> {
+        let text = self.sources.get(source_id).unwrap().text.clone();
+        let t_parse = std::time::Instant::now();
+        let ast = parse(&text).map_err(|err| EvalError::Parse { err, source_id })?;
+        self.profile.parse_ns += t_parse.elapsed().as_nanos() as u64;
+        let base_chunk_id = self.chunks.len() as ChunkId;
+        let t_comp = std::time::Instant::now();
+        let prog = compile_with_globals(
+            &ast,
+            &text,
+            &self.interner,
+            source_id,
+            base_chunk_id,
+            &self.base_globals,
+            extra_globals,
+        )
+        .map_err(|err| EvalError::Compile { err, source_id })?;
+        self.profile.compile_ns += t_comp.elapsed().as_nanos() as u64;
+
+        if let Some(key) = l15_cache_key {
+            let blob = encode_program(&prog, base_chunk_id, &self.interner);
+            self.l15_pending_bc.push((key, blob));
+        }
+
+        Ok(self.load_compiled_program(prog))
+    }
+
+    fn load_compiled_program(&mut self, prog: CompiledProgram) -> ChunkId {
+        self.chunks.reserve(prog.chunks.len());
+        self.chunk_ic_base.reserve(prog.chunks.len());
+        self.chunk_const_base.reserve(prog.chunks.len());
+        let total_ic: usize = prog.chunks.iter().map(|c| c.num_ic_slots as usize).sum();
+        let total_consts: usize = prog.chunks.iter().map(|c| c.constants.len()).sum();
+        self.ic_table.reserve(total_ic);
+        self.key_slice_cache.reserve(total_consts);
+        for ch in prog.chunks {
+            let ic_len = ch.num_ic_slots as usize;
+            let ic_base = self.ic_table.len();
+            self.chunk_ic_base.push(ic_base);
+            self.ic_table.resize(ic_base + ic_len, 0);
+
+            let const_len = ch.constants.len();
+            let const_base = self.key_slice_cache.len();
+            self.chunk_const_base.push(const_base);
+            self.key_slice_cache
+                .resize(const_base + const_len, KeySliceEntry::Uninit);
+
+            #[cfg(feature = "jit")]
+            self.call_counts.push(0);
+            self.chunks.push(ch);
+        }
+        prog.root_chunk
+    }
+
+    /// Call a Nix function value with an attribute set constructed from `(name, Value)` pairs
+    /// (used for CLI `--arg` / `--argstr` application).
+    pub fn call_with_attr_args(
+        &mut self,
+        callee: Value,
+        args: Vec<(String, Value)>,
+    ) -> Result<Value, EvalError> {
+        let entries: Vec<AttrEntry> = args
+            .into_iter()
+            .map(|(k, v)| AttrEntry {
+                key: self.interner.intern(&k),
+                value: v,
+            })
+            .collect();
+        let arg_set = Value::attrset(self.heap.alloc_attrset(entries));
+        let res = self.call_value(callee, arg_set, Span::default(), 0)?;
+        self.force(res)
+    }
+
+    /// Call a Nix function with an empty attrset `{}` (used by `jix print-dev-env` / `shell.nix`).
+    pub fn call_with_empty_set(&mut self, callee: Value) -> Result<Value, EvalError> {
+        self.call_with_attr_args(callee, Vec::new())
+    }
+
+    /// Format a value as Nix syntax (set `strict = true` for `--strict` deep evaluation).
+    pub fn format_value(&mut self, val: Value, strict: bool) -> Result<String, EvalError> {
+        format_nix_value(self, val, strict)
+    }
+
+    /// Serialize a value to JSON string (matches `nix-instantiate --eval --json --strict`).
+    pub fn format_json(&mut self, val: Value) -> Result<String, EvalError> {
+        let (jv, _) = value_to_json(self, val, Span::default(), 0)?;
+        serde_json::to_string(&jv).map_err(|e| {
+            EvalError::runtime(RuntimeErrorKind::Other, e.to_string(), 0, Span::default())
+        })
+    }
+
+    /// Force a `Value` to Weak Head Normal Form (WHNF) via the lock-free `Thunk` state machine.
+    #[inline]
+    pub fn force(&mut self, mut val: Value) -> Result<Value, EvalError> {
+        while let Some(tid) = val.as_thunk() {
+            let chunk_id = match self.heap.try_claim_thunk(tid, self.thread_id) {
+                ThunkClaim::AlreadyEvaluated(v) => return Ok(v),
+                ThunkClaim::Claimed { chunk_id, .. } => chunk_id,
+                ThunkClaim::Cycle | ThunkClaim::Blackholed => {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::InfiniteRecursion,
+                        "infinite recursion encountered",
+                        0,
+                        Span::default(),
+                    ));
+                }
+                ThunkClaim::Contended => {
+                    unreachable!(
+                        "single-threaded Phase 1 VM cannot encounter cross-thread contention"
+                    )
+                }
+            };
+
+            match self.run_chunk(chunk_id, FrameUpvalues::Thunk(tid), None) {
+                Ok(v) => {
+                    let whnf = if v.is_thunk() {
+                        match self.force(v) {
+                            Ok(w) => w,
+                            Err(e) => {
+                                self.heap.reset_thunk_on_error(tid);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        v
+                    };
+                    self.heap.finish_thunk(tid, whnf);
+                    val = whnf;
+                }
+                Err(mut e) => {
+                    self.heap.reset_thunk_on_error(tid);
+                    if let EvalError::Runtime {
+                        kind: RuntimeErrorKind::InfiniteRecursion,
+                        ref mut source_id,
+                        ref mut span,
+                        ..
+                    } = e
+                    {
+                        let ch = &self.chunks[chunk_id as usize];
+                        if *source_id == 0 && *span == Span::default() {
+                            *source_id = ch.source_id;
+                            *span = ch.span;
+                        }
+                        let desc = match ch.name {
+                            Some(sym) => {
+                                format!("while evaluating '{}'", self.interner.resolve(sym))
+                            }
+                            None => "while evaluating a thunk".into(),
+                        };
+                        e.push_trace(StackFrameInfo {
+                            description: desc,
+                            source_id: ch.source_id,
+                            span: ch.span,
+                        });
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(val)
+    }
+
+    /// Deeply force a `Value` (lists and attrsets recursively), sparking parallel
+    /// lock-free `rayon` evaluation for independent list element thunks while
+    /// guarding against cyclic structures (matching CppNix `forceValueDeep`).
+    pub fn deep_force(&mut self, val: Value) -> Result<Value, EvalError> {
+        let mut visited_sets = FxHashSet::default();
+        let mut visited_lists = FxHashSet::default();
+        self.deep_force_rec(val, &mut visited_sets, &mut visited_lists)
+    }
+
+    fn deep_force_rec(
+        &mut self,
+        val: Value,
+        visited_sets: &mut FxHashSet<AttrSetId>,
+        visited_lists: &mut FxHashSet<ListId>,
+    ) -> Result<Value, EvalError> {
+        let val = self.force(val)?;
+        match val.tag() {
+            ValueTag::List => {
+                let lid = val.as_list().unwrap();
+                if !visited_lists.insert(lid) {
+                    return Ok(val);
+                }
+                let items: Vec<Value> = self.heap.list(lid).to_vec();
+                if items.len() >= 4 {
+                    // Warm shared outer thunks (e.g. recursive closures) on element 0 first,
+                    // then speculatively force remaining unevaluated thunks in parallel!
+                    self.deep_force_rec(items[0], visited_sets, visited_lists)?;
+                    let pending_thunks: Vec<ThunkId> =
+                        items[1..].iter().filter_map(|v| v.as_thunk()).collect();
+                    if pending_thunks.len() >= 2 {
+                        let frozen = self.heap.freeze();
+                        parallel_force_thunks(
+                            frozen,
+                            &self.chunks,
+                            &self.globals,
+                            &pending_thunks,
+                            #[cfg(feature = "jit")]
+                            self.jit.as_ref(),
+                        );
+                    }
+                    for &item in &items[1..] {
+                        self.deep_force_rec(item, visited_sets, visited_lists)?;
+                    }
+                } else {
+                    for item in items {
+                        self.deep_force_rec(item, visited_sets, visited_lists)?;
+                    }
+                }
+            }
+            ValueTag::AttrSet => {
+                let aid = val.as_attrset().unwrap();
+                if !visited_sets.insert(aid) {
+                    return Ok(val);
+                }
+                let vals: Vec<Value> = self.heap.attrset_values(aid).to_vec();
+                for v in vals {
+                    self.deep_force_rec(v, visited_sets, visited_lists)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(val)
+    }
+
+    pub(crate) fn make_call_thunk(
+        &mut self,
+        func: Value,
+        arg: Value,
+        _span: Span,
+        _source_id: SourceId,
+    ) -> Value {
+        let tid = self
+            .heap
+            .alloc_thunk(self.call1_thunk_chunk, &[func, arg], &[]);
+        Value::thunk(tid)
+    }
+
+    pub(crate) fn make_call2_thunk(
+        &mut self,
+        func: Value,
+        arg1: Value,
+        arg2: Value,
+        _span: Span,
+        _source_id: SourceId,
+    ) -> Value {
+        let tid = self
+            .heap
+            .alloc_thunk(self.call2_thunk_chunk, &[func, arg1, arg2], &[]);
+        Value::thunk(tid)
+    }
+
+    /// Core register bytecode dispatch loop.
+    fn run_chunk(
+        &mut self,
+        chunk_id: ChunkId,
+        frame_upvalues: FrameUpvalues,
+        arg: Option<Value>,
+    ) -> Result<Value, EvalError> {
+        let num_regs = self.chunks[chunk_id as usize].num_regs as usize;
+        let source_id = self.chunks[chunk_id as usize].source_id;
+        let base = self.reg_stack.len();
+        self.reg_stack.resize(base + num_regs, Value::null());
+        if let Some(a) = arg
+            && num_regs > 0
+        {
+            self.reg_stack[base] = a;
+        }
+
+        // Lexical `with` isolation: a closure/thunk ONLY sees the `with` scopes
+        // captured at its definition site, never the caller's `with` scopes.
+        let saved_with_base = self.with_base;
+        let saved_with_len = self.with_stack.len();
+        let saved_with_cache = self.with_slice_cache;
+        self.with_base = saved_with_len;
+        self.with_slice_cache = None;
+        match frame_upvalues {
+            FrameUpvalues::None => {}
+            FrameUpvalues::Closure(cid) => {
+                let ws = self.heap.closure_with_stack(cid);
+                if !ws.is_empty() {
+                    self.with_stack.extend_from_slice(ws);
+                }
+            }
+            FrameUpvalues::Thunk(tid) => {
+                let ws = self.heap.thunk_with_stack(tid);
+                if !ws.is_empty() {
+                    self.with_stack.extend_from_slice(ws);
+                }
+            }
+        }
+
+        let profiling = self.profiler.is_some();
+        if let Some(ref mut prof) = self.profiler {
+            prof.enter_chunk(
+                &self.chunks[chunk_id as usize],
+                &self.sources,
+                &self.interner,
+            );
+        }
+        let result = self.exec_loop(chunk_id, source_id, base, frame_upvalues);
+        if profiling && let Some(ref mut prof) = self.profiler {
+            prof.exit_chunk();
+        }
+
+        self.with_stack.truncate(saved_with_len);
+        self.with_base = saved_with_base;
+        self.with_slice_cache = saved_with_cache;
+        self.reg_stack.truncate(base);
+        result
+    }
+
+    #[inline]
+    fn current_with_slice(&mut self) -> ArenaSlice<Value> {
+        if self.with_base >= self.with_stack.len() {
+            return ArenaSlice::empty();
+        }
+        if let Some(cached) = self.with_slice_cache {
+            return cached;
+        }
+        let s = self
+            .heap
+            .intern_value_slice(&self.with_stack[self.with_base..]);
+        self.with_slice_cache = Some(s);
+        s
+    }
+
+    fn exec_loop(
+        &mut self,
+        mut chunk_id: ChunkId,
+        mut source_id: SourceId,
+        base: usize,
+        mut frame_upvalues: FrameUpvalues,
+    ) -> Result<Value, EvalError> {
+        let mut pc: usize = 0;
+        let mut tail_calls: u32 = 0;
+        const MAX_TAIL_CALLS: u32 = 250_000;
+
+        loop {
+            let op = self.chunks[chunk_id as usize].code[pc];
+            let op_pc = pc;
+            pc += 1;
+
+            match op {
+                Op::LoadNull { dst } => {
+                    self.reg_stack[base + dst as usize] = Value::null();
+                }
+                Op::LoadBool { dst, val } => {
+                    self.reg_stack[base + dst as usize] = Value::bool(val);
+                }
+                Op::LoadInt { dst, val } => {
+                    self.reg_stack[base + dst as usize] = Value::int_inline(val as i64);
+                }
+                Op::LoadConst { dst, idx } => {
+                    let v = match &self.chunks[chunk_id as usize].constants[idx as usize] {
+                        &Constant::Int(n) => self.heap.make_int(n),
+                        &Constant::Float(f) => Value::float(f),
+                        &Constant::String(sid) => Value::string_plain(sid),
+                        &Constant::Path { text, is_home } => {
+                            let raw = self.interner.resolve(text).to_owned();
+                            let resolved = self.resolve_path_literal(&raw, is_home, source_id);
+                            Value::path(self.heap.alloc_path(&resolved))
+                        }
+                        &Constant::SearchPath(target_sid) => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let target = self.interner.resolve(target_sid).to_owned();
+                            let found = self.resolve_search_path(&target, span, source_id)?;
+                            Value::path(self.heap.alloc_path(&found))
+                        }
+                        Constant::KeyList(_) | Constant::DynAttrPlan(_) => {
+                            unreachable!("non-value constant loaded via LoadConst")
+                        }
+                    };
+                    self.reg_stack[base + dst as usize] = v;
+                }
+                Op::LoadGlobal { dst, name } => {
+                    let scoped = if !self.chunk_scopes.is_empty()
+                        && let Some(Some(scope)) = self.chunk_scopes.get(chunk_id as usize)
+                    {
+                        scope.get(&name).copied()
+                    } else {
+                        None
+                    };
+                    let v = match scoped.or_else(|| self.globals.get(&name).copied()) {
+                        Some(v) => v,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            return Err(EvalError::runtime(
+                                RuntimeErrorKind::UndefinedVariable,
+                                format!("undefined variable '{}'", self.interner.resolve(name)),
+                                source_id,
+                                span,
+                            ));
+                        }
+                    };
+                    self.reg_stack[base + dst as usize] = v;
+                }
+                Op::LoadCurPos { dst } => {
+                    let span = self.chunks[chunk_id as usize].spans[op_pc];
+                    let pos = self.make_pos_attrset(source_id, span);
+                    self.reg_stack[base + dst as usize] = pos;
+                }
+                Op::LoadUpvalue { dst, idx } => {
+                    let v = match frame_upvalues {
+                        FrameUpvalues::Closure(cid) => {
+                            self.heap.closure_upvalues(cid)[idx as usize]
+                        }
+                        FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalues(tid)[idx as usize],
+                        FrameUpvalues::None => unreachable!("LoadUpvalue without closure/thunk"),
+                    };
+                    self.reg_stack[base + dst as usize] = v;
+                }
+                Op::Move { dst, src } => {
+                    self.reg_stack[base + dst as usize] = self.reg_stack[base + src as usize];
+                }
+
+                // --- Thunks & Closures ---
+                Op::MakeThunk {
+                    dst,
+                    chunk,
+                    upvalues_start,
+                    upvalues_len,
+                } => {
+                    let ws = self.current_with_slice();
+                    let s = base + upvalues_start as usize;
+                    let uvs = &self.reg_stack[s..s + upvalues_len as usize];
+                    let tid = self.heap.alloc_thunk_with_slice(chunk, uvs, ws);
+                    self.reg_stack[base + dst as usize] = Value::thunk(tid);
+                }
+                Op::AllocThunk { dst } => {
+                    let tid = self.heap.alloc_placeholder_thunk();
+                    self.reg_stack[base + dst as usize] = Value::thunk(tid);
+                }
+                Op::InitThunk {
+                    thunk,
+                    chunk,
+                    upvalues_start,
+                    upvalues_len,
+                } => {
+                    let ws = self.current_with_slice();
+                    let tid = self.reg_stack[base + thunk as usize]
+                        .as_thunk()
+                        .expect("InitThunk expects placeholder thunk");
+                    let s = base + upvalues_start as usize;
+                    let uvs = &self.reg_stack[s..s + upvalues_len as usize];
+                    self.heap.init_thunk_with_slice(tid, chunk, uvs, ws);
+                }
+                Op::MakeClosure {
+                    dst,
+                    chunk,
+                    upvalues_start,
+                    upvalues_len,
+                } => {
+                    let ws = self.current_with_slice();
+                    let s = base + upvalues_start as usize;
+                    let uvs = &self.reg_stack[s..s + upvalues_len as usize];
+                    let cid = self.heap.alloc_closure_with_slice(chunk, uvs, ws);
+                    self.reg_stack[base + dst as usize] = Value::closure(cid);
+                }
+                Op::Force { dst, src } => {
+                    let v = self.reg_stack[base + src as usize];
+                    let forced = if v.is_thunk() { self.force(v)? } else { v };
+                    self.reg_stack[base + dst as usize] = forced;
+                }
+
+                // --- Arithmetic & Logic (inline NaN-boxed i47 fast paths) ---
+                Op::Add { dst, lhs, rhs } => {
+                    let a = self.reg_stack[base + lhs as usize];
+                    let b = self.reg_stack[base + rhs as usize];
+                    if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int())
+                        && let Some(sum) = x.checked_add(y)
+                        && let Some(v) = Value::try_inline_int(sum)
+                    {
+                        self.reg_stack[base + dst as usize] = v;
+                    } else {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let res = self.op_add(a, b, span, source_id)?;
+                        self.reg_stack[base + dst as usize] = res;
+                    }
+                }
+                Op::Sub { dst, lhs, rhs } => {
+                    let a = self.reg_stack[base + lhs as usize];
+                    let b = self.reg_stack[base + rhs as usize];
+                    if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int())
+                        && let Some(diff) = x.checked_sub(y)
+                        && let Some(v) = Value::try_inline_int(diff)
+                    {
+                        self.reg_stack[base + dst as usize] = v;
+                    } else {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let res = self.op_sub(a, b, span, source_id)?;
+                        self.reg_stack[base + dst as usize] = res;
+                    }
+                }
+                Op::Mul { dst, lhs, rhs } => {
+                    let a = self.reg_stack[base + lhs as usize];
+                    let b = self.reg_stack[base + rhs as usize];
+                    if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int())
+                        && let Some(prod) = x.checked_mul(y)
+                        && let Some(v) = Value::try_inline_int(prod)
+                    {
+                        self.reg_stack[base + dst as usize] = v;
+                    } else {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let res = self.op_mul(a, b, span, source_id)?;
+                        self.reg_stack[base + dst as usize] = res;
+                    }
+                }
+                Op::Div { dst, lhs, rhs } => {
+                    let span = self.chunks[chunk_id as usize].spans[op_pc];
+                    let a = self.reg_stack[base + lhs as usize];
+                    let b = self.reg_stack[base + rhs as usize];
+                    let res = self.op_div(a, b, span, source_id)?;
+                    self.reg_stack[base + dst as usize] = res;
+                }
+                Op::Neg { dst, src } => {
+                    let v = self.force(self.reg_stack[base + src as usize])?;
+                    let res = match v.tag() {
+                        ValueTag::Int => {
+                            let n = self.heap.get_int(v).unwrap();
+                            let neg = n.checked_neg().ok_or_else(|| {
+                                let span = self.chunks[chunk_id as usize].spans[op_pc];
+                                EvalError::runtime(
+                                    RuntimeErrorKind::Other,
+                                    "integer overflow in negation",
+                                    source_id,
+                                    span,
+                                )
+                            })?;
+                            self.heap.make_int(neg)
+                        }
+                        ValueTag::Float => Value::float(-v.as_float().unwrap()),
+                        _ => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            return Err(self.type_err("a number", v, span, source_id));
+                        }
+                    };
+                    self.reg_stack[base + dst as usize] = res;
+                }
+                Op::Not { dst, src } => {
+                    let v = self.reg_stack[base + src as usize];
+                    let b = match v.as_bool() {
+                        Some(b) => b,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            self.expect_bool(v, span, source_id)?
+                        }
+                    };
+                    self.reg_stack[base + dst as usize] = Value::bool(!b);
+                }
+                Op::Eq { dst, lhs, rhs } => {
+                    let a = self.reg_stack[base + lhs as usize];
+                    let b = self.reg_stack[base + rhs as usize];
+                    if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
+                        self.reg_stack[base + dst as usize] = Value::bool(x == y);
+                    } else {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let eq = self.values_equal(a, b, span, source_id)?;
+                        self.reg_stack[base + dst as usize] = Value::bool(eq);
+                    }
+                }
+                Op::Neq { dst, lhs, rhs } => {
+                    let a = self.reg_stack[base + lhs as usize];
+                    let b = self.reg_stack[base + rhs as usize];
+                    if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
+                        self.reg_stack[base + dst as usize] = Value::bool(x != y);
+                    } else {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let eq = self.values_equal(a, b, span, source_id)?;
+                        self.reg_stack[base + dst as usize] = Value::bool(!eq);
+                    }
+                }
+                Op::Lt { dst, lhs, rhs } => {
+                    let a = self.reg_stack[base + lhs as usize];
+                    let b = self.reg_stack[base + rhs as usize];
+                    if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
+                        self.reg_stack[base + dst as usize] = Value::bool(x < y);
+                    } else {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let ord = self.compare_values(a, b, span, source_id)?;
+                        self.reg_stack[base + dst as usize] = Value::bool(ord == Ordering::Less);
+                    }
+                }
+                Op::Le { dst, lhs, rhs } => {
+                    let a = self.reg_stack[base + lhs as usize];
+                    let b = self.reg_stack[base + rhs as usize];
+                    if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
+                        self.reg_stack[base + dst as usize] = Value::bool(x <= y);
+                    } else {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let ord = self.compare_values(a, b, span, source_id)?;
+                        self.reg_stack[base + dst as usize] = Value::bool(ord != Ordering::Greater);
+                    }
+                }
+                Op::Gt { dst, lhs, rhs } => {
+                    let a = self.reg_stack[base + lhs as usize];
+                    let b = self.reg_stack[base + rhs as usize];
+                    if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
+                        self.reg_stack[base + dst as usize] = Value::bool(x > y);
+                    } else {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let ord = self.compare_values(a, b, span, source_id)?;
+                        self.reg_stack[base + dst as usize] = Value::bool(ord == Ordering::Greater);
+                    }
+                }
+                Op::Ge { dst, lhs, rhs } => {
+                    let a = self.reg_stack[base + lhs as usize];
+                    let b = self.reg_stack[base + rhs as usize];
+                    if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
+                        self.reg_stack[base + dst as usize] = Value::bool(x >= y);
+                    } else {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let ord = self.compare_values(a, b, span, source_id)?;
+                        self.reg_stack[base + dst as usize] = Value::bool(ord != Ordering::Less);
+                    }
+                }
+
+                // --- Strings & Paths ---
+                Op::ConcatStrings { dst, start, len } => {
+                    let mut buf = String::new();
+                    let mut ctx = 0u32;
+                    for i in 0..len as usize {
+                        let v = self.reg_stack[base + start as usize + i];
+                        if let Some(sid) = v.as_plain_string() {
+                            buf.push_str(self.interner.resolve(sid));
+                        } else if let Some((sid, pctx)) = self.heap.get_string(v) {
+                            buf.push_str(self.interner.resolve(sid));
+                            ctx = self.heap.contexts.merge(ctx, pctx);
+                        } else {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let (part, pctx) = self.coerce_to_string(v, false, span, source_id)?;
+                            buf.push_str(&part);
+                            ctx = self.heap.contexts.merge(ctx, pctx);
+                        }
+                    }
+                    let sid = self.interner.intern(&buf);
+                    self.reg_stack[base + dst as usize] = self.heap.make_string(sid, ctx);
+                }
+                Op::ConcatPaths {
+                    dst,
+                    start,
+                    len,
+                    is_home,
+                } => {
+                    let span = self.chunks[chunk_id as usize].spans[op_pc];
+                    let mut buf = String::new();
+                    for i in 0..len as usize {
+                        let v = self.reg_stack[base + start as usize + i];
+                        let (part, ctx) =
+                            self.coerce_to_string_opts(v, false, false, span, source_id)?;
+                        if ctx != 0 {
+                            return Err(EvalError::runtime(
+                                RuntimeErrorKind::Other,
+                                "a string that refers to a store path cannot be appended to a path",
+                                source_id,
+                                span,
+                            ));
+                        }
+                        buf.push_str(&part);
+                    }
+                    let resolved = self.resolve_path_literal(&buf, is_home, source_id);
+                    let pid = self.heap.alloc_path(&resolved);
+                    self.reg_stack[base + dst as usize] = Value::path(pid);
+                }
+
+                // --- Lists ---
+                Op::MakeList { dst, start, len } => {
+                    let s = base + start as usize;
+                    let lid = self.heap.alloc_list(&self.reg_stack[s..s + len as usize]);
+                    self.reg_stack[base + dst as usize] = Value::list(lid);
+                }
+                Op::ListConcat { dst, lhs, rhs } => {
+                    let lv = self.reg_stack[base + lhs as usize];
+                    let rv = self.reg_stack[base + rhs as usize];
+                    let l1 = match lv.as_list() {
+                        Some(id) => id,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            self.expect_list(lv, span, source_id)?
+                        }
+                    };
+                    let l2 = match rv.as_list() {
+                        Some(id) => id,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            self.expect_list(rv, span, source_id)?
+                        }
+                    };
+                    let lid = self.heap.alloc_list_concat(l1, l2);
+                    self.reg_stack[base + dst as usize] = Value::list(lid);
+                }
+
+                // --- AttrSets (Zero-copy SoA + cached immutable key slices!) ---
+                Op::MakeStaticAttrSet {
+                    dst,
+                    keys_const,
+                    vals_start,
+                    len,
+                } => {
+                    let cache_idx = self.chunk_const_base[chunk_id as usize] + keys_const as usize;
+                    if matches!(self.key_slice_cache[cache_idx], KeySliceEntry::Uninit) {
+                        let keys =
+                            match &self.chunks[chunk_id as usize].constants[keys_const as usize] {
+                                Constant::KeyList(ks) => ks.as_slice(),
+                                _ => unreachable!(),
+                            };
+                        let is_sorted = keys.windows(2).all(|w| w[0] < w[1]);
+                        if is_sorted {
+                            let interned = self.heap.intern_key_slice(keys);
+                            self.key_slice_cache[cache_idx] = KeySliceEntry::Sorted(interned);
+                        } else {
+                            // Relocated L1.5 cached chunk whose session StringId order differs:
+                            // compute sorted key slice + value permutation once!
+                            let mut pairs: Vec<(StringId, u16)> = keys
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &k)| (k, i as u16))
+                                .collect();
+                            pairs.sort_unstable_by_key(|&(k, _)| k);
+                            let sorted_keys: Vec<StringId> =
+                                pairs.iter().map(|&(k, _)| k).collect();
+                            let perm: Box<[u16]> = pairs.iter().map(|&(_, idx)| idx).collect();
+                            let interned = self.heap.intern_key_slice(&sorted_keys);
+                            self.key_slice_cache[cache_idx] = KeySliceEntry::Permuted {
+                                keys: interned,
+                                perm,
+                            };
+                        }
+                    }
+                    let s = base + vals_start as usize;
+                    let vals = &self.reg_stack[s..s + len as usize];
+                    let aid = match &self.key_slice_cache[cache_idx] {
+                        KeySliceEntry::Sorted(ks) => self.heap.alloc_attrset_with_keys(*ks, vals),
+                        KeySliceEntry::Permuted { keys, perm } => self
+                            .heap
+                            .alloc_attrset_with_keys_permuted(*keys, vals, perm),
+                        KeySliceEntry::Uninit => unreachable!(),
+                    };
+                    self.record_attrset_origin(
+                        aid,
+                        AttrSetOrigin::Static {
+                            chunk_id,
+                            keys_const,
+                        },
+                    );
+                    self.reg_stack[base + dst as usize] = Value::attrset(aid);
+                }
+                Op::MakeDynAttrSet {
+                    dst,
+                    plan_const,
+                    regs_start,
+                    regs_len,
+                } => {
+                    let plan: Vec<DynAttrEntry> =
+                        match &self.chunks[chunk_id as usize].constants[plan_const as usize] {
+                            Constant::DynAttrPlan(p) => p.clone(),
+                            _ => unreachable!(),
+                        };
+                    let s = base + regs_start as usize;
+                    let window: Vec<Value> = self.reg_stack[s..s + regs_len as usize].to_vec();
+                    let aid = self.build_dynamic_attrset(&plan, &window, source_id)?;
+                    self.reg_stack[base + dst as usize] = Value::attrset(aid);
+                }
+                Op::AttrSelect {
+                    dst,
+                    set,
+                    key,
+                    ic_slot,
+                } => {
+                    let sv = self.reg_stack[base + set as usize];
+                    let aid = match sv.as_attrset() {
+                        Some(id) => id,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            self.expect_attrset(sv, span, source_id)?
+                        }
+                    };
+                    let ic_idx = self.chunk_ic_base[chunk_id as usize] + ic_slot as usize;
+                    let hint = self.ic_table[ic_idx];
+                    match self.heap.attrset_get_cached(aid, key, hint) {
+                        Some((matched_idx, val)) => {
+                            self.ic_table[ic_idx] = matched_idx;
+                            self.reg_stack[base + dst as usize] = val;
+                        }
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let missing = self.interner.resolve(key).to_owned();
+                            let mut err = EvalError::runtime(
+                                RuntimeErrorKind::MissingAttribute,
+                                format!("attribute '{missing}' missing"),
+                                source_id,
+                                span,
+                            );
+                            if let Some(suggestion) = self.suggest_attr_key(aid, &missing) {
+                                err = err.with_hint(format!("did you mean '{suggestion}'?"));
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                Op::AttrSelectDyn { dst, set, key } => {
+                    let span = self.chunks[chunk_id as usize].spans[op_pc];
+                    let aid =
+                        self.expect_attrset(self.reg_stack[base + set as usize], span, source_id)?;
+                    let (key_sid, _) =
+                        self.expect_string(self.reg_stack[base + key as usize], span, source_id)?;
+                    match self.heap.attrset_get(aid, key_sid) {
+                        Some(val) => {
+                            self.reg_stack[base + dst as usize] = val;
+                        }
+                        None => {
+                            let missing = self.interner.resolve(key_sid).to_owned();
+                            let mut err = EvalError::runtime(
+                                RuntimeErrorKind::MissingAttribute,
+                                format!("attribute '{missing}' missing"),
+                                source_id,
+                                span,
+                            );
+                            if let Some(suggestion) = self.suggest_attr_key(aid, &missing) {
+                                err = err.with_hint(format!("did you mean '{suggestion}'?"));
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                Op::TryAttrSelect {
+                    dst,
+                    set,
+                    key,
+                    on_missing,
+                } => {
+                    let sv = self.reg_stack[base + set as usize];
+                    let set_val = if sv.is_thunk() { self.force(sv)? } else { sv };
+                    if let Some(aid) = set_val.as_attrset()
+                        && let Some(val) = self.heap.attrset_get(aid, key)
+                    {
+                        self.reg_stack[base + dst as usize] = val;
+                    } else {
+                        pc = (pc as isize + on_missing as isize) as usize;
+                    }
+                }
+                Op::TryAttrSelectDyn {
+                    dst,
+                    set,
+                    key,
+                    on_missing,
+                } => {
+                    let sv = self.reg_stack[base + set as usize];
+                    let set_val = if sv.is_thunk() { self.force(sv)? } else { sv };
+                    if let Some(aid) = set_val.as_attrset() {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let (key_sid, _) = self.expect_string(
+                            self.reg_stack[base + key as usize],
+                            span,
+                            source_id,
+                        )?;
+                        if let Some(val) = self.heap.attrset_get(aid, key_sid) {
+                            self.reg_stack[base + dst as usize] = val;
+                        } else {
+                            pc = (pc as isize + on_missing as isize) as usize;
+                        }
+                    } else {
+                        pc = (pc as isize + on_missing as isize) as usize;
+                    }
+                }
+                Op::AttrUpdate { dst, lhs, rhs } => {
+                    let lv = self.reg_stack[base + lhs as usize];
+                    let rv = self.reg_stack[base + rhs as usize];
+                    let l = match lv.as_attrset() {
+                        Some(id) => id,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            self.expect_attrset(lv, span, source_id)?
+                        }
+                    };
+                    let r = match rv.as_attrset() {
+                        Some(id) => id,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            self.expect_attrset(rv, span, source_id)?
+                        }
+                    };
+                    let merged = self.heap.attrset_update(l, r);
+                    self.profile.update_calls += 1;
+                    self.reg_stack[base + dst as usize] = Value::attrset(merged);
+                }
+
+                // --- Dynamic `with` scope ---
+                Op::PushWith { env } => {
+                    let v = self.reg_stack[base + env as usize];
+                    self.with_stack.push(v);
+                    self.with_slice_cache = None;
+                }
+                Op::PopWith => {
+                    self.with_stack.pop();
+                    self.with_slice_cache = None;
+                }
+                Op::ResolveWith { dst, name } => {
+                    let mut found = None;
+                    let top = self.with_stack.len();
+                    for idx in (self.with_base..top).rev() {
+                        let env = self.with_stack[idx];
+                        let aid = match env.as_attrset() {
+                            Some(id) => id,
+                            None => {
+                                let span = self.chunks[chunk_id as usize].spans[op_pc];
+                                let id = self.expect_attrset(env, span, source_id)?;
+                                // Cache forced attrset back into the with_stack slot so subsequent
+                                // lookups in the same `with` block skip `force()` completely!
+                                self.with_stack[idx] = Value::attrset(id);
+                                self.with_slice_cache = None;
+                                id
+                            }
+                        };
+                        if let Some(v) = self.heap.attrset_get(aid, name) {
+                            found = Some(v);
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(v) => self.reg_stack[base + dst as usize] = v,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            return Err(EvalError::runtime(
+                                RuntimeErrorKind::UndefinedVariable,
+                                format!("undefined variable '{}'", self.interner.resolve(name)),
+                                source_id,
+                                span,
+                            ));
+                        }
+                    }
+                }
+
+                // --- Pattern Lambda Checks ---
+                Op::CheckAttrSet { src } => {
+                    let sv = self.reg_stack[base + src as usize];
+                    let v = if sv.is_thunk() { self.force(sv)? } else { sv };
+                    if v.tag() != ValueTag::AttrSet {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        return Err(self.type_err("a set", v, span, source_id));
+                    }
+                }
+                Op::CheckNoExtraAttrs { set, allowed_const } => {
+                    let aid = self.reg_stack[base + set as usize].as_attrset().unwrap();
+                    let allowed =
+                        match &self.chunks[chunk_id as usize].constants[allowed_const as usize] {
+                            Constant::KeyList(ks) => ks.as_slice(),
+                            _ => unreachable!(),
+                        };
+                    // Both `keys` and `allowed` are sorted ascending by `StringId` -> O(n + m) merge!
+                    let keys = self.heap.attrset_keys(aid);
+                    let mut j = 0;
+                    for &k in keys {
+                        while j < allowed.len() && allowed[j] < k {
+                            j += 1;
+                        }
+                        if j >= allowed.len() || allowed[j] != k {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let bad = self.interner.resolve(k).to_owned();
+                            let mut err = EvalError::runtime(
+                                RuntimeErrorKind::TypeError,
+                                format!("function called with unexpected argument '{bad}'"),
+                                source_id,
+                                span,
+                            );
+                            if let Some(suggestion) = suggest_closest(
+                                &bad,
+                                allowed.iter().map(|&s| self.interner.resolve(s)),
+                            ) {
+                                err = err.with_hint(format!("did you mean '{suggestion}'?"));
+                            }
+                            return Err(err);
+                        }
+                        j += 1;
+                    }
+                }
+                Op::RequireAttr { dst, set, key } => {
+                    let aid = self.reg_stack[base + set as usize].as_attrset().unwrap();
+                    match self.heap.attrset_get(aid, key) {
+                        Some(v) => self.reg_stack[base + dst as usize] = v,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            return Err(EvalError::runtime(
+                                RuntimeErrorKind::MissingAttribute,
+                                format!(
+                                    "function called without required argument '{}'",
+                                    self.interner.resolve(key)
+                                ),
+                                source_id,
+                                span,
+                            ));
+                        }
+                    }
+                }
+                Op::SelectAttrOrJump {
+                    dst,
+                    set,
+                    key,
+                    on_missing,
+                } => {
+                    let aid = self.reg_stack[base + set as usize].as_attrset().unwrap();
+                    match self.heap.attrset_get(aid, key) {
+                        Some(v) => self.reg_stack[base + dst as usize] = v,
+                        None => {
+                            pc = (pc as isize + on_missing as isize) as usize;
+                        }
+                    }
+                }
+
+                // --- Control Flow & Calls ---
+                Op::Jump { offset } => {
+                    pc = (pc as isize + offset as isize) as usize;
+                }
+                Op::JumpIfFalse { cond, offset } => {
+                    let v = self.reg_stack[base + cond as usize];
+                    let b = match v.as_bool() {
+                        Some(b) => b,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            self.expect_bool(v, span, source_id)?
+                        }
+                    };
+                    if !b {
+                        pc = (pc as isize + offset as isize) as usize;
+                    }
+                }
+                Op::JumpIfTrue { cond, offset } => {
+                    let v = self.reg_stack[base + cond as usize];
+                    let b = match v.as_bool() {
+                        Some(b) => b,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            self.expect_bool(v, span, source_id)?
+                        }
+                    };
+                    if b {
+                        pc = (pc as isize + offset as isize) as usize;
+                    }
+                }
+                Op::Call { dst, callee, arg } => {
+                    let f = self.reg_stack[base + callee as usize];
+                    let a = self.reg_stack[base + arg as usize];
+                    let span = self.chunks[chunk_id as usize].spans[op_pc];
+                    let res = self.call_value(f, a, span, source_id)?;
+                    self.reg_stack[base + dst as usize] = res;
+                }
+                Op::TailCall { callee, arg } => {
+                    let fv = self.reg_stack[base + callee as usize];
+                    let f = if fv.is_thunk() { self.force(fv)? } else { fv };
+                    let a = self.reg_stack[base + arg as usize];
+                    if let Some(cid) = f.as_closure() {
+                        tail_calls += 1;
+                        if tail_calls > MAX_TAIL_CALLS {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            return Err(EvalError::runtime(
+                                RuntimeErrorKind::InfiniteRecursion,
+                                "infinite recursion encountered (max tail call depth exceeded)",
+                                source_id,
+                                span,
+                            ));
+                        }
+                        let next_chunk = self.heap.closure_chunk(cid);
+                        let next_regs = self.chunks[next_chunk as usize].num_regs as usize;
+                        self.reg_stack.resize(base + next_regs, Value::null());
+                        if next_regs > 0 {
+                            self.reg_stack[base] = a;
+                        }
+                        self.with_stack.truncate(self.with_base);
+                        self.with_slice_cache = None;
+                        let ws = self.heap.closure_with_stack(cid);
+                        if !ws.is_empty() {
+                            self.with_stack.extend_from_slice(ws);
+                        }
+                        chunk_id = next_chunk;
+                        source_id = self.chunks[next_chunk as usize].source_id;
+                        frame_upvalues = FrameUpvalues::Closure(cid);
+                        pc = 0;
+                    } else {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        return self.call_value(f, a, span, source_id);
+                    }
+                }
+                Op::Assert { cond } => {
+                    let v = self.reg_stack[base + cond as usize];
+                    let b = match v.as_bool() {
+                        Some(b) => b,
+                        None => {
+                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            self.expect_bool(v, span, source_id)?
+                        }
+                    };
+                    if !b {
+                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::AssertionFailed,
+                            "assertion failed",
+                            source_id,
+                            span,
+                        ));
+                    }
+                }
+                Op::Return { src } => {
+                    return Ok(self.reg_stack[base + src as usize]);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn call_value(
+        &mut self,
+        callee: Value,
+        arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let callee = if callee.is_thunk() {
+            self.force(callee)?
+        } else {
+            callee
+        };
+        match callee.tag() {
+            ValueTag::Closure => {
+                let cid = callee.as_closure().unwrap();
+                let chunk_id = self.heap.closure_chunk(cid);
+
+                // Optional Tier 1 Cranelift JIT hot-path dispatch (lazily initialized on first hot fn!).
+                #[cfg(feature = "jit")]
+                if let Some(arg_int) = arg.as_inline_int() {
+                    const HOT_JIT_THRESHOLD: u32 = 32;
+                    let cnt = &mut self.call_counts[chunk_id as usize];
+                    *cnt = cnt.saturating_add(1);
+                    if *cnt >= HOT_JIT_THRESHOLD {
+                        let compiled = if *cnt == HOT_JIT_THRESHOLD {
+                            if !self.jit_init_attempted {
+                                self.jit_init_attempted = true;
+                                self.jit = jix_jit::JitEngine::new().ok();
+                            }
+                            let ch = &self.chunks[chunk_id as usize];
+                            self.jit.as_mut().and_then(|j| j.try_compile(ch))
+                        } else {
+                            self.jit.as_ref().and_then(|j| j.get(chunk_id))
+                        };
+                        if let Some(cfn) = compiled {
+                            let self_ok = match cfn.self_upvalue_idx {
+                                None => true,
+                                Some(uv_idx) => {
+                                    let uv = self.heap.closure_upvalues(cid)[uv_idx as usize];
+                                    let resolved = if uv.is_thunk() { self.force(uv)? } else { uv };
+                                    resolved.as_closure() == Some(cid)
+                                }
+                            };
+                            if self_ok
+                                && let Some(res_int) = jix_jit::JitEngine::call_int(cfn, arg_int)
+                            {
+                                return Ok(Value::int_inline(res_int));
+                            }
+                        }
+                    }
+                }
+
+                self.run_chunk(chunk_id, FrameUpvalues::Closure(cid), Some(arg))
+                    .map_err(|mut e| {
+                        e.push_trace(StackFrameInfo {
+                            description: "while calling a function".into(),
+                            source_id,
+                            span,
+                        });
+                        e
+                    })
+            }
+            ValueTag::Builtin => {
+                let (raw_id, partial_opt) = callee.as_builtin().unwrap();
+                let bid = BuiltinId::from_u16(raw_id).expect("valid builtin id");
+                // Stack-allocated argument array (max Nix builtin arity is 3 -> ZERO Vec mallocs!).
+                let mut args_buf = [Value::null(); 4];
+                let mut n = 0usize;
+                if let Some(pid) = partial_opt {
+                    let prev = self.heap.partial_builtin_args(pid);
+                    n = prev.len();
+                    args_buf[..n].copy_from_slice(prev);
+                }
+                args_buf[n] = arg;
+                n += 1;
+                if n < bid.arity() {
+                    let pid = self.heap.alloc_partial_builtin(raw_id, &args_buf[..n]);
+                    Ok(Value::partial_builtin(raw_id, pid))
+                } else {
+                    self.exec_builtin(bid, &args_buf[..n], span, source_id)
+                        .map_err(|mut e| {
+                            e.push_trace(StackFrameInfo {
+                                description: format!("while calling builtin '{}'", bid.name()),
+                                source_id,
+                                span,
+                            });
+                            e
+                        })
+                }
+            }
+            ValueTag::AttrSet => {
+                // Nix functor protocol: `{ __functor = self: x: ...; }`
+                let aid = callee.as_attrset().unwrap();
+                if let Some(functor) = self.heap.attrset_get(aid, self.syms.functor) {
+                    let applied = self.call_value(functor, callee, span, source_id)?;
+                    self.call_value(applied, arg, span, source_id)
+                } else {
+                    Err(EvalError::runtime(
+                        RuntimeErrorKind::TypeError,
+                        "attempt to call something which is not a function but a set",
+                        source_id,
+                        span,
+                    ))
+                }
+            }
+            _ => Err(EvalError::runtime(
+                RuntimeErrorKind::TypeError,
+                format!(
+                    "attempt to call something which is not a function but a {}",
+                    callee.type_name()
+                ),
+                source_id,
+                span,
+            )),
+        }
+    }
+
+    // --- Arithmetic, Comparison, Equality, Coercion ---
+
+    pub(crate) fn op_add(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let a = self.force(lhs)?;
+        let b = self.force(rhs)?;
+        match (a.tag(), b.tag()) {
+            (ValueTag::Int, ValueTag::Int) => {
+                let res = self
+                    .heap
+                    .get_int(a)
+                    .unwrap()
+                    .checked_add(self.heap.get_int(b).unwrap())
+                    .ok_or_else(|| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            "integer overflow in addition",
+                            source_id,
+                            span,
+                        )
+                    })?;
+                Ok(self.heap.make_int(res))
+            }
+            (ValueTag::Float, ValueTag::Float) => {
+                Ok(Value::float(a.as_float().unwrap() + b.as_float().unwrap()))
+            }
+            (ValueTag::Int, ValueTag::Float) => Ok(Value::float(
+                self.heap.get_int(a).unwrap() as f64 + b.as_float().unwrap(),
+            )),
+            (ValueTag::Float, ValueTag::Int) => Ok(Value::float(
+                a.as_float().unwrap() + self.heap.get_int(b).unwrap() as f64,
+            )),
+            (ValueTag::Path, ValueTag::String | ValueTag::Path | ValueTag::AttrSet) => {
+                let p1 = self.heap.path(a.as_path().unwrap()).to_owned();
+                let (p2, ctx) = self.coerce_to_string_opts(b, false, false, span, source_id)?;
+                if ctx != 0 {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        "a string that refers to a store path cannot be appended to a path",
+                        source_id,
+                        span,
+                    ));
+                }
+                let combined = normalize_path_str(&format!("{p1}{p2}"));
+                Ok(Value::path(self.heap.alloc_path(&combined)))
+            }
+            (ValueTag::String, ValueTag::String) => {
+                let (sid1, c1) = self.heap.get_string(a).unwrap();
+                let (sid2, c2) = self.heap.get_string(b).unwrap();
+                let s1 = self.interner.resolve(sid1);
+                let s2 = self.interner.resolve(sid2);
+                let mut combined = String::with_capacity(s1.len() + s2.len());
+                combined.push_str(s1);
+                combined.push_str(s2);
+                let sid = self.interner.intern(&combined);
+                let ctx = self.heap.contexts.merge(c1, c2);
+                Ok(self.heap.make_string(sid, ctx))
+            }
+            (
+                ValueTag::String | ValueTag::AttrSet,
+                ValueTag::String | ValueTag::Path | ValueTag::AttrSet,
+            ) => {
+                let (s1, c1) = self.coerce_to_string(a, false, span, source_id)?;
+                let (s2, c2) = self.coerce_to_string(b, false, span, source_id)?;
+                let mut combined = String::with_capacity(s1.len() + s2.len());
+                combined.push_str(&s1);
+                combined.push_str(&s2);
+                let sid = self.interner.intern(&combined);
+                let ctx = self.heap.contexts.merge(c1, c2);
+                Ok(self.heap.make_string(sid, ctx))
+            }
+            _ => Err(EvalError::runtime(
+                RuntimeErrorKind::TypeError,
+                format!("cannot add {} and {}", a.type_name(), b.type_name()),
+                source_id,
+                span,
+            )),
+        }
+    }
+
+    pub(crate) fn op_sub(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let a = self.force(lhs)?;
+        let b = self.force(rhs)?;
+        match (a.tag(), b.tag()) {
+            (ValueTag::Int, ValueTag::Int) => {
+                let res = self
+                    .heap
+                    .get_int(a)
+                    .unwrap()
+                    .checked_sub(self.heap.get_int(b).unwrap())
+                    .ok_or_else(|| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            "integer overflow in subtraction",
+                            source_id,
+                            span,
+                        )
+                    })?;
+                Ok(self.heap.make_int(res))
+            }
+            (ValueTag::Float, ValueTag::Float) => {
+                Ok(Value::float(a.as_float().unwrap() - b.as_float().unwrap()))
+            }
+            (ValueTag::Int, ValueTag::Float) => Ok(Value::float(
+                self.heap.get_int(a).unwrap() as f64 - b.as_float().unwrap(),
+            )),
+            (ValueTag::Float, ValueTag::Int) => Ok(Value::float(
+                a.as_float().unwrap() - self.heap.get_int(b).unwrap() as f64,
+            )),
+            _ => Err(EvalError::runtime(
+                RuntimeErrorKind::TypeError,
+                format!("cannot subtract {} from {}", b.type_name(), a.type_name()),
+                source_id,
+                span,
+            )),
+        }
+    }
+
+    pub(crate) fn op_mul(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let a = self.force(lhs)?;
+        let b = self.force(rhs)?;
+        match (a.tag(), b.tag()) {
+            (ValueTag::Int, ValueTag::Int) => {
+                let res = self
+                    .heap
+                    .get_int(a)
+                    .unwrap()
+                    .checked_mul(self.heap.get_int(b).unwrap())
+                    .ok_or_else(|| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            "integer overflow in multiplication",
+                            source_id,
+                            span,
+                        )
+                    })?;
+                Ok(self.heap.make_int(res))
+            }
+            (ValueTag::Float, ValueTag::Float) => {
+                Ok(Value::float(a.as_float().unwrap() * b.as_float().unwrap()))
+            }
+            (ValueTag::Int, ValueTag::Float) => Ok(Value::float(
+                self.heap.get_int(a).unwrap() as f64 * b.as_float().unwrap(),
+            )),
+            (ValueTag::Float, ValueTag::Int) => Ok(Value::float(
+                a.as_float().unwrap() * self.heap.get_int(b).unwrap() as f64,
+            )),
+            _ => Err(EvalError::runtime(
+                RuntimeErrorKind::TypeError,
+                format!("cannot multiply {} and {}", a.type_name(), b.type_name()),
+                source_id,
+                span,
+            )),
+        }
+    }
+
+    pub(crate) fn op_div(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let a = self.force(lhs)?;
+        let b = self.force(rhs)?;
+        match (a.tag(), b.tag()) {
+            (ValueTag::Int, ValueTag::Int) => {
+                let d = self.heap.get_int(b).unwrap();
+                if d == 0 {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::DivisionByZero,
+                        "division by zero",
+                        source_id,
+                        span,
+                    ));
+                }
+                let res = self
+                    .heap
+                    .get_int(a)
+                    .unwrap()
+                    .checked_div(d)
+                    .ok_or_else(|| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            "integer overflow in division",
+                            source_id,
+                            span,
+                        )
+                    })?;
+                Ok(self.heap.make_int(res))
+            }
+            (ValueTag::Float, ValueTag::Float) => {
+                let d = b.as_float().unwrap();
+                if d == 0.0 {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::DivisionByZero,
+                        "division by zero",
+                        source_id,
+                        span,
+                    ));
+                }
+                Ok(Value::float(a.as_float().unwrap() / d))
+            }
+            (ValueTag::Int, ValueTag::Float) => {
+                let d = b.as_float().unwrap();
+                if d == 0.0 {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::DivisionByZero,
+                        "division by zero",
+                        source_id,
+                        span,
+                    ));
+                }
+                Ok(Value::float(self.heap.get_int(a).unwrap() as f64 / d))
+            }
+            (ValueTag::Float, ValueTag::Int) => {
+                let d = self.heap.get_int(b).unwrap();
+                if d == 0 {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::DivisionByZero,
+                        "division by zero",
+                        source_id,
+                        span,
+                    ));
+                }
+                Ok(Value::float(a.as_float().unwrap() / d as f64))
+            }
+            _ => Err(EvalError::runtime(
+                RuntimeErrorKind::TypeError,
+                format!("cannot divide {} by {}", a.type_name(), b.type_name()),
+                source_id,
+                span,
+            )),
+        }
+    }
+
+    /// Deep Nix structural equality (`==`).
+    pub(crate) fn values_equal(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        _span: Span,
+        _source_id: SourceId,
+    ) -> Result<bool, EvalError> {
+        self.values_equal_inner(lhs, rhs, false)
+    }
+
+    /// Nested Nix equality (with WHNF pointer equality, as used by `builtins.elem`).
+    pub(crate) fn values_equal_nested(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+    ) -> Result<bool, EvalError> {
+        self.values_equal_inner(lhs, rhs, true)
+    }
+
+    fn values_equal_inner(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        nested: bool,
+    ) -> Result<bool, EvalError> {
+        let a = self.force(lhs)?;
+        let b = self.force(rhs)?;
+        // Inside compound structures (lists/attrsets/`builtins.elem`), identical WHNF values
+        // (including closures, lists, attrsets) short-circuit to `true` without recursing!
+        if nested
+            && a.identical(b)
+            && (a.tag() != ValueTag::Float || !a.as_float().unwrap().is_nan())
+        {
+            return Ok(true);
+        }
+        match (a.tag(), b.tag()) {
+            (ValueTag::Null, ValueTag::Null) => Ok(true),
+            (ValueTag::Bool, ValueTag::Bool) => Ok(a.as_bool() == b.as_bool()),
+            (ValueTag::Int, ValueTag::Int) => Ok(self.heap.get_int(a) == self.heap.get_int(b)),
+            (ValueTag::Float, ValueTag::Float) => {
+                Ok(a.as_float().unwrap() == b.as_float().unwrap())
+            }
+            (ValueTag::Int, ValueTag::Float) => {
+                Ok((self.heap.get_int(a).unwrap() as f64) == b.as_float().unwrap())
+            }
+            (ValueTag::Float, ValueTag::Int) => {
+                Ok(a.as_float().unwrap() == (self.heap.get_int(b).unwrap() as f64))
+            }
+            // String equality ignores string context!
+            (ValueTag::String, ValueTag::String) => {
+                Ok(self.heap.get_string(a).unwrap().0 == self.heap.get_string(b).unwrap().0)
+            }
+            (ValueTag::Path, ValueTag::Path) => {
+                Ok(self.heap.path(a.as_path().unwrap()) == self.heap.path(b.as_path().unwrap()))
+            }
+            (ValueTag::List, ValueTag::List) => {
+                let l1 = a.as_list().unwrap();
+                let l2 = b.as_list().unwrap();
+                if nested && l1 == l2 {
+                    return Ok(true);
+                }
+                let len = self.heap.list(l1).len();
+                if len != self.heap.list(l2).len() {
+                    return Ok(false);
+                }
+                for i in 0..len {
+                    let x = self.heap.list(l1)[i];
+                    let y = self.heap.list(l2)[i];
+                    if !self.values_equal_inner(x, y, true)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (ValueTag::AttrSet, ValueTag::AttrSet) => {
+                let s1 = a.as_attrset().unwrap();
+                let s2 = b.as_attrset().unwrap();
+                if nested && s1 == s2 {
+                    return Ok(true);
+                }
+                // Nix derivation equality rule: if both attrsets have `type == "derivation"`
+                // and both have `outPath`, compare only their `outPath`s.
+                if let (Some(t1), Some(t2)) = (
+                    self.heap.attrset_get(s1, self.syms.r#type),
+                    self.heap.attrset_get(s2, self.syms.r#type),
+                ) {
+                    let t1_f = self.force(t1)?;
+                    let t2_f = self.force(t2)?;
+                    if self.heap.get_string(t1_f).map(|(s, _)| s) == Some(self.syms.derivation)
+                        && self.heap.get_string(t2_f).map(|(s, _)| s) == Some(self.syms.derivation)
+                        && let (Some(o1), Some(o2)) = (
+                            self.heap.attrset_get(s1, self.syms.out_path),
+                            self.heap.attrset_get(s2, self.syms.out_path),
+                        )
+                    {
+                        return self.values_equal_inner(o1, o2, true);
+                    }
+                }
+                // Fast key-slice comparison before comparing values!
+                if self.heap.attrset_keys(s1) != self.heap.attrset_keys(s2) {
+                    return Ok(false);
+                }
+                let len = self.heap.attrset_len(s1);
+                for i in 0..len {
+                    let x = self.heap.attrset_values(s1)[i];
+                    let y = self.heap.attrset_values(s2)[i];
+                    if !self.values_equal_inner(x, y, true)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // Top-level functions are never equal in Nix (nested identical closures were
+            // already handled by `nested && a.identical(b)` above).
+            (ValueTag::Closure | ValueTag::Builtin, ValueTag::Closure | ValueTag::Builtin) => {
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Nix ordering (`<`, `<=`, `>`, `>=`, `builtins.lessThan`).
+    pub(crate) fn compare_values(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Ordering, EvalError> {
+        let a = self.force(lhs)?;
+        let b = self.force(rhs)?;
+        match (a.tag(), b.tag()) {
+            (ValueTag::Int, ValueTag::Int) => Ok(self
+                .heap
+                .get_int(a)
+                .unwrap()
+                .cmp(&self.heap.get_int(b).unwrap())),
+            (ValueTag::Float, ValueTag::Float) => Ok(a
+                .as_float()
+                .unwrap()
+                .partial_cmp(&b.as_float().unwrap())
+                .unwrap_or(Ordering::Equal)),
+            (ValueTag::Int, ValueTag::Float) => Ok((self.heap.get_int(a).unwrap() as f64)
+                .partial_cmp(&b.as_float().unwrap())
+                .unwrap_or(Ordering::Equal)),
+            (ValueTag::Float, ValueTag::Int) => Ok(a
+                .as_float()
+                .unwrap()
+                .partial_cmp(&(self.heap.get_int(b).unwrap() as f64))
+                .unwrap_or(Ordering::Equal)),
+            (ValueTag::String, ValueTag::String) => {
+                let s1 = self.interner.resolve(self.heap.get_string(a).unwrap().0);
+                let s2 = self.interner.resolve(self.heap.get_string(b).unwrap().0);
+                Ok(s1.cmp(s2))
+            }
+            (ValueTag::Path, ValueTag::Path) => {
+                let p1 = self.heap.path(a.as_path().unwrap());
+                let p2 = self.heap.path(b.as_path().unwrap());
+                Ok(p1.cmp(p2))
+            }
+            (ValueTag::List, ValueTag::List) => {
+                let l1 = a.as_list().unwrap();
+                let l2 = b.as_list().unwrap();
+                let n1 = self.heap.list(l1).len();
+                let n2 = self.heap.list(l2).len();
+                let min_n = n1.min(n2);
+                for i in 0..min_n {
+                    let x = self.heap.list(l1)[i];
+                    let y = self.heap.list(l2)[i];
+                    if x.identical(y) {
+                        continue;
+                    }
+                    let xf = self.force(x)?;
+                    let yf = self.force(y)?;
+                    if xf.identical(yf)
+                        && (xf.tag() != ValueTag::Float || !xf.as_float().unwrap().is_nan())
+                    {
+                        continue;
+                    }
+                    let ord = self.compare_values(xf, yf, span, source_id)?;
+                    if ord != Ordering::Equal {
+                        return Ok(ord);
+                    }
+                }
+                Ok(n1.cmp(&n2))
+            }
+            _ => Err(EvalError::runtime(
+                RuntimeErrorKind::TypeError,
+                format!("cannot compare {} with {}", a.type_name(), b.type_name()),
+                source_id,
+                span,
+            )),
+        }
+    }
+
+    /// Compute (and cache) the `/nix/store/<nar-hash>-<name>` store path and plain string context
+    /// for a filesystem path coerced to a string or passed to `builtins.path`.
+    pub(crate) fn path_to_store_string(
+        &mut self,
+        fs_path: &Path,
+        custom_name: Option<&str>,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<(String, u32), EvalError> {
+        let cache_key = (fs_path.to_path_buf(), custom_name.map(str::to_owned));
+        let store_path = if let Some(cached) = self.nar_path_cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let computed =
+                crate::nar::compute_nar_store_path(fs_path, custom_name).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!("cannot hash path '{}': {e}", fs_path.display()),
+                        source_id,
+                        span,
+                    )
+                })?;
+            let store_name = crate::nar::store_name_for_path(fs_path, custom_name);
+            self.nar_path_cache.insert(cache_key, computed.clone());
+            self.pending_store_paths.insert(
+                computed.clone(),
+                PendingStorePath {
+                    fs_path: fs_path.to_path_buf(),
+                    name: store_name,
+                    allowed_files: None,
+                },
+            );
+            computed
+        };
+        let sid = self.interner.intern(&store_path);
+        let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+        Ok((store_path, ctx))
+    }
+
+    /// Compute `/nix/store/<nar-hash>-<name>` for a predicate-filtered directory tree
+    /// (`builtins.filterSource` or `builtins.path { filter = ...; }`).
+    pub(crate) fn path_to_store_string_filtered(
+        &mut self,
+        fs_path: &Path,
+        custom_name: Option<&str>,
+        allowed: BTreeSet<PathBuf>,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<(String, u32), EvalError> {
+        let store_path =
+            crate::nar::compute_nar_store_path_filtered(fs_path, custom_name, Some(&allowed))
+                .map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!("cannot hash filtered path '{}': {e}", fs_path.display()),
+                        source_id,
+                        span,
+                    )
+                })?;
+        let store_name = crate::nar::store_name_for_path(fs_path, custom_name);
+        self.pending_store_paths.insert(
+            store_path.clone(),
+            PendingStorePath {
+                fs_path: fs_path.to_path_buf(),
+                name: store_name,
+                allowed_files: Some(allowed),
+            },
+        );
+        let sid = self.interner.intern(&store_path);
+        let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+        Ok((store_path, ctx))
+    }
+
+    /// Nix string coercion (defaults to `copy_to_store = !coerce_more`, i.e., interpolation copies
+    /// paths to `/nix/store` via NAR hash, while `builtins.toString` keeps raw paths).
+    pub(crate) fn coerce_to_string(
+        &mut self,
+        val: Value,
+        coerce_more: bool,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<(String, u32), EvalError> {
+        self.coerce_to_string_opts(val, coerce_more, !coerce_more, span, source_id)
+    }
+
+    /// Nix string coercion with explicit `copy_to_store` control:
+    /// - `coerce_more = false, copy_to_store = true`: `"${x}"`, `"a" + ./b`, `toJSON`.
+    /// - `coerce_more = true, copy_to_store = true`: `derivationStrict` env attrs.
+    /// - `coerce_more = true, copy_to_store = false`: `builtins.toString`.
+    pub(crate) fn coerce_to_string_opts(
+        &mut self,
+        val: Value,
+        coerce_more: bool,
+        copy_to_store: bool,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<(String, u32), EvalError> {
+        let v = self.force(val)?;
+        match v.tag() {
+            ValueTag::String => {
+                let (sid, ctx) = self.heap.get_string(v).unwrap();
+                Ok((self.interner.resolve(sid).to_owned(), ctx))
+            }
+            ValueTag::Path => {
+                let p = self.heap.path(v.as_path().unwrap()).to_owned();
+                if copy_to_store {
+                    let fs_path = Path::new(&p);
+                    if fs_path.exists() {
+                        return self.path_to_store_string(fs_path, None, span, source_id);
+                    }
+                    if !p.starts_with("/nix/store/") && !p.starts_with('<') {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!("path '{}' does not exist", p),
+                            source_id,
+                            span,
+                        ));
+                    }
+                }
+                Ok((p, 0))
+            }
+            ValueTag::AttrSet => {
+                let aid = v.as_attrset().unwrap();
+                if let Some(f) = self.heap.attrset_get(aid, self.syms.to_string) {
+                    let res = self.call_value(f, v, span, source_id)?;
+                    return self.coerce_to_string_opts(
+                        res,
+                        coerce_more,
+                        copy_to_store,
+                        span,
+                        source_id,
+                    );
+                }
+                if let Some(op) = self.heap.attrset_get(aid, self.syms.out_path) {
+                    return self.coerce_to_string_opts(
+                        op,
+                        coerce_more,
+                        copy_to_store,
+                        span,
+                        source_id,
+                    );
+                }
+                Err(EvalError::runtime(
+                    RuntimeErrorKind::TypeError,
+                    "cannot coerce a set to a string",
+                    source_id,
+                    span,
+                ))
+            }
+            ValueTag::Int if coerce_more => Ok((self.heap.get_int(v).unwrap().to_string(), 0)),
+            ValueTag::Float if coerce_more => Ok((format!("{:.6}", v.as_float().unwrap()), 0)),
+            ValueTag::Bool if coerce_more => Ok((
+                if v.as_bool().unwrap() {
+                    "1".to_owned()
+                } else {
+                    String::new()
+                },
+                0,
+            )),
+            ValueTag::Null if coerce_more => Ok((String::new(), 0)),
+            ValueTag::List if coerce_more => {
+                let lid = v.as_list().unwrap();
+                let len = self.heap.list(lid).len();
+                let mut out = String::new();
+                let mut ctx = 0u32;
+                for i in 0..len {
+                    let item = self.heap.list(lid)[i];
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let (part, pctx) =
+                        self.coerce_to_string_opts(item, true, copy_to_store, span, source_id)?;
+                    out.push_str(&part);
+                    ctx = self.heap.contexts.merge(ctx, pctx);
+                }
+                Ok((out, ctx))
+            }
+            _ => Err(EvalError::runtime(
+                RuntimeErrorKind::TypeError,
+                format!("cannot coerce {} to a string", v.type_name()),
+                source_id,
+                span,
+            )),
+        }
+    }
+
+    // --- Dynamic AttrSet Builder (recursive merging + null-key skipping) ---
+
+    fn build_dynamic_attrset(
+        &mut self,
+        plan: &[DynAttrEntry],
+        window: &[Value],
+        source_id: SourceId,
+    ) -> Result<AttrSetId, EvalError> {
+        enum Node {
+            Leaf(Value),
+            Map(BTreeMap<StringId, Node>),
+        }
+
+        fn insert(
+            vm: &mut Vm,
+            map: &mut BTreeMap<StringId, Node>,
+            keys: &[StringId],
+            val: Value,
+            span: Span,
+            source_id: SourceId,
+        ) -> Result<(), EvalError> {
+            let k = keys[0];
+            if keys.len() == 1 {
+                match map.get_mut(&k) {
+                    None => {
+                        map.insert(k, Node::Leaf(val));
+                        Ok(())
+                    }
+                    Some(Node::Map(existing_sub)) => {
+                        // Merging an explicit attrset literal into an existing nested path
+                        let forced = vm.force(val)?;
+                        if let Some(aid) = forced.as_attrset() {
+                            for e in vm.heap.attrset_entries_vec(aid) {
+                                insert(vm, existing_sub, &[e.key], e.value, span, source_id)?;
+                            }
+                            Ok(())
+                        } else {
+                            Err(EvalError::runtime(
+                                RuntimeErrorKind::DuplicateAttribute,
+                                format!("attribute '{}' already defined", vm.interner.resolve(k)),
+                                source_id,
+                                span,
+                            ))
+                        }
+                    }
+                    Some(Node::Leaf(_)) => Err(EvalError::runtime(
+                        RuntimeErrorKind::DuplicateAttribute,
+                        format!("attribute '{}' already defined", vm.interner.resolve(k)),
+                        source_id,
+                        span,
+                    )),
+                }
+            } else {
+                // Convert existing leaf attrset into a Map if needed (`a = { b = 1; }; a.c = 2;`)
+                if let Some(Node::Leaf(existing_val)) = map.get(&k) {
+                    let forced = vm.force(*existing_val)?;
+                    if let Some(aid) = forced.as_attrset() {
+                        let mut sub = BTreeMap::new();
+                        for e in vm.heap.attrset_entries_vec(aid) {
+                            sub.insert(e.key, Node::Leaf(e.value));
+                        }
+                        map.insert(k, Node::Map(sub));
+                    } else {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::DuplicateAttribute,
+                            format!("attribute '{}' already defined", vm.interner.resolve(k)),
+                            source_id,
+                            span,
+                        ));
+                    }
+                }
+                let entry = map.entry(k).or_insert_with(|| Node::Map(BTreeMap::new()));
+                if let Node::Map(sub) = entry {
+                    insert(vm, sub, &keys[1..], val, span, source_id)
+                } else {
+                    unreachable!()
+                }
+            }
+        }
+
+        fn finalize(vm: &mut Vm, map: BTreeMap<StringId, Node>) -> AttrSetId {
+            let mut entries = Vec::with_capacity(map.len());
+            for (key, node) in map {
+                let value = match node {
+                    Node::Leaf(v) => v,
+                    Node::Map(sub) => Value::attrset(finalize(vm, sub)),
+                };
+                entries.push(AttrEntry { key, value });
+            }
+            vm.heap.alloc_attrset(entries)
+        }
+
+        let mut root: BTreeMap<StringId, Node> = BTreeMap::new();
+        for entry in plan {
+            let mut keys = Vec::with_capacity(entry.path.len());
+            let mut skip_null = false;
+            for step in &entry.path {
+                match *step {
+                    AttrKeyStep::Static(sym) => keys.push(sym),
+                    AttrKeyStep::Dynamic(off) => {
+                        let kv = self.force(window[off as usize])?;
+                        if kv.is_null() {
+                            // Nix quirk: `{ ${null} = 1; }` silently skips the attribute!
+                            skip_null = true;
+                            break;
+                        }
+                        let (sym, _) = self.expect_string(kv, entry.span, source_id)?;
+                        keys.push(sym);
+                    }
+                }
+            }
+            if skip_null {
+                continue;
+            }
+            let val = window[entry.val_offset as usize];
+            insert(self, &mut root, &keys, val, entry.span, source_id)?;
+        }
+
+        Ok(finalize(self, root))
+    }
+
+    // --- Path Resolution ---
+
+    fn resolve_path_literal(&self, raw: &str, is_home: bool, source_id: SourceId) -> String {
+        if is_home {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
+            let rest = raw.strip_prefix('~').unwrap_or(raw);
+            return normalize_path_str(&format!("{home}{rest}"));
+        }
+        if raw.starts_with('/') {
+            normalize_path_str(raw)
+        } else {
+            let base = self.sources.base_dir(source_id, &self.base_dir);
+            let joined = base.join(raw);
+            normalize_path_str(&joined.to_string_lossy())
+        }
+    }
+
+    fn resolve_search_path(
+        &self,
+        target: &str,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<String, EvalError> {
+        if matches!(target, "nix/fetchurl.nix" | "nix/derivation.nix") {
+            return Ok(format!("<{target}>"));
+        }
+        for (prefix, base) in &self.nix_path {
+            if let Some(found) = resolve_search_entry(prefix, &base.to_string_lossy(), target) {
+                return Ok(found);
+            }
+        }
+        Err(EvalError::runtime(
+            RuntimeErrorKind::Thrown,
+            format!("file '{target}' was not found in the Nix search path"),
+            source_id,
+            span,
+        ))
+    }
+
+    pub(crate) fn record_attrset_origin(&mut self, aid: AttrSetId, origin: AttrSetOrigin) {
+        let idx = aid.0 as usize;
+        if self.attrset_origins.len() <= idx {
+            self.attrset_origins.resize(idx + 1, AttrSetOrigin::None);
+        }
+        self.attrset_origins[idx] = origin;
+    }
+
+    pub(crate) fn make_pos_attrset(&mut self, source_id: SourceId, span: Span) -> Value {
+        let (file_name, line, column) = if let Some(file) = self.sources.get(source_id) {
+            let owned;
+            let text: &str = if file.text.is_empty()
+                && let Some(ref p) = file.path
+                && let Ok(s) = std::fs::read_to_string(p)
+            {
+                owned = s;
+                &owned
+            } else {
+                file.text.as_ref()
+            };
+            let byte_off = (span.start as usize).min(text.len());
+            let prefix = &text[..byte_off];
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let last_nl = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let col = prefix[last_nl..].chars().count() + 1;
+            (file.name.clone(), line as i64, col as i64)
+        } else {
+            ("<unknown>".to_owned(), 1, 1)
+        };
+        let entries = vec![
+            AttrEntry {
+                key: self.interner.intern("column"),
+                value: self.heap.make_int(column),
+            },
+            AttrEntry {
+                key: self.interner.intern("file"),
+                value: Value::string_plain(self.interner.intern(&file_name)),
+            },
+            AttrEntry {
+                key: self.interner.intern("line"),
+                value: self.heap.make_int(line),
+            },
+        ];
+        Value::attrset(self.heap.alloc_attrset(entries))
+    }
+
+    pub(crate) fn lookup_attr_pos(&mut self, aid: AttrSetId, key: StringId) -> Value {
+        let origin = self
+            .attrset_origins
+            .get(aid.0 as usize)
+            .copied()
+            .unwrap_or(AttrSetOrigin::None);
+        match origin {
+            AttrSetOrigin::None => Value::null(),
+            AttrSetOrigin::Static {
+                chunk_id,
+                keys_const,
+            } => {
+                let ch = &self.chunks[chunk_id as usize];
+                let source_id = ch.source_id;
+                // Upstream Nix `unsafeGetAttrPos` returns `null` for inline `--expr` strings
+                // (only file-backed sources carry a `Pos` file path).
+                if self
+                    .sources
+                    .get(source_id)
+                    .and_then(|f| f.path.as_ref())
+                    .is_none()
+                {
+                    return Value::null();
+                }
+                let found_span = if let Some(Constant::KeyList(ks)) =
+                    ch.constants.get(keys_const as usize)
+                    && let Some(pos_idx) = ks.iter().position(|&k| k == key)
+                    && let Some((_, spans)) = ch.key_spans.iter().find(|&&(c, _)| c == keys_const)
+                {
+                    spans.get(pos_idx).copied()
+                } else {
+                    None
+                };
+                match found_span {
+                    Some(sp) => self.make_pos_attrset(source_id, sp),
+                    None => Value::null(),
+                }
+            }
+            AttrSetOrigin::FunctionArgs { chunk_id } => {
+                let ch = &self.chunks[chunk_id as usize];
+                let source_id = ch.source_id;
+                if self
+                    .sources
+                    .get(source_id)
+                    .and_then(|f| f.path.as_ref())
+                    .is_none()
+                {
+                    return Value::null();
+                }
+                let found_span = if let Some(jix_ir::ParamSpec::Pattern { formals, .. }) = &ch.param
+                {
+                    formals.iter().find(|f| f.name == key).map(|f| f.span)
+                } else {
+                    None
+                };
+                match found_span {
+                    Some(sp) => self.make_pos_attrset(source_id, sp),
+                    None => Value::null(),
+                }
+            }
+        }
+    }
+
+    // --- Type Expectation Helpers ---
+
+    pub(crate) fn type_err(
+        &self,
+        expected: &str,
+        got: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> EvalError {
+        EvalError::runtime(
+            RuntimeErrorKind::TypeError,
+            format!("expected {expected}, got {}", got.type_name()),
+            source_id,
+            span,
+        )
+    }
+
+    pub(crate) fn expect_bool(
+        &mut self,
+        val: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<bool, EvalError> {
+        let v = self.force(val)?;
+        v.as_bool()
+            .ok_or_else(|| self.type_err("a boolean", v, span, source_id))
+    }
+
+    pub(crate) fn expect_int(
+        &mut self,
+        val: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<i64, EvalError> {
+        let v = self.force(val)?;
+        self.heap
+            .get_int(v)
+            .ok_or_else(|| self.type_err("an integer", v, span, source_id))
+    }
+
+    pub(crate) fn expect_string(
+        &mut self,
+        val: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<(StringId, u32), EvalError> {
+        let v = self.force(val)?;
+        self.heap
+            .get_string(v)
+            .ok_or_else(|| self.type_err("a string", v, span, source_id))
+    }
+
+    pub(crate) fn expect_string_owned(
+        &mut self,
+        val: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<(String, u32), EvalError> {
+        let (sid, ctx) = self.expect_string(val, span, source_id)?;
+        Ok((self.interner.resolve(sid).to_owned(), ctx))
+    }
+
+    pub(crate) fn expect_list(
+        &mut self,
+        val: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<ListId, EvalError> {
+        let v = self.force(val)?;
+        v.as_list()
+            .ok_or_else(|| self.type_err("a list", v, span, source_id))
+    }
+
+    pub(crate) fn expect_attrset(
+        &mut self,
+        val: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<AttrSetId, EvalError> {
+        let v = self.force(val)?;
+        v.as_attrset()
+            .ok_or_else(|| self.type_err("a set", v, span, source_id))
+    }
+
+    fn suggest_attr_key(&self, aid: AttrSetId, missing: &str) -> Option<String> {
+        let keys = self.heap.attrset_keys(aid);
+        // Cap fuzzy scan so huge attrsets like `pkgs` (25k keys) remain instant (<1 ms).
+        if keys.len() > 2048 {
+            return None;
+        }
+        suggest_closest(missing, keys.iter().map(|&k| self.interner.resolve(k)))
+    }
+}
+
+/// Find the closest candidate string within a small Levenshtein edit distance (<= 2 or 3).
+fn suggest_closest<'a>(needle: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
+    if needle.is_empty() || needle.len() > 48 {
+        return None;
+    }
+    let max_dist = if needle.len() <= 4 {
+        1
+    } else if needle.len() <= 8 {
+        2
+    } else {
+        3
+    };
+    let mut best: Option<(&'a str, usize)> = None;
+    for cand in candidates {
+        if cand == needle || cand.len().abs_diff(needle.len()) > max_dist {
+            continue;
+        }
+        let d = levenshtein(needle, cand);
+        if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((cand, d));
+        }
+    }
+    best.map(|(s, _)| s.to_owned())
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+/// Normalize a POSIX/Nix path (resolves `.` and `..`, collapses redundant slashes).
+pub(crate) fn normalize_path_str(p: &str) -> String {
+    let is_abs = p.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn parse_nix_path_env() -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    if let Ok(val) = std::env::var("NIX_PATH") {
+        for entry in val.split(':') {
+            if entry.is_empty() {
+                continue;
+            }
+            if let Some((prefix, path)) = entry.split_once('=') {
+                out.push((prefix.to_owned(), PathBuf::from(path)));
+            } else {
+                out.push((String::new(), PathBuf::from(entry)));
+            }
+        }
+    }
+    out
+}
+
+pub fn detect_current_system() -> String {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        "x86" => "i686",
+        other => other,
+    };
+    let os = match std::env::consts::OS {
+        "linux" => "linux",
+        "macos" => "darwin",
+        "windows" => "windows",
+        other => other,
+    };
+    format!("{arch}-{os}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_fmt(expr: &str) -> String {
+        let mut vm = Vm::new();
+        let val = vm
+            .eval_str(expr)
+            .unwrap_or_else(|e| panic!("eval failed for `{expr}`: {e}"));
+        vm.format_value(val, true).unwrap()
+    }
+
+    #[test]
+    fn eval_arithmetic_and_logic() {
+        assert_eq!(eval_fmt("1 + 2 * 3"), "7");
+        assert_eq!(eval_fmt("(-5) / 2"), "-2");
+        assert_eq!(eval_fmt("1 + 2.5"), "3.5");
+        assert_eq!(eval_fmt("true && false || !false"), "true");
+        assert_eq!(eval_fmt("false -> (throw \"nope\")"), "true");
+        assert_eq!(eval_fmt("1 == 1.0 && \"a\" != \"b\""), "true");
+    }
+
+    #[test]
+    fn eval_laziness_and_recursion() {
+        assert_eq!(eval_fmt("let x = throw \"boom\"; y = 42; in y"), "42");
+        assert_eq!(
+            eval_fmt("let fib = n: if n <= 1 then n else fib (n - 1) + fib (n - 2); in fib 10"),
+            "55"
+        );
+        assert_eq!(eval_fmt("rec { a = b + 1; b = c * 2; c = 20; }.a"), "41");
+    }
+
+    #[test]
+    fn eval_pattern_lambdas_and_defaults() {
+        assert_eq!(eval_fmt("({ a ? b + 1, b ? 2 }: a) {}"), "3");
+        assert_eq!(eval_fmt("({ a ? b + 1, b ? 2 }: a) { b = 10; }"), "11");
+        assert_eq!(
+            eval_fmt("({ a, ... } @ args: args.a + args.extra) { a = 1; extra = 9; }"),
+            "10"
+        );
+        assert_eq!(
+            eval_fmt("builtins.functionArgs ({ a, b ? 1, ... }: a)"),
+            "{ a = false; b = true; }"
+        );
+    }
+
+    #[test]
+    fn eval_with_and_attrsets() {
+        assert_eq!(eval_fmt("with { x = 1; }; with { y = 2; }; x + y"), "3");
+        assert_eq!(
+            eval_fmt("with { true = 99; x = 1; }; [ true x ]"),
+            "[ true 1 ]"
+        );
+        assert_eq!(
+            eval_fmt("{ a.b = 1; a.c = 2; }"),
+            "{ a = { b = 1; c = 2; }; }"
+        );
+        assert_eq!(
+            eval_fmt("let k = \"x\"; in { ${k} = 1; ${null} = 2; }"),
+            "{ x = 1; }"
+        );
+        assert_eq!(
+            eval_fmt("({ a = 1; b = 2; } // { b = 20; c = 3; })"),
+            "{ a = 1; b = 20; c = 3; }"
+        );
+        assert_eq!(eval_fmt("{ a = 1; }.b.c or 42"), "42");
+        assert_eq!(
+            eval_fmt("{ a.b = 1; } ? a.b && !({ a = 1; } ? a.b)"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn eval_builtins_suite() {
+        assert_eq!(eval_fmt("map (x: x * 2) [ 1 2 3 ]"), "[ 2 4 6 ]");
+        assert_eq!(
+            eval_fmt("builtins.foldl' (a: b: a + b) 0 [ 1 2 3 4 ]"),
+            "10"
+        );
+        assert_eq!(
+            eval_fmt("builtins.attrNames { b = 1; a = 2; }"),
+            "[ \"a\" \"b\" ]"
+        );
+        assert_eq!(
+            eval_fmt("builtins.sort (a: b: a < b) [ 3 1 4 1 5 9 ]"),
+            "[ 1 1 3 4 5 9 ]"
+        );
+        assert_eq!(
+            eval_fmt("builtins.fromJSON (builtins.toJSON { a = [ 1 true null \"hi\" ]; })"),
+            "{ a = [ 1 true null \"hi\" ]; }"
+        );
+        assert_eq!(
+            eval_fmt("builtins.tryEval (throw \"oops\")"),
+            "{ success = false; value = false; }"
+        );
+        assert_eq!(
+            eval_fmt("builtins.replaceStrings [ \"a\" \"b\" ] [ \"x\" \"y\" ] \"abracadabra\""),
+            "\"xyrxcxdxyrx\""
+        );
+        assert_eq!(
+            eval_fmt("builtins.compareVersions \"1.2.3\" \"1.10.0\""),
+            "-1"
+        );
+        assert_eq!(
+            eval_fmt("builtins.parseDrvName \"hello-2.12.1\""),
+            "{ name = \"hello\"; version = \"2.12.1\"; }"
+        );
+    }
+
+    #[test]
+    fn eval_infinite_recursion_detected() {
+        let mut vm = Vm::new();
+        let err = vm.eval_str("let x = x; in x").unwrap_err();
+        assert!(matches!(
+            err,
+            EvalError::Runtime {
+                kind: RuntimeErrorKind::InfiniteRecursion,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn eval_derivation_produces_store_path_and_context() {
+        let mut vm = Vm::new();
+        let val = vm
+            .eval_str(
+                r#"let d = derivation { name = "test"; system = "x86_64-linux"; builder = "/bin/sh"; }; in builtins.hasContext d.outPath"#,
+            )
+            .unwrap();
+        assert_eq!(val.as_bool(), Some(true));
+    }
+}

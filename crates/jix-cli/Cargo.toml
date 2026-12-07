@@ -1,0 +1,29 @@
+[package]
+name = "jix-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+jit = ["jix-vm/jit"]
+
+[[bin]]
+name = "jix"
+path = "src/main.rs"
+
+[dependencies]
+ariadne.workspace = true
+clap.workspace = true
+jix-arena = { path = "../jix-arena" }
+jix-cache = { path = "../jix-cache" }
+jix-ir = { path = "../jix-ir" }
+jix-syntax = { path = "../jix-syntax" }
+jix-value = { path = "../jix-value" }
+jix-vm = { path = "../jix-vm" }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

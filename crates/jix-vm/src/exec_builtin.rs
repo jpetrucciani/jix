@@ -1,0 +1,3205 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use jix_arena::{FxBuildHasher, FxHashMap, FxHashSet, StringId};
+use jix_ir::ParamSpec;
+use jix_syntax::Span;
+use jix_value::{AttrEntry, ContextElement, Value, ValueTag};
+use regex::Regex;
+use sha2::{Digest, Sha256};
+
+use crate::builtins::{
+    BuiltinId, compare_versions, compute_placeholder, make_store_path, md5_hex, parse_drv_name,
+    sha1_hex, sha256_hex, sha512_hex, split_version,
+};
+use crate::error::{EvalError, RuntimeErrorKind, StackFrameInfo};
+use crate::format::{json_to_value, value_to_json, value_to_xml};
+use crate::source::SourceId;
+use crate::vm::{Vm, normalize_path_str};
+
+impl Vm {
+    pub(crate) fn exec_builtin(
+        &mut self,
+        id: BuiltinId,
+        args: &[Value],
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        match id {
+            // --- Type predicates ---
+            BuiltinId::IsNull => Ok(Value::bool(self.force(args[0])?.is_null())),
+            BuiltinId::IsBool => Ok(Value::bool(self.force(args[0])?.tag() == ValueTag::Bool)),
+            BuiltinId::IsInt => Ok(Value::bool(self.force(args[0])?.tag() == ValueTag::Int)),
+            BuiltinId::IsFloat => Ok(Value::bool(self.force(args[0])?.tag() == ValueTag::Float)),
+            BuiltinId::IsString => Ok(Value::bool(self.force(args[0])?.tag() == ValueTag::String)),
+            BuiltinId::IsPath => Ok(Value::bool(self.force(args[0])?.tag() == ValueTag::Path)),
+            BuiltinId::IsList => Ok(Value::bool(self.force(args[0])?.tag() == ValueTag::List)),
+            BuiltinId::IsAttrs => Ok(Value::bool(self.force(args[0])?.tag() == ValueTag::AttrSet)),
+            BuiltinId::IsFunction => Ok(Value::bool(self.force(args[0])?.is_function())),
+            BuiltinId::TypeOf => {
+                let v = self.force(args[0])?;
+                Ok(Value::string_plain(self.syms.type_name_sym(v.tag())))
+            }
+
+            // --- Arithmetic & bitwise ---
+            BuiltinId::Add => self.op_add(args[0], args[1], span, source_id),
+            BuiltinId::Sub => self.op_sub(args[0], args[1], span, source_id),
+            BuiltinId::Mul => self.op_mul(args[0], args[1], span, source_id),
+            BuiltinId::Div => self.op_div(args[0], args[1], span, source_id),
+            BuiltinId::LessThan => {
+                let ord = self.compare_values(args[0], args[1], span, source_id)?;
+                Ok(Value::bool(ord == std::cmp::Ordering::Less))
+            }
+            BuiltinId::Floor => {
+                let v = self.force(args[0])?;
+                match v.tag() {
+                    ValueTag::Int => Ok(v),
+                    ValueTag::Float => {
+                        let f = v.as_float().unwrap().floor();
+                        if !f.is_finite()
+                            || f < -9223372036854775808.0
+                            || f >= 9223372036854775808.0
+                        {
+                            return Err(EvalError::runtime(
+                                RuntimeErrorKind::Other,
+                                format!("float {f} is out of range for builtins.floor"),
+                                source_id,
+                                span,
+                            ));
+                        }
+                        Ok(self.heap.make_int(f as i64))
+                    }
+                    _ => Err(self.type_err("a number", v, span, source_id)),
+                }
+            }
+            BuiltinId::Ceil => {
+                let v = self.force(args[0])?;
+                match v.tag() {
+                    ValueTag::Int => Ok(v),
+                    ValueTag::Float => {
+                        let f = v.as_float().unwrap().ceil();
+                        if !f.is_finite()
+                            || f < -9223372036854775808.0
+                            || f >= 9223372036854775808.0
+                        {
+                            return Err(EvalError::runtime(
+                                RuntimeErrorKind::Other,
+                                format!("float {f} is out of range for builtins.ceil"),
+                                source_id,
+                                span,
+                            ));
+                        }
+                        Ok(self.heap.make_int(f as i64))
+                    }
+                    _ => Err(self.type_err("a number", v, span, source_id)),
+                }
+            }
+            BuiltinId::BitAnd => {
+                let a = self.expect_int(args[0], span, source_id)?;
+                let b = self.expect_int(args[1], span, source_id)?;
+                Ok(self.heap.make_int(a & b))
+            }
+            BuiltinId::BitOr => {
+                let a = self.expect_int(args[0], span, source_id)?;
+                let b = self.expect_int(args[1], span, source_id)?;
+                Ok(self.heap.make_int(a | b))
+            }
+            BuiltinId::BitXor => {
+                let a = self.expect_int(args[0], span, source_id)?;
+                let b = self.expect_int(args[1], span, source_id)?;
+                Ok(self.heap.make_int(a ^ b))
+            }
+
+            // --- Control & errors ---
+            BuiltinId::Throw => {
+                let (msg, _) = self.coerce_to_string(args[0], false, span, source_id)?;
+                Err(EvalError::runtime(
+                    RuntimeErrorKind::Thrown,
+                    msg,
+                    source_id,
+                    span,
+                ))
+            }
+            BuiltinId::Abort => {
+                let (msg, _) = self.coerce_to_string(args[0], false, span, source_id)?;
+                Err(EvalError::runtime(
+                    RuntimeErrorKind::Aborted,
+                    format!("evaluation aborted with the following error message: '{msg}'"),
+                    source_id,
+                    span,
+                ))
+            }
+            BuiltinId::TryEval => {
+                let success_key = self.syms.success;
+                let value_key = self.syms.value;
+                let (ok_val, res_val) = match self.force(args[0]) {
+                    Ok(v) => (Value::bool(true), v),
+                    Err(e) if e.is_catchable() => (Value::bool(false), Value::bool(false)),
+                    Err(e) => return Err(e),
+                };
+                let mut entries = [
+                    AttrEntry {
+                        key: success_key,
+                        value: ok_val,
+                    },
+                    AttrEntry {
+                        key: value_key,
+                        value: res_val,
+                    },
+                ];
+                if entries[0].key > entries[1].key {
+                    entries.swap(0, 1);
+                }
+                Ok(Value::attrset(self.heap.alloc_attrset_sorted(&entries)))
+            }
+            BuiltinId::Seq => {
+                let _ = self.force(args[0])?;
+                self.force(args[1])
+            }
+            BuiltinId::DeepSeq => {
+                self.deep_force(args[0])?;
+                self.force(args[1])
+            }
+            BuiltinId::Trace => {
+                let v = self.force(args[0])?;
+                if let Some((sid, _)) = self.heap.get_string(v) {
+                    eprintln!("trace: {}", self.interner.resolve(sid));
+                } else {
+                    let s = crate::format::format_nix_value(self, v, false)?;
+                    eprintln!("trace: {s}");
+                }
+                self.force(args[1])
+            }
+            BuiltinId::AddErrorContext => {
+                let (msg, _) = self.coerce_to_string(args[0], false, span, source_id)?;
+                self.force(args[1]).map_err(|mut e| {
+                    e.push_trace(StackFrameInfo {
+                        description: msg,
+                        source_id,
+                        span,
+                    });
+                    e
+                })
+            }
+            BuiltinId::Warn => {
+                let (sid, _) = self.expect_string(args[0], span, source_id)?;
+                eprintln!("warning: {}", self.interner.resolve(sid));
+                self.force(args[1])
+            }
+            BuiltinId::TraceVerbose => self.force(args[1]),
+            BuiltinId::Break => self.force(args[0]),
+            BuiltinId::UnsafeGetAttrPos => {
+                let (key_sid, _) = self.expect_string(args[0], span, source_id)?;
+                let aid = self.expect_attrset(args[1], span, source_id)?;
+                if self.heap.attrset_get(aid, key_sid).is_none() {
+                    return Ok(Value::null());
+                }
+                Ok(self.lookup_attr_pos(aid, key_sid))
+            }
+            BuiltinId::GenericClosure => {
+                let set = self.expect_attrset(args[0], span, source_id)?;
+                let start_key = self.interner.intern("startSet");
+                let op_key = self.interner.intern("operator");
+                let key_sym = self.interner.intern("key");
+
+                let start_val = self.heap.attrset_get(set, start_key).ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "attribute 'startSet' missing in genericClosure",
+                        source_id,
+                        span,
+                    )
+                })?;
+                let op_val = self.heap.attrset_get(set, op_key).ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "attribute 'operator' missing in genericClosure",
+                        source_id,
+                        span,
+                    )
+                })?;
+
+                let start_lid = self.expect_list(start_val, span, source_id)?;
+                let mut worklist: Vec<Value> = self.heap.list(start_lid).to_vec();
+                let mut result: Vec<Value> = Vec::new();
+                let mut seen_keys: Vec<Value> = Vec::new();
+
+                let mut idx = 0;
+                while idx < worklist.len() {
+                    let item = self.force(worklist[idx])?;
+                    idx += 1;
+                    let item_set = self.expect_attrset(item, span, source_id)?;
+                    let k = self.heap.attrset_get(item_set, key_sym).ok_or_else(|| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::MissingAttribute,
+                            "attribute 'key' missing in genericClosure item",
+                            source_id,
+                            span,
+                        )
+                    })?;
+                    let k = self.force(k)?;
+                    let mut dup = false;
+                    for &existing in &seen_keys {
+                        if self.values_equal(existing, k, span, source_id)? {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if dup {
+                        continue;
+                    }
+                    seen_keys.push(k);
+                    result.push(item);
+
+                    let next_list = self.call_value(op_val, item, span, source_id)?;
+                    let next_lid = self.expect_list(next_list, span, source_id)?;
+                    let next_items: Vec<Value> = self.heap.list(next_lid).to_vec();
+                    worklist.extend(next_items);
+                }
+
+                Ok(Value::list(self.heap.alloc_list(&result)))
+            }
+
+            // --- Lists ---
+            BuiltinId::Head => {
+                let lid = self.expect_list(args[0], span, source_id)?;
+                let slice = self.heap.list(lid);
+                if slice.is_empty() {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        "'head' called on an empty list",
+                        source_id,
+                        span,
+                    ));
+                }
+                self.force(slice[0])
+            }
+            BuiltinId::Tail => {
+                let lid = self.expect_list(args[0], span, source_id)?;
+                let items: Vec<Value> = self.heap.list(lid).to_vec();
+                if items.is_empty() {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        "'tail' called on an empty list",
+                        source_id,
+                        span,
+                    ));
+                }
+                Ok(Value::list(self.heap.alloc_list(&items[1..])))
+            }
+            BuiltinId::Length => {
+                let lid = self.expect_list(args[0], span, source_id)?;
+                Ok(Value::int_inline(self.heap.list(lid).len() as i64))
+            }
+            BuiltinId::Elem => {
+                let needle = args[0];
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let len = self.heap.list(lid).len();
+                for i in 0..len {
+                    let item = self.heap.list(lid)[i];
+                    if self.values_equal_nested(needle, item)? {
+                        return Ok(Value::bool(true));
+                    }
+                }
+                Ok(Value::bool(false))
+            }
+            BuiltinId::ElemAt => {
+                let lid = self.expect_list(args[0], span, source_id)?;
+                let idx = self.expect_int(args[1], span, source_id)?;
+                let slice = self.heap.list(lid);
+                if idx < 0 || (idx as usize) >= slice.len() {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!("list index {idx} is out of bounds"),
+                        source_id,
+                        span,
+                    ));
+                }
+                self.force(slice[idx as usize])
+            }
+            BuiltinId::Filter => {
+                let pred = self.force(args[0])?;
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let len = self.heap.list(lid).len();
+                let mut out = Vec::new();
+                for i in 0..len {
+                    let item = self.heap.list(lid)[i];
+                    let res = self.call_value(pred, item, span, source_id)?;
+                    if self.expect_bool(res, span, source_id)? {
+                        out.push(item);
+                    }
+                }
+                Ok(Value::list(self.heap.alloc_list(&out)))
+            }
+            BuiltinId::Map => {
+                let func = args[0];
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let len = self.heap.list(lid).len();
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let item = self.heap.list(lid)[i];
+                    // Nix `map` is lazy in its elements! Create a thunk `(func item)`!
+                    let thunk = self.make_call_thunk(func, item, span, source_id);
+                    out.push(thunk);
+                }
+                Ok(Value::list(self.heap.alloc_list(&out)))
+            }
+            BuiltinId::ConcatMap => {
+                let func = self.force(args[0])?;
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let len = self.heap.list(lid).len();
+                let mut out = Vec::new();
+                for i in 0..len {
+                    let item = self.heap.list(lid)[i];
+                    let mapped = self.call_value(func, item, span, source_id)?;
+                    let sub_lid = self.expect_list(mapped, span, source_id)?;
+                    out.extend_from_slice(self.heap.list(sub_lid));
+                }
+                Ok(Value::list(self.heap.alloc_list(&out)))
+            }
+            BuiltinId::ConcatLists => {
+                let lid = self.expect_list(args[0], span, source_id)?;
+                let len = self.heap.list(lid).len();
+                let mut out = Vec::new();
+                for i in 0..len {
+                    let elem = self.heap.list(lid)[i];
+                    let inner_lid = self.expect_list(elem, span, source_id)?;
+                    out.extend_from_slice(self.heap.list(inner_lid));
+                }
+                Ok(Value::list(self.heap.alloc_list(&out)))
+            }
+            BuiltinId::GenList => {
+                let func = args[0];
+                let len = self.expect_int(args[1], span, source_id)?;
+                if !(0..=100_000_000).contains(&len) {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!("cannot create list of size {len}"),
+                        source_id,
+                        span,
+                    ));
+                }
+                let mut out = Vec::with_capacity(len as usize);
+                for i in 0..len {
+                    let iv = self.heap.make_int(i);
+                    let thunk = self.make_call_thunk(func, iv, span, source_id);
+                    out.push(thunk);
+                }
+                Ok(Value::list(self.heap.alloc_list(&out)))
+            }
+            BuiltinId::FoldlStrict => {
+                let op = self.force(args[0])?;
+                let mut acc = args[1];
+                let lid = self.expect_list(args[2], span, source_id)?;
+                let len = self.heap.list(lid).len();
+                for i in 0..len {
+                    let item = self.heap.list(lid)[i];
+                    let partial = self.call_value(op, acc, span, source_id)?;
+                    acc = self.call_value(partial, item, span, source_id)?;
+                    acc = self.force(acc)?;
+                }
+                Ok(acc)
+            }
+            BuiltinId::Sort => {
+                let cmp = self.force(args[0])?;
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let mut items: Vec<Value> = self.heap.list(lid).to_vec();
+                self.merge_sort(&mut items, cmp, span, source_id)?;
+                Ok(Value::list(self.heap.alloc_list(&items)))
+            }
+            BuiltinId::Partition => {
+                let pred = self.force(args[0])?;
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let items: Vec<Value> = self.heap.list(lid).to_vec();
+                let mut right = Vec::new();
+                let mut wrong = Vec::new();
+                for item in items {
+                    let res = self.call_value(pred, item, span, source_id)?;
+                    if self.expect_bool(res, span, source_id)? {
+                        right.push(item);
+                    } else {
+                        wrong.push(item);
+                    }
+                }
+                let right_v = Value::list(self.heap.alloc_list(&right));
+                let wrong_v = Value::list(self.heap.alloc_list(&wrong));
+                let mut entries = [
+                    AttrEntry {
+                        key: self.syms.right,
+                        value: right_v,
+                    },
+                    AttrEntry {
+                        key: self.syms.wrong,
+                        value: wrong_v,
+                    },
+                ];
+                if entries[0].key > entries[1].key {
+                    entries.swap(0, 1);
+                }
+                let set = self.heap.alloc_attrset_sorted(&entries);
+                Ok(Value::attrset(set))
+            }
+            BuiltinId::GroupBy => {
+                let f = self.force(args[0])?;
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let items: Vec<Value> = self.heap.list(lid).to_vec();
+                let mut groups: FxHashMap<StringId, Vec<Value>> = FxHashMap::default();
+                for item in items {
+                    let key_val = self.call_value(f, item, span, source_id)?;
+                    let (key_sid, _) = self.expect_string(key_val, span, source_id)?;
+                    groups.entry(key_sid).or_default().push(item);
+                }
+                let entries: Vec<AttrEntry> = groups
+                    .into_iter()
+                    .map(|(key, vals)| AttrEntry {
+                        key,
+                        value: Value::list(self.heap.alloc_list(&vals)),
+                    })
+                    .collect();
+                Ok(Value::attrset(self.heap.alloc_attrset(entries)))
+            }
+            BuiltinId::All => {
+                let pred = self.force(args[0])?;
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let len = self.heap.list(lid).len();
+                for i in 0..len {
+                    let item = self.heap.list(lid)[i];
+                    let res = self.call_value(pred, item, span, source_id)?;
+                    if !self.expect_bool(res, span, source_id)? {
+                        return Ok(Value::bool(false));
+                    }
+                }
+                Ok(Value::bool(true))
+            }
+            BuiltinId::Any => {
+                let pred = self.force(args[0])?;
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let len = self.heap.list(lid).len();
+                for i in 0..len {
+                    let item = self.heap.list(lid)[i];
+                    let res = self.call_value(pred, item, span, source_id)?;
+                    if self.expect_bool(res, span, source_id)? {
+                        return Ok(Value::bool(true));
+                    }
+                }
+                Ok(Value::bool(false))
+            }
+            BuiltinId::ZipAttrsWith => {
+                let f = args[0];
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let sets: Vec<Value> = self.heap.list(lid).to_vec();
+                let mut by_key: FxHashMap<StringId, Vec<Value>> = FxHashMap::default();
+                for s in sets {
+                    let aid = self.expect_attrset(s, span, source_id)?;
+                    for e in self.heap.attrset_entries_vec(aid) {
+                        by_key.entry(e.key).or_default().push(e.value);
+                    }
+                }
+                let mut entries = Vec::with_capacity(by_key.len());
+                for (key, vals) in by_key {
+                    let name_val = Value::string_plain(key);
+                    let list_val = Value::list(self.heap.alloc_list(&vals));
+                    let thunk = self.make_call2_thunk(f, name_val, list_val, span, source_id);
+                    entries.push(AttrEntry { key, value: thunk });
+                }
+                Ok(Value::attrset(self.heap.alloc_attrset(entries)))
+            }
+            BuiltinId::CatAttrs => {
+                let (key, _) = self.expect_string(args[0], span, source_id)?;
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let sets: Vec<Value> = self.heap.list(lid).to_vec();
+                let mut out = Vec::new();
+                for s in sets {
+                    let aid = self.expect_attrset(s, span, source_id)?;
+                    if let Some(v) = self.heap.attrset_get(aid, key) {
+                        out.push(v);
+                    }
+                }
+                Ok(Value::list(self.heap.alloc_list(&out)))
+            }
+            BuiltinId::ListToAttrs => {
+                let lid = self.expect_list(args[0], span, source_id)?;
+                let len = self.heap.list(lid).len();
+                let name_sym = self.syms.name;
+                let value_sym = self.syms.value;
+                let mut entries = Vec::with_capacity(len);
+                if len <= 16 {
+                    for i in 0..len {
+                        let item = self.heap.list(lid)[i];
+                        let aid = self.expect_attrset(item, span, source_id)?;
+                        let n_val = self.heap.attrset_get(aid, name_sym).ok_or_else(|| {
+                            EvalError::runtime(
+                                RuntimeErrorKind::MissingAttribute,
+                                "attribute 'name' missing in listToAttrs element",
+                                source_id,
+                                span,
+                            )
+                        })?;
+                        let (key, _) = self.expect_string(n_val, span, source_id)?;
+                        if entries.iter().any(|e: &AttrEntry| e.key == key) {
+                            continue;
+                        }
+                        let v_val = self.heap.attrset_get(aid, value_sym).ok_or_else(|| {
+                            EvalError::runtime(
+                                RuntimeErrorKind::MissingAttribute,
+                                "attribute 'value' missing in listToAttrs element",
+                                source_id,
+                                span,
+                            )
+                        })?;
+                        entries.push(AttrEntry { key, value: v_val });
+                    }
+                } else {
+                    let mut seen = FxHashSet::with_capacity_and_hasher(len, FxBuildHasher);
+                    for i in 0..len {
+                        let item = self.heap.list(lid)[i];
+                        let aid = self.expect_attrset(item, span, source_id)?;
+                        let n_val = self.heap.attrset_get(aid, name_sym).ok_or_else(|| {
+                            EvalError::runtime(
+                                RuntimeErrorKind::MissingAttribute,
+                                "attribute 'name' missing in listToAttrs element",
+                                source_id,
+                                span,
+                            )
+                        })?;
+                        let (key, _) = self.expect_string(n_val, span, source_id)?;
+                        // Nix `listToAttrs` keeps the FIRST occurrence of duplicate names!
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        let v_val = self.heap.attrset_get(aid, value_sym).ok_or_else(|| {
+                            EvalError::runtime(
+                                RuntimeErrorKind::MissingAttribute,
+                                "attribute 'value' missing in listToAttrs element",
+                                source_id,
+                                span,
+                            )
+                        })?;
+                        entries.push(AttrEntry { key, value: v_val });
+                    }
+                }
+                Ok(Value::attrset(self.heap.alloc_attrset(entries)))
+            }
+
+            // --- AttrSets & Functions ---
+            BuiltinId::AttrNames => {
+                let aid = self.expect_attrset(args[0], span, source_id)?;
+                // Sort directly by interned `&str` without allocating a single `String`!
+                let mut keys: Vec<StringId> = self.heap.attrset_keys(aid).to_vec();
+                let interner = &self.interner;
+                keys.sort_unstable_by(|&a, &b| interner.resolve(a).cmp(interner.resolve(b)));
+                let vals: Vec<Value> = keys.into_iter().map(Value::string_plain).collect();
+                Ok(Value::list(self.heap.alloc_list(&vals)))
+            }
+            BuiltinId::AttrValues => {
+                let aid = self.expect_attrset(args[0], span, source_id)?;
+                // Sort `(StringId, Value)` directly by `&str` — zero `String` allocations!
+                let mut pairs: Vec<(StringId, Value)> = self
+                    .heap
+                    .attrset_keys(aid)
+                    .iter()
+                    .copied()
+                    .zip(self.heap.attrset_values(aid).iter().copied())
+                    .collect();
+                let interner = &self.interner;
+                pairs.sort_unstable_by(|&(a, _), &(b, _)| {
+                    interner.resolve(a).cmp(interner.resolve(b))
+                });
+                let vals: Vec<Value> = pairs.into_iter().map(|(_, v)| v).collect();
+                Ok(Value::list(self.heap.alloc_list(&vals)))
+            }
+            BuiltinId::GetAttr => {
+                let (key, _) = self.expect_string(args[0], span, source_id)?;
+                let aid = self.expect_attrset(args[1], span, source_id)?;
+                let val = self.heap.attrset_get(aid, key).ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        format!("attribute '{}' missing", self.interner.resolve(key)),
+                        source_id,
+                        span,
+                    )
+                })?;
+                self.force(val)
+            }
+            BuiltinId::HasAttr => {
+                let (key, _) = self.expect_string(args[0], span, source_id)?;
+                let aid = self.expect_attrset(args[1], span, source_id)?;
+                Ok(Value::bool(self.heap.attrset_get(aid, key).is_some()))
+            }
+            BuiltinId::RemoveAttrs => {
+                let aid = self.expect_attrset(args[0], span, source_id)?;
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let len = self.heap.list(lid).len();
+                let mut remove_syms = Vec::with_capacity(len);
+                for i in 0..len {
+                    let rv = self.heap.list(lid)[i];
+                    let (k, _) = self.expect_string(rv, span, source_id)?;
+                    remove_syms.push(k);
+                }
+                remove_syms.sort_unstable();
+                remove_syms.dedup();
+                Ok(Value::attrset(
+                    self.heap.attrset_remove_sorted(aid, &remove_syms),
+                ))
+            }
+            BuiltinId::IntersectAttrs => {
+                let a = self.expect_attrset(args[0], span, source_id)?;
+                let b = self.expect_attrset(args[1], span, source_id)?;
+                Ok(Value::attrset(self.heap.attrset_intersect(a, b)))
+            }
+            BuiltinId::MapAttrs => {
+                let func = args[0];
+                let aid = self.expect_attrset(args[1], span, source_id)?;
+                // Reuse the exact immutable `ArenaSlice<StringId>` — ZERO key copy, ZERO orig_vals copy!
+                let keys_slice = self.heap.attrset_keys_slice(aid);
+                let len = keys_slice.len();
+                let mut new_vals = Vec::with_capacity(len);
+                for i in 0..len {
+                    let key = self.heap.attrset_keys(aid)[i];
+                    let val = self.heap.attrset_values(aid)[i];
+                    let key_val = Value::string_plain(key);
+                    let thunk = self.make_call2_thunk(func, key_val, val, span, source_id);
+                    new_vals.push(thunk);
+                }
+                Ok(Value::attrset(
+                    self.heap.alloc_attrset_with_keys(keys_slice, &new_vals),
+                ))
+            }
+            BuiltinId::FunctionArgs => {
+                let f = self.force(args[0])?;
+                match f.tag() {
+                    ValueTag::Closure => {
+                        let cid = f.as_closure().unwrap();
+                        let chunk_id = self.heap.closure_chunk(cid);
+                        let param = self.chunks[chunk_id as usize].param.clone();
+                        match param {
+                            Some(ParamSpec::Pattern { formals, .. }) => {
+                                let entries: Vec<AttrEntry> = formals
+                                    .into_iter()
+                                    .map(|fp| AttrEntry {
+                                        key: fp.name,
+                                        value: Value::bool(fp.has_default),
+                                    })
+                                    .collect();
+                                let res_aid = self.heap.alloc_attrset(entries);
+                                self.record_attrset_origin(
+                                    res_aid,
+                                    crate::vm::AttrSetOrigin::FunctionArgs { chunk_id },
+                                );
+                                Ok(Value::attrset(res_aid))
+                            }
+                            _ => Ok(Value::attrset(self.heap.alloc_attrset_sorted(&[]))),
+                        }
+                    }
+                    ValueTag::Builtin => {
+                        if let Some((bid, _)) = f.as_builtin()
+                            && bid == BuiltinId::Derivation as u16
+                        {
+                            let outputs_sym = self.interner.intern("outputs");
+                            let aid = self.heap.alloc_attrset(vec![AttrEntry {
+                                key: outputs_sym,
+                                value: Value::bool(true),
+                            }]);
+                            Ok(Value::attrset(aid))
+                        } else {
+                            Ok(Value::attrset(self.heap.alloc_attrset_sorted(&[])))
+                        }
+                    }
+                    ValueTag::AttrSet => {
+                        let aid = f.as_attrset().unwrap();
+                        let functor_sym = self.interner.intern("__functor");
+                        if let Some(functor) = self.heap.attrset_get(aid, functor_sym) {
+                            let applied = self.call_value(functor, f, span, source_id)?;
+                            self.exec_builtin(BuiltinId::FunctionArgs, &[applied], span, source_id)
+                        } else {
+                            Err(self.type_err("a function", f, span, source_id))
+                        }
+                    }
+                    _ => Err(self.type_err("a function", f, span, source_id)),
+                }
+            }
+
+            // --- Strings, regex, versions, contexts ---
+            BuiltinId::StringLength => {
+                let (s, _) = self.coerce_to_string(args[0], false, span, source_id)?;
+                Ok(self.heap.make_int(s.len() as i64))
+            }
+            BuiltinId::Substring => {
+                let start = self.expect_int(args[0], span, source_id)?;
+                let len = self.expect_int(args[1], span, source_id)?;
+                let (s, ctx) = self.coerce_to_string(args[2], false, span, source_id)?;
+                if start < 0 {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!("negative start position {start} in 'substring'"),
+                        source_id,
+                        span,
+                    ));
+                }
+                let start_u = start as usize;
+                let bytes = s.as_bytes();
+                let slice = if start_u >= bytes.len() {
+                    ""
+                } else if len < 0 {
+                    std::str::from_utf8(&bytes[start_u..]).unwrap_or("")
+                } else {
+                    let end = start_u.saturating_add(len as usize).min(bytes.len());
+                    std::str::from_utf8(&bytes[start_u..end]).unwrap_or("")
+                };
+                let sid = self.interner.intern(slice);
+                Ok(self.heap.make_string(sid, ctx))
+            }
+            BuiltinId::ConcatStringsSep => {
+                let (sep, mut ctx) = self.expect_string_owned(args[0], span, source_id)?;
+                let lid = self.expect_list(args[1], span, source_id)?;
+                let items: Vec<Value> = self.heap.list(lid).to_vec();
+                let mut out = String::new();
+                for (i, item) in items.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(&sep);
+                    }
+                    let (part, pctx) = self.coerce_to_string(item, false, span, source_id)?;
+                    out.push_str(&part);
+                    ctx = self.heap.contexts.merge(ctx, pctx);
+                }
+                let sid = self.interner.intern(&out);
+                Ok(self.heap.make_string(sid, ctx))
+            }
+            BuiltinId::ReplaceStrings => {
+                let from_lid = self.expect_list(args[0], span, source_id)?;
+                let to_lid = self.expect_list(args[1], span, source_id)?;
+                let (input, mut ctx) = self.expect_string_owned(args[2], span, source_id)?;
+
+                let from_vals: Vec<Value> = self.heap.list(from_lid).to_vec();
+                let to_vals: Vec<Value> = self.heap.list(to_lid).to_vec();
+                if from_vals.len() != to_vals.len() {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        "'from' and 'to' arguments to 'replaceStrings' have different lengths",
+                        source_id,
+                        span,
+                    ));
+                }
+                let mut from_strs = Vec::with_capacity(from_vals.len());
+                for fv in from_vals {
+                    let (s, _) = self.expect_string_owned(fv, span, source_id)?;
+                    from_strs.push(s);
+                }
+                // `to` elements are evaluated lazily ONLY when their matching `from` entry fires!
+                let mut to_cache: Vec<Option<(String, u32)>> = vec![None; to_vals.len()];
+
+                // Exact Nix `replaceStrings` greedy left-to-right scan (including empty pattern!).
+                let mut out = String::with_capacity(input.len());
+                let mut pos = 0;
+                while pos <= input.len() {
+                    let mut matched = false;
+                    for (idx, pat) in from_strs.iter().enumerate() {
+                        if input[pos..].starts_with(pat.as_str()) {
+                            if to_cache[idx].is_none() {
+                                let (rep, rctx) =
+                                    self.expect_string_owned(to_vals[idx], span, source_id)?;
+                                to_cache[idx] = Some((rep, rctx));
+                            }
+                            let (rep, rctx) = to_cache[idx].as_ref().unwrap();
+                            out.push_str(rep);
+                            ctx = self.heap.contexts.merge(ctx, *rctx);
+                            if pat.is_empty() {
+                                if pos < input.len() {
+                                    let ch = input[pos..].chars().next().unwrap();
+                                    out.push(ch);
+                                    pos += ch.len_utf8();
+                                } else {
+                                    pos += 1;
+                                }
+                            } else {
+                                pos += pat.len();
+                            }
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        if pos < input.len() {
+                            let ch = input[pos..].chars().next().unwrap();
+                            out.push(ch);
+                            pos += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let sid = self.interner.intern(&out);
+                Ok(self.heap.make_string(sid, ctx))
+            }
+            BuiltinId::Match => {
+                let (pat, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let (text, ctx) = self.expect_string_owned(args[1], span, source_id)?;
+                let anchored = format!("^(?:{pat})$");
+                let re = Regex::new(&anchored).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!("invalid regular expression '{pat}': {e}"),
+                        source_id,
+                        span,
+                    )
+                })?;
+                if let Some(caps) = re.captures(&text) {
+                    let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
+                    for i in 1..caps.len() {
+                        match caps.get(i) {
+                            Some(m) => {
+                                let sid = self.interner.intern(m.as_str());
+                                groups.push(self.heap.make_string(sid, ctx));
+                            }
+                            None => groups.push(Value::null()),
+                        }
+                    }
+                    Ok(Value::list(self.heap.alloc_list(&groups)))
+                } else {
+                    Ok(Value::null())
+                }
+            }
+            BuiltinId::Split => {
+                let (pat, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let (text, ctx) = self.expect_string_owned(args[1], span, source_id)?;
+                let re = Regex::new(&pat).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!("invalid regular expression '{pat}': {e}"),
+                        source_id,
+                        span,
+                    )
+                })?;
+                let mut out = Vec::new();
+                let mut last_end = 0usize;
+                let mut last_was_nonempty_at_end = false;
+                for caps in re.captures_iter(&text) {
+                    let whole = caps.get(0).unwrap();
+                    let before = self.interner.intern(&text[last_end..whole.start()]);
+                    out.push(self.heap.make_string(before, ctx));
+                    let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
+                    for i in 1..caps.len() {
+                        match caps.get(i) {
+                            Some(m) => {
+                                let sid = self.interner.intern(m.as_str());
+                                groups.push(self.heap.make_string(sid, ctx));
+                            }
+                            None => groups.push(Value::null()),
+                        }
+                    }
+                    out.push(Value::list(self.heap.alloc_list(&groups)));
+                    last_was_nonempty_at_end =
+                        whole.start() < whole.end() && whole.end() == text.len();
+                    last_end = whole.end();
+                }
+                // Match POSIX/C++ `std::regex_iterator` trailing zero-width match at end of string
+                // immediately following a non-empty match (e.g. `builtins.split "(.*)" "abc"`).
+                if last_was_nonempty_at_end && let Some(caps) = re.captures(&text[text.len()..]) {
+                    let empty_sid = self.interner.intern("");
+                    out.push(self.heap.make_string(empty_sid, ctx));
+                    let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
+                    for i in 1..caps.len() {
+                        match caps.get(i) {
+                            Some(m) => {
+                                let sid = self.interner.intern(m.as_str());
+                                groups.push(self.heap.make_string(sid, ctx));
+                            }
+                            None => groups.push(Value::null()),
+                        }
+                    }
+                    out.push(Value::list(self.heap.alloc_list(&groups)));
+                }
+                let tail = self.interner.intern(&text[last_end..]);
+                out.push(self.heap.make_string(tail, ctx));
+                Ok(Value::list(self.heap.alloc_list(&out)))
+            }
+            BuiltinId::ToString => {
+                let (s, ctx) = self.coerce_to_string(args[0], true, span, source_id)?;
+                let sid = self.interner.intern(&s);
+                Ok(self.heap.make_string(sid, ctx))
+            }
+            BuiltinId::HashString => {
+                let (algo, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let (data, _) = self.expect_string_owned(args[1], span, source_id)?;
+                let hex = match algo.as_str() {
+                    "md5" => md5_hex(data.as_bytes()),
+                    "sha1" => sha1_hex(data.as_bytes()),
+                    "sha256" => sha256_hex(data.as_bytes()),
+                    "sha512" => sha512_hex(data.as_bytes()),
+                    other => {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            format!("unknown hash algorithm '{other}'"),
+                            source_id,
+                            span,
+                        ));
+                    }
+                };
+                Ok(Value::string_plain(self.interner.intern(&hex)))
+            }
+            BuiltinId::HashFile => {
+                let (algo, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let path = self.extract_fs_path(args[1], span, source_id)?;
+                let bytes = self.vfs_read_bytes(&path).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!("reading '{}': {e}", path.display()),
+                        source_id,
+                        span,
+                    )
+                })?;
+                let hex = match algo.as_str() {
+                    "md5" => md5_hex(&bytes),
+                    "sha1" => sha1_hex(&bytes),
+                    "sha256" => sha256_hex(&bytes),
+                    "sha512" => sha512_hex(&bytes),
+                    other => {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            format!("unknown hash algorithm '{other}'"),
+                            source_id,
+                            span,
+                        ));
+                    }
+                };
+                Ok(Value::string_plain(self.interner.intern(&hex)))
+            }
+            BuiltinId::ParseDrvName => {
+                let (s, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let (name, version) = parse_drv_name(&s);
+                let n_sid = self.interner.intern(&name);
+                let v_sid = self.interner.intern(&version);
+                let set = self.heap.alloc_attrset(vec![
+                    AttrEntry {
+                        key: self.interner.intern("name"),
+                        value: Value::string_plain(n_sid),
+                    },
+                    AttrEntry {
+                        key: self.interner.intern("version"),
+                        value: Value::string_plain(v_sid),
+                    },
+                ]);
+                Ok(Value::attrset(set))
+            }
+            BuiltinId::CompareVersions => {
+                let (a, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let (b, _) = self.expect_string_owned(args[1], span, source_id)?;
+                Ok(Value::int_inline(compare_versions(&a, &b)))
+            }
+            BuiltinId::SplitVersion => {
+                let (s, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let parts: Vec<Value> = split_version(&s)
+                    .into_iter()
+                    .map(|p| Value::string_plain(self.interner.intern(&p)))
+                    .collect();
+                Ok(Value::list(self.heap.alloc_list(&parts)))
+            }
+            BuiltinId::BaseNameOf => {
+                // Nix `baseNameOf` coerces with `copyToStore = false` and does NOT strip trailing `/`.
+                let (s, ctx) =
+                    self.coerce_to_string_opts(args[0], false, false, span, source_id)?;
+                let base = match s.rfind('/') {
+                    Some(idx) => &s[idx + 1..],
+                    None => s.as_str(),
+                };
+                let sid = self.interner.intern(base);
+                Ok(self.heap.make_string(sid, ctx))
+            }
+            BuiltinId::DirOf => {
+                let v = self.force(args[0])?;
+                if let Some(pid) = v.as_path() {
+                    let p = self.heap.path(pid).to_owned();
+                    let dir = dir_of_str(&p);
+                    let new_pid = self.heap.alloc_path(&dir);
+                    Ok(Value::path(new_pid))
+                } else {
+                    let (s, ctx) = self.coerce_to_string(v, false, span, source_id)?;
+                    let dir = dir_of_str(&s);
+                    let sid = self.interner.intern(&dir);
+                    Ok(self.heap.make_string(sid, ctx))
+                }
+            }
+            BuiltinId::UnsafeDiscardStringContext => {
+                let (s, _) = self.coerce_to_string(args[0], false, span, source_id)?;
+                let sid = self.interner.intern(&s);
+                Ok(Value::string_plain(sid))
+            }
+            BuiltinId::UnsafeDiscardOutputDependency => {
+                let (s, ctx) = self.coerce_to_string(args[0], false, span, source_id)?;
+                let new_elems: BTreeSet<ContextElement> = self
+                    .heap
+                    .contexts
+                    .get(ctx)
+                    .iter()
+                    .map(|&e| match e {
+                        ContextElement::DrvOutput { drv_path, .. }
+                        | ContextElement::AllDrvOutputs(drv_path) => {
+                            ContextElement::Plain(drv_path)
+                        }
+                        other => other,
+                    })
+                    .collect();
+                let new_ctx = self.heap.contexts.intern(new_elems);
+                let sid = self.interner.intern(&s);
+                Ok(self.heap.make_string(sid, new_ctx))
+            }
+            BuiltinId::HasContext => {
+                let (_, ctx) = self.expect_string(args[0], span, source_id)?;
+                Ok(Value::bool(ctx != 0))
+            }
+            BuiltinId::GetContext => {
+                let (_, ctx) = self.expect_string(args[0], span, source_id)?;
+                let elems = self.heap.contexts.get(ctx).to_vec();
+                let mut by_path: BTreeMap<StringId, (bool, bool, Vec<StringId>)> = BTreeMap::new();
+                for elem in elems {
+                    match elem {
+                        ContextElement::Plain(p) => {
+                            by_path.entry(p).or_insert((false, false, Vec::new())).0 = true;
+                        }
+                        ContextElement::AllDrvOutputs(p) => {
+                            by_path.entry(p).or_insert((false, false, Vec::new())).1 = true;
+                        }
+                        ContextElement::DrvOutput { drv_path, output } => {
+                            by_path
+                                .entry(drv_path)
+                                .or_insert((false, false, Vec::new()))
+                                .2
+                                .push(output);
+                        }
+                    }
+                }
+                let path_sym = self.interner.intern("path");
+                let all_out_sym = self.interner.intern("allOutputs");
+                let outputs_sym = self.interner.intern("outputs");
+                let mut entries = Vec::with_capacity(by_path.len());
+                for (p, (has_path, all_out, outs)) in by_path {
+                    let mut sub = Vec::new();
+                    if has_path {
+                        sub.push(AttrEntry {
+                            key: path_sym,
+                            value: Value::bool(true),
+                        });
+                    }
+                    if all_out {
+                        sub.push(AttrEntry {
+                            key: all_out_sym,
+                            value: Value::bool(true),
+                        });
+                    }
+                    if !outs.is_empty() {
+                        let mut sorted_outs = outs;
+                        sorted_outs.sort_by(|a, b| {
+                            self.interner.resolve(*a).cmp(self.interner.resolve(*b))
+                        });
+                        let out_vals: Vec<Value> =
+                            sorted_outs.into_iter().map(Value::string_plain).collect();
+                        sub.push(AttrEntry {
+                            key: outputs_sym,
+                            value: Value::list(self.heap.alloc_list(&out_vals)),
+                        });
+                    }
+                    entries.push(AttrEntry {
+                        key: p,
+                        value: Value::attrset(self.heap.alloc_attrset(sub)),
+                    });
+                }
+                Ok(Value::attrset(self.heap.alloc_attrset(entries)))
+            }
+            BuiltinId::AppendContext => {
+                let (sid, cur_ctx) = self.expect_string(args[0], span, source_id)?;
+                let aid = self.expect_attrset(args[1], span, source_id)?;
+                let mut elems: BTreeSet<ContextElement> =
+                    self.heap.contexts.get(cur_ctx).iter().copied().collect();
+                let path_sym = self.interner.intern("path");
+                let all_out_sym = self.interner.intern("allOutputs");
+                let outputs_sym = self.interner.intern("outputs");
+
+                for entry in self.heap.attrset_entries_vec(aid) {
+                    let sub_aid = self.expect_attrset(entry.value, span, source_id)?;
+                    if let Some(pv) = self.heap.attrset_get(sub_aid, path_sym)
+                        && self.expect_bool(pv, span, source_id)?
+                    {
+                        elems.insert(ContextElement::Plain(entry.key));
+                    }
+                    if let Some(av) = self.heap.attrset_get(sub_aid, all_out_sym)
+                        && self.expect_bool(av, span, source_id)?
+                    {
+                        elems.insert(ContextElement::AllDrvOutputs(entry.key));
+                    }
+                    if let Some(ov) = self.heap.attrset_get(sub_aid, outputs_sym) {
+                        let lid = self.expect_list(ov, span, source_id)?;
+                        for item in self.heap.list(lid).to_vec() {
+                            let (out_sym, _) = self.expect_string(item, span, source_id)?;
+                            elems.insert(ContextElement::DrvOutput {
+                                drv_path: entry.key,
+                                output: out_sym,
+                            });
+                        }
+                    }
+                }
+                let new_ctx = self.heap.contexts.intern(elems);
+                Ok(self.heap.make_string(sid, new_ctx))
+            }
+            BuiltinId::Placeholder => {
+                let (out_name, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let ph = compute_placeholder(&out_name);
+                Ok(Value::string_plain(self.interner.intern(&ph)))
+            }
+            BuiltinId::AddDrvOutputDependencies => {
+                let (sid, ctx) = self.expect_string(args[0], span, source_id)?;
+                let elems = self.heap.contexts.get(ctx);
+                if elems.len() != 1 {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        "builtins.addDrvOutputDependencies requires a string with a single context element",
+                        source_id,
+                        span,
+                    ));
+                }
+                let only = *elems.iter().next().unwrap();
+                let drv_path = match only {
+                    ContextElement::Plain(p) if self.interner.resolve(p).ends_with(".drv") => p,
+                    ContextElement::AllDrvOutputs(p) => p,
+                    _ => {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            "builtins.addDrvOutputDependencies requires a single derivation path context",
+                            source_id,
+                            span,
+                        ));
+                    }
+                };
+                let mut new_elems = BTreeSet::new();
+                new_elems.insert(ContextElement::AllDrvOutputs(drv_path));
+                let new_ctx = self.heap.contexts.intern(new_elems);
+                Ok(self.heap.make_string(sid, new_ctx))
+            }
+
+            // --- JSON & XML ---
+            BuiltinId::ToJSON => {
+                let (jv, ctx) = value_to_json(self, args[0], span, source_id)?;
+                let s = serde_json::to_string(&jv).map_err(|e| {
+                    EvalError::runtime(RuntimeErrorKind::Other, e.to_string(), source_id, span)
+                })?;
+                let sid = self.interner.intern(&s);
+                Ok(self.heap.make_string(sid, ctx))
+            }
+            BuiltinId::FromJSON => {
+                let (s, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let jv: serde_json::Value = serde_json::from_str(&s).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!("invalid JSON: {e}"),
+                        source_id,
+                        span,
+                    )
+                })?;
+                Ok(json_to_value(self, &jv))
+            }
+            BuiltinId::ToXML => {
+                let (xml, ctx) = value_to_xml(self, args[0], span, source_id)?;
+                let sid = self.interner.intern(&xml);
+                Ok(self.heap.make_string(sid, ctx))
+            }
+            BuiltinId::FromTOML => {
+                let (s, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let jv = crate::toml::parse_toml(&s).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!("invalid TOML: {e}"),
+                        source_id,
+                        span,
+                    )
+                })?;
+                Ok(json_to_value(self, &jv))
+            }
+            BuiltinId::ConvertHash => {
+                let aid = self.expect_attrset(args[0], span, source_id)?;
+                let hash_sym = self.interner.intern("hash");
+                let algo_sym = self.interner.intern("hashAlgo");
+                let fmt_sym = self.interner.intern("toHashFormat");
+                let hv = self.heap.attrset_get(aid, hash_sym).ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "attribute 'hash' missing in builtins.convertHash",
+                        source_id,
+                        span,
+                    )
+                })?;
+                let fv = self.heap.attrset_get(aid, fmt_sym).ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "attribute 'toHashFormat' missing in builtins.convertHash",
+                        source_id,
+                        span,
+                    )
+                })?;
+                let (raw_hash, _) = self.expect_string_owned(hv, span, source_id)?;
+                let (to_fmt, _) = self.expect_string_owned(fv, span, source_id)?;
+                let algo_opt = if let Some(av) = self.heap.attrset_get(aid, algo_sym) {
+                    let av = self.force(av)?;
+                    if av.is_null() {
+                        None
+                    } else {
+                        let (a, _) = self.expect_string_owned(av, span, source_id)?;
+                        Some(a)
+                    }
+                } else {
+                    None
+                };
+                let converted = crate::nar::convert_hash(&raw_hash, algo_opt.as_deref(), &to_fmt)
+                    .map_err(|msg| {
+                    EvalError::runtime(RuntimeErrorKind::Other, msg, source_id, span)
+                })?;
+                Ok(Value::string_plain(self.interner.intern(&converted)))
+            }
+
+            // --- Files / Paths / Imports ---
+            BuiltinId::Import => {
+                let path = self.extract_fs_path(args[0], span, source_id)?;
+                self.import_file(&path, &[], span, source_id)
+            }
+            BuiltinId::ScopedImport => {
+                let scope_aid = self.expect_attrset(args[0], span, source_id)?;
+                let extra: Vec<(StringId, Value)> = self
+                    .heap
+                    .attrset_keys(scope_aid)
+                    .iter()
+                    .zip(self.heap.attrset_values(scope_aid).iter())
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                let path = self.extract_fs_path(args[1], span, source_id)?;
+                self.import_file(&path, &extra, span, source_id)
+            }
+            BuiltinId::PathExists => {
+                let path = self.extract_fs_path(args[0], span, source_id)?;
+                Ok(Value::bool(self.vfs_path_exists(&path)))
+            }
+            BuiltinId::ReadFile => {
+                let path = self.extract_fs_path(args[0], span, source_id)?;
+                let text = self.vfs_read_to_string(&path).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!("reading '{}': {e}", path.display()),
+                        source_id,
+                        span,
+                    )
+                })?;
+                Ok(Value::string_plain(self.interner.intern(&text)))
+            }
+            BuiltinId::ReadDir => {
+                let t_rd = std::time::Instant::now();
+                let path = self.extract_fs_path(args[0], span, source_id)?;
+                let path_str = path.to_string_lossy();
+                let is_store_dir = path_str.starts_with("/nix/store/");
+
+                // L1.5 persistent immutable `/nix/store/` readDir cache hit:
+                // skips 767 `pkgs/by-name` directory syscalls completely!
+                let mut entries = if is_store_dir
+                    && let Some(ref reader) = self.l15_reader
+                    && let Some(cached_entries) = reader.get_readdir(&path_str)
+                {
+                    if let Some(ref mut vfs) = self.vfs_trace {
+                        vfs.record_immutable_store_dir(&path);
+                    }
+                    self.profile.l15_rd_hits += 1;
+                    let mut out = Vec::with_capacity(cached_entries.len());
+                    for (name, kind_u8) in cached_entries {
+                        let kind_sym = match kind_u8 {
+                            jix_cache::DIR_KIND_DIRECTORY => self.syms.dir_directory,
+                            jix_cache::DIR_KIND_REGULAR => self.syms.dir_regular,
+                            jix_cache::DIR_KIND_SYMLINK => self.syms.dir_symlink,
+                            _ => self.syms.dir_unknown,
+                        };
+                        out.push(AttrEntry {
+                            key: self.interner.intern(&name),
+                            value: Value::string_plain(kind_sym),
+                        });
+                    }
+                    out
+                } else if self.vfs_trace.is_some() {
+                    let raw_entries = self.vfs_read_dir(&path).map_err(|e| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!("reading directory '{}': {e}", path.display()),
+                            source_id,
+                            span,
+                        )
+                    })?;
+                    let mut out = Vec::with_capacity(raw_entries.len());
+                    let record_l15 = is_store_dir && self.l15_reader.is_some();
+                    let mut l15_items = if record_l15 {
+                        Vec::with_capacity(raw_entries.len())
+                    } else {
+                        Vec::new()
+                    };
+                    for (name, kind) in raw_entries {
+                        let (kind_sym, kind_u8) = match kind.as_str() {
+                            "directory" => (self.syms.dir_directory, jix_cache::DIR_KIND_DIRECTORY),
+                            "regular" => (self.syms.dir_regular, jix_cache::DIR_KIND_REGULAR),
+                            "symlink" => (self.syms.dir_symlink, jix_cache::DIR_KIND_SYMLINK),
+                            _ => (self.syms.dir_unknown, jix_cache::DIR_KIND_UNKNOWN),
+                        };
+                        out.push(AttrEntry {
+                            key: self.interner.intern(&name),
+                            value: Value::string_plain(kind_sym),
+                        });
+                        if record_l15 {
+                            l15_items.push((name, kind_u8));
+                        }
+                    }
+                    if record_l15 {
+                        self.l15_pending_rd.push((path_str.into_owned(), l15_items));
+                    }
+                    out
+                } else {
+                    // Direct zero-String-alloc read_dir fast path for cold evaluation!
+                    let rd = std::fs::read_dir(&path).map_err(|e| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!("reading directory '{}': {e}", path.display()),
+                            source_id,
+                            span,
+                        )
+                    })?;
+                    let mut out = Vec::with_capacity(32);
+                    let record_l15 = is_store_dir && self.l15_reader.is_some();
+                    let mut l15_items = Vec::new();
+                    for entry in rd {
+                        let entry = entry.map_err(|e| {
+                            EvalError::runtime(
+                                RuntimeErrorKind::IoError,
+                                format!("reading directory '{}': {e}", path.display()),
+                                source_id,
+                                span,
+                            )
+                        })?;
+                        let fname = entry.file_name();
+                        let key = if let Some(s) = fname.to_str() {
+                            if record_l15 {
+                                l15_items.push((s.to_owned(), 0u8));
+                            }
+                            self.interner.intern(s)
+                        } else {
+                            let lossy = fname.to_string_lossy();
+                            if record_l15 {
+                                l15_items.push((lossy.to_string(), 0u8));
+                            }
+                            self.interner.intern(&lossy)
+                        };
+                        let ft = entry.file_type().map_err(|e| {
+                            EvalError::runtime(
+                                RuntimeErrorKind::IoError,
+                                format!("reading directory '{}': {e}", path.display()),
+                                source_id,
+                                span,
+                            )
+                        })?;
+                        let (kind_sym, kind_u8) = if ft.is_dir() {
+                            (self.syms.dir_directory, jix_cache::DIR_KIND_DIRECTORY)
+                        } else if ft.is_symlink() {
+                            (self.syms.dir_symlink, jix_cache::DIR_KIND_SYMLINK)
+                        } else if ft.is_file() {
+                            (self.syms.dir_regular, jix_cache::DIR_KIND_REGULAR)
+                        } else {
+                            (self.syms.dir_unknown, jix_cache::DIR_KIND_UNKNOWN)
+                        };
+                        if let Some(last) = l15_items.last_mut() {
+                            last.1 = kind_u8;
+                        }
+                        out.push(AttrEntry {
+                            key,
+                            value: Value::string_plain(kind_sym),
+                        });
+                    }
+                    if record_l15 {
+                        self.l15_pending_rd.push((path_str.into_owned(), l15_items));
+                    }
+                    out
+                };
+                entries.sort_unstable_by_key(|e| e.key);
+                let res = Ok(Value::attrset(self.heap.alloc_attrset_sorted(&entries)));
+                self.profile.readdir_ns += t_rd.elapsed().as_nanos() as u64;
+                self.profile.readdir_calls += 1;
+                res
+            }
+            BuiltinId::ReadFileType => {
+                let path = self.extract_fs_path(args[0], span, source_id)?;
+                let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!("stat '{}': {e}", path.display()),
+                        source_id,
+                        span,
+                    )
+                })?;
+                let ft = meta.file_type();
+                let kind = if ft.is_dir() {
+                    "directory"
+                } else if ft.is_symlink() {
+                    "symlink"
+                } else if ft.is_file() {
+                    "regular"
+                } else {
+                    "unknown"
+                };
+                Ok(Value::string_plain(self.interner.intern(kind)))
+            }
+            BuiltinId::ToPath => {
+                let (s, _) = self.coerce_to_string(args[0], false, span, source_id)?;
+                if !s.starts_with('/') {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!("string '{s}' doesn't represent an absolute path"),
+                        source_id,
+                        span,
+                    ));
+                }
+                let norm = normalize_path_str(&s);
+                Ok(Value::string_plain(self.interner.intern(&norm)))
+            }
+            BuiltinId::FindFile => {
+                let lid = self.expect_list(args[0], span, source_id)?;
+                let (target, _) = self.expect_string_owned(args[1], span, source_id)?;
+                let prefix_sym = self.interner.intern("prefix");
+                let path_sym = self.interner.intern("path");
+                let items: Vec<Value> = self.heap.list(lid).to_vec();
+                for item in items {
+                    let aid = self.expect_attrset(item, span, source_id)?;
+                    let prefix_v = self.heap.attrset_get(aid, prefix_sym);
+                    let path_v = self.heap.attrset_get(aid, path_sym);
+                    if let (Some(pv), Some(pathv)) = (prefix_v, path_v) {
+                        let (prefix, _) = self.expect_string_owned(pv, span, source_id)?;
+                        let (base_p, _) = self.coerce_to_string(pathv, false, span, source_id)?;
+                        if let Some(found) = resolve_search_entry(&prefix, &base_p, &target) {
+                            let pid = self.heap.alloc_path(&found);
+                            return Ok(Value::path(pid));
+                        }
+                    }
+                }
+                Err(EvalError::runtime(
+                    RuntimeErrorKind::Thrown,
+                    format!("file '{target}' was not found in the Nix search path"),
+                    source_id,
+                    span,
+                ))
+            }
+            BuiltinId::GetEnv => {
+                let (var, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let val = std::env::var(&var).unwrap_or_default();
+                Ok(Value::string_plain(self.interner.intern(&val)))
+            }
+            BuiltinId::ToFile => {
+                let (name, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let (content, ctx) = self.expect_string_owned(args[1], span, source_id)?;
+                let mut refs: Vec<String> = self
+                    .heap
+                    .contexts
+                    .get(ctx)
+                    .iter()
+                    .filter_map(|el| match *el {
+                        ContextElement::Plain(s) => Some(self.interner.resolve(s).to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                refs.sort();
+                refs.dedup();
+                let kind_prefix = if refs.is_empty() {
+                    "text".to_owned()
+                } else {
+                    format!("text:{}", refs.join(":"))
+                };
+                let digest = sha256_hex(content.as_bytes());
+                let store_path = make_store_path("/nix/store", &kind_prefix, &digest, &name);
+                self.pending_text_files.insert(
+                    store_path.clone(),
+                    crate::daemon::PendingTextFile {
+                        store_path: store_path.clone(),
+                        name,
+                        content,
+                        refs,
+                    },
+                );
+                let sid = self.interner.intern(&store_path);
+                let mut elems: BTreeSet<ContextElement> =
+                    self.heap.contexts.get(ctx).iter().copied().collect();
+                elems.insert(ContextElement::Plain(sid));
+                let new_ctx = self.heap.contexts.intern(elems);
+                Ok(self.heap.make_string(sid, new_ctx))
+            }
+            BuiltinId::Path => {
+                let aid = self.expect_attrset(args[0], span, source_id)?;
+                let path_sym = self.interner.intern("path");
+                let pv = self.heap.attrset_get(aid, path_sym).ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "attribute 'path' missing in builtins.path",
+                        source_id,
+                        span,
+                    )
+                })?;
+                let custom_name = if let Some(nv) = self.heap.attrset_get(aid, self.syms.name) {
+                    let (n, _) = self.expect_string_owned(nv, span, source_id)?;
+                    Some(n)
+                } else {
+                    None
+                };
+                let filter_sym = self.interner.intern("filter");
+                let filter_fn = self.heap.attrset_get(aid, filter_sym);
+                let rec_sym = self.interner.intern("recursive");
+                let recursive = if let Some(rv) = self.heap.attrset_get(aid, rec_sym) {
+                    self.expect_bool(rv, span, source_id)?
+                } else {
+                    true
+                };
+                let p = self.extract_fs_path(pv, span, source_id)?;
+                if !p.exists() {
+                    let s = p.to_string_lossy().into_owned();
+                    let sid = self.interner.intern(&s);
+                    let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+                    return Ok(self.heap.make_string(sid, ctx));
+                }
+                if !recursive {
+                    let bytes = std::fs::read(&p).map_err(|e| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!("cannot read '{}': {e}", p.display()),
+                            source_id,
+                            span,
+                        )
+                    })?;
+                    let hex = sha256_hex(&bytes);
+                    let name = crate::nar::store_name_for_path(&p, custom_name.as_deref());
+                    let inner = sha256_hex(format!("fixed:out:sha256:{hex}:").as_bytes());
+                    let store_path = make_store_path("/nix/store", "output:out", &inner, &name);
+                    let sid = self.interner.intern(&store_path);
+                    let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+                    return Ok(self.heap.make_string(sid, ctx));
+                }
+                let (store_path, ctx) = if let Some(pred) = filter_fn {
+                    let pred = self.force(pred)?;
+                    let allowed = self.collect_filtered_paths(&p, pred, span, source_id)?;
+                    self.path_to_store_string_filtered(
+                        &p,
+                        custom_name.as_deref(),
+                        allowed,
+                        span,
+                        source_id,
+                    )?
+                } else {
+                    self.path_to_store_string(&p, custom_name.as_deref(), span, source_id)?
+                };
+                let sid = self.interner.intern(&store_path);
+                Ok(self.heap.make_string(sid, ctx))
+            }
+            BuiltinId::FilterSource => {
+                let pred = self.force(args[0])?;
+                let p = self.extract_fs_path(args[1], span, source_id)?;
+                if p.exists() {
+                    let allowed = self.collect_filtered_paths(&p, pred, span, source_id)?;
+                    let (store_path, ctx) =
+                        self.path_to_store_string_filtered(&p, None, allowed, span, source_id)?;
+                    let sid = self.interner.intern(&store_path);
+                    Ok(self.heap.make_string(sid, ctx))
+                } else {
+                    let s = p.to_string_lossy().into_owned();
+                    let pid = self.heap.alloc_path(&s);
+                    Ok(Value::path(pid))
+                }
+            }
+            BuiltinId::StorePath => {
+                let (s, _) = self.coerce_to_string(args[0], false, span, source_id)?;
+                let sid = self.interner.intern(&s);
+                let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+                Ok(self.heap.make_string(sid, ctx))
+            }
+
+            // --- DerivationStrict & Flakes ---
+            BuiltinId::DerivationStrict => {
+                let t_drv = std::time::Instant::now();
+                let res = self.exec_derivation_strict(args[0], span, source_id);
+                let elapsed_ns = t_drv.elapsed().as_nanos() as u64;
+                self.profile.drv_ns += elapsed_ns;
+                self.profile.drv_calls += 1;
+                if let Ok(val) = res
+                    && self.profiler.is_some()
+                    && let Some(aid) = val.as_attrset()
+                {
+                    let drv_sym = self.interner.intern("drvPath");
+                    let out_sym = self.interner.intern("out");
+                    let drv_s = self
+                        .heap
+                        .attrset_get(aid, drv_sym)
+                        .and_then(|v| self.heap.get_string(v))
+                        .map(|(s, _)| self.interner.resolve(s).to_owned())
+                        .unwrap_or_default();
+                    let out_s = self
+                        .heap
+                        .attrset_get(aid, out_sym)
+                        .and_then(|v| self.heap.get_string(v))
+                        .map(|(s, _)| self.interner.resolve(s).to_owned())
+                        .unwrap_or_default();
+                    let name = drv_s
+                        .rsplit('/')
+                        .next()
+                        .and_then(|b| b.get(33..))
+                        .unwrap_or(&drv_s)
+                        .strip_suffix(".drv")
+                        .unwrap_or(&drv_s)
+                        .to_owned();
+                    if let Some(ref mut prof) = self.profiler {
+                        prof.record_drv(name, out_s, elapsed_ns);
+                    }
+                }
+                res
+            }
+            BuiltinId::Derivation => self.exec_derivation_native(args[0], span, source_id),
+            BuiltinId::GetFlake => {
+                let (spec, _) = self.expect_string_owned(args[0], span, source_id)?;
+                crate::flake::eval_flake(self, &spec, span, source_id)
+            }
+            BuiltinId::FetchTarball => self.exec_fetch_tarball(args[0], span, source_id),
+            BuiltinId::FetchGit => self.exec_fetch_git(args[0], span, source_id),
+            BuiltinId::FetchTree => self.exec_fetch_tree(args[0], span, source_id),
+            BuiltinId::FetchUrl => self.exec_fetch_url(args[0], span, source_id),
+            BuiltinId::ParseFlakeRef => self.exec_parse_flake_ref(args[0], span, source_id),
+            BuiltinId::FlakeRefToString => self.exec_flake_ref_to_string(args[0], span, source_id),
+        }
+    }
+
+    fn merge_sort(
+        &mut self,
+        items: &mut [Value],
+        cmp: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<(), EvalError> {
+        let len = items.len();
+        if len <= 1 {
+            return Ok(());
+        }
+        let mid = len / 2;
+        self.merge_sort(&mut items[..mid], cmp, span, source_id)?;
+        self.merge_sort(&mut items[mid..], cmp, span, source_id)?;
+
+        let left = items[..mid].to_vec();
+        let right = items[mid..].to_vec();
+        let (mut i, mut j, mut k) = (0, 0, 0);
+        while i < left.len() && j < right.len() {
+            let partial = self.call_value(cmp, right[j], span, source_id)?;
+            let res = self.call_value(partial, left[i], span, source_id)?;
+            if self.expect_bool(res, span, source_id)? {
+                // right[j] < left[i] -> take right[j] (preserves stability for equal elements)
+                items[k] = right[j];
+                j += 1;
+            } else {
+                items[k] = left[i];
+                i += 1;
+            }
+            k += 1;
+        }
+        while i < left.len() {
+            items[k] = left[i];
+            i += 1;
+            k += 1;
+        }
+        while j < right.len() {
+            items[k] = right[j];
+            j += 1;
+            k += 1;
+        }
+        Ok(())
+    }
+
+    fn collect_filtered_paths(
+        &mut self,
+        root: &Path,
+        pred: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<BTreeSet<PathBuf>, EvalError> {
+        let mut allowed = BTreeSet::new();
+        self.walk_filter_dir(root, pred, &mut allowed, span, source_id)?;
+        Ok(allowed)
+    }
+
+    fn walk_filter_dir(
+        &mut self,
+        dir: &Path,
+        pred: Value,
+        allowed: &mut BTreeSet<PathBuf>,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<(), EvalError> {
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return Ok(());
+        };
+        if !meta.file_type().is_dir() {
+            return Ok(());
+        }
+        let rd = std::fs::read_dir(dir).map_err(|e| {
+            EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!("reading directory '{}': {e}", dir.display()),
+                source_id,
+                span,
+            )
+        })?;
+        let mut entries: Vec<(PathBuf, std::fs::FileType)> = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| {
+                EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("reading directory '{}': {e}", dir.display()),
+                    source_id,
+                    span,
+                )
+            })?;
+            let ft = entry.file_type().map_err(|e| {
+                EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("stat '{}': {e}", entry.path().display()),
+                    source_id,
+                    span,
+                )
+            })?;
+            entries.push((entry.path(), ft));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (child_path, ft) in entries {
+            let kind_sym = if ft.is_dir() {
+                self.syms.dir_directory
+            } else if ft.is_symlink() {
+                self.syms.dir_symlink
+            } else if ft.is_file() {
+                self.syms.dir_regular
+            } else {
+                self.syms.dir_unknown
+            };
+            let path_str = child_path.to_string_lossy();
+            let path_val = Value::string_plain(self.interner.intern(&path_str));
+            let type_val = Value::string_plain(kind_sym);
+            let partial = self.call_value(pred, path_val, span, source_id)?;
+            let keep_val = self.call_value(partial, type_val, span, source_id)?;
+            if self.expect_bool(keep_val, span, source_id)? {
+                allowed.insert(child_path.clone());
+                if ft.is_dir() {
+                    self.walk_filter_dir(&child_path, pred, allowed, span, source_id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_fetch_tarball(
+        &mut self,
+        arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let v = self.force(arg)?;
+        let (url, name_opt, sha_opt) = if let Some(aid) = v.as_attrset() {
+            let url_sym = self.interner.intern("url");
+            let uv = self.heap.attrset_get(aid, url_sym).ok_or_else(|| {
+                EvalError::runtime(
+                    RuntimeErrorKind::MissingAttribute,
+                    "attribute 'url' missing in fetchTarball",
+                    source_id,
+                    span,
+                )
+            })?;
+            let (u, _) = self.expect_string_owned(uv, span, source_id)?;
+            let n = if let Some(nv) = self.heap.attrset_get(aid, self.syms.name) {
+                Some(self.expect_string_owned(nv, span, source_id)?.0)
+            } else {
+                None
+            };
+            let sha_sym = self.interner.intern("sha256");
+            let s = if let Some(sv) = self.heap.attrset_get(aid, sha_sym) {
+                Some(self.expect_string_owned(sv, span, source_id)?.0)
+            } else {
+                None
+            };
+            (u, n, s)
+        } else {
+            let (u, _) = self.expect_string_owned(v, span, source_id)?;
+            (u, None, None)
+        };
+        // Zero-subprocess fast path: when `sha256` is pinned, check `/nix/store/<hash>-<name>` directly!
+        let name = name_opt.as_deref().unwrap_or("source");
+        if let Some(ref sha) = sha_opt
+            && let Ok((algo, hex)) = crate::nar::normalize_fod_hash(sha, Some("sha256"))
+            && algo == "sha256"
+        {
+            let candidate = crate::builtins::make_store_path("/nix/store", "source", &hex, name);
+            if Path::new(&candidate).exists() {
+                if let Some(ref mut vfs) = self.vfs_trace {
+                    vfs.record_immutable_store_file(Path::new(&candidate));
+                }
+                let sid = self.interner.intern(&candidate);
+                let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+                return Ok(self.heap.make_string(sid, ctx));
+            }
+        }
+        let mut cmd = std::process::Command::new("nix-prefetch-url");
+        cmd.arg("--unpack").arg("--print-path");
+        if let Some(ref n) = name_opt {
+            cmd.arg("--name").arg(n);
+        }
+        cmd.arg(&url);
+        if let Some(ref s) = sha_opt {
+            cmd.arg(s);
+        }
+        let out = cmd.output().map_err(|e| {
+            EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!("fetchTarball failed to invoke nix-prefetch-url for '{url}': {e}"),
+                source_id,
+                span,
+            )
+        })?;
+        if !out.status.success() {
+            return Err(EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!(
+                    "fetchTarball failed for '{url}': {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                source_id,
+                span,
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let store_path = stdout.lines().last().unwrap_or("").trim().to_owned();
+        if let Some(ref mut vfs) = self.vfs_trace {
+            vfs.record_immutable_store_file(Path::new(&store_path));
+        }
+        let sid = self.interner.intern(&store_path);
+        let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+        Ok(self.heap.make_string(sid, ctx))
+    }
+
+    fn exec_fetch_url(
+        &mut self,
+        arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let v = self.force(arg)?;
+        let (url, name_opt, sha_opt) = if let Some(aid) = v.as_attrset() {
+            let url_sym = self.interner.intern("url");
+            let uv = self.heap.attrset_get(aid, url_sym).ok_or_else(|| {
+                EvalError::runtime(
+                    RuntimeErrorKind::MissingAttribute,
+                    "attribute 'url' missing in builtins.fetchurl",
+                    source_id,
+                    span,
+                )
+            })?;
+            let (u, _) = self.expect_string_owned(uv, span, source_id)?;
+            let n = if let Some(nv) = self.heap.attrset_get(aid, self.syms.name) {
+                Some(self.expect_string_owned(nv, span, source_id)?.0)
+            } else {
+                None
+            };
+            let sha_sym = self.interner.intern("sha256");
+            let s = if let Some(sv) = self.heap.attrset_get(aid, sha_sym) {
+                Some(self.expect_string_owned(sv, span, source_id)?.0)
+            } else {
+                None
+            };
+            (u, n, s)
+        } else {
+            let (u, _) = self.expect_string_owned(v, span, source_id)?;
+            (u, None, None)
+        };
+        let mut cmd = std::process::Command::new("nix-prefetch-url");
+        cmd.arg("--print-path");
+        if let Some(ref n) = name_opt {
+            cmd.arg("--name").arg(n);
+        }
+        cmd.arg(&url);
+        if let Some(ref s) = sha_opt {
+            cmd.arg(s);
+        }
+        let out = cmd.output().map_err(|e| {
+            EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!("builtins.fetchurl failed for '{url}': {e}"),
+                source_id,
+                span,
+            )
+        })?;
+        if !out.status.success() {
+            return Err(EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!(
+                    "builtins.fetchurl failed for '{url}': {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                source_id,
+                span,
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let store_path = stdout.lines().last().unwrap_or("").trim().to_owned();
+        let sid = self.interner.intern(&store_path);
+        let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+        Ok(self.heap.make_string(sid, ctx))
+    }
+
+    fn exec_fetch_git(
+        &mut self,
+        arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let v = self.force(arg)?;
+        let url = if let Some(aid) = v.as_attrset() {
+            let url_sym = self.interner.intern("url");
+            let uv = self.heap.attrset_get(aid, url_sym).ok_or_else(|| {
+                EvalError::runtime(
+                    RuntimeErrorKind::MissingAttribute,
+                    "attribute 'url' missing in fetchGit",
+                    source_id,
+                    span,
+                )
+            })?;
+            let (u, _) = self.coerce_to_string_opts(uv, false, false, span, source_id)?;
+            let rev_sym = self.interner.intern("rev");
+            if let Some(rv) = self.heap.attrset_get(aid, rev_sym) {
+                let (r, _) = self.expect_string_owned(rv, span, source_id)?;
+                format!("git+{u}?rev={r}")
+            } else {
+                format!("git+{u}")
+            }
+        } else {
+            let (u, _) = self.coerce_to_string_opts(v, false, false, span, source_id)?;
+            format!("git+{u}")
+        };
+        let info = crate::flake::resolve_flake_source(self, &url, span, source_id)?;
+        let out_str = info.path.to_string_lossy().into_owned();
+        let mut entries = vec![AttrEntry {
+            key: self.syms.out_path,
+            value: Value::string_plain(self.interner.intern(&out_str)),
+        }];
+        if let Some(ref rev) = info.rev {
+            entries.push(AttrEntry {
+                key: self.interner.intern("rev"),
+                value: Value::string_plain(self.interner.intern(rev)),
+            });
+            let short = &rev[..rev.len().min(7)];
+            entries.push(AttrEntry {
+                key: self.interner.intern("shortRev"),
+                value: Value::string_plain(self.interner.intern(short)),
+            });
+        }
+        if let Some(ref nh) = info.nar_hash {
+            entries.push(AttrEntry {
+                key: self.interner.intern("narHash"),
+                value: Value::string_plain(self.interner.intern(nh)),
+            });
+        }
+        Ok(Value::attrset(self.heap.alloc_attrset(entries)))
+    }
+
+    fn exec_fetch_tree(
+        &mut self,
+        arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let v = self.force(arg)?;
+        let url = if let Some(aid) = v.as_attrset() {
+            let type_sym = self.interner.intern("type");
+            let tv = self.heap.attrset_get(aid, type_sym).ok_or_else(|| {
+                EvalError::runtime(
+                    RuntimeErrorKind::MissingAttribute,
+                    "attribute 'type' missing in fetchTree",
+                    source_id,
+                    span,
+                )
+            })?;
+            let (kind, _) = self.expect_string_owned(tv, span, source_id)?;
+            match kind.as_str() {
+                "path" => {
+                    let ps = self.interner.intern("path");
+                    let pv = self.heap.attrset_get(aid, ps).unwrap();
+                    let (p, _) = self.expect_string_owned(pv, span, source_id)?;
+                    format!("path:{p}")
+                }
+                "github" | "gitlab" | "sourcehut" => {
+                    let os = self.interner.intern("owner");
+                    let rs = self.interner.intern("repo");
+                    let (o, _) = self.expect_string_owned(
+                        self.heap.attrset_get(aid, os).ok_or_else(|| {
+                            EvalError::runtime(
+                                RuntimeErrorKind::MissingAttribute,
+                                "attribute 'owner' missing in fetchTree",
+                                source_id,
+                                span,
+                            )
+                        })?,
+                        span,
+                        source_id,
+                    )?;
+                    let (r, _) = self.expect_string_owned(
+                        self.heap.attrset_get(aid, rs).ok_or_else(|| {
+                            EvalError::runtime(
+                                RuntimeErrorKind::MissingAttribute,
+                                "attribute 'repo' missing in fetchTree",
+                                source_id,
+                                span,
+                            )
+                        })?,
+                        span,
+                        source_id,
+                    )?;
+                    let revs = self.interner.intern("rev");
+                    let refs = self.interner.intern("ref");
+                    let rev_opt = self.heap.attrset_get(aid, revs);
+                    let ref_opt = self.heap.attrset_get(aid, refs);
+                    if rev_opt.is_some() && ref_opt.is_some() {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            format!(
+                                "flake reference of type '{kind}' cannot specify both 'ref' and 'rev'"
+                            ),
+                            source_id,
+                            span,
+                        ));
+                    }
+                    if let Some(rv) = rev_opt {
+                        let (rev, _) = self.expect_string_owned(rv, span, source_id)?;
+                        format!("{kind}:{o}/{r}/{rev}")
+                    } else if let Some(rf) = ref_opt {
+                        let (git_ref, _) = self.expect_string_owned(rf, span, source_id)?;
+                        format!("{kind}:{o}/{r}/{git_ref}")
+                    } else {
+                        format!("{kind}:{o}/{r}")
+                    }
+                }
+                _ => {
+                    let us = self.interner.intern("url");
+                    let uv = self.heap.attrset_get(aid, us).ok_or_else(|| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::MissingAttribute,
+                            "attribute 'url' missing in fetchTree",
+                            source_id,
+                            span,
+                        )
+                    })?;
+                    self.expect_string_owned(uv, span, source_id)?.0
+                }
+            }
+        } else {
+            self.expect_string_owned(v, span, source_id)?.0
+        };
+        let info = crate::flake::resolve_flake_source(self, &url, span, source_id)?;
+        let out_str = info.path.to_string_lossy().into_owned();
+        let out_sid = self.interner.intern(&out_str);
+        let out_val = if out_str.starts_with("/nix/store/") {
+            let ctx = self.heap.contexts.single(ContextElement::Plain(out_sid));
+            self.heap.make_string(out_sid, ctx)
+        } else {
+            Value::string_plain(out_sid)
+        };
+        let mut entries = vec![AttrEntry {
+            key: self.syms.out_path,
+            value: out_val,
+        }];
+        if let Some(ref nh) = info.nar_hash {
+            entries.push(AttrEntry {
+                key: self.interner.intern("narHash"),
+                value: Value::string_plain(self.interner.intern(nh)),
+            });
+        }
+        if let Some(ref rev) = info.rev {
+            entries.push(AttrEntry {
+                key: self.interner.intern("rev"),
+                value: Value::string_plain(self.interner.intern(rev)),
+            });
+        }
+        Ok(Value::attrset(self.heap.alloc_attrset(entries)))
+    }
+
+    fn exec_parse_flake_ref(
+        &mut self,
+        arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let (raw, _) = self.expect_string_owned(arg, span, source_id)?;
+        let (base, query_opt) = raw.split_once('?').unwrap_or((raw.as_str(), ""));
+        let mut attrs: BTreeMap<String, Value> = BTreeMap::new();
+
+        // Parse optional `?k=v&k2=v2` query parameters first
+        if !query_opt.is_empty() {
+            for pair in query_opt.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let val = match k {
+                    "shallow" | "submodules" | "allRefs" => {
+                        Value::bool(v == "1" || v.eq_ignore_ascii_case("true"))
+                    }
+                    "lastModified" | "revCount" => {
+                        let n = v.parse::<i64>().map_err(|_| {
+                            EvalError::runtime(
+                                RuntimeErrorKind::Other,
+                                format!("invalid integer query param '{k}={v}' in flake ref"),
+                                source_id,
+                                span,
+                            )
+                        })?;
+                        self.heap.make_int(n)
+                    }
+                    _ => Value::string_plain(self.interner.intern(v)),
+                };
+                attrs.insert(k.to_owned(), val);
+            }
+        }
+
+        if let Some(rest) = base.strip_prefix("path:") {
+            attrs.insert(
+                "type".to_owned(),
+                Value::string_plain(self.interner.intern("path")),
+            );
+            attrs.insert(
+                "path".to_owned(),
+                Value::string_plain(self.interner.intern(rest)),
+            );
+        } else if base.starts_with('/')
+            || base.starts_with("./")
+            || base.starts_with("../")
+            || base == "."
+        {
+            attrs.insert(
+                "type".to_owned(),
+                Value::string_plain(self.interner.intern("path")),
+            );
+            attrs.insert(
+                "path".to_owned(),
+                Value::string_plain(self.interner.intern(base)),
+            );
+        } else if let Some((scheme, rest)) = base.split_once(':')
+            && matches!(scheme, "github" | "gitlab" | "sourcehut")
+        {
+            let parts: Vec<&str> = rest.splitn(3, '/').collect();
+            if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::Other,
+                    format!("invalid {scheme} flake reference '{raw}'"),
+                    source_id,
+                    span,
+                ));
+            }
+            attrs.insert(
+                "type".to_owned(),
+                Value::string_plain(self.interner.intern(scheme)),
+            );
+            attrs.insert(
+                "owner".to_owned(),
+                Value::string_plain(self.interner.intern(parts[0])),
+            );
+            attrs.insert(
+                "repo".to_owned(),
+                Value::string_plain(self.interner.intern(parts[1])),
+            );
+            if let Some(ref_or_rev) = parts.get(2)
+                && !ref_or_rev.is_empty()
+            {
+                let is_rev =
+                    ref_or_rev.len() == 40 && ref_or_rev.bytes().all(|b| b.is_ascii_hexdigit());
+                let key = if is_rev { "rev" } else { "ref" };
+                if attrs.contains_key("rev") && key == "ref"
+                    || attrs.contains_key("ref") && key == "rev"
+                {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!("flake reference '{raw}' cannot specify both 'ref' and 'rev'"),
+                        source_id,
+                        span,
+                    ));
+                }
+                attrs.insert(
+                    key.to_owned(),
+                    Value::string_plain(self.interner.intern(ref_or_rev)),
+                );
+            }
+        } else if let Some(rest) = base.strip_prefix("git+") {
+            attrs.insert(
+                "type".to_owned(),
+                Value::string_plain(self.interner.intern("git")),
+            );
+            attrs.insert(
+                "url".to_owned(),
+                Value::string_plain(self.interner.intern(rest)),
+            );
+        } else if base.starts_with("https://") || base.starts_with("http://") {
+            attrs.insert(
+                "type".to_owned(),
+                Value::string_plain(self.interner.intern("tarball")),
+            );
+            attrs.insert(
+                "url".to_owned(),
+                Value::string_plain(self.interner.intern(base)),
+            );
+        } else if let Some(rest) = base.strip_prefix("flake:") {
+            let (id, sub) = rest.split_once('/').unwrap_or((rest, ""));
+            attrs.insert(
+                "type".to_owned(),
+                Value::string_plain(self.interner.intern("indirect")),
+            );
+            attrs.insert(
+                "id".to_owned(),
+                Value::string_plain(self.interner.intern(id)),
+            );
+            if !sub.is_empty() {
+                let is_rev = sub.len() == 40 && sub.bytes().all(|b| b.is_ascii_hexdigit());
+                let key = if is_rev { "rev" } else { "ref" };
+                attrs.insert(
+                    key.to_owned(),
+                    Value::string_plain(self.interner.intern(sub)),
+                );
+            }
+        } else if !base.is_empty() && !base.contains(':') {
+            let (id, sub) = base.split_once('/').unwrap_or((base, ""));
+            attrs.insert(
+                "type".to_owned(),
+                Value::string_plain(self.interner.intern("indirect")),
+            );
+            attrs.insert(
+                "id".to_owned(),
+                Value::string_plain(self.interner.intern(id)),
+            );
+            if !sub.is_empty() {
+                let is_rev = sub.len() == 40 && sub.bytes().all(|b| b.is_ascii_hexdigit());
+                let key = if is_rev { "rev" } else { "ref" };
+                attrs.insert(
+                    key.to_owned(),
+                    Value::string_plain(self.interner.intern(sub)),
+                );
+            }
+        } else {
+            return Err(EvalError::runtime(
+                RuntimeErrorKind::Other,
+                format!("unsupported flake reference '{raw}'"),
+                source_id,
+                span,
+            ));
+        }
+
+        let entries: Vec<AttrEntry> = attrs
+            .into_iter()
+            .map(|(k, v)| AttrEntry {
+                key: self.interner.intern(&k),
+                value: v,
+            })
+            .collect();
+        Ok(Value::attrset(self.heap.alloc_attrset(entries)))
+    }
+
+    fn exec_flake_ref_to_string(
+        &mut self,
+        arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let aid = self.expect_attrset(arg, span, source_id)?;
+        let entries = self.heap.attrset_entries_vec(aid);
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        for e in entries {
+            let k = self.interner.resolve(e.key).to_owned();
+            let v = self.force(e.value)?;
+            let s = match v.tag() {
+                ValueTag::String => {
+                    let (sid, _) = self.heap.get_string(v).unwrap();
+                    self.interner.resolve(sid).to_owned()
+                }
+                ValueTag::Int => {
+                    let n = self.heap.get_int(v).unwrap();
+                    if n < 0 {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            format!("flake ref attribute '{k}' cannot be negative integer {n}"),
+                            source_id,
+                            span,
+                        ));
+                    }
+                    n.to_string()
+                }
+                ValueTag::Bool => if v.as_bool().unwrap() { "1" } else { "0" }.to_owned(),
+                _ => {
+                    return Err(self.type_err("a string, int, or bool", v, span, source_id));
+                }
+            };
+            map.insert(k, s);
+        }
+
+        let kind = map.remove("type").ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::MissingAttribute,
+                "attribute 'type' missing in builtins.flakeRefToString",
+                source_id,
+                span,
+            )
+        })?;
+
+        let mut out = match kind.as_str() {
+            "github" | "gitlab" | "sourcehut" => {
+                let owner = map.remove("owner").ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "attribute 'owner' missing in builtins.flakeRefToString",
+                        source_id,
+                        span,
+                    )
+                })?;
+                let repo = map.remove("repo").ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "attribute 'repo' missing in builtins.flakeRefToString",
+                        source_id,
+                        span,
+                    )
+                })?;
+                if map.contains_key("ref") && map.contains_key("rev") {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!(
+                            "flake reference of type '{kind}' cannot specify both 'ref' and 'rev'"
+                        ),
+                        source_id,
+                        span,
+                    ));
+                }
+                let mut s = format!("{kind}:{owner}/{repo}");
+                if let Some(rf) = map.remove("ref") {
+                    s.push('/');
+                    s.push_str(&rf);
+                } else if let Some(rv) = map.remove("rev") {
+                    s.push('/');
+                    s.push_str(&rv);
+                }
+                s
+            }
+            "path" => {
+                let p = map.remove("path").ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "attribute 'path' missing in builtins.flakeRefToString",
+                        source_id,
+                        span,
+                    )
+                })?;
+                format!("path:{p}")
+            }
+            "git" => {
+                let u = map.remove("url").ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "attribute 'url' missing in builtins.flakeRefToString",
+                        source_id,
+                        span,
+                    )
+                })?;
+                format!("git+{u}")
+            }
+            "tarball" => map.remove("url").ok_or_else(|| {
+                EvalError::runtime(
+                    RuntimeErrorKind::MissingAttribute,
+                    "attribute 'url' missing in builtins.flakeRefToString",
+                    source_id,
+                    span,
+                )
+            })?,
+            "indirect" => {
+                let id = map.remove("id").ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "attribute 'id' missing in builtins.flakeRefToString",
+                        source_id,
+                        span,
+                    )
+                })?;
+                let mut s = format!("flake:{id}");
+                if let Some(rf) = map.remove("ref") {
+                    s.push('/');
+                    s.push_str(&rf);
+                } else if let Some(rv) = map.remove("rev") {
+                    s.push('/');
+                    s.push_str(&rv);
+                }
+                s
+            }
+            other => {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::Other,
+                    format!("unsupported flake ref type '{other}'"),
+                    source_id,
+                    span,
+                ));
+            }
+        };
+
+        if !map.is_empty() {
+            out.push('?');
+            for (i, (k, v)) in map.into_iter().enumerate() {
+                if i > 0 {
+                    out.push('&');
+                }
+                out.push_str(&k);
+                out.push('=');
+                out.push_str(&v);
+            }
+        }
+        Ok(Value::string_plain(self.interner.intern(&out)))
+    }
+
+    fn extract_fs_path(
+        &mut self,
+        val: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<PathBuf, EvalError> {
+        let v = self.force(val)?;
+        match v.tag() {
+            ValueTag::Path => {
+                let pid = v.as_path().unwrap();
+                Ok(PathBuf::from(self.heap.path(pid)))
+            }
+            ValueTag::String => {
+                let (sid, ctx) = self.heap.get_string(v).unwrap();
+                let p = PathBuf::from(self.interner.resolve(sid));
+                self.ensure_ifd_realized(ctx, &p, span, source_id)?;
+                Ok(p)
+            }
+            ValueTag::AttrSet => {
+                // Support passing derivations (`outPath` / `__toString`) directly to `import`/`readFile` (IFD)!
+                let (s, ctx) = self.coerce_to_string_opts(v, false, false, span, source_id)?;
+                let p = PathBuf::from(s);
+                self.ensure_ifd_realized(ctx, &p, span, source_id)?;
+                Ok(p)
+            }
+            _ => Err(self.type_err("a path", v, span, source_id)),
+        }
+    }
+
+    fn exec_derivation_strict(
+        &mut self,
+        arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let aid = self.expect_attrset(arg, span, source_id)?;
+
+        let ignore_nulls = if let Some(v) = self.heap.attrset_get(aid, self.syms.ignore_nulls) {
+            self.expect_bool(v, span, source_id)?
+        } else {
+            let dunder_ign = self.interner.intern("__ignoreNulls");
+            if let Some(v) = self.heap.attrset_get(aid, dunder_ign) {
+                self.expect_bool(v, span, source_id)?
+            } else {
+                false
+            }
+        };
+
+        let structured_attrs =
+            if let Some(v) = self.heap.attrset_get(aid, self.syms.structured_attrs) {
+                self.expect_bool(v, span, source_id)?
+            } else {
+                false
+            };
+
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
+        let mut json_map: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        let mut drv_name: Option<String> = None;
+        let mut system: Option<String> = None;
+        let mut builder: Option<String> = None;
+        let mut drv_args: Vec<String> = Vec::new();
+        let mut outputs: Vec<String> = vec!["out".to_owned()];
+        let mut output_hash: Option<String> = None;
+        let mut output_hash_algo: Option<String> = None;
+        let mut output_hash_mode: String = "flat".to_owned();
+        let mut input_srcs: BTreeSet<String> = BTreeSet::new();
+        let mut input_drvs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        let n_attrs = self.heap.attrset_len(aid);
+        for idx in 0..n_attrs {
+            let entry_key = self.heap.attrset_keys(aid)[idx];
+            if entry_key == self.syms.ignore_nulls {
+                continue;
+            }
+            let entry_val = self.heap.attrset_values(aid)[idx];
+            let val = self.force(entry_val)?;
+            if ignore_nulls && val.is_null() {
+                continue;
+            }
+            if structured_attrs && entry_key == self.syms.structured_attrs {
+                continue;
+            }
+            let k_str = self.interner.resolve(entry_key);
+            if k_str == "__ignoreNulls" {
+                continue;
+            }
+            match k_str {
+                "args" => {
+                    let lid = self.expect_list(val, span, source_id)?;
+                    let alen = self.heap.list(lid).len();
+                    for ai in 0..alen {
+                        let item = self.heap.list(lid)[ai];
+                        let (s, ctx) =
+                            self.coerce_to_string_opts(item, true, true, span, source_id)?;
+                        self.collect_drv_context(ctx, &mut input_srcs, &mut input_drvs);
+                        drv_args.push(s);
+                    }
+                }
+                "outputs" => {
+                    let lid = self.expect_list(val, span, source_id)?;
+                    let olen = self.heap.list(lid).len();
+                    outputs.clear();
+                    for oi in 0..olen {
+                        let item = self.heap.list(lid)[oi];
+                        let (s, _) = self.expect_string_owned(item, span, source_id)?;
+                        outputs.push(s);
+                    }
+                    if structured_attrs {
+                        let (jv, ctx) = value_to_json(self, val, span, source_id)?;
+                        self.collect_drv_context(ctx, &mut input_srcs, &mut input_drvs);
+                        json_map.insert("outputs".to_owned(), jv);
+                    } else {
+                        env.insert("outputs".to_owned(), outputs.join(" "));
+                    }
+                }
+                "name" | "system" | "builder" | "outputHash" | "outputHashAlgo"
+                | "outputHashMode" => {
+                    let k_owned = k_str.to_owned();
+                    let (s, ctx) = self.coerce_to_string_opts(val, true, true, span, source_id)?;
+                    self.collect_drv_context(ctx, &mut input_srcs, &mut input_drvs);
+                    match k_owned.as_str() {
+                        "name" => drv_name = Some(s.clone()),
+                        "system" => system = Some(s.clone()),
+                        "builder" => builder = Some(s.clone()),
+                        "outputHash" => output_hash = Some(s.clone()),
+                        "outputHashAlgo" => output_hash_algo = Some(s.clone()),
+                        "outputHashMode" => output_hash_mode = s.clone(),
+                        _ => {}
+                    }
+                    if structured_attrs {
+                        json_map.insert(k_owned, serde_json::Value::String(s));
+                    } else {
+                        env.insert(k_owned, s);
+                    }
+                }
+                _ => {
+                    let k_owned = k_str.to_owned();
+                    if structured_attrs {
+                        let (jv, ctx) = value_to_json(self, val, span, source_id)?;
+                        self.collect_drv_context(ctx, &mut input_srcs, &mut input_drvs);
+                        json_map.insert(k_owned, jv);
+                    } else {
+                        let (s, ctx) =
+                            self.coerce_to_string_opts(val, true, true, span, source_id)?;
+                        self.collect_drv_context(ctx, &mut input_srcs, &mut input_drvs);
+                        env.insert(k_owned, s);
+                    }
+                }
+            }
+        }
+
+        if structured_attrs {
+            let json_str = serde_json::to_string(&serde_json::Value::Object(json_map))
+                .unwrap_or_else(|_| "{}".to_owned());
+            env.insert("__json".to_owned(), json_str);
+        }
+
+        let name = drv_name.ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::MissingAttribute,
+                "required attribute 'name' missing in derivation",
+                source_id,
+                span,
+            )
+        })?;
+        let system = system.ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::MissingAttribute,
+                "required attribute 'system' missing in derivation",
+                source_id,
+                span,
+            )
+        })?;
+        let builder = builder.ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::MissingAttribute,
+                "required attribute 'builder' missing in derivation",
+                source_id,
+                span,
+            )
+        })?;
+
+        // ATerm `outputs` list is always sorted alphabetically by output name (`std::map` in Nix).
+        let mut sorted_outputs = outputs.clone();
+        sorted_outputs.sort();
+
+        let store_dir = "/nix/store";
+        let mut out_paths: BTreeMap<String, String> = BTreeMap::new();
+        let mut modulo_input_drvs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut fods_modulo: Option<String> = None;
+        let mut fod_aterm_algo: Option<String> = None;
+        let mut fod_aterm_hex: Option<String> = None;
+
+        if let Some(ref oh) = output_hash {
+            // Fixed-output derivation: normalize SRI / Nix-base32 / hex into lowercase hex!
+            let (algo, hex_hash) = crate::nar::normalize_fod_hash(oh, output_hash_algo.as_deref())
+                .map_err(|msg| EvalError::runtime(RuntimeErrorKind::Other, msg, source_id, span))?;
+            let is_recursive = output_hash_mode == "recursive";
+            let mode_prefix = if is_recursive { "r:" } else { "" };
+            let out_path = if is_recursive && algo == "sha256" {
+                // Nix special case: recursive sha256 FODs use `"source"` hash type directly!
+                make_store_path(store_dir, "source", &hex_hash, &name)
+            } else {
+                let prefix = format!("fixed:out:{mode_prefix}{algo}:{hex_hash}:");
+                let inner = sha256_hex(prefix.as_bytes());
+                make_store_path(store_dir, "output:out", &inner, &name)
+            };
+            let mod_preimage = format!("fixed:out:{mode_prefix}{algo}:{hex_hash}:{out_path}");
+            fods_modulo = Some(sha256_hex(mod_preimage.as_bytes()));
+            fod_aterm_algo = Some(format!("{mode_prefix}{algo}"));
+            fod_aterm_hex = Some(hex_hash);
+            out_paths.insert("out".to_owned(), out_path.clone());
+            env.insert("out".to_owned(), out_path);
+        } else {
+            // Input-addressed derivation: Nix `hashDerivationModulo` replaces every child
+            // `input_drv` path key with its `modulo_hash` before hashing the empty-output ATerm!
+            for o in &sorted_outputs {
+                env.insert(o.clone(), String::new());
+            }
+            for (child_drv, outs) in &input_drvs {
+                let key = self
+                    .pending_drvs
+                    .get(child_drv)
+                    .map(|d| d.modulo_hash.clone())
+                    .unwrap_or_else(|| child_drv.clone());
+                modulo_input_drvs
+                    .entry(key)
+                    .or_default()
+                    .extend(outs.iter().cloned());
+            }
+            let out_hash_modulo = hash_aterm_sha256(
+                &sorted_outputs
+                    .iter()
+                    .map(|o| (o.as_str(), "", "", ""))
+                    .collect::<Vec<_>>(),
+                &modulo_input_drvs,
+                &input_srcs,
+                &system,
+                &builder,
+                &drv_args,
+                &env,
+            );
+            for o in &sorted_outputs {
+                let out_name = if o == "out" {
+                    name.clone()
+                } else {
+                    format!("{name}-{o}")
+                };
+                let kind = format!("output:{o}");
+                let p = make_store_path(store_dir, &kind, &out_hash_modulo, &out_name);
+                out_paths.insert(o.clone(), p.clone());
+                env.insert(o.clone(), p);
+            }
+        }
+
+        // Build final ATerm with real output paths to compute the `.drv` store path,
+        // AND compute this derivation's `modulo_hash` (with populated outputs + modulo inputDrvs)
+        // for any parent derivations that depend on it!
+        let out_tuples: Vec<(&str, &str, &str, &str)> = sorted_outputs
+            .iter()
+            .map(|o| {
+                let p = out_paths.get(o).map(String::as_str).unwrap_or("");
+                if let (Some(algo), Some(hex)) = (&fod_aterm_algo, &fod_aterm_hex) {
+                    (o.as_str(), p, algo.as_str(), hex.as_str())
+                } else {
+                    (o.as_str(), p, "", "")
+                }
+            })
+            .collect();
+
+        let final_aterm = build_aterm(
+            &out_tuples,
+            &input_drvs,
+            &input_srcs,
+            &system,
+            &builder,
+            &drv_args,
+            &env,
+        );
+        let drv_text_hash = sha256_hex(final_aterm.as_bytes());
+        let modulo_hash = if let Some(fm) = fods_modulo {
+            fm
+        } else if input_drvs.is_empty() {
+            drv_text_hash.clone()
+        } else {
+            hash_aterm_sha256(
+                &out_tuples,
+                &modulo_input_drvs,
+                &input_srcs,
+                &system,
+                &builder,
+                &drv_args,
+                &env,
+            )
+        };
+        // Nix `makeTextPath` includes all sorted references (`input_srcs ∪ input_drvs.keys()`):
+        // `"text"` if empty, otherwise `"text:ref1:ref2:..."`.
+        let mut drv_refs: Vec<String> = input_srcs
+            .iter()
+            .chain(input_drvs.keys())
+            .cloned()
+            .collect();
+        drv_refs.sort();
+        drv_refs.dedup();
+        let text_kind = if drv_refs.is_empty() {
+            "text".to_owned()
+        } else {
+            format!("text:{}", drv_refs.join(":"))
+        };
+        let suffix = format!("{name}.drv");
+        let drv_path = make_store_path(store_dir, &text_kind, &drv_text_hash, &suffix);
+        self.pending_drvs.insert(
+            drv_path.clone(),
+            crate::daemon::PendingDrv {
+                drv_path: drv_path.clone(),
+                suffix,
+                aterm: final_aterm,
+                modulo_hash,
+                refs: drv_refs,
+                input_drvs: input_drvs.keys().cloned().collect(),
+                outputs: out_paths.clone(),
+            },
+        );
+        let drv_path_sid = self.interner.intern(&drv_path);
+
+        let mut res_entries = Vec::with_capacity(outputs.len() + 1);
+        let drv_ctx = self
+            .heap
+            .contexts
+            .single(ContextElement::AllDrvOutputs(drv_path_sid));
+        let drv_val = self.heap.make_string(drv_path_sid, drv_ctx);
+        res_entries.push(AttrEntry {
+            key: self.interner.intern("drvPath"),
+            value: drv_val,
+        });
+
+        for o in &outputs {
+            let out_sym = self.interner.intern(o);
+            let out_path = &out_paths[o];
+            let out_path_sid = self.interner.intern(out_path);
+            let ctx = self.heap.contexts.single(ContextElement::DrvOutput {
+                drv_path: drv_path_sid,
+                output: out_sym,
+            });
+            let out_val = self.heap.make_string(out_path_sid, ctx);
+            res_entries.push(AttrEntry {
+                key: out_sym,
+                value: out_val,
+            });
+        }
+
+        Ok(Value::attrset(self.heap.alloc_attrset(res_entries)))
+    }
+
+    /// Native Rust `builtins.derivation` wrapper — 100% semantically identical to `<nix/derivation.nix>`
+    /// (lazy `strict`, circular per-output attrsets, `all`, `drvAttrs`, `type = "derivation"`,
+    /// `outputName`), with zero interpreted wrapper frames and zero intermediate `//` attrset clones!
+    fn exec_derivation_native(
+        &mut self,
+        drv_attrs_arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let drv_attrs_val = self.force(drv_attrs_arg)?;
+        let Some(drv_aid) = drv_attrs_val.as_attrset() else {
+            return Err(self.type_err("a set", drv_attrs_val, span, source_id));
+        };
+
+        let outputs_sym = self.interner.intern("outputs");
+        let output_syms: Vec<StringId> =
+            if let Some(ov) = self.heap.attrset_get(drv_aid, outputs_sym) {
+                let ov_forced = self.force(ov)?;
+                let Some(lid) = ov_forced.as_list() else {
+                    return Err(self.type_err("a list", ov_forced, span, source_id));
+                };
+                let items: Vec<Value> = self.heap.list(lid).to_vec();
+                if items.is_empty() {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        "'head' called on an empty list",
+                        source_id,
+                        span,
+                    ));
+                }
+                let mut syms = Vec::with_capacity(items.len());
+                for item in items {
+                    let (sid, _) = self.expect_string(item, span, source_id)?;
+                    syms.push(sid);
+                }
+                syms
+            } else {
+                vec![self.interner.intern("out")]
+            };
+
+        let strict_thunk = self.make_call_thunk(
+            Value::builtin(BuiltinId::DerivationStrict as u16),
+            drv_attrs_val,
+            span,
+            source_id,
+        );
+        let drv_path_sym = self.interner.intern("drvPath");
+        let out_path_sym = self.interner.intern("outPath");
+        let type_sym = self.interner.intern("type");
+        let output_name_sym = self.interner.intern("outputName");
+        let all_sym = self.interner.intern("all");
+        let drv_attrs_sym = self.interner.intern("drvAttrs");
+        let drv_type_val = Value::string_plain(self.interner.intern("derivation"));
+
+        let drv_path_thunk = self.make_call2_thunk(
+            Value::builtin(BuiltinId::GetAttr as u16),
+            Value::string_plain(drv_path_sym),
+            strict_thunk,
+            span,
+            source_id,
+        );
+
+        // Pre-allocate circular placeholder thunks for each output so `pkg.out`, `pkg.dev`, and `pkg.all`
+        // all share the exact same output attrsets without redundant cloning!
+        let mut placeholders = Vec::with_capacity(output_syms.len());
+        let mut all_vals = Vec::with_capacity(output_syms.len());
+        for _ in &output_syms {
+            let pt = self.heap.alloc_placeholder_thunk();
+            placeholders.push(pt);
+            all_vals.push(Value::thunk(pt));
+        }
+        let all_list = Value::list(self.heap.alloc_list(&all_vals));
+
+        // Snapshot original `drvAttrs` entries once
+        let orig_keys: Vec<StringId> = self.heap.attrset_keys(drv_aid).to_vec();
+        let orig_vals: Vec<Value> = self.heap.attrset_values(drv_aid).to_vec();
+
+        let mut first_out_val = Value::null();
+        for (idx, &out_sym) in output_syms.iter().enumerate() {
+            let out_path_thunk = self.make_call2_thunk(
+                Value::builtin(BuiltinId::GetAttr as u16),
+                Value::string_plain(out_sym),
+                strict_thunk,
+                span,
+                source_id,
+            );
+
+            let mut entries = Vec::with_capacity(orig_keys.len() + output_syms.len() + 6);
+            for (&k, &v) in orig_keys.iter().zip(orig_vals.iter()) {
+                if k == all_sym
+                    || k == drv_attrs_sym
+                    || k == out_path_sym
+                    || k == drv_path_sym
+                    || k == type_sym
+                    || k == output_name_sym
+                    || output_syms.contains(&k)
+                {
+                    continue;
+                }
+                entries.push(AttrEntry { key: k, value: v });
+            }
+            for (&osym, &pval) in output_syms.iter().zip(all_vals.iter()) {
+                if osym == all_sym
+                    || osym == drv_attrs_sym
+                    || osym == out_path_sym
+                    || osym == drv_path_sym
+                    || osym == type_sym
+                    || osym == output_name_sym
+                {
+                    continue;
+                }
+                entries.push(AttrEntry {
+                    key: osym,
+                    value: pval,
+                });
+            }
+            entries.push(AttrEntry {
+                key: all_sym,
+                value: all_list,
+            });
+            entries.push(AttrEntry {
+                key: drv_attrs_sym,
+                value: drv_attrs_val,
+            });
+            entries.push(AttrEntry {
+                key: out_path_sym,
+                value: out_path_thunk,
+            });
+            entries.push(AttrEntry {
+                key: drv_path_sym,
+                value: drv_path_thunk,
+            });
+            entries.push(AttrEntry {
+                key: type_sym,
+                value: drv_type_val,
+            });
+            entries.push(AttrEntry {
+                key: output_name_sym,
+                value: Value::string_plain(out_sym),
+            });
+
+            let out_val = Value::attrset(self.heap.alloc_attrset(entries));
+            self.heap.finish_thunk(placeholders[idx], out_val);
+            if idx == 0 {
+                first_out_val = out_val;
+            }
+        }
+
+        Ok(first_out_val)
+    }
+
+    fn collect_drv_context(
+        &self,
+        ctx_id: u32,
+        input_srcs: &mut BTreeSet<String>,
+        input_drvs: &mut BTreeMap<String, BTreeSet<String>>,
+    ) {
+        for &elem in self.heap.contexts.get(ctx_id) {
+            match elem {
+                ContextElement::Plain(p) => {
+                    input_srcs.insert(self.interner.resolve(p).to_owned());
+                }
+                ContextElement::DrvOutput { drv_path, output } => {
+                    input_drvs
+                        .entry(self.interner.resolve(drv_path).to_owned())
+                        .or_default()
+                        .insert(self.interner.resolve(output).to_owned());
+                }
+                ContextElement::AllDrvOutputs(drv_path) => {
+                    input_drvs
+                        .entry(self.interner.resolve(drv_path).to_owned())
+                        .or_default()
+                        .insert("out".to_owned());
+                }
+            }
+        }
+    }
+}
+
+trait AtermSink {
+    fn write_bytes(&mut self, b: &[u8]);
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.write_bytes(s.as_bytes());
+    }
+    #[inline]
+    fn write_byte(&mut self, b: u8) {
+        self.write_bytes(&[b]);
+    }
+}
+
+impl AtermSink for String {
+    #[inline]
+    fn write_bytes(&mut self, b: &[u8]) {
+        // All bytes written by `write_aterm` come from valid UTF-8 `&str` slices or ASCII literals.
+        if let Ok(s) = std::str::from_utf8(b) {
+            self.push_str(s);
+        }
+    }
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.push_str(s);
+    }
+    #[inline]
+    fn write_byte(&mut self, b: u8) {
+        self.push(b as char);
+    }
+}
+
+struct Sha256AtermSink(Sha256);
+
+impl AtermSink for Sha256AtermSink {
+    #[inline]
+    fn write_bytes(&mut self, b: &[u8]) {
+        self.0.update(b);
+    }
+}
+
+#[inline]
+fn write_aterm_escaped<S: AtermSink>(sink: &mut S, s: &str) {
+    sink.write_byte(b'"');
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'\\' => b"\\\\",
+            b'"' => b"\\\"",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            _ => continue,
+        };
+        if i > last {
+            sink.write_bytes(&bytes[last..i]);
+        }
+        sink.write_bytes(esc);
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        sink.write_bytes(&bytes[last..]);
+    }
+    sink.write_byte(b'"');
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_aterm<S: AtermSink>(
+    sink: &mut S,
+    outputs: &[(&str, &str, &str, &str)],
+    input_drvs: &BTreeMap<String, BTreeSet<String>>,
+    input_srcs: &BTreeSet<String>,
+    system: &str,
+    builder: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) {
+    sink.write_str("Derive([");
+    for (i, &(name, path, hash_algo, hash)) in outputs.iter().enumerate() {
+        if i > 0 {
+            sink.write_byte(b',');
+        }
+        sink.write_byte(b'(');
+        write_aterm_escaped(sink, name);
+        sink.write_byte(b',');
+        write_aterm_escaped(sink, path);
+        sink.write_byte(b',');
+        write_aterm_escaped(sink, hash_algo);
+        sink.write_byte(b',');
+        write_aterm_escaped(sink, hash);
+        sink.write_byte(b')');
+    }
+    sink.write_str("],[");
+    for (i, (drv, outs)) in input_drvs.iter().enumerate() {
+        if i > 0 {
+            sink.write_byte(b',');
+        }
+        sink.write_byte(b'(');
+        write_aterm_escaped(sink, drv);
+        sink.write_str(",[");
+        for (j, o) in outs.iter().enumerate() {
+            if j > 0 {
+                sink.write_byte(b',');
+            }
+            write_aterm_escaped(sink, o);
+        }
+        sink.write_str("])");
+    }
+    sink.write_str("],[");
+    for (i, src) in input_srcs.iter().enumerate() {
+        if i > 0 {
+            sink.write_byte(b',');
+        }
+        write_aterm_escaped(sink, src);
+    }
+    sink.write_str("],");
+    write_aterm_escaped(sink, system);
+    sink.write_byte(b',');
+    write_aterm_escaped(sink, builder);
+    sink.write_str(",[");
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            sink.write_byte(b',');
+        }
+        write_aterm_escaped(sink, a);
+    }
+    sink.write_str("],[");
+    for (i, (k, v)) in env.iter().enumerate() {
+        if i > 0 {
+            sink.write_byte(b',');
+        }
+        sink.write_byte(b'(');
+        write_aterm_escaped(sink, k);
+        sink.write_byte(b',');
+        write_aterm_escaped(sink, v);
+        sink.write_byte(b')');
+    }
+    sink.write_str("])");
+}
+
+fn build_aterm(
+    outputs: &[(&str, &str, &str, &str)],
+    input_drvs: &BTreeMap<String, BTreeSet<String>>,
+    input_srcs: &BTreeSet<String>,
+    system: &str,
+    builder: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> String {
+    let est = 256
+        + input_drvs.len() * 64
+        + input_srcs.len() * 56
+        + env.values().map(|v| v.len() + 24).sum::<usize>();
+    let mut s = String::with_capacity(est);
+    write_aterm(
+        &mut s, outputs, input_drvs, input_srcs, system, builder, args, env,
+    );
+    s
+}
+
+fn hash_aterm_sha256(
+    outputs: &[(&str, &str, &str, &str)],
+    input_drvs: &BTreeMap<String, BTreeSet<String>>,
+    input_srcs: &BTreeSet<String>,
+    system: &str,
+    builder: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> String {
+    let mut sink = Sha256AtermSink(Sha256::new());
+    write_aterm(
+        &mut sink, outputs, input_drvs, input_srcs, system, builder, args, env,
+    );
+    let digest = sink.0.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn dir_of_str(s: &str) -> String {
+    match s.rfind('/') {
+        Some(0) => "/".to_owned(),
+        Some(idx) => s[..idx].to_owned(),
+        None => ".".to_owned(),
+    }
+}
+
+pub(crate) fn resolve_search_entry(prefix: &str, base: &str, target: &str) -> Option<String> {
+    if prefix.is_empty() {
+        let candidate = Path::new(base).join(target);
+        if candidate.exists() {
+            return Some(normalize_path_str(&candidate.to_string_lossy()));
+        }
+    } else if target == prefix {
+        let candidate = Path::new(base);
+        if candidate.exists() {
+            return Some(normalize_path_str(&candidate.to_string_lossy()));
+        }
+    } else if let Some(rest) = target
+        .strip_prefix(prefix)
+        .and_then(|r| r.strip_prefix('/'))
+    {
+        let candidate = Path::new(base).join(rest);
+        if candidate.exists() {
+            return Some(normalize_path_str(&candidate.to_string_lossy()));
+        }
+    }
+    None
+}
