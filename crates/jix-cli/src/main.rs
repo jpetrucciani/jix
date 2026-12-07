@@ -10,16 +10,21 @@ mod cache_status;
 mod ci_jobs;
 mod closure_diff;
 mod completions;
+mod debugger;
 mod devenv;
 mod diagnostics;
 mod diff;
+mod edit;
 mod eval_daemon;
 mod flake_update;
+mod gc_cmd;
 mod lint;
+mod log_cmd;
 mod lsp;
 mod push;
 mod rebuild;
 mod repl;
+mod search;
 mod watch;
 
 use std::collections::BTreeMap;
@@ -34,8 +39,8 @@ use jix_ir::compile;
 use jix_syntax::parse;
 use jix_value::Value;
 use jix_vm::{
-    JixConfig, Vm, build_derivation_with_store, diff_derivations, eval_installable,
-    format_flake_show, inspect_flake_metadata, parse_installable,
+    JixConfig, Vm, build_derivation_with_store, build_derivations_with_store, diff_derivations,
+    eval_installable, format_flake_show, inspect_flake_metadata, parse_installable,
 };
 
 #[derive(Parser)]
@@ -120,15 +125,19 @@ enum Commands {
         #[arg(long)]
         daemon: bool,
 
+        /// Drop into an interactive debugger (`jix-dbg> `) on evaluation errors
+        #[arg(long)]
+        debugger: bool,
+
         /// Add a Nix search path entry (`prefix=path` or `path`)
         #[arg(short = 'I')]
         include: Vec<String>,
     },
 
-    /// Build a derivation via local or remote `nix-daemon` (e.g. `jix build nixpkgs#hello`)
+    /// Build one or more derivations via local or remote `nix-daemon` (e.g. `jix build .#a .#b`)
     Build {
-        /// Flake installable (`nixpkgs#hello`, `.#default`) or path to a `.nix` file
-        target: Option<String>,
+        /// Flake installable(s) (`nixpkgs#hello`, `.#a .#b`) or path(s) to `.nix` file(s)
+        targets: Vec<String>,
 
         /// Build an inline Nix expression returning a derivation
         #[arg(short = 'E', long)]
@@ -316,6 +325,14 @@ enum Commands {
         #[arg(long, default_value = ".")]
         flake: String,
 
+        /// Deploy remotely to `<user@host>` (diffs & pushes closure via `ssh-ng://`, activates via `ssh`)
+        #[arg(long, value_name = "USER@HOST")]
+        target_host: Option<String>,
+
+        /// Print unified pre-flight summary (`cache-status` + `diff-closures`) without building or activating
+        #[arg(long)]
+        plan: bool,
+
         /// Show semantic derivation diff against `/run/current-system` before building
         #[arg(long, visible_alias = "why-changed")]
         diff: bool,
@@ -502,6 +519,102 @@ enum Commands {
         include: Vec<String>,
     },
 
+    /// Inspect build logs for a flake installable, `.nix` file, or `/nix/store/*.drv`
+    Log {
+        /// Flake installable (`nixpkgs#hello`), `.nix` file, `/nix/store/*.drv`, or store path
+        target: String,
+
+        /// Show only the last `N` lines of the build log
+        #[arg(long, short = 'n')]
+        tail: Option<usize>,
+
+        /// Print raw build log verbatim without stripping `@nix` metadata or colorizing
+        #[arg(long)]
+        raw: bool,
+
+        /// Resolve target via the resident warm `jix daemon` (`jixd`)
+        #[arg(long)]
+        daemon: bool,
+
+        /// Add a Nix search path entry (`prefix=path` or `path`)
+        #[arg(short = 'I')]
+        include: Vec<String>,
+    },
+
+    /// Sub-15ms cached package search across nixpkgs or any flake
+    Search {
+        /// Search query terms (case-insensitive multi-token + fuzzy matching)
+        #[arg(required = true)]
+        query: Vec<String>,
+
+        /// Flake reference to search (defaults to `nixpkgs`)
+        #[arg(long, default_value = "nixpkgs")]
+        flake: String,
+
+        /// Maximum number of results to return
+        #[arg(long, short = 'n', default_value_t = 20)]
+        limit: usize,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Force rebuilding the cached search index
+        #[arg(long)]
+        refresh: bool,
+
+        /// Add a Nix search path entry (`prefix=path` or `path`)
+        #[arg(short = 'I')]
+        include: Vec<String>,
+    },
+
+    /// Analyze GC root disk usage and safely prune stale roots/generations
+    Gc {
+        /// Read-only ranked disk-space analysis (total closure & unique reclaimable bytes per root)
+        #[arg(long)]
+        analyze: bool,
+
+        /// Keep only the newest `N` generations per profile (never deletes the active generation)
+        #[arg(long, value_name = "N")]
+        keep_generations: Option<usize>,
+
+        /// Prune roots and old generations older than duration (e.g. `30d`, `2w`, `24h`)
+        #[arg(long, value_name = "DURATION")]
+        older_than: Option<String>,
+
+        /// Preview which roots/generations would be pruned and bytes reclaimed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Open a package or attribute definition in `$EDITOR` (`meta.position` / `unsafeGetAttrPos`)
+    Edit {
+        /// Flake installable (e.g. `nixpkgs#hello`, `.#packages.x86_64-linux.default`) or `.nix` file
+        target: String,
+
+        /// Print `<file>:<line>` to stdout instead of launching `$EDITOR`
+        #[arg(long)]
+        print: bool,
+
+        /// Resolve position via the resident warm `jix daemon` (`jixd`)
+        #[arg(long)]
+        daemon: bool,
+
+        /// Add a Nix search path entry (`prefix=path` or `path`)
+        #[arg(short = 'I')]
+        include: Vec<String>,
+    },
+
+    /// Inspect Nix store metadata and GC roots (`jix store roots`)
+    Store {
+        #[command(subcommand)]
+        action: StoreCommands,
+    },
+
     /// Inspect or check Nix flakes (`flakes` & `nix-command` enabled by default)
     Flake {
         #[command(subcommand)]
@@ -598,6 +711,16 @@ enum WatchCommands {
         no_build: bool,
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
+    },
+}
+
+#[derive(Subcommand)]
+enum StoreCommands {
+    /// List GC roots (`/nix/var/nix/gcroots/auto/`, `.direnv/jix-gcroots/`, profiles) ranked by reclaimable size
+    Roots {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1036,12 +1159,14 @@ fn main() -> ExitCode {
             flamegraph,
             cache,
             daemon,
+            debugger,
             include,
         } => {
             let t0 = std::time::Instant::now();
             let cfg = JixConfig::load();
-            let use_cache = cache || cfg.enable_cache;
-            let use_daemon = (daemon || cfg.use_daemon) && !profile && flamegraph.is_none();
+            let use_cache = (cache || cfg.enable_cache) && !debugger;
+            let use_daemon =
+                (daemon || cfg.use_daemon) && !profile && flamegraph.is_none() && !debugger;
 
             // Persistent lock-free L2 eval cache (~1 ms, zero writes!)
             let cache_handle = if use_cache {
@@ -1136,6 +1261,9 @@ fn main() -> ExitCode {
 
             let mut vm = Vm::new();
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
+            if debugger {
+                vm.enable_debug_mode();
+            }
             if profile || flamegraph.is_some() {
                 vm.enable_profiling_with_stacks(flamegraph.is_some());
             }
@@ -1163,7 +1291,11 @@ fn main() -> ExitCode {
             let val = match val_res {
                 Ok(v) => v,
                 Err(e) => {
-                    diagnostics::render_error_opts(&vm, &e, show_trace);
+                    if debugger {
+                        debugger::run_debugger(&mut vm, &e, show_trace);
+                    } else {
+                        diagnostics::render_error_opts(&vm, &e, show_trace);
+                    }
                     return ExitCode::FAILURE;
                 }
             };
@@ -1212,14 +1344,18 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    diagnostics::render_error_opts(&vm, &e, show_trace);
+                    if debugger {
+                        debugger::run_debugger(&mut vm, &e, show_trace);
+                    } else {
+                        diagnostics::render_error_opts(&vm, &e, show_trace);
+                    }
                     ExitCode::FAILURE
                 }
             }
         }
 
         Commands::Build {
-            target,
+            targets,
             expr,
             no_link,
             out_link,
@@ -1243,57 +1379,92 @@ fn main() -> ExitCode {
             }
             apply_includes(&mut vm, include);
 
-            let val = match eval_build_target(&mut vm, target.as_deref(), expr.as_deref())
-                .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    diagnostics::render_error(&vm, &e);
-                    return ExitCode::FAILURE;
+            // Evaluate all targets in a SINGLE shared VM so nixpkgs & flake inputs are loaded once!
+            let mut resolved_targets: Vec<(String, String, String)> = Vec::new();
+            if targets.is_empty() {
+                let val = match eval_build_target(&mut vm, None, expr.as_deref())
+                    .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        diagnostics::render_error(&vm, &e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match extract_drv_paths(&mut vm, val) {
+                    Ok((drv_path, out_path, _)) => {
+                        resolved_targets.push((drv_path, "out".to_owned(), out_path));
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::FAILURE;
+                    }
                 }
-            };
-
-            let (drv_path, out_path, _) = match extract_drv_paths(&mut vm, val) {
-                Ok(t) => t,
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return ExitCode::FAILURE;
+            } else {
+                for target in &targets {
+                    let val = match eval_build_target(&mut vm, Some(target.as_str()), None)
+                        .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            diagnostics::render_error(&vm, &e);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    match extract_drv_paths(&mut vm, val) {
+                        Ok((drv_path, out_path, _)) => {
+                            resolved_targets.push((drv_path, "out".to_owned(), out_path));
+                        }
+                        Err(msg) => {
+                            eprintln!("error: {target}: {msg}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
                 }
-            };
+            }
 
             if let Some(d) = db {
                 vm.flush_l15_cache(&d);
             }
             let eval_elapsed = t0.elapsed();
 
-            match build_derivation_with_store(
-                &vm,
-                &drv_path,
-                "out",
-                &out_path,
-                store_override,
-                true,
-            ) {
-                Ok(outcome) => {
-                    if !no_link && let Err(e) = create_out_link(&outcome.output_path, &out_link) {
-                        eprintln!(
-                            "warning: could not create symlink '{}': {e}",
-                            out_link.display()
-                        );
-                    }
-                    if print_out_paths || no_link {
-                        println!("{}", outcome.output_path);
+            match build_derivations_with_store(&vm, &resolved_targets, store_override, true) {
+                Ok(outcomes) => {
+                    for (idx, outcome) in outcomes.iter().enumerate() {
+                        if !no_link {
+                            let link_path = if idx == 0 {
+                                out_link.clone()
+                            } else {
+                                PathBuf::from(format!("{}-{idx}", out_link.display()))
+                            };
+                            if let Err(e) = create_out_link(&outcome.output_path, &link_path) {
+                                eprintln!(
+                                    "warning: could not create symlink '{}': {e}",
+                                    link_path.display()
+                                );
+                            }
+                        }
+                        if print_out_paths || no_link {
+                            println!("{}", outcome.output_path);
+                        }
                     }
                     if stats {
                         print_eval_stats(&vm, t0);
+                        let cached_count = outcomes.iter().filter(|o| o.was_already_valid).count();
+                        let drvs_uploaded: usize = outcomes.iter().map(|o| o.drvs_uploaded).sum();
+                        let srcs_uploaded: usize = outcomes.iter().map(|o| o.srcs_uploaded).sum();
+                        let outs: Vec<&str> =
+                            outcomes.iter().map(|o| o.output_path.as_str()).collect();
                         eprintln!(
-                            "jix build: eval={:.2}ms total={:.2}ms cached_in_store={} drvs_uploaded={} srcs_uploaded={} out={}",
+                            "jix build: targets={} eval={:.2}ms total={:.2}ms cached_in_store={}/{} drvs_uploaded={} srcs_uploaded={} out={}",
+                            outcomes.len(),
                             eval_elapsed.as_secs_f64() * 1000.0,
                             t0.elapsed().as_secs_f64() * 1000.0,
-                            outcome.was_already_valid,
-                            outcome.drvs_uploaded,
-                            outcome.srcs_uploaded,
-                            outcome.output_path,
+                            cached_count,
+                            outcomes.len(),
+                            drvs_uploaded,
+                            srcs_uploaded,
+                            outs.join(" "),
                         );
                     }
                     std::mem::forget(vm);
@@ -1301,6 +1472,11 @@ fn main() -> ExitCode {
                 }
                 Err(msg) => {
                     eprintln!("error: {msg}");
+                    let failed_drv = resolved_targets
+                        .first()
+                        .map(|(dp, _, _)| dp.as_str())
+                        .unwrap_or("");
+                    log_cmd::report_build_failure(failed_drv, &msg);
                     ExitCode::FAILURE
                 }
             }
@@ -1808,6 +1984,8 @@ fn main() -> ExitCode {
         Commands::Rebuild {
             action,
             flake,
+            target_host,
+            plan,
             diff,
             cache_status,
             no_activate,
@@ -1824,6 +2002,8 @@ fn main() -> ExitCode {
             let opts = rebuild::RebuildOptions {
                 action,
                 flake,
+                target_host,
+                plan,
                 diff,
                 cache_status,
                 no_activate,
@@ -2129,6 +2309,87 @@ fn main() -> ExitCode {
             }
         }
 
+        Commands::Log {
+            target,
+            tail,
+            raw,
+            daemon,
+            include,
+        } => log_cmd::run_log(
+            &target,
+            tail,
+            raw,
+            daemon,
+            store_override,
+            &to_pairs(&cli_options),
+            &to_pairs(&cli_override_inputs),
+            &include,
+            eval_build_target,
+            extract_drv_paths,
+            apply_cli_overrides_pairs,
+            apply_includes,
+        ),
+
+        Commands::Search {
+            query,
+            flake,
+            limit,
+            json,
+            refresh,
+            include,
+        } => {
+            let joined = query.join(" ");
+            search::run_search(
+                &joined,
+                &flake,
+                limit,
+                json,
+                refresh,
+                store_override,
+                &to_pairs(&cli_options),
+                &to_pairs(&cli_override_inputs),
+                &include,
+                apply_cli_overrides_pairs,
+                apply_includes,
+            )
+        }
+
+        Commands::Gc {
+            analyze,
+            keep_generations,
+            older_than,
+            dry_run,
+            json,
+        } => gc_cmd::run_gc(gc_cmd::GcOptions {
+            analyze,
+            keep_generations,
+            older_than,
+            dry_run,
+            json,
+            store_override: store_override.map(str::to_owned),
+        }),
+
+        Commands::Edit {
+            target,
+            print,
+            daemon,
+            include,
+        } => edit::run_edit(
+            &target,
+            print,
+            daemon,
+            store_override,
+            &to_pairs(&cli_options),
+            &to_pairs(&cli_override_inputs),
+            &include,
+            apply_cli_overrides_pairs,
+            apply_includes,
+        ),
+
+        Commands::Store { action } => match action {
+            StoreCommands::Roots { json } => gc_cmd::run_store_roots(json, store_override),
+        },
+
         Commands::Flake { action } => {
             let cfg = JixConfig::load();
             match action {
@@ -2404,6 +2665,155 @@ mod tests {
                 assert!(no_sudo);
             }
             _ => panic!("expected Rebuild"),
+        }
+
+        // Rebuild remote --target-host & --plan
+        let cli = Cli::try_parse_from([
+            "jix",
+            "rebuild",
+            "switch",
+            "--flake",
+            ".#server",
+            "--target-host",
+            "root@10.0.0.5",
+            "--plan",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Rebuild {
+                action,
+                target_host,
+                plan,
+                ..
+            } => {
+                assert_eq!(action, rebuild::RebuildAction::Switch);
+                assert_eq!(target_host.as_deref(), Some("root@10.0.0.5"));
+                assert!(plan);
+            }
+            _ => panic!("expected Rebuild"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_daily_driver_subcommands() {
+        let cli =
+            Cli::try_parse_from(["jix", "log", "nixpkgs#hello", "--tail", "50", "--raw"]).unwrap();
+        match cli.command {
+            Commands::Log {
+                target, tail, raw, ..
+            } => {
+                assert_eq!(target, "nixpkgs#hello");
+                assert_eq!(tail, Some(50));
+                assert!(raw);
+            }
+            _ => panic!("expected Log"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "jix",
+            "search",
+            "rust",
+            "analyzer",
+            "--flake",
+            ".",
+            "--limit",
+            "5",
+            "--json",
+            "--refresh",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Search {
+                query,
+                flake,
+                limit,
+                json,
+                refresh,
+                ..
+            } => {
+                assert_eq!(query, vec!["rust", "analyzer"]);
+                assert_eq!(flake, ".");
+                assert_eq!(limit, 5);
+                assert!(json);
+                assert!(refresh);
+            }
+            _ => panic!("expected Search"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "jix",
+            "gc",
+            "--analyze",
+            "--keep-generations",
+            "5",
+            "--older-than",
+            "30d",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Gc {
+                analyze,
+                keep_generations,
+                older_than,
+                dry_run,
+                json,
+            } => {
+                assert!(analyze);
+                assert_eq!(keep_generations, Some(5));
+                assert_eq!(older_than.as_deref(), Some("30d"));
+                assert!(dry_run);
+                assert!(json);
+            }
+            _ => panic!("expected Gc"),
+        }
+
+        let cli = Cli::try_parse_from(["jix", "store", "roots", "--json"]).unwrap();
+        match cli.command {
+            Commands::Store {
+                action: StoreCommands::Roots { json },
+            } => assert!(json),
+            _ => panic!("expected Store Roots"),
+        }
+
+        let cli = Cli::try_parse_from(["jix", "edit", "nixpkgs#hello", "--print"]).unwrap();
+        match cli.command {
+            Commands::Edit { target, print, .. } => {
+                assert_eq!(target, "nixpkgs#hello");
+                assert!(print);
+            }
+            _ => panic!("expected Edit"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "jix",
+            "build",
+            ".#strata.wsl",
+            ".#strata",
+            ".#sglang-omni.wsl",
+            ".#vllm.wsl",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Build { targets, .. } => {
+                assert_eq!(
+                    targets,
+                    vec![
+                        ".#strata.wsl",
+                        ".#strata",
+                        ".#sglang-omni.wsl",
+                        ".#vllm.wsl"
+                    ]
+                );
+            }
+            _ => panic!("expected Build"),
+        }
+
+        let cli = Cli::try_parse_from(["jix", "eval", "--debugger", "-E", "1 + \"a\""]).unwrap();
+        match cli.command {
+            Commands::Eval { debugger, .. } => assert!(debugger),
+            _ => panic!("expected Eval"),
         }
     }
 }

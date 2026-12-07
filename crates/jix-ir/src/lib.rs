@@ -6,8 +6,8 @@ mod compiler;
 mod strictness;
 
 pub use bytecode::{
-    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalSpec, Op,
-    ParamSpec, Reg,
+    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalDefault,
+    FormalMatchEntry, FormalSpec, Op, ParamSpec, Reg,
 };
 pub use codec::{decode_program, encode_program};
 pub use compiler::{CompileError, GLOBAL_NAMES, compile, compile_with_globals, default_globals};

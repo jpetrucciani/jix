@@ -4,6 +4,35 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-07
+
+### Added
+
+- **Multi-Target `jix build`**: `jix build .#a .#b .#c ...` evaluates all installables in a single shared VM, deduplicates `.drv` uploads across shared deps, submits all builds in one parallel `WOP_BUILD_PATHS` call inside a unified live `nom` TUI, and writes `result`, `result-1`, `result-2`... symlinks.
+- **`jix log <target>` & Automatic Failure Diagnosis**: Reads build logs directly from `/nix/var/log/nix/drvs/` (plain, `.bz2`, `.gz`, with `nix log` fallback), supports `--tail N` and `--raw`, and automatically extracts the failing Nix phase + highlighted error lines whenever `jix build` or `jix rebuild` fails.
+- **Sub-15ms `jix search <query>`**: Persistent package index keyed by locked flake/`nixpkgs` store path + system, fast token/fuzzy scoring across attr/pname/version/description, and instant local `/nix/store` presence indicators (`--flake`, `--limit`, `--json`, `--refresh`).
+- **Smart Disk-Space GC Analyzer (`jix gc --analyze` & `jix store roots`)**: Walks `/nix/var/nix/gcroots/auto/`, `.direnv/jix-gcroots/`, and system/user profiles via `nix-daemon` `query_closure`, ranks roots by total & **unique reclaimable bytes**, flags stale/broken roots, and supports safe `--keep-generations N`, `--older-than Nd`, and `--dry-run` pruning.
+- **`jix edit <installable>`**: Resolves `meta.position` / `builtins.unsafeGetAttrPos` via warm `jixd` (or local VM) and jumps straight to the file & line in `$EDITOR` (with `--print` mode).
+- **`jix rebuild --target-host user@host` & `--plan` / `--dry-run`**: Remote NixOS deployment (local eval → remote `/run/current-system` closure diff via `ssh-ng://` → parallel runtime closure push → remote `switch-to-configuration`) plus unified pre-flight `--plan` combining `cache-status` + `diff-closures`.
+- **`jix-lsp` Superpowers (Flakes, `jpetrucciani/hex`, NixOS/HM Options & Lint Quick-Fixes)**:
+  - Unified flake parameter binding supporting `{ hex, pkgs, lib, config, ... }:` (auto-resolving `jpetrucciani/hex` spells via `packages.<sys>.deps.hex` / `inputs.hex.packages.<sys>.deps.hex`, plus optional `.jix-lsp.toml` `[bindings]` overrides for standalone files).
+  - Local `let` & `inherit` alias chasing (even mid-keystroke on incomplete buffers: `let g = hex.k8s.gateway-api; in g.http.<Tab>`).
+  - Call-site `{ ... }` function-argument completions via `builtins.functionArgs` (clearly marking required vs optional `? default` args).
+  - Live NixOS & Home-Manager option completions, hover docs (`type`, `default`, `description`), and declaration go-to-definition via warm `jixd`.
+  - Real-time `jix lint` diagnostics (`source: "jix-lint"`) + `textDocument/codeAction` quick-fixes for `redundant-rec`, `unused-let-binding`, `empty-let`, and `unused-lambda-param`.
+- **Interactive Eval Debugger (`jix eval --debugger`)**: Zero overhead when disabled; drops into `jix-dbg> ` on runtime errors or infinite recursion with `:bt`, `:up` / `:down` / `:frame N`, `:locals` / `:env`, `:p <expr>` (evaluates expressions in the selected frame's captured scope), and tab completion.
+
+### Performance
+
+- **`Op::MatchFormals` Superinstruction**: Compiles pattern lambdas (`{ a, b ? ..., ... }:`) into a single `StringId`-sorted `Constant::FormalTable` (`codec` v4 with automatic L1.5 re-sort) executing one $O(N + M)$ merge scan (with shrinking-window binary search for large `ellipsis` calls and zero-thunk pure-literal defaults).
+- **Flat VM-Wide Bytecode & Span Pool**: Replaces per-chunk `Vec<Op>` / `Vec<Span>` indexing in `exec_loop` and `ParWorker` with flat contiguous `code_pool` / `span_pool` plus pre-allocated singleton empty list/attrset fast paths.
+- **Full NixOS `voyager` (`18,425` drvs, true cold)**: **-13% faster (`4.84 s → 4.29 s`, 3.35× faster than Nix 2.34.9)** with **-48.6% fewer list allocations (`2.57M → 1.32M`)**, **-11.3% fewer thunks**, and **-10.2% fewer attrsets** (100% bit-for-bit hash parity).
+
+### Fixed
+
+- Added a 125ms scoped background ticker thread in `nix-daemon` `process_stderr` so the live `nom` build TUI spinner and elapsed timers keep ticking smoothly during silent build phases (e.g. Rust fat-LTO linking).
+- Fixed Nix `ActivityType` mapping (`108` = `actSubstitute`, ignoring `102..=104` top-level container activities like `actBuilds`) to eliminate phantom blank `↓` lines in the TUI tree.
+
 ## [0.1.2] - 2026-12-07
 
 ### Added

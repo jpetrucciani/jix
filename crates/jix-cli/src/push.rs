@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-use jix_vm::{NixDaemonClient, Vm, collect_drv_closure, load_drv};
+use jix_vm::{JixConfig, NixDaemonClient, Vm, collect_drv_closure, load_drv};
 use rayon::prelude::*;
 
 /// Push a derivation's outputs (and optionally its full closure) to `to_store`.
@@ -20,28 +20,70 @@ pub fn run_push(
     to_store: &str,
     include_deps: bool,
 ) -> Result<String, String> {
-    let t0 = Instant::now();
     let targets = collect_push_targets(vm, root_drv, include_deps)?;
     if targets.is_empty() {
         return Err(format!("derivation '{root_drv}' has no output store paths"));
     }
+    let paths: Vec<String> = targets.into_iter().map(|(p, _)| p).collect();
+    push_store_paths(&paths, to_store, &vm.config)
+}
+
+/// Push the runtime closure of a realized output path (`out_path`) to `to_store`, falling back
+/// to the `.drv` DAG closure if the local daemon closure query is unavailable.
+pub fn run_push_runtime_closure(
+    vm: &Vm,
+    root_drv: &str,
+    out_path: &str,
+    to_store: &str,
+    local_store_override: Option<&str>,
+) -> Result<String, String> {
+    let paths: Vec<String> = if let Ok(mut local) =
+        NixDaemonClient::connect_configured(local_store_override, &vm.config)
+        && let Ok(infos) = local.query_closure(out_path)
+        && !infos.is_empty()
+    {
+        infos.into_iter().map(|i| i.store_path).collect()
+    } else {
+        collect_push_targets(vm, root_drv, true)?
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect()
+    };
+    push_store_paths(&paths, to_store, &vm.config)
+}
+
+/// Push an explicit list of local `/nix/store/...` paths to `to_store` (`ssh-ng://...`,
+/// `unix://...`, etc.), skipping paths already valid on the remote store.
+pub fn push_store_paths(
+    paths: &[String],
+    to_store: &str,
+    cfg: &JixConfig,
+) -> Result<String, String> {
+    let t0 = Instant::now();
+    if paths.is_empty() {
+        return Err("no store paths to push".to_owned());
+    }
 
     // 1. Single-connection remote validity check for the whole candidate set
-    let mut remote = NixDaemonClient::connect_configured(Some(to_store), &vm.config)?;
+    let mut remote = NixDaemonClient::connect_configured(Some(to_store), cfg)?;
     let mut already_present = 0usize;
-    let mut missing_local: Vec<(String, String)> = Vec::new();
+    let mut missing_local: Vec<String> = Vec::new();
     let mut skipped_unbuilt: Vec<String> = Vec::new();
+    let mut seen = HashSet::with_capacity(paths.len());
 
-    for (out_path, label) in targets {
-        match remote.is_valid_path(&out_path) {
+    for out_path in paths {
+        if !seen.insert(out_path.as_str()) {
+            continue;
+        }
+        match remote.is_valid_path(out_path) {
             Ok(true) => {
                 already_present += 1;
             }
             Ok(false) => {
-                if Path::new(&out_path).exists() {
-                    missing_local.push((out_path, label));
+                if Path::new(out_path).exists() {
+                    missing_local.push(out_path.clone());
                 } else {
-                    skipped_unbuilt.push(out_path);
+                    skipped_unbuilt.push(out_path.clone());
                 }
             }
             Err(e) => {
@@ -55,7 +97,7 @@ pub fn run_push(
     // 2. Upload missing valid local paths via streaming NARs (`wopAddToStore`)
     let mut uploaded = 0usize;
     if missing_local.len() == 1 {
-        let (out_path, _) = &missing_local[0];
+        let out_path = &missing_local[0];
         let name = store_path_name(out_path);
         remote
             .add_path_to_store(name, Path::new(out_path), None)
@@ -67,15 +109,14 @@ pub fn run_push(
         // parallelizing NAR serialization and network streaming.
         let num_workers = missing_local.len().min(4);
         let chunk_size = missing_local.len().div_ceil(num_workers);
-        let chunks: Vec<&[(String, String)]> = missing_local.chunks(chunk_size).collect();
+        let chunks: Vec<&[String]> = missing_local.chunks(chunk_size).collect();
 
-        let cfg = &vm.config;
         let results: Vec<Result<usize, String>> = chunks
             .into_par_iter()
             .map(|batch| {
                 let mut client = NixDaemonClient::connect_configured(Some(to_store), cfg)?;
                 let mut count = 0usize;
-                for (out_path, _) in batch {
+                for out_path in batch {
                     let name = store_path_name(out_path);
                     client
                         .add_path_to_store(name, Path::new(out_path), None)

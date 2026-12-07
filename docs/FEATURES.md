@@ -313,12 +313,24 @@ jix watch --interval-ms 150 eval -E 'import ./expr.nix'
 
 `jix lsp` runs a JSON-RPC 2.0 Nix Language Server over `stdio` powered by `jix-syntax` and `jix-ir`:
 
-- **Real-time parse & compile diagnostics** with exact spans
+- **Real-time parse, compile & `jix lint` diagnostics** with exact spans and **one-click `textDocument/codeAction` quick-fixes** (`redundant-rec`, `unused-let-binding`, `empty-let`, `unused-lambda-param`)
 - **120+ Builtin hover & completion docs**: Nix type signatures, concise descriptions, and examples for `builtins.<name>` and top-level builtins (`import`, `map`, `derivation`, `fetchTarball`, etc.)
+- **Live NixOS & Home-Manager option autocomplete, hover & declaration jumps**: queries `nixosConfigurations.<host>.options` & `homeConfigurations` via warm `jixd` across dotted paths, nested attrsets, `lib.mkIf`/`lib.mkMerge`, and `home-manager.users.<user>`
+- **Flake DSL & `jpetrucciani/hex` spell support**: detects top-level `{ hex, pkgs, lib, config, ... }:` params, resolves `hex` automatically via `packages.<sys>.deps.hex` or `inputs.hex.packages.<sys>.deps.hex`, chases local `let`/`inherit` aliases (`let g = hex.k8s.gateway-api; in g.http.<Tab>`), completes call-site `{ ... }` function arguments via `builtins.functionArgs`, and jumps to definitions via `unsafeGetAttrPos`
 - **Flake input jump-to-definition**: jumps from `inputs.<name>` or `outputs = { self, <name>, ... }:` in any `.nix` file to `flake.nix`, and from `flake.nix` declarations directly to the matching resolved node in `flake.lock`
 - **Document formatting (`textDocument/formatting`)**: delegates to `nixfmt` / `nixpkgs-fmt` / `alejandra` when on `PATH`, with a clean built-in fallback
 - **Workspace-wide symbol search (`workspace/symbol`)**: indexes `.nix` files across the workspace for instant cross-file navigation
-- **Live evaluated hover**: when `jix daemon` (`jixd`) is running, hovering expressions evaluates them in ~2–5 ms to show real types, `version`, `meta.description`, and `outPath` (with instant static fallback when offline)
+- **Live evaluated hover**: when `jix daemon` (`jixd`) is running, hovering expressions evaluates them in ~2–5 ms to show real types, `functionArgs` signatures, `version`, `meta.description`, and `outPath` (with instant static fallback when offline)
+
+Optional `.jix-lsp.toml` at your repo root customizes flake parameter bindings (even for standalone `hex` spells or custom DSLs):
+
+```toml
+flake = "."
+host = "voyager"
+
+[bindings]
+hex = "github:jpetrucciani/hex#packages.<sys>.deps.hex"
+```
 
 Configure your editor to launch `jix lsp` (or the bundled `jix-lsp` symlink) for `.nix` files:
 
@@ -406,7 +418,40 @@ Any command (`eval`, `build`, `develop`, `repl`, `cache-status`) also accepts `-
 
 ---
 
-## 17. Rust-Grade Diagnostics & Configuration
+## 17. Daily-Driver Commands (`log`, `search`, `gc`, `edit`, `eval --debugger`, Remote `rebuild`)
+
+```bash
+# Multi-target parallel build in one shared VM + unified live nom TUI
+jix build .#pkgA .#pkgB .#pkgC
+
+# Build logs & automatic failure phase/error extraction
+jix log nixpkgs#hello --tail 50
+jix log /nix/store/...-foo.drv --raw
+
+# Sub-15ms fuzzy package search (persistent locked-flake index + local /nix/store badges)
+jix search ripgrep --flake nixpkgs --limit 10
+
+# Smart GC disk-space analyzer & safe pruning
+jix gc --analyze
+jix store roots --json
+jix gc --keep-generations 5 --older-than 14d --dry-run
+
+# Open exact source file & line in $EDITOR
+jix edit nixpkgs#hello
+jix edit --print .#default
+
+# Remote NixOS deployment & unified pre-flight plan
+jix rebuild switch --flake .#server --target-host root@server
+jix rebuild switch --flake .#voyager --plan
+
+# Interactive stack-frame debugger on evaluation errors
+jix eval --debugger .#brokenAttr
+# inside jix-dbg>: :bt | :up | :down | :frame 2 | :locals | :p expr | :q
+```
+
+---
+
+## 18. Rust-Grade Diagnostics & Configuration
 
 - **Fuzzy suggestions**: `attribute 'helo' missing` → `Help: did you mean 'hello'?`
 - **Cycle visualizer**: infinite recursion errors render the unwound cycle ring (`┌─▶ ... └─▶ ...`) with file & line spans.

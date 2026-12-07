@@ -7,8 +7,8 @@ use jix_syntax::{
 use thiserror::Error;
 
 use crate::bytecode::{
-    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalSpec, Op,
-    ParamSpec, Reg,
+    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalDefault,
+    FormalMatchEntry, FormalSpec, Op, ParamSpec, Reg,
 };
 use crate::strictness::{is_param_strict, is_pure_literal, is_trivially_whnf};
 
@@ -1465,130 +1465,95 @@ impl<'a> Compiler<'a> {
                         // Reg 0 holds the argument attrset.
                         let arg_reg = c.alloc_reg();
                         debug_assert_eq!(arg_reg, 0);
-                        c.emit(
-                            Op::Force {
-                                dst: arg_reg,
-                                src: arg_reg,
-                            },
-                            span,
-                        );
-                        c.emit(Op::CheckAttrSet { src: arg_reg }, span);
-
-                        if !ellipsis {
-                            // Pre-sort allowed keys by StringId so `Op::CheckNoExtraAttrs` runs
-                            // in O(n + m) two-pointer merge time instead of O(n * m)!
-                            let mut allowed_syms = formal_syms.clone();
-                            allowed_syms.sort_unstable();
-                            let allowed_const =
-                                c.cur_mut().chunk.add_const(Constant::KeyList(allowed_syms));
-                            c.emit(
-                                Op::CheckNoExtraAttrs {
-                                    set: arg_reg,
-                                    allowed_const,
-                                },
-                                span,
-                            );
-                        }
 
                         if let Some(bsym) = bind_sym {
                             c.cur_mut().bind_local(bsym, arg_reg);
                         }
 
                         // Allocate registers for all formal parameters and bind them in scope
-                        // so default expressions can mutually reference each other and `@ bind`.
+                        // FIRST so default expressions can mutually reference each other and `@ bind`,
+                        // and so shadowing of `null`/`true`/`false` by any formal is detected.
                         let mut formal_regs = Vec::with_capacity(formals.len());
-                        let mut missing_flag_regs: Vec<Option<Reg>> =
-                            Vec::with_capacity(formals.len());
-
-                        for (&sym, f) in formal_syms.iter().zip(formals.iter()) {
+                        for &sym in &formal_syms {
                             let r = c.alloc_reg();
                             c.cur_mut().bind_local(sym, r);
                             formal_regs.push(r);
-
-                            if f.default.is_some() {
-                                let flag = c.alloc_reg();
-                                missing_flag_regs.push(Some(flag));
-                                // If present in arg, store attr in `r` and set `flag = false`.
-                                // Otherwise allocate placeholder thunk in `r` and set `flag = true`.
-                                let jmp_missing = c.emit(
-                                    Op::SelectAttrOrJump {
-                                        dst: r,
-                                        set: arg_reg,
-                                        key: sym,
-                                        on_missing: 0,
-                                    },
-                                    f.span,
-                                );
-                                c.emit(
-                                    Op::LoadBool {
-                                        dst: flag,
-                                        val: false,
-                                    },
-                                    f.span,
-                                );
-                                let jmp_next = c.emit(Op::Jump { offset: 0 }, f.span);
-                                let missing_pc = c.cur().chunk.code.len();
-                                c.cur_mut().chunk.patch_jump(jmp_missing, missing_pc);
-                                c.emit(Op::AllocThunk { dst: r }, f.span);
-                                c.emit(
-                                    Op::LoadBool {
-                                        dst: flag,
-                                        val: true,
-                                    },
-                                    f.span,
-                                );
-                                let next_pc = c.cur().chunk.code.len();
-                                c.cur_mut().chunk.patch_jump(jmp_next, next_pc);
-                            } else {
-                                missing_flag_regs.push(None);
-                                c.emit(
-                                    Op::RequireAttr {
-                                        dst: r,
-                                        set: arg_reg,
-                                        key: sym,
-                                    },
-                                    f.span,
-                                );
-                            }
                         }
 
-                        // Initialize placeholder thunks for any defaulted parameters that were omitted.
-                        for ((&r, &flag_opt), f) in formal_regs
+                        // Build sorted `FormalTable` for single-pass `Op::MatchFormals` superinstruction.
+                        // Pure constant defaults (`null`, `true`, `false`, ints, plain strings, `[]`, `{}`)
+                        // are materialized directly inside `Op::MatchFormals` with zero thunk allocations;
+                        // non-trivial defaults keep a flag reg + placeholder thunk initialized below in
+                        // exact source-declaration order.
+                        let mut table = Vec::with_capacity(formals.len());
+                        let mut thunk_defaults: Vec<(Reg, Reg, ExprId, Span)> = Vec::new();
+                        for ((&sym, &dst_reg), f) in formal_syms
                             .iter()
-                            .zip(missing_flag_regs.iter())
+                            .zip(formal_regs.iter())
                             .zip(formals.iter())
                         {
-                            if let (Some(flag), Some(def_expr)) = (flag_opt, f.default) {
-                                let jmp_skip = c.emit(
-                                    Op::JumpIfFalse {
-                                        cond: flag,
-                                        offset: 0,
-                                    },
-                                    f.span,
-                                );
-                                let (def_chunk, def_upvalues) = c.compile_unit_with_upvalues(
-                                    def_expr,
-                                    None,
-                                    None,
-                                    c.ast.span(def_expr),
-                                    |_| Ok(()),
-                                )?;
-                                let saved = c.cur().next_reg;
-                                let (upvalues_start, upvalues_len) =
-                                    c.materialize_upvalues(&def_upvalues, f.span);
-                                c.emit(
-                                    Op::InitThunk {
-                                        thunk: r,
-                                        chunk: def_chunk,
-                                        upvalues_start,
-                                        upvalues_len,
-                                    },
-                                    f.span,
-                                );
-                                c.cur_mut().next_reg = saved;
-                                let skip_pc = c.cur().chunk.code.len();
-                                c.cur_mut().chunk.patch_jump(jmp_skip, skip_pc);
-                            }
+                            let default = match f.default {
+                                None => FormalDefault::Required,
+                                Some(def_expr) => {
+                                    if let Some(inline_def) = c.try_inline_formal_default(def_expr)
+                                    {
+                                        inline_def
+                                    } else {
+                                        let flag_reg = c.alloc_reg();
+                                        thunk_defaults.push((dst_reg, flag_reg, def_expr, f.span));
+                                        FormalDefault::Thunk(flag_reg)
+                                    }
+                                }
+                            };
+                            table.push(FormalMatchEntry {
+                                name: sym,
+                                dst_reg,
+                                default,
+                            });
+                        }
+                        table.sort_unstable_by_key(|e| e.name);
+                        let table_const = c.cur_mut().chunk.add_const(Constant::FormalTable(table));
+                        c.emit(
+                            Op::MatchFormals {
+                                set: arg_reg,
+                                table_const,
+                                ellipsis,
+                            },
+                            span,
+                        );
+
+                        // Initialize placeholder thunks for any omitted non-trivial defaulted
+                        // parameters in exact source-declaration order.
+                        for (r, flag, def_expr, fspan) in thunk_defaults {
+                            let jmp_skip = c.emit(
+                                Op::JumpIfFalse {
+                                    cond: flag,
+                                    offset: 0,
+                                },
+                                fspan,
+                            );
+                            let (def_chunk, def_upvalues) = c.compile_unit_with_upvalues(
+                                def_expr,
+                                None,
+                                None,
+                                c.ast.span(def_expr),
+                                |_| Ok(()),
+                            )?;
+                            let saved = c.cur().next_reg;
+                            let (upvalues_start, upvalues_len) =
+                                c.materialize_upvalues(&def_upvalues, fspan);
+                            c.emit(
+                                Op::InitThunk {
+                                    thunk: r,
+                                    chunk: def_chunk,
+                                    upvalues_start,
+                                    upvalues_len,
+                                },
+                                fspan,
+                            );
+                            c.cur_mut().next_reg = saved;
+                            let skip_pc = c.cur().chunk.code.len();
+                            c.cur_mut().chunk.patch_jump(jmp_skip, skip_pc);
                         }
 
                         Ok(())
@@ -3026,6 +2991,37 @@ impl<'a> Compiler<'a> {
             Some(self.interner.intern(&s))
         } else {
             None
+        }
+    }
+
+    /// Classify a formal parameter default expression that can be materialized
+    /// directly inside `Op::MatchFormals` with zero thunk allocation.
+    fn try_inline_formal_default(&self, expr: ExprId) -> Option<FormalDefault> {
+        match self.ast.expr(expr) {
+            Expr::Int(n) => i32::try_from(n).ok().map(FormalDefault::Int),
+            Expr::String(parts) => self.try_const_string(parts).map(FormalDefault::String),
+            Expr::List(r) if r.len == 0 => Some(FormalDefault::EmptyList),
+            Expr::AttrSet {
+                is_legacy_let: false,
+                bindings,
+                ..
+            } if bindings.len == 0 => Some(FormalDefault::EmptyAttrSet),
+            Expr::Ident(id_span) if self.extra_globals.is_empty() => {
+                let name = id_span.slice(self.src);
+                let candidate = match name {
+                    "null" => FormalDefault::Null,
+                    "true" => FormalDefault::Bool(true),
+                    "false" => FormalDefault::Bool(false),
+                    _ => return None,
+                };
+                if let Some(sym) = self.interner.get(name)
+                    && self.fns.iter().any(|f| f.lookup_local(sym).is_some())
+                {
+                    return None;
+                }
+                Some(candidate)
+            }
+            _ => None,
         }
     }
 

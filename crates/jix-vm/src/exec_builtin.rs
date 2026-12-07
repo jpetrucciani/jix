@@ -134,7 +134,12 @@ impl Vm {
                 let value_key = self.syms.value;
                 let (ok_val, res_val) = match self.force(args[0]) {
                     Ok(v) => (Value::bool(true), v),
-                    Err(e) if e.is_catchable() => (Value::bool(false), Value::bool(false)),
+                    Err(e) if e.is_catchable() => {
+                        if self.debug_mode {
+                            self.last_debug_trace.clear();
+                        }
+                        (Value::bool(false), Value::bool(false))
+                    }
                     Err(e) => return Err(e),
                 };
                 let mut entries = [

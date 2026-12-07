@@ -7,11 +7,12 @@ use jix_arena::{FxHashMap, Interner, StringId};
 use jix_syntax::Span;
 
 use crate::bytecode::{
-    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalSpec, Op, ParamSpec,
+    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalDefault,
+    FormalMatchEntry, FormalSpec, Op, ParamSpec,
 };
 
 const MAGIC: &[u8; 4] = b"JIXB";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 #[inline]
 fn zigzag_encode_i32(v: i32) -> u32 {
@@ -442,6 +443,16 @@ impl<'a> Encoder<'a> {
                 self.w_u8(49);
                 self.w_u16(dst);
             }
+            Op::MatchFormals {
+                set,
+                table_const,
+                ellipsis,
+            } => {
+                self.w_u8(50);
+                self.w_u16(set);
+                self.w_u32(table_const);
+                self.w_u8(u8::from(ellipsis));
+            }
         }
     }
 
@@ -494,6 +505,36 @@ impl<'a> Encoder<'a> {
                     }
                     self.w_u16(e.val_offset);
                     self.w_span(e.span);
+                }
+            }
+            Constant::FormalTable(entries) => {
+                self.w_u8(7);
+                self.w_u32(entries.len() as u32);
+                for e in entries {
+                    self.w_sym(e.name);
+                    self.w_u16(e.dst_reg);
+                    match e.default {
+                        FormalDefault::Required => self.w_u8(0),
+                        FormalDefault::Thunk(flag_reg) => {
+                            self.w_u8(1);
+                            self.w_u16(flag_reg);
+                        }
+                        FormalDefault::Null => self.w_u8(2),
+                        FormalDefault::Bool(b) => {
+                            self.w_u8(3);
+                            self.w_u8(u8::from(b));
+                        }
+                        FormalDefault::Int(n) => {
+                            self.w_u8(4);
+                            self.w_i32(n);
+                        }
+                        FormalDefault::String(s) => {
+                            self.w_u8(5);
+                            self.w_sym(s);
+                        }
+                        FormalDefault::EmptyList => self.w_u8(6),
+                        FormalDefault::EmptyAttrSet => self.w_u8(7),
+                    }
                 }
             }
         }
@@ -891,6 +932,11 @@ impl<'a> Decoder<'a> {
             }),
             48 => Some(Op::Return { src: self.r_u16()? }),
             49 => Some(Op::LoadCurPos { dst: self.r_u16()? }),
+            50 => Some(Op::MatchFormals {
+                set: self.r_u16()?,
+                table_const: self.r_u32()?,
+                ellipsis: self.r_u8()? != 0,
+            }),
             _ => None,
         }
     }
@@ -940,6 +986,34 @@ impl<'a> Decoder<'a> {
                     });
                 }
                 Some(Constant::DynAttrPlan(entries))
+            }
+            7 => {
+                let n = self.r_u32()? as usize;
+                let mut entries = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = self.r_sym()?;
+                    let dst_reg = self.r_u16()?;
+                    let default = match self.r_u8()? {
+                        0 => FormalDefault::Required,
+                        1 => FormalDefault::Thunk(self.r_u16()?),
+                        2 => FormalDefault::Null,
+                        3 => FormalDefault::Bool(self.r_u8()? != 0),
+                        4 => FormalDefault::Int(self.r_i32()?),
+                        5 => FormalDefault::String(self.r_sym()?),
+                        6 => FormalDefault::EmptyList,
+                        7 => FormalDefault::EmptyAttrSet,
+                        _ => return None,
+                    };
+                    entries.push(FormalMatchEntry {
+                        name,
+                        dst_reg,
+                        default,
+                    });
+                }
+                // Re-sort under this session's `StringId` order so `Op::MatchFormals`
+                // keeps its O(N + M) sorted two-pointer merge invariant across L1.5 cache loads!
+                entries.sort_unstable_by_key(|e| e.name);
+                Some(Constant::FormalTable(entries))
             }
             _ => None,
         }
@@ -1114,5 +1188,43 @@ mod tests {
         assert_eq!(prog2.root_chunk, 50 + (prog1.root_chunk - 10));
         assert_eq!(prog2.chunks[0].id, 50);
         assert_eq!(prog2.chunks[0].source_id, 7);
+    }
+
+    #[test]
+    fn formal_table_codec_resorts_on_relocation() {
+        let src = r#"
+            { alpha, beta ? null, gamma ? false, delta ? 42, eps ? "hi", zeta ? [], eta ? {}, theta ? alpha + 1, ... }@args:
+              [ alpha beta gamma delta eps zeta eta theta args ]
+        "#;
+        let ast = parse(src).unwrap();
+        let int1 = Interner::new();
+        let prog1 = compile(&ast, src, &int1, 0, 0, &[]).unwrap();
+        let blob = encode_program(&prog1, 0, &int1);
+
+        // Pre-intern in reverse order so StringId order is completely scrambled!
+        let int2 = Interner::new();
+        for name in [
+            "theta", "eta", "zeta", "eps", "delta", "gamma", "beta", "alpha",
+        ] {
+            let _ = int2.intern(name);
+        }
+        let prog2 = decode_program(&blob, 100, 3, &int2).expect("decode must succeed");
+        let mut saw_table = false;
+        for ch in &prog2.chunks {
+            for c in &ch.constants {
+                if let Constant::FormalTable(entries) = c {
+                    saw_table = true;
+                    assert_eq!(entries.len(), 8);
+                    assert!(
+                        entries.windows(2).all(|w| w[0].name < w[1].name),
+                        "FormalTable must be sorted ascending by relocated StringId"
+                    );
+                }
+            }
+        }
+        assert!(
+            saw_table,
+            "expected Constant::FormalTable in compiled chunk"
+        );
     }
 }

@@ -39,6 +39,37 @@ pub struct DynAttrEntry {
     pub span: Span,
 }
 
+/// Default-value strategy for one entry in `Constant::FormalTable` (`Op::MatchFormals`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormalDefault {
+    /// Required argument (no `? default`); missing triggers a missing-argument error.
+    Required,
+    /// Optional argument whose default needs a lazy thunk initialized after matching;
+    /// the given register receives `true` when omitted (and a placeholder thunk is
+    /// placed in `dst_reg`), or `false` when supplied by the caller.
+    Thunk(Reg),
+    /// Pure constant default `null` (unshadowed).
+    Null,
+    /// Pure constant default `true`/`false` (unshadowed).
+    Bool(bool),
+    /// Pure constant default inline `i32`.
+    Int(i32),
+    /// Pure constant default plain string.
+    String(StringId),
+    /// Pure constant default empty list `[]`.
+    EmptyList,
+    /// Pure constant default empty attrset `{}`.
+    EmptyAttrSet,
+}
+
+/// One formal parameter entry in `Constant::FormalTable`, sorted ascending by `name`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormalMatchEntry {
+    pub name: StringId,
+    pub dst_reg: Reg,
+    pub default: FormalDefault,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Constant {
     Int(i64),
@@ -48,6 +79,7 @@ pub enum Constant {
     SearchPath(StringId),
     KeyList(Vec<StringId>),
     DynAttrPlan(Vec<DynAttrEntry>),
+    FormalTable(Vec<FormalMatchEntry>),
 }
 
 /// Register-based bytecode instruction set (Phase 1).
@@ -269,6 +301,16 @@ pub enum Op {
         set: Reg,
         key: StringId,
         on_missing: i32,
+    },
+    /// Superinstruction for pattern lambdas (`{ a, b ? ..., ... }:`):
+    /// forces `set`, verifies it is an AttrSet, checks unexpected extra keys
+    /// (unless `ellipsis`), verifies required formals, populates all matched
+    /// registers + pure-literal defaults, and allocates placeholder thunks for
+    /// omitted non-trivial defaults in one cache-linear merge scan.
+    MatchFormals {
+        set: Reg,
+        table_const: u32,
+        ellipsis: bool,
     },
 
     // Control flow & calls

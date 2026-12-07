@@ -6,8 +6,8 @@ use std::rc::Rc;
 use jix_arena::{ArenaSlice, FxHashMap, FxHashSet, Interner, StringId};
 use jix_cache::{EvalCache, L15Reader, TracedVfs};
 use jix_ir::{
-    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, Op, compile_with_globals,
-    decode_program, default_globals, encode_program,
+    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalDefault, Op,
+    ParamSpec, compile_with_globals, decode_program, default_globals, encode_program,
 };
 use jix_syntax::{Span, parse};
 use jix_value::{
@@ -18,6 +18,7 @@ use jix_value::{
 use crate::builtins::{BuiltinId, DERIVATION_NIX, FETCHURL_NIX};
 use crate::config::JixConfig;
 use crate::daemon::{PendingDrv, PendingStorePath, PendingTextFile};
+use crate::debug::DebugFrame;
 use crate::error::{EvalError, RuntimeErrorKind, StackFrameInfo};
 use crate::exec_builtin::resolve_search_entry;
 use crate::format::{format_nix_value, value_to_json};
@@ -26,7 +27,7 @@ use crate::profiler::EvalProfiler;
 use crate::source::{SourceId, SourceMap};
 
 #[derive(Clone, Copy)]
-enum FrameUpvalues {
+pub(crate) enum FrameUpvalues {
     None,
     Closure(ClosureId),
     Thunk(ThunkId),
@@ -206,6 +207,17 @@ pub struct Vm {
     pub heap: ValueHeap,
     pub sources: SourceMap,
     pub chunks: Vec<Chunk>,
+    /// Flat VM-wide contiguous bytecode & span pools (eliminates double indirection
+    /// `&self.chunks[chunk_id].code[pc]` in `exec_loop` and frees per-chunk Vecs).
+    code_pool: Vec<Op>,
+    span_pool: Vec<Span>,
+    /// Per-chunk `(code_start, code_end)` byte-pool ranges indexed by `ChunkId`.
+    chunk_code_range: Vec<(u32, u32)>,
+    /// Compact per-chunk `(num_regs, source_id)` table for cache-hot frame setup & tail calls.
+    chunk_regs_source: Vec<(u16, SourceId)>,
+    /// Pre-allocated singleton empty list `[]` and empty attrset `{}` for zero-alloc fast paths.
+    empty_list: Value,
+    empty_attrset: Value,
     pub profile: VmProfile,
     pub config: JixConfig,
     pub(crate) syms: WellKnownSyms,
@@ -221,7 +233,7 @@ pub struct Vm {
     chunk_const_base: Vec<usize>,
     base_globals: FxHashSet<StringId>,
     globals: FxHashMap<StringId, Value>,
-    reg_stack: Vec<Value>,
+    pub(crate) reg_stack: Vec<Value>,
     with_stack: Vec<Value>,
     with_base: usize,
     /// Cached arena slice for `with_stack[with_base..]` so thousands of thunks inside
@@ -229,10 +241,10 @@ pub struct Vm {
     with_slice_cache: Option<ArenaSlice<Value>>,
     nix_path: Vec<(String, PathBuf)>,
     base_dir: PathBuf,
-    thread_id: u64,
+    pub(crate) thread_id: u64,
     /// Cached chunks for synthetic helper thunks (e.g. lazy `map` / `mapAttrs` call thunks).
-    call1_thunk_chunk: ChunkId,
-    call2_thunk_chunk: ChunkId,
+    pub(crate) call1_thunk_chunk: ChunkId,
+    pub(crate) call2_thunk_chunk: ChunkId,
     /// Cache of imported file evaluations by canonical path (when no extra scopedImport vars).
     import_cache: FxHashMap<PathBuf, Value>,
     /// Cache of evaluated flakes by canonical directory path.
@@ -240,7 +252,7 @@ pub struct Vm {
     /// CLI `--override-input <name> <flake-ref>` overrides.
     pub flake_input_overrides: BTreeMap<String, String>,
     /// Optional lexical `scopedImport` global overrides attached per-chunk (zero overhead when empty).
-    chunk_scopes: Vec<Option<Rc<FxHashMap<StringId, Value>>>>,
+    pub(crate) chunk_scopes: Vec<Option<Rc<FxHashMap<StringId, Value>>>>,
     /// Optional per-`AttrSetId` origin metadata for `builtins.unsafeGetAttrPos`.
     pub(crate) attrset_origins: Vec<AttrSetOrigin>,
     /// Compiled regex cache keyed by `(pattern_sid, anchored)` for `builtins.match` / `builtins.split`.
@@ -273,6 +285,12 @@ pub struct Vm {
     pub(crate) l15_pending_rd: Vec<(String, Vec<(String, u8)>)>,
     /// Optional low-overhead profiler & flamegraph recorder (`--profile` / `--flamegraph`).
     pub profiler: Option<EvalProfiler>,
+    /// Enable interactive debugger call-frame capture (`jix eval --debugger`).
+    pub debug_mode: bool,
+    /// Live VM call frames tracked only while `debug_mode == true`.
+    pub debug_frames: Vec<DebugFrame>,
+    /// Captured call stack preserved on runtime error while `debug_mode == true`.
+    pub last_debug_trace: Vec<DebugFrame>,
     /// Per-chunk call counter for optional Tier 1 Cranelift JIT profiling.
     #[cfg(feature = "jit")]
     call_counts: Vec<u32>,
@@ -307,11 +325,20 @@ impl Vm {
                 nix_path.push((String::new(), PathBuf::from(entry)));
             }
         }
+        let mut heap = ValueHeap::new();
+        let empty_list = Value::list(heap.alloc_list(&[]));
+        let empty_attrset = Value::attrset(heap.alloc_attrset_sorted(&[]));
         let mut vm = Self {
             interner,
-            heap: ValueHeap::new(),
+            heap,
             sources: SourceMap::new(),
             chunks: Vec::new(),
+            code_pool: Vec::new(),
+            span_pool: Vec::new(),
+            chunk_code_range: Vec::new(),
+            chunk_regs_source: Vec::new(),
+            empty_list,
+            empty_attrset,
             profile: VmProfile::default(),
             config,
             syms,
@@ -351,6 +378,9 @@ impl Vm {
             l15_pending_bc: Vec::new(),
             l15_pending_rd: Vec::new(),
             profiler: None,
+            debug_mode: false,
+            debug_frames: Vec::new(),
+            last_debug_trace: Vec::new(),
             #[cfg(feature = "jit")]
             call_counts: Vec::new(),
             #[cfg(feature = "jit")]
@@ -470,6 +500,8 @@ impl Vm {
         self.allowed_pure_roots.clear();
         self.vfs_trace = None;
         self.profiler = None;
+        self.debug_frames.clear();
+        self.last_debug_trace.clear();
         self.profile = VmProfile::default();
         self.import_cache
             .retain(|p, _| p.to_string_lossy().starts_with("/nix/store/"));
@@ -664,6 +696,14 @@ impl Vm {
             span,
         );
         c1.emit(Op::Return { src: 0 }, span);
+        let c1_start = self.code_pool.len() as u32;
+        self.code_pool.extend_from_slice(&c1.code);
+        self.span_pool.extend_from_slice(&c1.spans);
+        let c1_end = self.code_pool.len() as u32;
+        self.chunk_code_range.push((c1_start, c1_end));
+        self.chunk_regs_source.push((c1.num_regs, c1.source_id));
+        c1.code = Vec::new();
+        c1.spans = Vec::new();
         self.chunks.push(c1);
         self.chunk_ic_base.push(self.ic_table.len());
         self.chunk_const_base.push(self.key_slice_cache.len());
@@ -696,6 +736,14 @@ impl Vm {
             span,
         );
         c2.emit(Op::Return { src: 0 }, span);
+        let c2_start = self.code_pool.len() as u32;
+        self.code_pool.extend_from_slice(&c2.code);
+        self.span_pool.extend_from_slice(&c2.spans);
+        let c2_end = self.code_pool.len() as u32;
+        self.chunk_code_range.push((c2_start, c2_end));
+        self.chunk_regs_source.push((c2.num_regs, c2.source_id));
+        c2.code = Vec::new();
+        c2.spans = Vec::new();
         self.chunks.push(c2);
         self.chunk_ic_base.push(self.ic_table.len());
         self.chunk_const_base.push(self.key_slice_cache.len());
@@ -848,6 +896,9 @@ impl Vm {
     }
 
     pub fn eval_str_named(&mut self, name: &str, src: &str) -> Result<Value, EvalError> {
+        if self.debug_mode && self.debug_frames.is_empty() {
+            self.last_debug_trace.clear();
+        }
         let source_id = self.sources.add(name, None, src.to_owned());
         let chunk_id = self.compile_source(source_id, &[], None)?;
         let val = self.run_chunk(chunk_id, FrameUpvalues::None, None)?;
@@ -856,6 +907,9 @@ impl Vm {
 
     /// Evaluate a Nix file on disk and return its WHNF `Value`.
     pub fn eval_file(&mut self, path: &Path) -> Result<Value, EvalError> {
+        if self.debug_mode && self.debug_frames.is_empty() {
+            self.last_debug_trace.clear();
+        }
         let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let file_path = if canon.is_dir() {
             canon.join("default.nix")
@@ -1007,7 +1061,7 @@ impl Vm {
         Ok(val)
     }
 
-    fn compile_source(
+    pub(crate) fn compile_source(
         &mut self,
         source_id: SourceId,
         extra_globals: &[StringId],
@@ -1040,14 +1094,40 @@ impl Vm {
     }
 
     fn load_compiled_program(&mut self, prog: CompiledProgram) -> ChunkId {
-        self.chunks.reserve(prog.chunks.len());
-        self.chunk_ic_base.reserve(prog.chunks.len());
-        self.chunk_const_base.reserve(prog.chunks.len());
-        let total_ic: usize = prog.chunks.iter().map(|c| c.num_ic_slots as usize).sum();
-        let total_consts: usize = prog.chunks.iter().map(|c| c.constants.len()).sum();
+        let num_chunks = prog.chunks.len();
+        self.chunks.reserve(num_chunks);
+        self.chunk_code_range.reserve(num_chunks);
+        self.chunk_regs_source.reserve(num_chunks);
+        self.chunk_ic_base.reserve(num_chunks);
+        self.chunk_const_base.reserve(num_chunks);
+        let mut total_ops = 0usize;
+        let mut total_ic = 0usize;
+        let mut total_consts = 0usize;
+        for c in &prog.chunks {
+            total_ops += c.code.len();
+            total_ic += c.num_ic_slots as usize;
+            total_consts += c.constants.len();
+        }
+        self.code_pool.reserve(total_ops);
+        self.span_pool.reserve(total_ops);
         self.ic_table.reserve(total_ic);
         self.key_slice_cache.reserve(total_consts);
-        for ch in prog.chunks {
+        for mut ch in prog.chunks {
+            let code_start = self.code_pool.len() as u32;
+            self.code_pool.extend_from_slice(&ch.code);
+            self.span_pool.extend_from_slice(&ch.spans);
+            let code_end = self.code_pool.len() as u32;
+            self.chunk_code_range.push((code_start, code_end));
+            self.chunk_regs_source.push((ch.num_regs, ch.source_id));
+
+            // Release per-chunk span Vecs (100% served from `span_pool`) and release
+            // per-chunk code Vecs for all thunks & pattern lambdas (~95% of chunks).
+            // Simple 1-arg lambdas retain `ch.code` for `jix-jit` and curried fast-path detection.
+            ch.spans = Vec::new();
+            if !matches!(ch.param, Some(ParamSpec::Simple(_))) {
+                ch.code = Vec::new();
+            }
+
             let ic_len = ch.num_ic_slots as usize;
             let ic_base = self.ic_table.len();
             self.chunk_ic_base.push(ic_base);
@@ -1146,6 +1226,9 @@ impl Vm {
                             Ok(w) => w,
                             Err(e) => {
                                 self.heap.reset_thunk_on_error_unsync(tid);
+                                if self.debug_mode {
+                                    self.debug_record_thunk_unwind(chunk_id);
+                                }
                                 return Err(e);
                             }
                         }
@@ -1222,6 +1305,8 @@ impl Vm {
                         parallel_force_thunks(
                             frozen,
                             &self.chunks,
+                            &self.code_pool,
+                            &self.chunk_code_range,
                             &self.globals,
                             &pending_thunks,
                             #[cfg(feature = "jit")]
@@ -1272,6 +1357,8 @@ impl Vm {
             parallel_force_thunks(
                 frozen,
                 &self.chunks,
+                &self.code_pool,
+                &self.chunk_code_range,
                 &self.globals,
                 &pending_thunks,
                 #[cfg(feature = "jit")]
@@ -1333,14 +1420,14 @@ impl Vm {
     }
 
     /// Core register bytecode dispatch loop.
-    fn run_chunk(
+    pub(crate) fn run_chunk(
         &mut self,
         chunk_id: ChunkId,
         frame_upvalues: FrameUpvalues,
         arg: Option<Value>,
     ) -> Result<Value, EvalError> {
-        let num_regs = self.chunks[chunk_id as usize].num_regs as usize;
-        let source_id = self.chunks[chunk_id as usize].source_id;
+        let (num_regs_u16, source_id) = self.chunk_regs_source[chunk_id as usize];
+        let num_regs = num_regs_u16 as usize;
         let base = self.reg_stack.len();
         self.reg_stack.resize(base + num_regs, Value::null());
         if let Some(a) = arg
@@ -1376,7 +1463,20 @@ impl Vm {
         if let Some(ref mut prof) = self.profiler {
             prof.enter_chunk(chunk_id, source_id);
         }
+        let saved_debug_len = if self.debug_mode {
+            self.debug_enter_frame(
+                chunk_id,
+                source_id,
+                base,
+                matches!(frame_upvalues, FrameUpvalues::None),
+            )
+        } else {
+            0
+        };
         let result = self.exec_loop(chunk_id, source_id, base, frame_upvalues);
+        if self.debug_mode {
+            self.debug_exit_frame(&result, saved_debug_len);
+        }
         if profiling && let Some(ref mut prof) = self.profiler {
             prof.exit_chunk();
         }
@@ -1410,12 +1510,12 @@ impl Vm {
         base: usize,
         mut frame_upvalues: FrameUpvalues,
     ) -> Result<Value, EvalError> {
-        let mut pc: usize = 0;
+        let mut pc: usize = self.chunk_code_range[chunk_id as usize].0 as usize;
         let mut tail_calls: u32 = 0;
         const MAX_TAIL_CALLS: u32 = 250_000;
 
         loop {
-            let op = self.chunks[chunk_id as usize].code[pc];
+            let op = self.code_pool[pc];
             let op_pc = pc;
             pc += 1;
 
@@ -1440,12 +1540,14 @@ impl Vm {
                             Value::path(self.heap.alloc_path(&resolved))
                         }
                         &Constant::SearchPath(target_sid) => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             let target = self.interner.resolve(target_sid).to_owned();
                             let found = self.resolve_search_path(&target, span, source_id)?;
                             Value::path(self.heap.alloc_path(&found))
                         }
-                        Constant::KeyList(_) | Constant::DynAttrPlan(_) => {
+                        Constant::KeyList(_)
+                        | Constant::DynAttrPlan(_)
+                        | Constant::FormalTable(_) => {
                             unreachable!("non-value constant loaded via LoadConst")
                         }
                     };
@@ -1462,7 +1564,7 @@ impl Vm {
                     let v = match scoped.or_else(|| self.globals.get(&name).copied()) {
                         Some(v) => v,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             return Err(EvalError::runtime(
                                 RuntimeErrorKind::UndefinedVariable,
                                 format!("undefined variable '{}'", self.interner.resolve(name)),
@@ -1474,7 +1576,7 @@ impl Vm {
                     self.reg_stack[base + dst as usize] = v;
                 }
                 Op::LoadCurPos { dst } => {
-                    let span = self.chunks[chunk_id as usize].spans[op_pc];
+                    let span = self.span_pool[op_pc];
                     let pos = self.make_pos_attrset(source_id, span);
                     self.reg_stack[base + dst as usize] = pos;
                 }
@@ -1551,7 +1653,7 @@ impl Vm {
                     {
                         self.reg_stack[base + dst as usize] = v;
                     } else {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         let res = self.op_add(a, b, span, source_id)?;
                         self.reg_stack[base + dst as usize] = res;
                     }
@@ -1565,7 +1667,7 @@ impl Vm {
                     {
                         self.reg_stack[base + dst as usize] = v;
                     } else {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         let res = self.op_sub(a, b, span, source_id)?;
                         self.reg_stack[base + dst as usize] = res;
                     }
@@ -1579,13 +1681,13 @@ impl Vm {
                     {
                         self.reg_stack[base + dst as usize] = v;
                     } else {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         let res = self.op_mul(a, b, span, source_id)?;
                         self.reg_stack[base + dst as usize] = res;
                     }
                 }
                 Op::Div { dst, lhs, rhs } => {
-                    let span = self.chunks[chunk_id as usize].spans[op_pc];
+                    let span = self.span_pool[op_pc];
                     let a = self.reg_stack[base + lhs as usize];
                     let b = self.reg_stack[base + rhs as usize];
                     let res = self.op_div(a, b, span, source_id)?;
@@ -1597,7 +1699,7 @@ impl Vm {
                         ValueTag::Int => {
                             let n = self.heap.get_int(v).unwrap();
                             let neg = n.checked_neg().ok_or_else(|| {
-                                let span = self.chunks[chunk_id as usize].spans[op_pc];
+                                let span = self.span_pool[op_pc];
                                 EvalError::runtime(
                                     RuntimeErrorKind::Other,
                                     "integer overflow in negation",
@@ -1609,7 +1711,7 @@ impl Vm {
                         }
                         ValueTag::Float => Value::float(-v.as_float().unwrap()),
                         _ => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             return Err(self.type_err("a number", v, span, source_id));
                         }
                     };
@@ -1620,7 +1722,7 @@ impl Vm {
                     let b = match v.as_bool() {
                         Some(b) => b,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             self.expect_bool(v, span, source_id)?
                         }
                     };
@@ -1637,7 +1739,7 @@ impl Vm {
                     } else if let (Some(ba), Some(bb)) = (a.as_bool(), b.as_bool()) {
                         self.reg_stack[base + dst as usize] = Value::bool(ba == bb);
                     } else {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         let eq = self.values_equal(a, b, span, source_id)?;
                         self.reg_stack[base + dst as usize] = Value::bool(eq);
                     }
@@ -1653,7 +1755,7 @@ impl Vm {
                     } else if let (Some(ba), Some(bb)) = (a.as_bool(), b.as_bool()) {
                         self.reg_stack[base + dst as usize] = Value::bool(ba != bb);
                     } else {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         let eq = self.values_equal(a, b, span, source_id)?;
                         self.reg_stack[base + dst as usize] = Value::bool(!eq);
                     }
@@ -1664,7 +1766,7 @@ impl Vm {
                     if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
                         self.reg_stack[base + dst as usize] = Value::bool(x < y);
                     } else {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         let ord = self.compare_values(a, b, span, source_id)?;
                         self.reg_stack[base + dst as usize] = Value::bool(ord == Ordering::Less);
                     }
@@ -1675,7 +1777,7 @@ impl Vm {
                     if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
                         self.reg_stack[base + dst as usize] = Value::bool(x <= y);
                     } else {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         let ord = self.compare_values(a, b, span, source_id)?;
                         self.reg_stack[base + dst as usize] = Value::bool(ord != Ordering::Greater);
                     }
@@ -1686,7 +1788,7 @@ impl Vm {
                     if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
                         self.reg_stack[base + dst as usize] = Value::bool(x > y);
                     } else {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         let ord = self.compare_values(a, b, span, source_id)?;
                         self.reg_stack[base + dst as usize] = Value::bool(ord == Ordering::Greater);
                     }
@@ -1697,7 +1799,7 @@ impl Vm {
                     if let (Some(x), Some(y)) = (a.as_inline_int(), b.as_inline_int()) {
                         self.reg_stack[base + dst as usize] = Value::bool(x >= y);
                     } else {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         let ord = self.compare_values(a, b, span, source_id)?;
                         self.reg_stack[base + dst as usize] = Value::bool(ord != Ordering::Less);
                     }
@@ -1717,7 +1819,7 @@ impl Vm {
                             buf.push_str(self.interner.resolve(sid));
                             ctx = self.heap.contexts.merge(ctx, pctx);
                         } else {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             match self.coerce_to_string(v, false, span, source_id) {
                                 Ok((part, pctx)) => {
                                     buf.push_str(&part);
@@ -1748,7 +1850,7 @@ impl Vm {
                     len,
                     is_home,
                 } => {
-                    let span = self.chunks[chunk_id as usize].spans[op_pc];
+                    let span = self.span_pool[op_pc];
                     let mut buf = String::new();
                     for i in 0..len as usize {
                         let v = self.reg_stack[base + start as usize + i];
@@ -1771,9 +1873,13 @@ impl Vm {
 
                 // --- Lists ---
                 Op::MakeList { dst, start, len } => {
-                    let s = base + start as usize;
-                    let lid = self.heap.alloc_list(&self.reg_stack[s..s + len as usize]);
-                    self.reg_stack[base + dst as usize] = Value::list(lid);
+                    if len == 0 {
+                        self.reg_stack[base + dst as usize] = self.empty_list;
+                    } else {
+                        let s = base + start as usize;
+                        let lid = self.heap.alloc_list(&self.reg_stack[s..s + len as usize]);
+                        self.reg_stack[base + dst as usize] = Value::list(lid);
+                    }
                 }
                 Op::ListConcat { dst, lhs, rhs } => {
                     let lv = self.reg_stack[base + lhs as usize];
@@ -1781,14 +1887,14 @@ impl Vm {
                     let l1 = match lv.as_list() {
                         Some(id) => id,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             self.expect_list(lv, span, source_id)?
                         }
                     };
                     let l2 = match rv.as_list() {
                         Some(id) => id,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             self.expect_list(rv, span, source_id)?
                         }
                     };
@@ -1803,6 +1909,10 @@ impl Vm {
                     vals_start,
                     len,
                 } => {
+                    if len == 0 {
+                        self.reg_stack[base + dst as usize] = self.empty_attrset;
+                        continue;
+                    }
                     let cache_idx = self.chunk_const_base[chunk_id as usize] + keys_const as usize;
                     if matches!(self.key_slice_cache[cache_idx], KeySliceEntry::Uninit) {
                         let keys =
@@ -1881,7 +1991,7 @@ impl Vm {
                     let aid = match sv.as_attrset() {
                         Some(id) => id,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             self.expect_attrset(sv, span, source_id)?
                         }
                     };
@@ -1894,7 +2004,7 @@ impl Vm {
                             self.reg_stack[base + dst as usize] = val;
                         }
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             let missing = self.interner.resolve(key).to_owned();
                             let mut err = EvalError::runtime(
                                 RuntimeErrorKind::MissingAttribute,
@@ -1910,7 +2020,7 @@ impl Vm {
                     }
                 }
                 Op::AttrSelectDyn { dst, set, key } => {
-                    let span = self.chunks[chunk_id as usize].spans[op_pc];
+                    let span = self.span_pool[op_pc];
                     let aid =
                         self.expect_attrset(self.reg_stack[base + set as usize], span, source_id)?;
                     let (key_sid, _) =
@@ -1943,7 +2053,7 @@ impl Vm {
                     let sv = self.reg_stack[base + set as usize];
                     let set_val = if sv.is_thunk() { self.force(sv)? } else { sv };
                     if let Some(aid) = set_val.as_attrset() {
-                        let tic_idx = ((chunk_id as usize).wrapping_mul(31) ^ op_pc) & 2047;
+                        let tic_idx = ((op_pc >> 11) ^ op_pc) & 2047;
                         if let Some(val) =
                             self.heap
                                 .attrset_get_pic(aid, key, &mut self.try_ic[tic_idx])
@@ -1965,7 +2075,7 @@ impl Vm {
                     let sv = self.reg_stack[base + set as usize];
                     let set_val = if sv.is_thunk() { self.force(sv)? } else { sv };
                     if let Some(aid) = set_val.as_attrset() {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         let (key_sid, _) = self.expect_string(
                             self.reg_stack[base + key as usize],
                             span,
@@ -1986,14 +2096,14 @@ impl Vm {
                     let l = match lv.as_attrset() {
                         Some(id) => id,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             self.expect_attrset(lv, span, source_id)?
                         }
                     };
                     let r = match rv.as_attrset() {
                         Some(id) => id,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             self.expect_attrset(rv, span, source_id)?
                         }
                     };
@@ -2026,7 +2136,7 @@ impl Vm {
                         let aid = match env.as_attrset() {
                             Some(id) => id,
                             None => {
-                                let span = self.chunks[chunk_id as usize].spans[op_pc];
+                                let span = self.span_pool[op_pc];
                                 let id = self.expect_attrset(env, span, source_id)?;
                                 // Cache forced attrset back into the with_stack slot so subsequent
                                 // lookups in the same `with` block skip `force()` completely!
@@ -2043,7 +2153,7 @@ impl Vm {
                     match found {
                         Some(v) => self.reg_stack[base + dst as usize] = v,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             return Err(EvalError::runtime(
                                 RuntimeErrorKind::UndefinedVariable,
                                 format!("undefined variable '{}'", self.interner.resolve(name)),
@@ -2059,7 +2169,7 @@ impl Vm {
                     let sv = self.reg_stack[base + src as usize];
                     let v = if sv.is_thunk() { self.force(sv)? } else { sv };
                     if v.tag() != ValueTag::AttrSet {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         return Err(self.type_err("a set", v, span, source_id));
                     }
                 }
@@ -2078,7 +2188,7 @@ impl Vm {
                             j += 1;
                         }
                         if j >= allowed.len() || allowed[j] != k {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             let bad = self.interner.resolve(k).to_owned();
                             let mut err = EvalError::runtime(
                                 RuntimeErrorKind::TypeError,
@@ -2102,7 +2212,7 @@ impl Vm {
                     match self.heap.attrset_get(aid, key) {
                         Some(v) => self.reg_stack[base + dst as usize] = v,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             return Err(EvalError::runtime(
                                 RuntimeErrorKind::MissingAttribute,
                                 format!(
@@ -2129,6 +2239,13 @@ impl Vm {
                         }
                     }
                 }
+                Op::MatchFormals {
+                    set,
+                    table_const,
+                    ellipsis,
+                } => {
+                    self.exec_match_formals(chunk_id, base, op_pc, set, table_const, ellipsis)?;
+                }
 
                 // --- Control Flow & Calls ---
                 Op::Jump { offset } => {
@@ -2139,7 +2256,7 @@ impl Vm {
                     let b = match v.as_bool() {
                         Some(b) => b,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             self.expect_bool(v, span, source_id)?
                         }
                     };
@@ -2152,7 +2269,7 @@ impl Vm {
                     let b = match v.as_bool() {
                         Some(b) => b,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             self.expect_bool(v, span, source_id)?
                         }
                     };
@@ -2163,7 +2280,7 @@ impl Vm {
                 Op::Call { dst, callee, arg } => {
                     let f = self.reg_stack[base + callee as usize];
                     let a = self.reg_stack[base + arg as usize];
-                    let span = self.chunks[chunk_id as usize].spans[op_pc];
+                    let span = self.span_pool[op_pc];
                     let res = self.call_value(f, a, span, source_id)?;
                     self.reg_stack[base + dst as usize] = res;
                 }
@@ -2174,7 +2291,7 @@ impl Vm {
                     if let Some(cid) = f.as_closure() {
                         tail_calls += 1;
                         if tail_calls > MAX_TAIL_CALLS {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             return Err(EvalError::runtime(
                                 RuntimeErrorKind::InfiniteRecursion,
                                 "infinite recursion encountered (max tail call depth exceeded)",
@@ -2183,7 +2300,13 @@ impl Vm {
                             ));
                         }
                         let next_chunk = self.heap.closure_chunk(cid);
-                        let next_regs = self.chunks[next_chunk as usize].num_regs as usize;
+                        let (next_regs_u16, next_source_id) =
+                            self.chunk_regs_source[next_chunk as usize];
+                        if self.debug_mode {
+                            let call_span = self.span_pool[op_pc];
+                            self.debug_on_tail_call(next_chunk, next_source_id, call_span);
+                        }
+                        let next_regs = next_regs_u16 as usize;
                         self.reg_stack.resize(base + next_regs, Value::null());
                         if next_regs > 0 {
                             self.reg_stack[base] = a;
@@ -2195,11 +2318,11 @@ impl Vm {
                             self.with_stack.extend_from_slice(ws);
                         }
                         chunk_id = next_chunk;
-                        source_id = self.chunks[next_chunk as usize].source_id;
+                        source_id = next_source_id;
                         frame_upvalues = FrameUpvalues::Closure(cid);
-                        pc = 0;
+                        pc = self.chunk_code_range[next_chunk as usize].0 as usize;
                     } else {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         return self.call_value(f, a, span, source_id);
                     }
                 }
@@ -2208,12 +2331,12 @@ impl Vm {
                     let b = match v.as_bool() {
                         Some(b) => b,
                         None => {
-                            let span = self.chunks[chunk_id as usize].spans[op_pc];
+                            let span = self.span_pool[op_pc];
                             self.expect_bool(v, span, source_id)?
                         }
                     };
                     if !b {
-                        let span = self.chunks[chunk_id as usize].spans[op_pc];
+                        let span = self.span_pool[op_pc];
                         return Err(EvalError::runtime(
                             RuntimeErrorKind::AssertionFailed,
                             "assertion failed",
@@ -2229,6 +2352,268 @@ impl Vm {
         }
     }
 
+    /// Out-of-line implementation of `Op::MatchFormals` so `exec_loop` keeps a minimal
+    /// stack frame and hot instruction-cache footprint across deep recursive calls.
+    #[inline(never)]
+    fn exec_match_formals(
+        &mut self,
+        chunk_id: ChunkId,
+        base: usize,
+        op_pc: usize,
+        set: u16,
+        table_const: u32,
+        ellipsis: bool,
+    ) -> Result<(), EvalError> {
+        let sv = self.reg_stack[base + set as usize];
+        let v = if sv.is_thunk() {
+            let forced = self.force(sv)?;
+            self.reg_stack[base + set as usize] = forced;
+            forced
+        } else {
+            sv
+        };
+        let Some(aid) = v.as_attrset() else {
+            let source_id = self.chunk_regs_source[chunk_id as usize].1;
+            let span = self.span_pool[op_pc];
+            return Err(self.type_err("a set", v, span, source_id));
+        };
+
+        let empties = (self.empty_list, self.empty_attrset);
+        let mut missing_thunk_buf = [0u16; 64];
+        let mut missing_thunk_count = 0usize;
+        let mut unexpected_key: Option<StringId> = None;
+        let mut missing_req: Option<StringId> = None;
+
+        #[inline(always)]
+        fn fill_missing_default(
+            reg_stack: &mut [Value],
+            base: usize,
+            dst_reg: u16,
+            default: FormalDefault,
+            empties: (Value, Value),
+            missing_thunk_buf: &mut [u16; 64],
+            missing_thunk_count: &mut usize,
+        ) {
+            match default {
+                FormalDefault::Required => {}
+                FormalDefault::Thunk(flag_reg) => {
+                    reg_stack[base + flag_reg as usize] = Value::bool(true);
+                    if *missing_thunk_count < missing_thunk_buf.len() {
+                        missing_thunk_buf[*missing_thunk_count] = dst_reg;
+                    }
+                    *missing_thunk_count += 1;
+                }
+                FormalDefault::Null => {
+                    reg_stack[base + dst_reg as usize] = Value::null();
+                }
+                FormalDefault::Bool(b) => {
+                    reg_stack[base + dst_reg as usize] = Value::bool(b);
+                }
+                FormalDefault::Int(n) => {
+                    reg_stack[base + dst_reg as usize] = Value::int_inline(n as i64);
+                }
+                FormalDefault::String(s) => {
+                    reg_stack[base + dst_reg as usize] = Value::string_plain(s);
+                }
+                FormalDefault::EmptyList => {
+                    reg_stack[base + dst_reg as usize] = empties.0;
+                }
+                FormalDefault::EmptyAttrSet => {
+                    reg_stack[base + dst_reg as usize] = empties.1;
+                }
+            }
+        }
+
+        {
+            let keys = self.heap.attrset_keys(aid);
+            let vals = self.heap.attrset_values(aid);
+            let table = match &self.chunks[chunk_id as usize].constants[table_const as usize] {
+                Constant::FormalTable(t) => t.as_slice(),
+                _ => unreachable!(),
+            };
+
+            if ellipsis && keys.len() > table.len().saturating_mul(4) + 16 {
+                // Large attrset (e.g. `pkgs`) passed to a small `{ lib, ... }:` lambda:
+                // shrinking-window binary search avoids scanning thousands of ignored keys.
+                let mut lo = 0usize;
+                for entry in table {
+                    match keys[lo..].binary_search(&entry.name) {
+                        Ok(rel) => {
+                            let idx = lo + rel;
+                            self.reg_stack[base + entry.dst_reg as usize] = vals[idx];
+                            if let FormalDefault::Thunk(flag_reg) = entry.default {
+                                self.reg_stack[base + flag_reg as usize] = Value::bool(false);
+                            }
+                            lo = idx + 1;
+                        }
+                        Err(rel) => {
+                            lo += rel;
+                            if matches!(entry.default, FormalDefault::Required) {
+                                missing_req = Some(entry.name);
+                                break;
+                            }
+                            fill_missing_default(
+                                &mut self.reg_stack,
+                                base,
+                                entry.dst_reg,
+                                entry.default,
+                                empties,
+                                &mut missing_thunk_buf,
+                                &mut missing_thunk_count,
+                            );
+                        }
+                    }
+                }
+            } else {
+                // Cache-linear O(N + M) sorted two-pointer merge over `keys` and `table`.
+                let mut i = 0usize;
+                let mut j = 0usize;
+                let n = keys.len();
+                let m = table.len();
+                while i < n && j < m {
+                    let k = keys[i];
+                    let entry = table[j];
+                    match k.cmp(&entry.name) {
+                        Ordering::Equal => {
+                            self.reg_stack[base + entry.dst_reg as usize] = vals[i];
+                            if let FormalDefault::Thunk(flag_reg) = entry.default {
+                                self.reg_stack[base + flag_reg as usize] = Value::bool(false);
+                            }
+                            i += 1;
+                            j += 1;
+                        }
+                        Ordering::Less => {
+                            if !ellipsis {
+                                unexpected_key = Some(k);
+                                break;
+                            }
+                            i += 1;
+                        }
+                        Ordering::Greater => {
+                            if matches!(entry.default, FormalDefault::Required) {
+                                if missing_req.is_none() {
+                                    missing_req = Some(entry.name);
+                                }
+                                if ellipsis {
+                                    break;
+                                }
+                            } else {
+                                fill_missing_default(
+                                    &mut self.reg_stack,
+                                    base,
+                                    entry.dst_reg,
+                                    entry.default,
+                                    empties,
+                                    &mut missing_thunk_buf,
+                                    &mut missing_thunk_count,
+                                );
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+                if unexpected_key.is_none() && !ellipsis && i < n {
+                    unexpected_key = Some(keys[i]);
+                }
+                if unexpected_key.is_none() && missing_req.is_none() {
+                    while j < m {
+                        let entry = table[j];
+                        if matches!(entry.default, FormalDefault::Required) {
+                            missing_req = Some(entry.name);
+                            break;
+                        }
+                        fill_missing_default(
+                            &mut self.reg_stack,
+                            base,
+                            entry.dst_reg,
+                            entry.default,
+                            empties,
+                            &mut missing_thunk_buf,
+                            &mut missing_thunk_count,
+                        );
+                        j += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some(k) = unexpected_key {
+            return Err(self.match_formals_unexpected_err(chunk_id, op_pc, table_const, k));
+        }
+        if let Some(req) = missing_req {
+            return Err(self.match_formals_missing_err(chunk_id, op_pc, req));
+        }
+        if missing_thunk_count > 0 {
+            if missing_thunk_count <= missing_thunk_buf.len() {
+                for &dst_reg in &missing_thunk_buf[..missing_thunk_count] {
+                    let tid = self.heap.alloc_placeholder_thunk();
+                    self.reg_stack[base + dst_reg as usize] = Value::thunk(tid);
+                }
+            } else if let Constant::FormalTable(table) =
+                &self.chunks[chunk_id as usize].constants[table_const as usize]
+            {
+                for entry in table {
+                    if let FormalDefault::Thunk(flag_reg) = entry.default
+                        && self.reg_stack[base + flag_reg as usize].as_bool() == Some(true)
+                    {
+                        let tid = self.heap.alloc_placeholder_thunk();
+                        self.reg_stack[base + entry.dst_reg as usize] = Value::thunk(tid);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn match_formals_unexpected_err(
+        &self,
+        chunk_id: ChunkId,
+        op_pc: usize,
+        table_const: u32,
+        k: StringId,
+    ) -> EvalError {
+        let source_id = self.chunk_regs_source[chunk_id as usize].1;
+        let span = self.span_pool[op_pc];
+        let bad = self.interner.resolve(k).to_owned();
+        let mut err = EvalError::runtime(
+            RuntimeErrorKind::TypeError,
+            format!("function called with unexpected argument '{bad}'"),
+            source_id,
+            span,
+        );
+        if let Constant::FormalTable(table) =
+            &self.chunks[chunk_id as usize].constants[table_const as usize]
+            && let Some(suggestion) =
+                suggest_closest(&bad, table.iter().map(|e| self.interner.resolve(e.name)))
+        {
+            err = err.with_hint(format!("did you mean '{suggestion}'?"));
+        }
+        err
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn match_formals_missing_err(
+        &self,
+        chunk_id: ChunkId,
+        op_pc: usize,
+        req: StringId,
+    ) -> EvalError {
+        let source_id = self.chunk_regs_source[chunk_id as usize].1;
+        let span = self.span_pool[op_pc];
+        EvalError::runtime(
+            RuntimeErrorKind::MissingAttribute,
+            format!(
+                "function called without required argument '{}'",
+                self.interner.resolve(req)
+            ),
+            source_id,
+            span,
+        )
+    }
+
     pub(crate) fn call_value(
         &mut self,
         callee: Value,
@@ -2236,6 +2621,9 @@ impl Vm {
         span: Span,
         source_id: SourceId,
     ) -> Result<Value, EvalError> {
+        if self.debug_mode {
+            self.debug_update_call_span(source_id, span);
+        }
         let callee = if callee.is_thunk() {
             self.force(callee)?
         } else {
@@ -2248,7 +2636,9 @@ impl Vm {
 
                 // Optional Tier 1 Cranelift JIT hot-path dispatch (lazily initialized on first hot fn!).
                 #[cfg(feature = "jit")]
-                if let Some(arg_int) = arg.as_inline_int() {
+                if !self.debug_mode
+                    && let Some(arg_int) = arg.as_inline_int()
+                {
                     const HOT_JIT_THRESHOLD: u32 = 32;
                     let cnt = &mut self.call_counts[chunk_id as usize];
                     *cnt = cnt.saturating_add(1);
@@ -3552,6 +3942,62 @@ mod tests {
         assert_eq!(
             eval_fmt("builtins.functionArgs ({ a, b ? 1, ... }: a)"),
             "{ a = false; b = true; }"
+        );
+        // Inline literal defaults (null, bool, int, string, [], {}) + null override
+        assert_eq!(
+            eval_fmt(
+                "({ a ? null, b ? false, c ? true, d ? 7, e ? \"ok\", f ? [], g ? {} }: [ a b c d e f g ]) {}"
+            ),
+            "[ null false true 7 \"ok\" [ ] { } ]"
+        );
+        assert_eq!(
+            eval_fmt("({ a ? 1, b ? \"x\" }: [ a b ]) { a = null; b = null; }"),
+            "[ null null ]"
+        );
+        // Lexical shadowing of null/true/false must disable inline constant optimization
+        assert_eq!(eval_fmt("let null = 99; in ({ a ? null }: a) {}"), "99");
+        assert_eq!(eval_fmt("({ a ? null, null ? 7 }: a) {}"), "7");
+        assert_eq!(eval_fmt("({ a ? true, ... }@true: a.x) { x = 5; }"), "5");
+        // Large attrset passed to small ellipsis lambda (binary-search fast path)
+        let big_set = (0..80)
+            .map(|i| format!("k{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            eval_fmt(&format!(
+                "({{ k5, k77, missing ? 42, ... }}: k5 + k77 + missing) {{ {big_set} }}"
+            )),
+            "124"
+        );
+        // >64 missing non-trivial thunk defaults (overflow past stack buffer)
+        let many_formals = (0..72)
+            .map(|i| format!("p{i} ? (1 + {i})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            eval_fmt(&format!("({{ {many_formals} }}: p0 + p71) {{}}")),
+            "73"
+        );
+        // Unexpected argument error + fuzzy hint + priority over missing required argument
+        let mut vm = Vm::new();
+        let err = vm
+            .eval_str("({ alpha, beta }: alpha + beta) { alph = 1; }")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("unexpected argument 'alph'"), "got: {msg}");
+        if let EvalError::Runtime { hint, .. } = &err {
+            assert_eq!(hint.as_deref(), Some("did you mean 'alpha'?"));
+        } else {
+            panic!("expected runtime error, got {err:?}");
+        }
+        // Missing required argument error
+        let err = vm
+            .eval_str("({ alpha, beta ? 1, ... }: alpha + beta) { extra = 2; }")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("without required argument 'alpha'"),
+            "got: {err}"
         );
     }
 

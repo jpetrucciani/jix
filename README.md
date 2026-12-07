@@ -225,8 +225,8 @@ jix eval-jobs -j 8 .#packages.x86_64-linux
 
 ### 8. Interactive `jix repl` & Integrated `jix lsp` (with Live Evaluated Hover!)
 
-- **`jix repl`**: Persistent warm VM session with **Tab completion** (commands, file paths, builtins, keywords, local bindings, and live dotted attrsets like `pkgs.lib.<Tab>`), persistent history, `x = expr` bindings, `:l <nixpkgs>`, `:lf .` (load flake), `:env`, `:p` (strict print), `:t` (type), `:a` (list attrset keys), `:b` (build via `nix-daemon`), and `:diff a | b` (in-session semantic derivation diff).
-- **`jix lsp` (also installed as `jix-lsp`)**: Built-in JSON-RPC 2.0 Nix Language Server over stdio powered directly by `jix-syntax` and `jix-ir` — providing real-time parse & compile diagnostics, **hover & completion docs for 120+ Nix builtins**, flake input jump-to-definition (`flake.nix` ↔ `flake.lock`), document formatting (`textDocument/formatting`), workspace-wide symbol search (`workspace/symbol`), document symbols, go-to-definition (local bindings & relative `.nix` imports), and **live evaluated hover** via running `jix daemon` (`jixd`) showing real types, `version`, `meta.description`, and `outPath` (with instant static fallback). Nix packages bundle a `jix-lsp` symlink for zero-wrapper VS Code (`"nix.serverPath": "jix-lsp"`) and Zed integration — see [docs/FEATURES.md](docs/FEATURES.md).
+- **`jix repl` & `jix eval --debugger`**: Persistent warm VM REPL with **Tab completion** (commands, file paths, builtins, keywords, local bindings, and live dotted attrsets like `pkgs.lib.<Tab>`), persistent history, `x = expr` bindings, `:l <nixpkgs>`, `:lf .`, `:b`, and `:diff a | b`; plus **`jix eval --debugger`** to drop straight into an interactive frame-inspector (`:bt`, `:up`, `:down`, `:locals`, `:p <expr>`) on any runtime error or infinite recursion (zero overhead when off).
+- **`jix lsp` (also installed as `jix-lsp`)**: Built-in JSON-RPC 2.0 Nix Language Server over stdio powered by `jix-syntax`, `jix-ir`, and warm `jixd` — providing real-time parse, compile, and **`jix lint` diagnostics with one-click `codeAction` quick-fixes**, **120+ Nix builtin docs**, **live NixOS & Home-Manager option autocomplete/hover**, **flake DSL & `jpetrucciani/hex` spell support** (auto-resolving `{ hex, ... }:` via flake inputs + `.jix-lsp.toml` overrides, chasing local `let` aliases, completing call-site `{ ... }` function args via `builtins.functionArgs`, and jumping to definitions via `unsafeGetAttrPos`), flake input go-to-definition (`flake.nix` ↔ `flake.lock`), document formatting, workspace symbols, and **live evaluated hover**. Nix packages bundle a `jix-lsp` symlink for zero-wrapper VS Code (`"nix.serverPath": "jix-lsp"`) and Zed integration — see [docs/FEATURES.md](docs/FEATURES.md).
 
 ---
 
@@ -269,13 +269,16 @@ Built-in rules: `unused-let-binding`, `unused-lambda-param`, `redundant-rec`, `u
 
 ---
 
-### 12. `jix rebuild`, `jix diff-closures`, `jix flake update --why-changed`, `jix push`, & Live `nom` TUI
+### 12. Daily-Driver NixOS & Store Superpowers (`rebuild`, `diff-closures`, `gc`, `search`, `log`, `edit`, Live `nom` TUI)
 
-- **`jix rebuild [switch|boot|test|build|dry-build] --flake .#<host>`**: Full NixOS rebuild workflow with 100% bit-for-bit `toplevel` hash parity, optional pre-build `--diff` (`why-changed`) + `--cache-status`, live `nom` TUI build, post-build `diff-closures` summary, and `switch-to-configuration`.
+- **Multi-target `jix build .#a .#b .#c`**: Evaluates all targets in a single shared VM, deduplicates `.drv` uploads, builds in parallel inside one unified live `nom` TUI (with smooth 125ms ticking spinner during silent LTO/link phases), and writes `result`, `result-1`, `result-2`... symlinks.
+- **`jix rebuild [switch|boot|test|build|dry-build] --flake .#<host> [--target-host user@host] [--plan]`**: Full local or remote NixOS rebuild workflow with 100% bit-for-bit `toplevel` hash parity, unified pre-flight `--plan` (`cache-status` + `diff-closures`), live `nom` TUI build, automatic failure log extraction, parallel `ssh-ng://` remote closure push, post-build `diff-closures`, and `switch-to-configuration`.
 - **`jix diff-closures [old] <new>`**: `nvd`/`dix`-style closure package version diff (`[A]`/`[R]`/`[U]`/`[D]`/`[C]` + unpacked size delta) walked natively via `nix-daemon`.
-- **`jix flake update --why-changed`**: Snapshots your target derivation before running `nix flake update`, re-evaluates after, and runs our built-in semantic derivation diff so you see **exactly what will rebuild and why** before committing `flake.lock`.
-- **`jix push <target> --to ssh-ng://user@host`**: Checks `wopIsValidPath` on the remote store and streams missing closure paths in parallel via `wopAddToStore`.
-- **Live `nom`-style ANSI TUI**: `jix build` decodes `nix-daemon` activity/phase events directly into an in-place updating multi-line TTY dashboard (active build tree, spinner, phase & log tail, scrolling completed builds, plain fallback when piped).
+- **`jix log <target>` + Automatic Failure Diagnosis**: Reads local `/nix/var/log/nix/drvs/` logs (plain/`.bz2`/`.gz`, `nix log` fallback) with `--tail N`, and automatically prints the failing Nix phase + highlighted root error lines when a build fails.
+- **`jix search <query>`**: Sub-15ms fuzzy package search backed by a persistent locked-flake index with instant `/nix/store` presence indicators.
+- **`jix gc --analyze` & `jix store roots`**: Ranks every GC root (including `.direnv/jix-gcroots/` & system profiles) by total & **unique reclaimable GB**, flags broken/stale roots, and supports safe `--keep-generations N` / `--older-than Nd` / `--dry-run` pruning.
+- **`jix edit <installable>`**: Jumps straight to a package or flake attribute's exact file & line in `$EDITOR` via `meta.position` / `unsafeGetAttrPos` (`--print` for scripting).
+- **`jix flake update --why-changed`** & **`jix push <target> --to ssh-ng://user@host`**: See exact root-cause rebuild diffs on lock updates, and push missing closures over native `ssh-ng://`.
 
 ---
 
@@ -283,7 +286,7 @@ Built-in rules: `unused-let-binding`, `unused-lambda-param`, `redundant-rec`, `u
 
 `jix` supports standard Nix CLI flags and configuration files out of the box:
 
-- **Commands**: `jix eval`, `jix build`, `jix run`, `jix shell`, `jix develop`, `jix print-dev-env`, `jix rebuild`, `jix diff-closures`, `jix flake show|metadata|check|update`, `jix repl`, `jix lsp`, `jix watch`, `jix lint`, `jix size` / `bloat`, `jix why-depends`, `jix push` / `copy`, `jix eval-jobs`, `jix drv-diff` / `why-changed`, `jix cache-status`, `jix daemon`, `jix direnv-rc`, `jix completions` (with dynamic `.#<Tab>` flake attribute completion).
+- **Commands**: `jix eval` (with `--debugger`), `jix build` (multi-target), `jix run`, `jix shell`, `jix develop`, `jix print-dev-env`, `jix rebuild` (with `--target-host` & `--plan`), `jix diff-closures`, `jix log`, `jix search`, `jix gc` / `jix store roots`, `jix edit`, `jix flake show|metadata|check|update`, `jix repl`, `jix lsp` (`jix-lsp`), `jix watch`, `jix lint`, `jix size` / `bloat`, `jix why-depends`, `jix push` / `copy`, `jix eval-jobs`, `jix drv-diff` / `why-changed`, `jix cache-status`, `jix daemon`, `jix direnv-rc`, `jix completions` (with dynamic `.#<Tab>` flake attribute completion).
 - **Standard flags**: `--impure`, `--arg NAME EXPR`, `--argstr NAME VAL`, `--option KEY VAL`, `--override-input INPUT REF`, `--store URI`, `--show-trace`, `-I prefix=path`, `--strict`, `--json`, `--raw`, `--stats`.
 - **Remote Nix daemons**: Speaks native Nix worker protocol 1.35 (`0x0123`) over local Unix sockets (`daemon`, `unix:///...`) AND remote SSH (`--store ssh-ng://user@host[:port]`, `NIX_REMOTE=ssh-ng://...`).
 - **Fast daemon-backed store path lookups**: Uses `wopQueryPathInfo (26)` to look up NAR hashes of existing `/nix/store/` paths (e.g. `${pkgs.path}`) in ~0.2 ms instead of re-walking 200+ MB on disk, and direct `flake.lock` / pinned `fetchTarball` store-path resolution with zero subprocess spawns when already in `/nix/store`.

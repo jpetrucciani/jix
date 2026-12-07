@@ -530,91 +530,154 @@ impl NixDaemonClient {
 
     fn process_stderr(&mut self, print_logs: bool) -> Result<(), String> {
         let is_tty = std::io::stderr().is_terminal();
-        let mut renderer = BuildProgressRenderer::new(
+        let renderer = BuildProgressRenderer::new(
             std::io::stderr(),
             print_logs,
             is_tty,
             detect_terminal_width(),
         );
+        let shared = std::sync::Mutex::new((renderer, false));
+        let cv = std::sync::Condvar::new();
 
-        loop {
-            let msg = match self.r_u64() {
-                Ok(m) => m,
-                Err(e) => {
-                    renderer.on_finish(true);
-                    return Err(e);
-                }
-            };
-            match msg {
-                STDERR_LAST => {
-                    renderer.on_finish(false);
-                    return Ok(());
-                }
-                STDERR_NEXT => {
-                    let line = self.r_string()?;
-                    renderer.on_stderr_next(&line);
-                }
-                STDERR_START_ACTIVITY => {
-                    let act = self.r_u64()?;
-                    let _lvl = self.r_u64()?;
-                    let typ = self.r_u64()?;
-                    let text = self.r_string()?;
-                    let fields = self.read_fields()?;
-                    let _parent = self.r_u64()?;
-                    renderer.on_start_activity(act, typ, &text, &fields);
-                }
-                STDERR_STOP_ACTIVITY => {
-                    let act = self.r_u64()?;
-                    renderer.on_stop_activity(act);
-                }
-                STDERR_RESULT => {
-                    let act = self.r_u64()?;
-                    let typ = self.r_u64()?;
-                    let fields = self.read_fields()?;
-                    renderer.on_result(act, typ, &fields);
-                }
-                STDERR_WRITE => {
-                    let _bytes = self.r_bytes()?;
-                }
-                STDERR_READ => {
-                    let _n = self.r_u64()?;
-                }
-                STDERR_ERROR => {
-                    renderer.on_finish(true);
-                    if self.proto >= 0x011a {
-                        let _err_type = self.r_string()?;
-                        let _level = self.r_u64()?;
-                        let _name = self.r_string()?;
-                        let err_msg = self.r_string()?;
-                        let have_pos = self.r_u64()?;
-                        if have_pos != 0 {
-                            let _file = self.r_string()?;
-                            let _line = self.r_u64()?;
-                            let _col = self.r_u64()?;
+        std::thread::scope(|scope| {
+            // Keep the spinner & elapsed timers ticking smoothly during silent build phases
+            // (e.g. Rust fat-LTO linking or long C++ compilation units).
+            if is_tty && print_logs {
+                scope.spawn(|| {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    while !guard.1 {
+                        let (next_guard, _) = cv
+                            .wait_timeout(guard, std::time::Duration::from_millis(125))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        if guard.1 {
+                            break;
                         }
-                        let n_traces = self.r_u64()?;
-                        for _ in 0..n_traces {
-                            let tp = self.r_u64()?;
-                            if tp != 0 {
+                        if !guard.0.active.is_empty() {
+                            guard.0.render_dashboard();
+                        }
+                    }
+                });
+            }
+
+            let res: Result<(), String> = (|| loop {
+                let msg = match self.r_u64() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                            .on_finish(true);
+                        return Err(e);
+                    }
+                };
+                match msg {
+                    STDERR_LAST => {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                            .on_finish(false);
+                        return Ok(());
+                    }
+                    STDERR_NEXT => {
+                        let line = self.r_string()?;
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                            .on_stderr_next(&line);
+                    }
+                    STDERR_START_ACTIVITY => {
+                        let act = self.r_u64()?;
+                        let _lvl = self.r_u64()?;
+                        let typ = self.r_u64()?;
+                        let text = self.r_string()?;
+                        let fields = self.read_fields()?;
+                        let _parent = self.r_u64()?;
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                            .on_start_activity(act, typ, &text, &fields);
+                    }
+                    STDERR_STOP_ACTIVITY => {
+                        let act = self.r_u64()?;
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                            .on_stop_activity(act);
+                    }
+                    STDERR_RESULT => {
+                        let act = self.r_u64()?;
+                        let typ = self.r_u64()?;
+                        let fields = self.read_fields()?;
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                            .on_result(act, typ, &fields);
+                    }
+                    STDERR_WRITE => {
+                        let _bytes = self.r_bytes()?;
+                    }
+                    STDERR_READ => {
+                        let _n = self.r_u64()?;
+                    }
+                    STDERR_ERROR => {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                            .on_finish(true);
+                        if self.proto >= 0x011a {
+                            let _err_type = self.r_string()?;
+                            let _level = self.r_u64()?;
+                            let _name = self.r_string()?;
+                            let err_msg = self.r_string()?;
+                            let have_pos = self.r_u64()?;
+                            if have_pos != 0 {
                                 let _file = self.r_string()?;
                                 let _line = self.r_u64()?;
                                 let _col = self.r_u64()?;
                             }
-                            let _tmsg = self.r_string()?;
+                            let n_traces = self.r_u64()?;
+                            for _ in 0..n_traces {
+                                let tp = self.r_u64()?;
+                                if tp != 0 {
+                                    let _file = self.r_string()?;
+                                    let _line = self.r_u64()?;
+                                    let _col = self.r_u64()?;
+                                }
+                                let _tmsg = self.r_string()?;
+                            }
+                            return Err(format!("nix-daemon error: {err_msg}"));
+                        } else {
+                            let err_msg = self.r_string()?;
+                            let _status = self.r_u64()?;
+                            return Err(format!("nix-daemon error: {err_msg}"));
                         }
-                        return Err(format!("nix-daemon error: {err_msg}"));
-                    } else {
-                        let err_msg = self.r_string()?;
-                        let _status = self.r_u64()?;
-                        return Err(format!("nix-daemon error: {err_msg}"));
+                    }
+                    other => {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                            .on_finish(true);
+                        return Err(format!("unexpected nix-daemon stderr opcode: {other:#x}"));
                     }
                 }
-                other => {
-                    renderer.on_finish(true);
-                    return Err(format!("unexpected nix-daemon stderr opcode: {other:#x}"));
-                }
+            })();
+
+            {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.1 = true;
             }
-        }
+            cv.notify_one();
+            res
+        })
     }
 
     fn read_fields(&mut self) -> Result<Vec<String>, String> {
@@ -850,7 +913,9 @@ impl<W: Write> BuildProgressRenderer<W> {
         if !self.enabled {
             return;
         }
-        // Nix activity types: 100=CopyPath, 101=FileTransfer, 104=Substitute, 105=Build
+        // Nix `ActivityType` IDs (from CppNix `logging.hh`):
+        // 100=CopyPath, 101=FileTransfer, 102=Realise, 103=CopyPaths,
+        // 104=Builds (top-level container), 105=Build, 108=Substitute
         let raw_label = if !text.is_empty() {
             text
         } else if let Some(first) = fields.first() {
@@ -861,6 +926,9 @@ impl<W: Write> BuildProgressRenderer<W> {
         match typ {
             105 => {
                 let short = shorten_drv_label(raw_label);
+                if short.is_empty() {
+                    return;
+                }
                 self.had_activity = true;
                 self.active.push(ActiveTask {
                     id,
@@ -876,8 +944,11 @@ impl<W: Write> BuildProgressRenderer<W> {
                     let _ = writeln!(self.writer, "  ⚙ building {short}...");
                 }
             }
-            104 | 100 => {
+            108 | 100 => {
                 let short = shorten_drv_label(raw_label);
+                if short.is_empty() {
+                    return;
+                }
                 self.had_activity = true;
                 self.active.push(ActiveTask {
                     id,
@@ -893,6 +964,8 @@ impl<W: Write> BuildProgressRenderer<W> {
                     let _ = writeln!(self.writer, "  ↓ fetching {short}...");
                 }
             }
+            // Top-level container activities (`actRealise`, `actCopyPaths`, `actBuilds`)
+            102..=104 => {}
             _ => {
                 if !text.is_empty() {
                     if self.is_tty {
@@ -1237,6 +1310,129 @@ pub fn build_derivation_with_store(
     })
 }
 
+/// Materialize and build multiple `(drv_path, output, expected_out_path)` targets in a SINGLE
+/// `nix-daemon` `WOP_BUILD_PATHS` session so shared dependencies are uploaded once and all
+/// missing derivations build in parallel inside one unified live `nom` TUI dashboard.
+pub fn build_derivations_with_store(
+    vm: &Vm,
+    targets: &[(String, String, String)],
+    store_override: Option<&str>,
+    verbose: bool,
+) -> Result<Vec<BuildOutcome>, String> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if targets.len() == 1 {
+        let (ref dp, ref out, ref exp) = targets[0];
+        return Ok(vec![build_derivation_with_store(
+            vm,
+            dp,
+            out,
+            exp,
+            store_override,
+            verbose,
+        )?]);
+    }
+
+    let mut client = NixDaemonClient::connect_configured(store_override, &vm.config)?;
+    let mut outcomes: Vec<Option<BuildOutcome>> = vec![None; targets.len()];
+    let mut to_build: Vec<(usize, String, String, String)> = Vec::new();
+
+    for (idx, (dp, out, exp)) in targets.iter().enumerate() {
+        if !exp.is_empty() && client.is_valid_path(exp)? {
+            outcomes[idx] = Some(BuildOutcome {
+                drv_path: dp.clone(),
+                output_path: exp.clone(),
+                was_already_valid: true,
+                drvs_uploaded: 0,
+                srcs_uploaded: 0,
+            });
+        } else {
+            to_build.push((idx, dp.clone(), out.clone(), exp.clone()));
+        }
+    }
+
+    if !to_build.is_empty() {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut drvs_uploaded: usize = 0;
+        let mut srcs_uploaded: usize = 0;
+
+        fn ensure_drv_multi(
+            vm: &Vm,
+            client: &mut NixDaemonClient,
+            drv_path: &str,
+            visited: &mut HashSet<String>,
+            drvs_uploaded: &mut usize,
+            srcs_uploaded: &mut usize,
+        ) -> Result<String, String> {
+            if !visited.insert(drv_path.to_owned()) {
+                return Ok(drv_path.to_owned());
+            }
+            if client.is_valid_path(drv_path)? {
+                return Ok(drv_path.to_owned());
+            }
+            let Some(pending) = vm.pending_drvs.get(drv_path) else {
+                return Err(format!(
+                    "derivation '{drv_path}' is not in /nix/store and was not recorded by evaluator"
+                ));
+            };
+            for r in &pending.refs {
+                if let Some(tf) = vm.pending_text_files.get(r) {
+                    if !client.is_valid_path(&tf.store_path)? {
+                        let _ = client.add_text_to_store(&tf.name, &tf.content, &tf.refs)?;
+                        *srcs_uploaded += 1;
+                    }
+                } else if let Some(sp) = vm.pending_store_paths.get(r)
+                    && !client.is_valid_path(r)?
+                {
+                    let _ = client.add_path_to_store(
+                        &sp.name,
+                        &sp.fs_path,
+                        sp.allowed_files.as_ref(),
+                    )?;
+                    *srcs_uploaded += 1;
+                }
+            }
+            for child in &pending.input_drvs {
+                ensure_drv_multi(vm, client, child, visited, drvs_uploaded, srcs_uploaded)?;
+            }
+            let actual =
+                client.add_text_to_store(&pending.suffix, &pending.aterm, &pending.refs)?;
+            *drvs_uploaded += 1;
+            Ok(actual)
+        }
+
+        let mut derived_paths: Vec<String> = Vec::with_capacity(to_build.len());
+        let mut resolved_builds: Vec<(usize, String, String)> = Vec::with_capacity(to_build.len());
+        for (idx, dp, out, exp) in to_build {
+            let actual_drv = ensure_drv_multi(
+                vm,
+                &mut client,
+                &dp,
+                &mut visited,
+                &mut drvs_uploaded,
+                &mut srcs_uploaded,
+            )?;
+            derived_paths.push(format!("{actual_drv}!{out}"));
+            resolved_builds.push((idx, actual_drv, exp));
+        }
+
+        client.build_paths(&derived_paths, verbose)?;
+
+        for (pos, (idx, actual_drv, exp)) in resolved_builds.into_iter().enumerate() {
+            outcomes[idx] = Some(BuildOutcome {
+                drv_path: actual_drv,
+                output_path: exp,
+                was_already_valid: false,
+                drvs_uploaded: if pos == 0 { drvs_uploaded } else { 0 },
+                srcs_uploaded: if pos == 0 { srcs_uploaded } else { 0 },
+            });
+        }
+    }
+
+    Ok(outcomes.into_iter().flatten().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1389,14 +1585,17 @@ mod tests {
         );
         r.on_result(1, 106, &["buildPhase".to_owned()]);
         r.on_result(1, 101, &["cc -O2 hello.c -o hello".to_owned()]);
+        // Top-level `actBuilds` (104) container with empty text must be ignored (no blank phantom task).
+        r.on_start_activity(99, 104, "", &[]);
         r.on_start_activity(
             2,
-            104,
+            108,
             "substituting '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-glibc-2.39'",
             &[],
         );
         r.on_stop_activity(2);
         r.on_stop_activity(1);
+        r.on_stop_activity(99);
         r.on_finish(false);
 
         let out = String::from_utf8(r.writer).unwrap();
@@ -1437,9 +1636,13 @@ mod tests {
         );
         assert_eq!(r.rendered_lines, 3); // header + task + log line
 
+        // Container `actBuilds` (104) should NOT add a phantom line to the TUI tree
+        r.on_start_activity(99, 104, "", &[]);
+        assert_eq!(r.rendered_lines, 3);
+
         r.on_start_activity(
             11,
-            104,
+            108,
             "substituting '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zlib-1.3.1'",
             &[],
         );

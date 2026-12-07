@@ -19,6 +19,8 @@ enum ParUpvalues {
 pub fn parallel_force_thunks(
     frozen: FrozenHeap<'_>,
     chunks: &[Chunk],
+    code_pool: &[Op],
+    chunk_code_range: &[(u32, u32)],
     globals: &FxHashMap<StringId, Value>,
     thunks: &[ThunkId],
     #[cfg(feature = "jit")] jit: Option<&jix_jit::JitEngine>,
@@ -31,6 +33,8 @@ pub fn parallel_force_thunks(
         let mut worker = ParWorker {
             frozen,
             chunks,
+            code_pool,
+            chunk_code_range,
             globals,
             worker_tid: next_tid.fetch_add(1, Ordering::Relaxed),
             reg_stack: Vec::with_capacity(64),
@@ -51,6 +55,8 @@ fn is_valid_whnf(v: Value) -> bool {
 struct ParWorker<'a> {
     frozen: FrozenHeap<'a>,
     chunks: &'a [Chunk],
+    code_pool: &'a [Op],
+    chunk_code_range: &'a [(u32, u32)],
     globals: &'a FxHashMap<StringId, Value>,
     worker_tid: u64,
     reg_stack: Vec<Value>,
@@ -149,37 +155,10 @@ impl<'a> ParWorker<'a> {
                 }
                 true
             }
-            Some(ParamSpec::Pattern {
-                bind,
-                formals,
-                ellipsis,
-            }) => {
-                let Some(forced) = self.force(arg) else {
-                    return false;
-                };
-                let Some(aid) = forced.as_attrset() else {
-                    return false;
-                };
-                // Only fast-path when no unexpected extra keys & no default expressions needed
-                let mut reg = 0usize;
-                if bind.is_some() {
-                    self.reg_stack[base] = forced;
-                    reg = 1;
-                }
-                let mut matched = 0usize;
-                for formal in formals {
-                    if let Some(val) = self.frozen.attrset_get(aid, formal.name) {
-                        self.reg_stack[base + reg] = val;
-                        matched += 1;
-                    } else if formal.has_default {
-                        // Bail to main VM when defaults need evaluation
-                        return false;
-                    } else {
-                        return false;
-                    }
-                    reg += 1;
-                }
-                *ellipsis || matched == self.frozen.attrset_len(aid)
+            Some(ParamSpec::Pattern { .. }) => {
+                // Pattern lambdas use `Op::MatchFormals` (may allocate default thunks);
+                // bail out cleanly to the sequential VM.
+                false
             }
         }
     }
@@ -200,10 +179,9 @@ impl<'a> ParWorker<'a> {
             return None;
         }
 
-        let mut pc: usize = 0;
+        let mut pc: usize = self.chunk_code_range[chunk_id as usize].0 as usize;
         let res = loop {
-            let chunk = &self.chunks[chunk_id as usize];
-            let op = chunk.code[pc];
+            let op = self.code_pool[pc];
             pc += 1;
 
             match op {
@@ -212,19 +190,21 @@ impl<'a> ParWorker<'a> {
                 Op::LoadInt { dst, val } => {
                     self.reg_stack[base + dst as usize] = Value::int_inline(val as i64);
                 }
-                Op::LoadConst { dst, idx } => match chunk.constants[idx as usize] {
-                    Constant::Int(n) => {
-                        let Some(v) = Value::try_inline_int(n) else {
-                            break None;
-                        };
-                        self.reg_stack[base + dst as usize] = v;
+                Op::LoadConst { dst, idx } => {
+                    match self.chunks[chunk_id as usize].constants[idx as usize] {
+                        Constant::Int(n) => {
+                            let Some(v) = Value::try_inline_int(n) else {
+                                break None;
+                            };
+                            self.reg_stack[base + dst as usize] = v;
+                        }
+                        Constant::Float(f) => self.reg_stack[base + dst as usize] = Value::float(f),
+                        Constant::String(sid) => {
+                            self.reg_stack[base + dst as usize] = Value::string_plain(sid);
+                        }
+                        _ => break None,
                     }
-                    Constant::Float(f) => self.reg_stack[base + dst as usize] = Value::float(f),
-                    Constant::String(sid) => {
-                        self.reg_stack[base + dst as usize] = Value::string_plain(sid);
-                    }
-                    _ => break None,
-                },
+                }
                 Op::LoadGlobal { dst, name } => {
                     let Some(&v) = self.globals.get(&name) else {
                         break None;
@@ -480,7 +460,7 @@ impl<'a> ParWorker<'a> {
                     }
                     chunk_id = next_chunk;
                     upvalues = ParUpvalues::Closure(cid);
-                    pc = 0;
+                    pc = self.chunk_code_range[next_chunk as usize].0 as usize;
                 }
                 Op::Assert { cond } => {
                     let Some(v) = self.force_reg(base, cond) else {

@@ -1,11 +1,14 @@
-//! NixOS system rebuild workflow (`jix rebuild [switch|boot|test|build|dry-build]`).
+//! NixOS system rebuild & remote deployment workflow (`jix rebuild [switch|boot|test|build|dry-build]`).
 //!
 //! Evaluates `<flake>#nixosConfigurations.<host>.config.system.build.toplevel` (or an explicit
-//! attribute path), optionally shows a semantic `--diff` / `--why-changed` against
-//! `/run/current-system` and/or a pre-build `--cache-status` preview, builds with the live
-//! `nom`-style TUI via `nix-daemon`, renders a `jix diff-closures` package delta table, and
-//! activates via `<toplevel>/bin/switch-to-configuration <action>`.
+//! attribute path), supports unified `--plan` / `--dry-run` / `dry-build` pre-flight summaries
+//! combining `cache-status` (download MB + local builds) and `diff-closures` (package version
+//! counts + size delta), builds with the live `nom`-style TUI via `nix-daemon` (with automatic
+//! failure phase/error extraction on build errors), optionally pushes closures and activates
+//! remotely via `--target-host <user@host>` (`ssh-ng://` + `ssh ... switch-to-configuration`),
+//! and activates locally via `<toplevel>/bin/switch-to-configuration <action>`.
 
+use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -17,14 +20,15 @@ use jix_vm::{
     eval_installable,
 };
 
-use crate::cache_status;
+use crate::cache_status::{self, CacheStatusReport};
 use crate::closure_diff::{
-    self, DEFAULT_SYSTEM_PATH, compute_closure_diff, diff_store_closures, format_closure_diff,
+    self, ChangeKind, ClosureDiffReport, ClosureEntry, DEFAULT_SYSTEM_PATH, compute_closure_diff,
+    diff_store_closures, format_bytes_human, format_closure_diff, format_size_delta,
     query_drv_dag_closure, query_runtime_closure,
 };
 use crate::diagnostics;
-#[cfg(unix)]
-use crate::eval_daemon;
+use crate::log_cmd;
+use crate::push;
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RebuildAction {
@@ -61,10 +65,75 @@ impl RebuildAction {
     }
 }
 
+/// Parsed remote deployment destination from `--target-host <user@host>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTarget {
+    /// Destination argument passed to `ssh` (e.g. `root@box.local`, `alice@10.0.0.5`).
+    pub ssh_dest: String,
+    /// Optional non-default SSH port (when given as `user@host:2222` or `ssh-ng://user@host:2222`).
+    pub port: Option<u16>,
+    /// Remote store URI for `NixDaemonClient` (`ssh-ng://user@host[:port]`).
+    pub ssh_ng_uri: String,
+    /// True if the target SSH username is explicitly `root`.
+    pub is_root_user: bool,
+}
+
+/// Parse `--target-host` accepting `user@host`, `host`, `user@host:port`, `ssh://...`, or `ssh-ng://...`.
+pub fn parse_target_host(raw: &str) -> Result<RemoteTarget, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("ssh-ng://")
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+
+    if stripped.is_empty() {
+        return Err("--target-host cannot be empty".to_owned());
+    }
+    if stripped.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "invalid --target-host '{raw}': whitespace is not allowed"
+        ));
+    }
+
+    // Parse optional `:port` suffix (respecting bracketed IPv6 like `[::1]:2222`).
+    let (ssh_dest, port) = if let Some((host_part, port_part)) = stripped.rsplit_once(':')
+        && !host_part.is_empty()
+        && !port_part.is_empty()
+        && port_part.bytes().all(|b| b.is_ascii_digit())
+        && (!host_part.contains(':') || host_part.ends_with(']'))
+    {
+        let p = port_part
+            .parse::<u16>()
+            .map_err(|_| format!("invalid SSH port '{port_part}' in --target-host '{raw}'"))?;
+        (host_part.to_owned(), Some(p))
+    } else {
+        (stripped.to_owned(), None)
+    };
+
+    let is_root_user = ssh_dest
+        .split_once('@')
+        .is_some_and(|(user, _)| user == "root");
+
+    let ssh_ng_uri = match port {
+        Some(p) => format!("ssh-ng://{ssh_dest}:{p}"),
+        None => format!("ssh-ng://{ssh_dest}"),
+    };
+
+    Ok(RemoteTarget {
+        ssh_dest,
+        port,
+        ssh_ng_uri,
+        is_root_user,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct RebuildOptions {
     pub action: RebuildAction,
     pub flake: String,
+    pub target_host: Option<String>,
+    pub plan: bool,
     pub diff: bool,
     pub cache_status: bool,
     pub no_activate: bool,
@@ -184,7 +253,7 @@ pub fn should_use_sudo(
     }
 }
 
-/// Construct the sequence of external commands required to activate `toplevel` for `action`.
+/// Construct the sequence of local commands required to activate `toplevel` for `action`.
 pub fn build_activation_commands(
     toplevel: &str,
     action: RebuildAction,
@@ -220,11 +289,91 @@ pub fn build_activation_commands(
     cmds
 }
 
+/// Construct the sequence of remote SSH commands required to activate `toplevel` on `target`.
+pub fn build_remote_activation_commands(
+    target: &RemoteTarget,
+    toplevel: &str,
+    action: RebuildAction,
+    use_sudo: bool,
+) -> Vec<(String, Vec<String>)> {
+    if !action.activates_system() {
+        return Vec::new();
+    }
+    let make_ssh_cmd = |remote_argv: Vec<String>| -> (String, Vec<String>) {
+        let mut args = Vec::with_capacity(remote_argv.len() + 4);
+        if let Some(p) = target.port {
+            args.push("-p".to_owned());
+            args.push(p.to_string());
+        }
+        args.push(target.ssh_dest.clone());
+        if use_sudo {
+            args.push("sudo".to_owned());
+        }
+        args.extend(remote_argv);
+        ("ssh".to_owned(), args)
+    };
+
+    let mut cmds = Vec::new();
+    if action.updates_profile() {
+        cmds.push(make_ssh_cmd(vec![
+            "nix-env".to_owned(),
+            "-p".to_owned(),
+            "/nix/var/nix/profiles/system".to_owned(),
+            "--set".to_owned(),
+            toplevel.to_owned(),
+        ]));
+    }
+    cmds.push(make_ssh_cmd(vec![
+        format!("{toplevel}/bin/switch-to-configuration"),
+        action.as_str().to_owned(),
+    ]));
+    cmds
+}
+
 pub fn format_command(prog: &str, args: &[String]) -> String {
     let mut parts = Vec::with_capacity(1 + args.len());
     parts.push(prog.to_owned());
     parts.extend(args.iter().cloned());
     parts.join(" ")
+}
+
+fn ssh_capture_stdout(target: &RemoteTarget, remote_args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("ssh");
+    if let Some(p) = target.port {
+        cmd.args(["-p", &p.to_string()]);
+    }
+    cmd.arg(&target.ssh_dest).args(remote_args);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Resolve the remote host's `/run/current-system` symlink into `/nix/store/...`.
+fn query_remote_current_system_path(target: &RemoteTarget) -> Option<String> {
+    let resolved = ssh_capture_stdout(target, &["readlink", "-f", DEFAULT_SYSTEM_PATH])?;
+    if resolved.starts_with("/nix/store/") {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
+/// Query the remote host's `/run/current-system` runtime closure via `ssh-ng://`.
+fn query_remote_current_closure(
+    target: &RemoteTarget,
+    cfg: &JixConfig,
+) -> Result<(String, Vec<ClosureEntry>), String> {
+    let remote_sys = query_remote_current_system_path(target).ok_or_else(|| {
+        format!(
+            "could not resolve '{DEFAULT_SYSTEM_PATH}' on remote host '{}'",
+            target.ssh_dest
+        )
+    })?;
+    let (_resolved, entries) = query_runtime_closure(&remote_sys, Some(&target.ssh_ng_uri), cfg)?;
+    Ok((format!("{}:{remote_sys}", target.ssh_dest), entries))
 }
 
 /// Query the `.drv` path that produced `/run/current-system` (via `nix-daemon` `wopQueryPathInfo`
@@ -272,6 +421,176 @@ fn create_out_link(_out_path: &str, _link_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Render a unified pre-flight summary combining `cache-status` (download MB + local builds)
+/// and `diff-closures` (upgraded/downgraded/added/removed counts + size delta), plus planned
+/// remote push / activation commands.
+pub fn format_preflight_plan(
+    drv_path: &str,
+    out_path: &str,
+    remote: Option<&RemoteTarget>,
+    cache: Option<&CacheStatusReport>,
+    diff: Option<&ClosureDiffReport>,
+    planned_cmds: &[(String, Vec<String>)],
+    use_color: bool,
+) -> String {
+    let (bold, dim, green, red, cyan, yellow, reset) = if use_color {
+        (
+            "\x1b[1m", "\x1b[2m", "\x1b[32m", "\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[0m",
+        )
+    } else {
+        ("", "", "", "", "", "", "")
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{bold}=== jix rebuild pre-flight plan ==={reset}");
+    if let Some(rt) = remote {
+        let _ = writeln!(
+            out,
+            "  target:     {cyan}{} ({}){reset}",
+            rt.ssh_dest, rt.ssh_ng_uri
+        );
+    } else {
+        let _ = writeln!(out, "  target:     local");
+    }
+    let _ = writeln!(out, "  derivation: {drv_path}");
+    let _ = writeln!(out, "  toplevel:   {out_path}");
+
+    if let Some(c) = cache {
+        let dl_bytes: u64 = c.remote_cached.iter().map(|h| h.file_size).sum();
+        let nar_bytes: u64 = c.remote_cached.iter().map(|h| h.nar_size).sum();
+        let _ = writeln!(
+            out,
+            "\n{bold}Build & Cache Plan{reset} ({} closure outputs):",
+            c.total_outputs
+        );
+        let _ = writeln!(
+            out,
+            "  {green}✓ Local store hits:{reset}   {:>4} path(s)",
+            c.local_valid
+        );
+        let _ = writeln!(
+            out,
+            "  {cyan}↓ Cache downloads:{reset}    {:>4} path(s) ({:.1} MB download / {:.1} MB unpacked)",
+            c.remote_cached.len(),
+            dl_bytes as f64 / (1024.0 * 1024.0),
+            nar_bytes as f64 / (1024.0 * 1024.0),
+        );
+        let _ = writeln!(
+            out,
+            "  {yellow}⚙ Local builds:{reset}       {:>4} path(s)",
+            c.will_build_locally.len()
+        );
+        if !c.will_build_locally.is_empty() {
+            let show = c.will_build_locally.len().min(10);
+            for item in &c.will_build_locally[..show] {
+                let _ = writeln!(out, "      - {} {dim}({}){reset}", item.name, item.drv_path);
+            }
+            if c.will_build_locally.len() > show {
+                let _ = writeln!(
+                    out,
+                    "      {dim}... and {} more local build(s){reset}",
+                    c.will_build_locally.len() - show
+                );
+            }
+        }
+    }
+
+    if let Some(d) = diff {
+        let upgraded = d
+            .changed
+            .iter()
+            .filter(|c| c.kind == ChangeKind::Upgraded)
+            .count();
+        let downgraded = d
+            .changed
+            .iter()
+            .filter(|c| c.kind == ChangeKind::Downgraded)
+            .count();
+        let other_changed = d
+            .changed
+            .iter()
+            .filter(|c| c.kind == ChangeKind::Changed)
+            .count();
+        let _ = writeln!(out, "\n{bold}Package Delta Summary:{reset}");
+        let _ = writeln!(
+            out,
+            "  {cyan}upgraded:{reset} {upgraded}  {yellow}downgraded:{reset} {downgraded}  {green}added:{reset} {}  {red}removed:{reset} {}  changed: {other_changed}  rebuilt: {}",
+            d.added.len(),
+            d.removed.len(),
+            d.rebuilt_same_version
+        );
+        let _ = writeln!(
+            out,
+            "  closure size: {} -> {} ({})",
+            format_bytes_human(d.old_total_bytes),
+            format_bytes_human(d.new_total_bytes),
+            format_size_delta(d.size_delta_bytes)
+        );
+        let _ = writeln!(out);
+        out.push_str(&format_closure_diff(d, use_color));
+    }
+
+    if let Some(rt) = remote {
+        let _ = writeln!(
+            out,
+            "\n{bold}Would push missing store paths to:{reset} {}",
+            rt.ssh_ng_uri
+        );
+    }
+
+    if !planned_cmds.is_empty() {
+        let _ = writeln!(out, "\n{bold}Would execute:{reset}");
+        for (prog, args) in planned_cmds {
+            let _ = writeln!(out, "  {}", format_command(prog, args));
+        }
+    }
+
+    out
+}
+
+/// Compute a pre-build or post-build `ClosureDiffReport` against either the remote host's
+/// `/run/current-system` (via `ssh-ng://`) or the local `/run/current-system`.
+fn compute_system_closure_diff(
+    vm: Option<&Vm>,
+    drv_path: &str,
+    out_path: &str,
+    remote: Option<&RemoteTarget>,
+    store_override: Option<&str>,
+    cfg: &JixConfig,
+) -> Result<ClosureDiffReport, String> {
+    let (old_label, old_entries) = if let Some(rt) = remote {
+        query_remote_current_closure(rt, cfg)?
+    } else {
+        if !Path::new(DEFAULT_SYSTEM_PATH).exists() {
+            return Err(format!("'{DEFAULT_SYSTEM_PATH}' does not exist"));
+        }
+        query_runtime_closure(DEFAULT_SYSTEM_PATH, store_override, cfg)?
+    };
+
+    // Prefer exact realized runtime closure for `out_path` if already built locally,
+    // otherwise fall back to its `.drv` DAG closure when `vm` is available.
+    if let Ok((new_label, new_entries)) = query_runtime_closure(out_path, store_override, cfg) {
+        return Ok(compute_closure_diff(
+            &old_label,
+            &new_label,
+            &old_entries,
+            &new_entries,
+        ));
+    }
+
+    if let Some(vm_ref) = vm {
+        let new_entries = query_drv_dag_closure(vm_ref, drv_path, store_override);
+        return Ok(compute_closure_diff(
+            &old_label,
+            &format!("{out_path} (unbuilt .drv DAG)"),
+            &old_entries,
+            &new_entries,
+        ));
+    }
+
+    Err("new toplevel is not yet realized in /nix/store".to_owned())
+}
+
 pub fn run_rebuild<ApplyOv, ApplyInc, ExtractDrv>(
     opts: RebuildOptions,
     cache_db_path: &Path,
@@ -285,64 +604,57 @@ where
     ExtractDrv: Fn(&mut Vm, jix_value::Value) -> Result<(String, String, Option<String>), String>,
 {
     let t0 = std::time::Instant::now();
-    let host = detect_hostname();
-    let inst = resolve_nixos_installable(&opts.flake, &host);
+    let remote = match opts.target_host.as_deref() {
+        Some(raw) => match parse_target_host(raw) {
+            Ok(rt) => Some(rt),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    // When deploying remotely with `--flake .` (no explicit `#attr`), detect the remote hostname
+    // first so `jix rebuild switch --target-host root@server` picks `nixosConfigurations.server`.
+    let has_explicit_attr = opts
+        .flake
+        .split_once('#')
+        .is_some_and(|(_, a)| !a.trim().is_empty());
+    let default_host = if !has_explicit_attr
+        && let Some(ref rt) = remote
+        && let Some(rh) = ssh_capture_stdout(rt, &["hostname"])
+    {
+        rh
+    } else {
+        detect_hostname()
+    };
+
+    let inst = resolve_nixos_installable(&opts.flake, &default_host);
     let attr_display = inst.attr_path.as_deref().unwrap_or("");
     let full_target = format!("{}#{attr_display}", inst.flake_ref);
 
-    eprintln!(
-        "jix rebuild {}: evaluating {full_target}...",
-        opts.action.as_str()
-    );
+    if let Some(ref rt) = remote {
+        eprintln!(
+            "jix rebuild {} -> {}: evaluating {full_target}...",
+            opts.action.as_str(),
+            rt.ssh_dest
+        );
+    } else {
+        eprintln!(
+            "jix rebuild {}: evaluating {full_target}...",
+            opts.action.as_str()
+        );
+    }
 
     let cfg = JixConfig::load();
-    let is_dry = opts.action == RebuildAction::DryBuild || opts.dry_run;
-    let use_sudo = should_use_sudo(opts.action, opts.sudo, opts.no_sudo, is_running_as_root());
-
-    // Fast path: when `--daemon` is requested on a pure `dry-build` without `--diff`/`--cache-status`,
-    // evaluate `.drvPath` and `.outPath` through the warm resident `jixd` daemon!
-    #[cfg(unix)]
-    if (opts.daemon || cfg.use_daemon) && is_dry && !opts.diff && !opts.cache_status {
-        let sock = eval_daemon::default_socket_path();
-        if eval_daemon::unix::ensure_daemon_running(&sock).is_ok() {
-            let cwd = std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .to_string_lossy()
-                .into_owned();
-            let eval_field = |field: &str| -> Option<String> {
-                let req = eval_daemon::DaemonRequest::Eval {
-                    cwd: cwd.clone(),
-                    target: Some(format!("{full_target}.{field}")),
-                    expr: None,
-                    strict: false,
-                    json: false,
-                    raw: true,
-                    include: opts.include.clone(),
-                    nix_args: Vec::new(),
-                    nix_argstrs: Vec::new(),
-                    options: opts.cli_options.clone(),
-                    override_inputs: opts.cli_override_inputs.clone(),
-                };
-                match eval_daemon::unix::send_request(&sock, &req) {
-                    Ok(eval_daemon::DaemonResponse::EvalResult {
-                        ok: true, stdout, ..
-                    }) => {
-                        let s = stdout.trim().to_owned();
-                        if s.is_empty() { None } else { Some(s) }
-                    }
-                    _ => None,
-                }
-            };
-            if let (Some(drv_path), Some(out_path)) = (eval_field("drvPath"), eval_field("outPath"))
-            {
-                eprintln!(
-                    "jix rebuild: evaluated via jixd in {:.2}ms",
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-                return finish_dry_run(None, &drv_path, &out_path, &opts, &cfg, use_sudo);
-            }
-        }
-    }
+    let _ = opts.daemon;
+    let is_plan_or_dry = opts.plan || opts.action == RebuildAction::DryBuild || opts.dry_run;
+    let use_sudo = if let Some(ref rt) = remote {
+        should_use_sudo(opts.action, opts.sudo, opts.no_sudo, rt.is_root_user)
+    } else {
+        should_use_sudo(opts.action, opts.sudo, opts.no_sudo, is_running_as_root())
+    };
 
     let db = if opts.cache || cfg.enable_cache {
         EvalCache::open(cache_db_path).ok()
@@ -387,7 +699,7 @@ where
     );
 
     // Optional semantic derivation diff against `/run/current-system` (`--diff` / `--why-changed`)
-    if opts.diff {
+    if opts.diff && remote.is_none() {
         if let Some(prev_drv) = query_current_system_drv(opts.store_override.as_deref(), &vm.config)
         {
             match diff_derivations(&vm, &prev_drv, &drv_path, 8) {
@@ -401,6 +713,47 @@ where
         }
     }
 
+    // Unified pre-flight plan (`--plan`, `--dry-run`, `dry-build`) combining `cache-status`
+    // and `diff-closures` (local or remote via `ssh-ng://`).
+    if is_plan_or_dry {
+        let cache_report =
+            cache_status::check_cache_status(&vm, &drv_path, opts.store_override.as_deref(), &[]);
+        let diff_report = compute_system_closure_diff(
+            Some(&vm),
+            &drv_path,
+            &out_path,
+            remote.as_ref(),
+            opts.store_override.as_deref(),
+            &vm.config,
+        )
+        .ok();
+        let planned_cmds = if opts.action.activates_system() && !opts.no_activate {
+            if let Some(ref rt) = remote {
+                build_remote_activation_commands(rt, &out_path, opts.action, use_sudo)
+            } else {
+                build_activation_commands(&out_path, opts.action, use_sudo)
+            }
+        } else {
+            Vec::new()
+        };
+        let use_color = std::io::stdout().is_terminal();
+        print!(
+            "{}",
+            format_preflight_plan(
+                &drv_path,
+                &out_path,
+                remote.as_ref(),
+                Some(&cache_report),
+                diff_report.as_ref(),
+                &planned_cmds,
+                use_color,
+            )
+        );
+        let _ = closure_diff::DEFAULT_SYSTEM_PATH;
+        std::mem::forget(vm);
+        return ExitCode::SUCCESS;
+    }
+
     // Optional pre-build binary cache status preview (`--cache-status`)
     if opts.cache_status {
         let report =
@@ -408,13 +761,7 @@ where
         cache_status::print_cache_status_report(&report);
     }
 
-    if is_dry {
-        let code = finish_dry_run(Some(&vm), &drv_path, &out_path, &opts, &vm.config, use_sudo);
-        std::mem::forget(vm);
-        return code;
-    }
-
-    // Build with live `nom` TUI via `nix-daemon`
+    // Build locally with live `nom` TUI via `nix-daemon`
     let outcome = match build_derivation_with_store(
         &vm,
         &drv_path,
@@ -426,6 +773,7 @@ where
         Ok(o) => o,
         Err(msg) => {
             eprintln!("error: build failed: {msg}");
+            log_cmd::report_build_failure(&drv_path, &msg);
             return ExitCode::FAILURE;
         }
     };
@@ -440,8 +788,49 @@ where
         );
     }
 
-    // Print `diff-closures` table comparing `/run/current-system` -> new `toplevel`
-    if Path::new(DEFAULT_SYSTEM_PATH).exists() {
+    // Print `diff-closures` table comparing remote or local `/run/current-system` -> new `toplevel`
+    if let Some(ref rt) = remote {
+        match compute_system_closure_diff(
+            Some(&vm),
+            &drv_path,
+            &outcome.output_path,
+            Some(rt),
+            opts.store_override.as_deref(),
+            &vm.config,
+        ) {
+            Ok(report) => {
+                print!(
+                    "{}",
+                    format_closure_diff(&report, std::io::stdout().is_terminal())
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: could not compute remote closure diff against '{}': {e}",
+                    rt.ssh_dest
+                );
+            }
+        }
+
+        // Push missing runtime closure store paths to remote host over `ssh-ng://`
+        eprintln!(
+            "jix rebuild: pushing missing store paths to {}...",
+            rt.ssh_ng_uri
+        );
+        match push::run_push_runtime_closure(
+            &vm,
+            &drv_path,
+            &outcome.output_path,
+            &rt.ssh_ng_uri,
+            opts.store_override.as_deref(),
+        ) {
+            Ok(summary) => print!("{summary}"),
+            Err(e) => {
+                eprintln!("error: failed pushing closure to '{}': {e}", rt.ssh_ng_uri);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if Path::new(DEFAULT_SYSTEM_PATH).exists() {
         match diff_store_closures(
             DEFAULT_SYSTEM_PATH,
             &outcome.output_path,
@@ -476,12 +865,21 @@ where
         return ExitCode::SUCCESS;
     }
 
-    let cmds = build_activation_commands(&outcome.output_path, opts.action, use_sudo);
+    let cmds = if let Some(ref rt) = remote {
+        build_remote_activation_commands(rt, &outcome.output_path, opts.action, use_sudo)
+    } else {
+        build_activation_commands(&outcome.output_path, opts.action, use_sudo)
+    };
     std::mem::forget(vm);
 
     for (prog, args) in &cmds {
         eprintln!("jix rebuild: running `{}`", format_command(prog, args));
-        match Command::new(prog).args(args).status() {
+        let mut cmd = Command::new(prog);
+        if remote.is_some() && use_sudo && std::io::stdin().is_terminal() && prog == "ssh" {
+            cmd.arg("-t");
+        }
+        cmd.args(args);
+        match cmd.status() {
             Ok(st) if st.success() => {}
             Ok(st) => {
                 let code = st.code().unwrap_or(1);
@@ -504,73 +902,10 @@ where
     ExitCode::SUCCESS
 }
 
-fn finish_dry_run(
-    vm: Option<&Vm>,
-    drv_path: &str,
-    out_path: &str,
-    opts: &RebuildOptions,
-    cfg: &JixConfig,
-    use_sudo: bool,
-) -> ExitCode {
-    println!("Dry-run target:");
-    println!("  derivation: {drv_path}");
-    println!("  toplevel:   {out_path}");
-
-    if Path::new(DEFAULT_SYSTEM_PATH).exists() {
-        let diff_res = match diff_store_closures(
-            DEFAULT_SYSTEM_PATH,
-            out_path,
-            opts.store_override.as_deref(),
-            cfg,
-        ) {
-            Ok(r) => Ok(r),
-            Err(_) => {
-                // New toplevel is not realized yet; compare against its `.drv` DAG closure if we have a VM
-                if let Some(vm_ref) = vm {
-                    query_runtime_closure(DEFAULT_SYSTEM_PATH, opts.store_override.as_deref(), cfg)
-                        .map(|(old_label, old_entries)| {
-                            let new_entries = query_drv_dag_closure(
-                                vm_ref,
-                                drv_path,
-                                opts.store_override.as_deref(),
-                            );
-                            compute_closure_diff(
-                                &old_label,
-                                &format!("{out_path} (unbuilt .drv DAG)"),
-                                &old_entries,
-                                &new_entries,
-                            )
-                        })
-                } else {
-                    Err("new toplevel is not yet realized in /nix/store".to_owned())
-                }
-            }
-        };
-        if let Ok(report) = diff_res {
-            println!();
-            print!(
-                "{}",
-                format_closure_diff(&report, std::io::stdout().is_terminal())
-            );
-        }
-    }
-
-    if opts.action.activates_system() && !opts.no_activate {
-        let cmds = build_activation_commands(out_path, opts.action, use_sudo);
-        println!("\nWould execute:");
-        for (prog, args) in &cmds {
-            println!("  {}", format_command(prog, args));
-        }
-    }
-
-    // Ensure `closure_diff` module's helper is referenced cleanly in all build configurations
-    let _ = closure_diff::DEFAULT_SYSTEM_PATH;
-    ExitCode::SUCCESS
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache_status::{CachedRemoteHit, LocalBuildItem};
 
     #[test]
     fn resolve_nixos_installable_covers_all_flake_forms() {
@@ -681,6 +1016,116 @@ mod tests {
         assert!(
             build_activation_commands("/nix/store/aaa-sys", RebuildAction::Build, true).is_empty()
         );
+    }
+
+    #[test]
+    fn parse_target_host_and_remote_activation_commands() {
+        let rt = parse_target_host("alice@prod.example.com").unwrap();
+        assert_eq!(rt.ssh_dest, "alice@prod.example.com");
+        assert_eq!(rt.port, None);
+        assert_eq!(rt.ssh_ng_uri, "ssh-ng://alice@prod.example.com");
+        assert!(!rt.is_root_user);
+
+        let rt_root = parse_target_host("ssh-ng://root@10.0.0.5:2222/").unwrap();
+        assert_eq!(rt_root.ssh_dest, "root@10.0.0.5");
+        assert_eq!(rt_root.port, Some(2222));
+        assert_eq!(rt_root.ssh_ng_uri, "ssh-ng://root@10.0.0.5:2222");
+        assert!(rt_root.is_root_user);
+
+        assert!(parse_target_host("").is_err());
+        assert!(parse_target_host("bad host").is_err());
+
+        let cmds = build_remote_activation_commands(
+            &rt,
+            "/nix/store/zzz-nixos-system-prod",
+            RebuildAction::Switch,
+            true,
+        );
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            format_command(&cmds[0].0, &cmds[0].1),
+            "ssh alice@prod.example.com sudo nix-env -p /nix/var/nix/profiles/system --set /nix/store/zzz-nixos-system-prod"
+        );
+        assert_eq!(
+            format_command(&cmds[1].0, &cmds[1].1),
+            "ssh alice@prod.example.com sudo /nix/store/zzz-nixos-system-prod/bin/switch-to-configuration switch"
+        );
+
+        let root_cmds = build_remote_activation_commands(
+            &rt_root,
+            "/nix/store/zzz-nixos-system-prod",
+            RebuildAction::Test,
+            false,
+        );
+        assert_eq!(root_cmds.len(), 1);
+        assert_eq!(
+            format_command(&root_cmds[0].0, &root_cmds[0].1),
+            "ssh -p 2222 root@10.0.0.5 /nix/store/zzz-nixos-system-prod/bin/switch-to-configuration test"
+        );
+    }
+
+    #[test]
+    fn format_preflight_plan_combines_cache_status_and_closure_diff() {
+        let cache = CacheStatusReport {
+            total_outputs: 10,
+            local_valid: 7,
+            remote_cached: vec![CachedRemoteHit {
+                name: "openssl-3.3.2".to_owned(),
+                out_path: "/nix/store/aaa-openssl-3.3.2".to_owned(),
+                substituter: "https://cache.nixos.org".to_owned(),
+                file_size: 4 * 1024 * 1024,
+                nar_size: 12 * 1024 * 1024,
+            }],
+            will_build_locally: vec![LocalBuildItem {
+                name: "my-service-1.0".to_owned(),
+                drv_path: "/nix/store/bbb-my-service-1.0.drv".to_owned(),
+                out_path: "/nix/store/bbb-my-service-1.0".to_owned(),
+            }],
+            substituters: vec!["https://cache.nixos.org".to_owned()],
+        };
+
+        let old_entries = vec![ClosureEntry {
+            store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-openssl-3.3.1".to_owned(),
+            nar_size: 10 * 1024 * 1024,
+        }];
+        let new_entries = vec![
+            ClosureEntry {
+                store_path: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-openssl-3.3.2".to_owned(),
+                nar_size: 12 * 1024 * 1024,
+            },
+            ClosureEntry {
+                store_path: "/nix/store/cccccccccccccccccccccccccccccccc-ripgrep-14.1.0".to_owned(),
+                nar_size: 5 * 1024 * 1024,
+            },
+        ];
+        let diff = compute_closure_diff("old", "new", &old_entries, &new_entries);
+        let rt = parse_target_host("root@srv").unwrap();
+        let cmds = build_remote_activation_commands(
+            &rt,
+            "/nix/store/ddd-toplevel",
+            RebuildAction::Switch,
+            false,
+        );
+
+        let rendered = format_preflight_plan(
+            "/nix/store/ddd-toplevel.drv",
+            "/nix/store/ddd-toplevel",
+            Some(&rt),
+            Some(&cache),
+            Some(&diff),
+            &cmds,
+            false,
+        );
+
+        assert!(rendered.contains("jix rebuild pre-flight plan"));
+        assert!(rendered.contains("root@srv (ssh-ng://root@srv)"));
+        assert!(rendered.contains("4.0 MB download / 12.0 MB unpacked"));
+        assert!(rendered.contains("my-service-1.0"));
+        assert!(rendered.contains("upgraded: 1"));
+        assert!(rendered.contains("added: 1"));
+        assert!(rendered.contains("+7.0 MiB"));
+        assert!(rendered.contains("Would push missing store paths to: ssh-ng://root@srv"));
+        assert!(rendered.contains("switch-to-configuration switch"));
     }
 
     #[test]

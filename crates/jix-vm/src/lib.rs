@@ -3,6 +3,7 @@
 mod builtins;
 mod config;
 mod daemon;
+pub mod debug;
 pub mod drv_diff;
 mod error;
 mod exec_builtin;
@@ -20,7 +21,9 @@ pub use config::JixConfig;
 pub use daemon::{
     BuildOutcome, NixDaemonClient, PathInfo, PendingDrv, PendingStorePath, PendingTextFile,
     StoreUri, build_derivation_via_daemon, build_derivation_with_store,
+    build_derivations_with_store,
 };
+pub use debug::DebugFrame;
 pub use drv_diff::{ParsedDrv, collect_drv_closure, diff_derivations, load_drv, parse_drv_aterm};
 pub use error::{EvalError, RuntimeErrorKind, StackFrameInfo};
 pub use flake::{
