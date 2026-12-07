@@ -18,7 +18,6 @@ Benchmarked on `x86_64-linux` against **upstream Nix 2.34.9** evaluating real-wo
 | `ssh_pog_scripts`                                     |  2,405.0 ms |           **1,128.4 ms** _(2.13×)_ |                     **5.4 ms** _(442×)_ |    **1.45 ms** _(1,654×)_ |
 | `nix_pog_scripts` (14 scripts, `${pkgs.path}`)        |  3,450.1 ms |           **1,372.8 ms** _(2.51×)_ |                   **75.6 ms** _(45.7×)_ |    **2.00 ms** _(1,722×)_ |
 | `ALL 104 pog scripts`                                 |  3,884.4 ms |           **1,268.4 ms** _(3.06×)_ |                    **32.4 ms** _(120×)_ |    **1.89 ms** _(2,055×)_ |
-| `check-pog-scripts` (104 scripts)                     |  4,785.2 ms |           **1,746.8 ms** _(2.74×)_ |                   **52.9 ms** _(90.5×)_ |    **1.35 ms** _(3,541×)_ |
 | `pkgs.ebook_fixup` (`calibre` closure)                |  4,953.9 ms |           **1,793.1 ms** _(2.76×)_ |                  **300.8 ms** _(16.5×)_ |    **1.34 ms** _(3,696×)_ |
 | Full NixOS `voyager` `toplevel.drvPath` (18,425 drvs) | 10,156.6 ms |           **4,258.3 ms** _(2.39×)_ |                                       — |    **1.28 ms** _(7,935×)_ |
 | Dev-env (`default.nix` vs `nix-shell`)                |  6,185.0 ms |           **4,190.9 ms** _(1.48×)_ |                **1,289.3 ms** _(4.80×)_ |    **1.40 ms** _(4,418×)_ |
@@ -79,7 +78,7 @@ cargo build --release -p jix-cli --features jit
 
 ### 1. Instant `direnv` Drop-In Replacement (`use jix` & `use nix`)
 
-`jix print-dev-env --cache` evaluates flakes (`.#devShells.<sys>.default`), `shell.nix`, and `default.nix` (handling `pkgs.mkShell`, `pkgs.buildEnv`, `inputsFrom`, `packages`, `buildInputs`, `nativeBuildInputs`, transitive `nix-support/propagated-build-inputs`, `env`, `PKG_CONFIG_PATH`, `PYTHONPATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, and `shellHook`), realizes any missing inputs via `nix-daemon`, **pins GC-safe indirect roots** in `.direnv/jix-gcroots/` via `wopAddIndirectRoot`, routes post-edit cache misses through warm `jixd` when running, and caches the resulting bash environment in the lock-free L2 cache (**~1.8 ms** on cache hit — zero lag on `cd`!).
+`jix print-dev-env --cache` evaluates flakes (`.#devShells.<sys>.default`), `shell.nix`, and `default.nix` (handling `pkgs.mkShell`, `pkgs.buildEnv`, `inputsFrom`, `packages`, `buildInputs`, `nativeBuildInputs`, transitive `nix-support/propagated-build-inputs`, `env`, `PKG_CONFIG_PATH`, `PYTHONPATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, and `shellHook`), realizes any missing inputs via `nix-daemon` with live `nom`-style progress on `stderr` during cache misses (set `JIX_QUIET=1` to silence), **pins GC-safe indirect roots** in `.direnv/jix-gcroots/` via `wopAddIndirectRoot`, routes post-edit cache misses through warm `jixd` when running, and caches the resulting bash environment in the lock-free L2 cache (**~1.8 ms** silent cache hit — zero lag on `cd`!).
 
 **Setup once:**
 
@@ -314,7 +313,7 @@ use-daemon = false
 | [`jix-vm`](crates/jix-vm)         | Register VM, 100+ builtins, flakes, native `nix-daemon` client, ATerm differ, profiler                       | `#![forbid(unsafe_code)]` |
 | [`jix-cli`](crates/jix-cli)       | Flake-native CLI, `direnv`/`print-dev-env`, `jixd` daemon, `cache-status`, `eval-jobs`, `repl`, `lsp`        | `#![forbid(unsafe_code)]` |
 
-See [docs/FEATURES.md](docs/FEATURES.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and [docs/VERIFICATION.md](docs/VERIFICATION.md) for hands-on guides, deep technical details, and TLA+ model-checking proofs.
+See [CHANGELOG.md](CHANGELOG.md), [docs/FEATURES.md](docs/FEATURES.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and [docs/VERIFICATION.md](docs/VERIFICATION.md) for release notes, hands-on guides, deep technical details, and TLA+ model-checking proofs.
 
 ## License
 
