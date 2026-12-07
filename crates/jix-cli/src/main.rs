@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(unknown_lints)]
 #![allow(clippy::large_unopt_stack_frames)]
 
 #[global_allocator]
