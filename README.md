@@ -2,6 +2,8 @@
 
 `jix` is a high-performance, drop-in Nix evaluator and flake-native CLI written in Rust with **100% binary-cache hash parity** (`drvPath` and `outPath` match upstream Nix bit-for-bit). It reuses your existing local or remote `nix-daemon` (`unix://` and `ssh-ng://`), enables `flakes` and `nix-command` by default, and adds modern daily-driver superpowers that upstream Nix doesn't have.
 
+> **Why `jix`?** **J**acobi's **J**IT / **J**iffy N**ix** — built to make Nix evaluation finish in a jiffy.
+
 ---
 
 ## Highlights & Real-World Performance
@@ -28,7 +30,36 @@ Benchmarked on `x86_64-linux` against **upstream Nix 2.34.9** evaluating real-wo
 
 ---
 
-## Building & Installing
+## Installing
+
+### From this flake (`github:jpetrucciani/jix`)
+
+```bash
+# Try it immediately
+nix run github:jpetrucciani/jix -- --help
+
+# Install into your profile
+nix profile install github:jpetrucciani/jix
+```
+
+Or add it as a flake input (`inputs.jix.url = "github:jpetrucciani/jix";`) and use `jix.packages.${system}.default` or `jix.overlays.default`.
+
+### From [`jpetrucciani/nix`](https://github.com/jpetrucciani/nix)
+
+`jix` is also packaged live in [`github:jpetrucciani/nix`](https://github.com/jpetrucciani/nix):
+
+```bash
+nix run github:jpetrucciani/nix#jix -- --help
+nix profile install github:jpetrucciani/nix#jix
+```
+
+Both Nix packages bundle the `direnv` hook at `${pkgs.jix}/share/jix-direnv/direnvrc` (just like `nix-direnv`), so you can source it directly in `~/.config/direnv/direnvrc` or Home Manager (`programs.direnv.stdlib`):
+
+```bash
+source ${pkgs.jix}/share/jix-direnv/direnvrc
+```
+
+### From source (Cargo)
 
 ```bash
 # Release build with optional Tier 1 Cranelift JIT enabled
@@ -37,33 +68,11 @@ cargo build --release -p jix-cli --features jit
 # Binary is at ./target/release/jix
 ```
 
-### Packaging in Nix (with bundled `direnv` hook, just like `nix-direnv`)
-
-```nix
-rustPlatform.buildRustPackage {
-  pname = "jix";
-  version = "0.1.0";
-  src = ...;
-  cargoLock.lockFile = ./Cargo.lock;
-  cargoBuildFlags = [ "-p" "jix-cli" "--features" "jit" ];
-  doCheck = false; # E2E tests invoke nix-instantiate; run in dev/CI
-
-  postInstall = ''
-    mkdir -p $out/share/jix-direnv
-    $out/bin/jix direnv-rc > $out/share/jix-direnv/direnvrc
-  '';
-}
-```
-
-Then in `~/.config/direnv/direnvrc` (or Home Manager `programs.direnv.stdlib`):
-
-```bash
-source ${pkgs.jix}/share/jix-direnv/direnvrc
-```
-
 ---
 
 ## Killer Features Over Upstream Nix
+
+> See **[docs/FEATURES.md](docs/FEATURES.md)** for the full hands-on guide, sample outputs, and setup tips for every feature below.
 
 ### 1. Instant `direnv` Drop-In Replacement (`use jix` & `use nix`)
 
@@ -214,7 +223,7 @@ jix eval-jobs -j 8 .#packages.x86_64-linux
 
 ### 8. Interactive `jix repl` & Integrated `jix lsp` (with Live Evaluated Hover!)
 
-- **`jix repl`**: Persistent warm VM session with `x = expr` bindings, `:l <nixpkgs>`, `:lf .` (load flake), `:p` (strict print), `:t` (type), `:a` (list attrset keys), `:b` (build via `nix-daemon`), and `:diff a | b` (in-session semantic derivation diff).
+- **`jix repl`**: Persistent warm VM session with **Tab completion** (commands, file paths, builtins, keywords, local bindings, and live dotted attrsets like `pkgs.lib.<Tab>`), persistent history, `x = expr` bindings, `:l <nixpkgs>`, `:lf .` (load flake), `:env`, `:p` (strict print), `:t` (type), `:a` (list attrset keys), `:b` (build via `nix-daemon`), and `:diff a | b` (in-session semantic derivation diff).
 - **`jix lsp`**: Built-in JSON-RPC 2.0 Nix Language Server over stdio powered directly by `jix-syntax` and `jix-ir` — providing real-time parse & compile diagnostics, completions (builtins, globals, keywords, local bindings), document symbols, go-to-definition (local bindings & relative `.nix` imports), and **live evaluated hover** via running `jix daemon` (`jixd`) showing real types, `version`, `meta.description`, and `outPath` (with instant static fallback).
 
 ---
@@ -270,7 +279,7 @@ Built-in rules: `unused-let-binding`, `unused-lambda-param`, `redundant-rec`, `u
 
 `jix` supports standard Nix CLI flags and configuration files out of the box:
 
-- **Commands**: `jix eval`, `jix build`, `jix run`, `jix shell`, `jix develop`, `jix print-dev-env`, `jix flake show|metadata|check|update`, `jix repl`, `jix lsp`, `jix watch`, `jix lint`, `jix size` / `bloat`, `jix why-depends`, `jix push` / `copy`, `jix eval-jobs`, `jix drv-diff` / `why-changed`, `jix cache-status`, `jix daemon`, `jix direnv-rc`.
+- **Commands**: `jix eval`, `jix build`, `jix run`, `jix shell`, `jix develop`, `jix print-dev-env`, `jix flake show|metadata|check|update`, `jix repl`, `jix lsp`, `jix watch`, `jix lint`, `jix size` / `bloat`, `jix why-depends`, `jix push` / `copy`, `jix eval-jobs`, `jix drv-diff` / `why-changed`, `jix cache-status`, `jix daemon`, `jix direnv-rc`, `jix completions`.
 - **Standard flags**: `--impure`, `--arg NAME EXPR`, `--argstr NAME VAL`, `--option KEY VAL`, `--override-input INPUT REF`, `--store URI`, `--show-trace`, `-I prefix=path`, `--strict`, `--json`, `--raw`, `--stats`.
 - **Remote Nix daemons**: Speaks native Nix worker protocol 1.35 (`0x0123`) over local Unix sockets (`daemon`, `unix:///...`) AND remote SSH (`--store ssh-ng://user@host[:port]`, `NIX_REMOTE=ssh-ng://...`).
 - **Fast daemon-backed store path lookups**: Uses `wopQueryPathInfo (26)` to look up NAR hashes of existing `/nix/store/` paths (e.g. `${pkgs.path}`) in ~0.2 ms instead of re-walking 200+ MB on disk, and direct `flake.lock` / pinned `fetchTarball` store-path resolution with zero subprocess spawns when already in `/nix/store`.
@@ -300,7 +309,7 @@ use-daemon = false
 | [`jix-vm`](crates/jix-vm)         | Register VM, 100+ builtins, flakes, native `nix-daemon` client, ATerm differ, profiler                       | `#![forbid(unsafe_code)]` |
 | [`jix-cli`](crates/jix-cli)       | Flake-native CLI, `direnv`/`print-dev-env`, `jixd` daemon, `cache-status`, `eval-jobs`, `repl`, `lsp`        | `#![forbid(unsafe_code)]` |
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and [docs/VERIFICATION.md](docs/VERIFICATION.md) for deep technical details and TLA+ model-checking proofs.
+See [docs/FEATURES.md](docs/FEATURES.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and [docs/VERIFICATION.md](docs/VERIFICATION.md) for hands-on guides, deep technical details, and TLA+ model-checking proofs.
 
 ## License
 

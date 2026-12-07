@@ -320,6 +320,61 @@ impl Vm {
         }
     }
 
+    /// Return all currently bound global identifier names (builtins + REPL bindings), sorted.
+    pub fn global_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .globals
+            .keys()
+            .map(|&sym| self.interner.resolve(sym).to_owned())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Walk a dotted global attribute path (e.g. `&["builtins"]` or `&["pkgs", "lib", "strings"]`)
+    /// and return sorted attribute names if the resolved value is an attrset.
+    /// Non-fatal: returns an empty vec on any missing attribute or evaluation error.
+    pub fn attrset_keys_at_path(&mut self, segments: &[&str]) -> Vec<String> {
+        let Some((&first, rest)) = segments.split_first() else {
+            return Vec::new();
+        };
+        let Some(first_sym) = self.interner.get(first) else {
+            return Vec::new();
+        };
+        let Some(&initial) = self.globals.get(&first_sym) else {
+            return Vec::new();
+        };
+        let Ok(mut cur) = self.force(initial) else {
+            return Vec::new();
+        };
+        for &seg in rest {
+            let Some(aid) = cur.as_attrset() else {
+                return Vec::new();
+            };
+            let Some(sym) = self.interner.get(seg) else {
+                return Vec::new();
+            };
+            let Some(next) = self.heap.attrset_get(aid, sym) else {
+                return Vec::new();
+            };
+            let Ok(forced) = self.force(next) else {
+                return Vec::new();
+            };
+            cur = forced;
+        }
+        let Some(aid) = cur.as_attrset() else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = self
+            .heap
+            .attrset_keys(aid)
+            .iter()
+            .map(|&k| self.interner.resolve(k).to_owned())
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
     /// Reset transient per-request state for the resident eval server (`jix daemon`),
     /// preserving all immutable `/nix/store/` `import_cache`, `flake_cache`, `nar_path_cache`,
     /// and compiled chunks hot in RAM while evicting mutable workspace entries.

@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use jix_arena::Interner;
 use jix_cache::EvalCache;
 use jix_ir::compile;
@@ -176,7 +176,7 @@ enum Commands {
         targets: Vec<String>,
 
         /// Command to run inside the shell environment
-        #[arg(short = 'c', long, num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true)]
+        #[arg(short = 'c', long, num_args = 1.., allow_hyphen_values = true)]
         command: Option<Vec<String>>,
 
         /// Enable persistent L1.5 cache
@@ -194,7 +194,7 @@ enum Commands {
         target: Option<String>,
 
         /// Command to run inside the devShell
-        #[arg(short = 'c', long, num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true)]
+        #[arg(short = 'c', long, num_args = 1.., allow_hyphen_values = true)]
         command: Option<Vec<String>>,
 
         /// Enable lock-free L2 dev-env cache (~1-2 ms shell entry!)
@@ -226,6 +226,12 @@ enum Commands {
 
     /// Print a ready-to-use `direnv` library (`use jix` and optional drop-in `use nix` / `use flake`)
     DirenvRc,
+
+    /// Generate shell tab-completion scripts (`bash`, `zsh`, `fish`, `elvish`, `powershell`)
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, `elvish`, `powershell`)
+        shell: clap_complete::Shell,
+    },
 
     /// Manage the resident warm `nixpkgs` evaluator server (`jixd`)
     Daemon {
@@ -1401,6 +1407,15 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Commands::Completions { shell } => {
+            use std::io::Write;
+            let mut cmd = Cli::command();
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut cmd, "jix", &mut buf);
+            let _ = std::io::stdout().write_all(&buf);
+            ExitCode::SUCCESS
+        }
+
         Commands::Daemon { action } => {
             #[cfg(not(unix))]
             {
@@ -2041,6 +2056,32 @@ fn main() -> ExitCode {
                 }
             }
             ExitCode::SUCCESS
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_debug_assert_and_completions() {
+        Cli::command().debug_assert();
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+        ] {
+            let mut buf = Vec::new();
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "jix", &mut buf);
+            let out = String::from_utf8(buf).expect("valid utf-8 completion script");
+            assert!(out.contains("jix"), "completion output missing 'jix'");
+            assert!(out.contains("repl"), "completion output missing 'repl'");
+            assert!(
+                out.contains("completions"),
+                "completion output missing 'completions'"
+            );
         }
     }
 }
