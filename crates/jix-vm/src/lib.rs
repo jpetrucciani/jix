@@ -9,7 +9,7 @@ mod error;
 mod exec_builtin;
 mod flake;
 mod format;
-mod nar;
+pub mod nar;
 mod parallel;
 pub mod profiler;
 mod source;
@@ -19,8 +19,8 @@ mod vm;
 pub use builtins::BuiltinId;
 pub use config::JixConfig;
 pub use daemon::{
-    BuildOutcome, NixDaemonClient, PathInfo, PendingDrv, PendingStorePath, PendingTextFile,
-    StoreUri, build_derivation_via_daemon, build_derivation_with_store,
+    BuildOutcome, GcAction, NixDaemonClient, PathInfo, PendingDrv, PendingStorePath,
+    PendingTextFile, StoreUri, build_derivation_via_daemon, build_derivation_with_store,
     build_derivations_with_store,
 };
 pub use debug::DebugFrame;

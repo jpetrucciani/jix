@@ -920,6 +920,8 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
                     opts.dry_run,
                     false,
                     true,
+                    opts.store_override.as_deref(),
+                    &cfg,
                 );
             }
             Err(e) => {
@@ -1000,9 +1002,12 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
         opts.dry_run,
         opts.json,
         has_prune_policy,
+        opts.store_override.as_deref(),
+        &cfg,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_prune_plan(
     report: &GcReport,
     candidates: &[(usize, String)],
@@ -1011,6 +1016,8 @@ fn execute_prune_plan(
     dry_run: bool,
     json: bool,
     has_prune_policy: bool,
+    store_override: Option<&str>,
+    cfg: &JixConfig,
 ) -> ExitCode {
     if !candidates.is_empty() {
         if !json {
@@ -1082,20 +1089,42 @@ fn execute_prune_plan(
         eprintln!("note: {skipped_perm} root(s) require elevated privileges to remove.");
     }
 
-    // Invoke `nix-store --gc` to reclaim unreferenced store paths
+    // Run garbage collection natively over the nix-daemon socket (`wopCollectGarbage`),
+    // falling back to `nix-store --gc` only if the daemon rejects or is unavailable.
     if !json {
-        eprintln!("jix gc: running `nix-store --gc`...");
+        eprintln!("jix gc: collecting garbage natively via nix-daemon...");
     }
-    match Command::new("nix-store").arg("--gc").status() {
-        Ok(st) if st.success() => ExitCode::SUCCESS,
-        Ok(st) => {
-            let code = st.code().unwrap_or(1);
-            eprintln!("error: `nix-store --gc` exited with status {code}");
-            ExitCode::from(code as u8)
+    match NixDaemonClient::connect_configured(store_override, cfg)
+        .and_then(|mut client| client.collect_garbage_dead(!json))
+    {
+        Ok((deleted_paths, bytes_freed)) => {
+            if !json {
+                println!(
+                    "jix gc: deleted {} store path(s), freed {}.",
+                    deleted_paths.len(),
+                    format_bytes_human(bytes_freed)
+                );
+            }
+            ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("error: failed to execute `nix-store --gc`: {e}");
-            ExitCode::FAILURE
+        Err(daemon_err) => {
+            if !json {
+                eprintln!(
+                    "jix gc: native daemon GC unavailable ({daemon_err}); falling back to `nix-store --gc`..."
+                );
+            }
+            match Command::new("nix-store").arg("--gc").status() {
+                Ok(st) if st.success() => ExitCode::SUCCESS,
+                Ok(st) => {
+                    let code = st.code().unwrap_or(1);
+                    eprintln!("error: `nix-store --gc` exited with status {code}");
+                    ExitCode::from(code as u8)
+                }
+                Err(e) => {
+                    eprintln!("error: failed to execute `nix-store --gc`: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

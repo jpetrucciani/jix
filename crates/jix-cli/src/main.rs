@@ -11,6 +11,7 @@ mod ci_jobs;
 mod closure_diff;
 mod completions;
 mod debugger;
+mod deploy;
 mod devenv;
 mod diagnostics;
 mod diff;
@@ -18,6 +19,7 @@ mod edit;
 mod eval_daemon;
 mod flake_update;
 mod gc_cmd;
+mod generations;
 mod lint;
 mod log_cmd;
 mod lsp;
@@ -27,6 +29,7 @@ mod repl;
 mod search;
 mod tui_explore;
 mod watch;
+mod which_cmd;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -206,14 +209,30 @@ enum Commands {
         include: Vec<String>,
     },
 
-    /// Enter a development shell (supports flakes, `shell.nix`, and `default.nix`, with ~1 ms `--cache`)
+    /// Enter a development shell (supports flakes, `shell.nix`, `default.nix`, and `-p` packages, with ~1 ms `--cache`)
     Develop {
         /// Flake installable (`.#dev`) or `.nix` file (auto-detects `shell.nix` / `flake.nix` / `default.nix`)
         target: Option<String>,
 
+        /// Ad-hoc nixpkgs package(s) to include (drop-in for `nix-shell -p ...`)
+        #[arg(short = 'p', long = "packages", num_args = 1.., action = clap::ArgAction::Append)]
+        packages: Vec<String>,
+
         /// Command to run inside the devShell
         #[arg(short = 'c', long, num_args = 1.., allow_hyphen_values = true)]
         command: Option<Vec<String>>,
+
+        /// Clear existing environment variables before entering the devShell (like `nix develop -i`)
+        #[arg(short = 'i', long = "ignore-environment")]
+        ignore_environment: bool,
+
+        /// Keep specific environment variable(s) when using `--ignore-environment`
+        #[arg(short = 'k', long = "keep", action = clap::ArgAction::Append)]
+        keep: Vec<String>,
+
+        /// Unset specific environment variable(s) inside the devShell
+        #[arg(short = 'u', long = "unset", action = clap::ArgAction::Append)]
+        unset: Vec<String>,
 
         /// Enable lock-free L2 dev-env cache (~1-2 ms shell entry!)
         #[arg(long)]
@@ -232,6 +251,14 @@ enum Commands {
     PrintDevEnv {
         /// Flake installable or `.nix` file (auto-detects `shell.nix` / `flake.nix` / `default.nix`)
         target: Option<String>,
+
+        /// Ad-hoc nixpkgs package(s) to include (drop-in for `use nix -p ...`)
+        #[arg(short = 'p', long = "packages", num_args = 1.., action = clap::ArgAction::Append)]
+        packages: Vec<String>,
+
+        /// Emit upstream-compatible `nix print-dev-env --json` structured output
+        #[arg(long)]
+        json: bool,
 
         /// Enable lock-free L2 dev-env cache (~1-2 ms on cache hit!)
         #[arg(long)]
@@ -381,6 +408,107 @@ enum Commands {
         /// Add a Nix search path entry (`prefix=path` or `path`)
         #[arg(short = 'I')]
         include: Vec<String>,
+    },
+
+    /// Deploy multiple NixOS / `nix-darwin` hosts in parallel from one shared VM evaluation
+    Deploy {
+        /// Host names to deploy from `nixosConfigurations` / `darwinConfigurations` (all if omitted)
+        hosts: Vec<String>,
+
+        /// Flake reference containing host configurations (defaults to `.`)
+        #[arg(long, default_value = ".")]
+        flake: String,
+
+        /// Activation action on each remote host (`switch`, `boot`, `test`, `build`, `dry-build`)
+        #[arg(long, value_enum, default_value_t = rebuild::RebuildAction::Switch)]
+        action: rebuild::RebuildAction,
+
+        /// Map flake host name to SSH target (`--host-map web1=admin@10.0.0.10[:2222]`, repeatable)
+        #[arg(long = "host-map", value_name = "NAME=USER@HOST", action = clap::ArgAction::Append)]
+        host_maps: Vec<String>,
+
+        /// Evaluate fleet, show remote closure diff matrix, and preview commands without deploying
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Automatically roll back to each host's previous `/run/current-system` if activation or `--health-cmd` fails
+        #[arg(long)]
+        rollback_on_fail: bool,
+
+        /// Optional remote health-check command run via SSH after activation (triggers rollback on failure)
+        #[arg(long, value_name = "CMD")]
+        health_cmd: Option<String>,
+
+        /// Target macOS `nix-darwin` configurations (`darwinConfigurations.<host>.system`)
+        #[arg(long)]
+        darwin: bool,
+
+        /// Use `sudo` on remote hosts (defaults to true for non-root SSH users)
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        sudo: Option<bool>,
+
+        /// Do not use `sudo` on remote hosts
+        #[arg(long, conflicts_with = "sudo")]
+        no_sudo: bool,
+
+        /// Enable persistent L1.5 bytecode cache
+        #[arg(long)]
+        cache: bool,
+
+        /// Add a Nix search path entry (`prefix=path` or `path`)
+        #[arg(short = 'I')]
+        include: Vec<String>,
+    },
+
+    /// Browse, diff, and roll back NixOS or Home-Manager generations (`list`, `diff`, `rollback`)
+    Generations {
+        #[command(subcommand)]
+        action: Option<GenerationsCommands>,
+
+        /// Custom Nix profile path (defaults to `/nix/var/nix/profiles/system`)
+        #[arg(long, global = true, value_name = "PATH")]
+        profile: Option<PathBuf>,
+
+        /// Inspect the user's Home-Manager profile (`~/.local/state/nix/profiles/home-manager`)
+        #[arg(long, global = true)]
+        home_manager: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long, global = true)]
+        json: bool,
+    },
+
+    /// Locate which local `/nix/store` or nixpkgs package provides a binary in `<10 ms`
+    Which {
+        /// Command/binary name to locate (e.g. `rg`, `jq`, `dig`)
+        cmd: String,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Force rescanning `/nix/store/*/bin/` cache
+        #[arg(long)]
+        refresh: bool,
+    },
+
+    /// Instant comma runner: run any binary from local `/nix/store` or build & run `nixpkgs#<pkg>`
+    #[command(name = ",", visible_alias = "comma")]
+    Comma {
+        /// Command/binary name to run (e.g. `jq`, `rg`, `cowsay`)
+        cmd: String,
+
+        /// Flake reference to build from when not present in `/nix/store` (defaults to `nixpkgs`)
+        #[arg(long, default_value = "nixpkgs")]
+        flake: String,
+
+        /// Add a Nix search path entry (`prefix=path` or `path`)
+        #[arg(short = 'I')]
+        include: Vec<String>,
+
+        /// Arguments passed directly through to the command
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 
     /// Preview what will be reused locally, downloaded from binary caches, or built locally
@@ -748,6 +876,34 @@ enum WatchCommands {
 }
 
 #[derive(Subcommand)]
+enum GenerationsCommands {
+    /// List profile generations with timestamp, NixOS/HM label, current marker, and store path
+    List,
+
+    /// Compare two generations using native closure diff (`<genA> <genB>`, supports `current` & `prev`)
+    Diff {
+        /// Older generation number (or `prev` / `current`)
+        gen_a: String,
+        /// Newer generation number (or `current` / `prev`)
+        gen_b: String,
+    },
+
+    /// Switch back to the previous (or specified) generation
+    Rollback {
+        /// Target generation number (defaults to the generation before current)
+        generation: Option<u64>,
+
+        /// Preview closure diff and rollback commands without modifying the system
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Do not prefix system rollback commands with `sudo`
+        #[arg(long)]
+        no_sudo: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum StoreCommands {
     /// List GC roots (`/nix/var/nix/gcroots/auto/`, `.direnv/jix-gcroots/`, profiles) ranked by reclaimable size
     Roots {
@@ -788,14 +944,37 @@ enum FlakeCommands {
         jobs: Option<usize>,
     },
 
-    /// Update `flake.lock` and optionally run semantic `--why-changed` diff before/after
+    /// Lock any unlocked inputs in `flake.nix` natively in parallel without bumping already-locked inputs
+    Lock {
+        /// Flake directory (defaults to `.`)
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Preview newly locked inputs without writing `flake.lock`
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Force native resolution only (error instead of falling back to `nix flake lock`)
+        #[arg(long)]
+        native: bool,
+    },
+
+    /// Update `flake.lock` natively in parallel and optionally run semantic `--why-changed` diff
     Update {
-        /// Specific flake input to update (updates all if omitted)
-        input: Option<String>,
+        /// Specific flake input(s) to update (updates all if omitted)
+        inputs: Vec<String>,
 
         /// Flake directory (defaults to `.`)
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Preview input changes without writing `flake.lock`
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Force native resolution only (error instead of falling back to `nix flake update`)
+        #[arg(long)]
+        native: bool,
 
         /// Run semantic derivation diff before & after update to preview rebuilds
         #[arg(long)]
@@ -1151,6 +1330,73 @@ fn run_shell_with_env(
         Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
         Err(e) => {
             eprintln!("error: failed to spawn shell/command: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Launch a full `jix develop` environment by evaluating the rendered dev-env bash script
+/// (including `PATH`, `PKG_CONFIG_PATH`, `PYTHONPATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`,
+/// `CMAKE_PREFIX_PATH`, `XDG_DATA_DIRS`, custom env vars, AND executing `shellHook`) and
+/// then `exec`ing into either `-c <cmd>` or the user's `$SHELL` (`fish`, `zsh`, `bash`, etc.).
+fn run_dev_shell(
+    res: &devenv::DevEnvResult,
+    command: Option<Vec<String>>,
+    ignore_environment: bool,
+    keep: &[String],
+    unset: &[String],
+) -> ExitCode {
+    let target_argv: Vec<String> = if let Some(argv) = command {
+        argv
+    } else {
+        vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned())]
+    };
+
+    let mut script = res.bash_script.clone();
+    if !script.ends_with('\n') {
+        script.push('\n');
+    }
+    for var in unset {
+        if var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !var.is_empty() {
+            script.push_str("unset ");
+            script.push_str(var);
+            script.push('\n');
+        }
+    }
+    script.push_str("exec \"$@\"\n");
+
+    let mut cmd = Command::new("bash");
+    if ignore_environment {
+        let mut preserved: Vec<(String, String)> = Vec::new();
+        for base_var in ["HOME", "USER", "TERM", "SHELL"] {
+            if let Ok(val) = std::env::var(base_var) {
+                preserved.push((base_var.to_owned(), val));
+            }
+        }
+        for k in keep {
+            if let Ok(val) = std::env::var(k) {
+                preserved.push((k.clone(), val));
+            }
+        }
+        cmd.env_clear();
+        for (k, v) in preserved {
+            cmd.env(k, v);
+        }
+        cmd.env("PATH", "/usr/bin:/bin");
+        cmd.env("IN_NIX_SHELL", "pure");
+    }
+    for u in unset {
+        cmd.env_remove(u);
+    }
+    cmd.arg("-c").arg(&script).arg("jix-develop");
+    for arg in &target_argv {
+        cmd.arg(arg);
+    }
+
+    match cmd.status() {
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!("error: failed to spawn devShell via bash: {e}");
             ExitCode::FAILURE
         }
     }
@@ -1653,7 +1899,11 @@ fn main() -> ExitCode {
 
         Commands::Develop {
             target,
+            packages,
             command,
+            ignore_environment,
+            keep,
+            unset,
             cache,
             daemon,
             include,
@@ -1662,8 +1912,11 @@ fn main() -> ExitCode {
             let use_cache = cache || cfg.enable_cache;
             let opt_pairs = to_pairs(&cli_options);
             let ov_pairs = to_pairs(&cli_override_inputs);
+            let arg_pairs = to_pairs(&nix_args);
+            let argstr_pairs = to_pairs(&nix_argstrs);
             match devenv::compute_dev_env(
                 target.as_deref(),
+                &packages,
                 use_cache,
                 daemon,
                 &cfg,
@@ -1672,17 +1925,14 @@ fn main() -> ExitCode {
                 &opt_pairs,
                 &ov_pairs,
                 &include,
+                &arg_pairs,
+                &argstr_pairs,
+                cli.impure,
                 extract_drv_paths,
                 apply_cli_overrides_pairs,
                 apply_includes,
             ) {
-                Ok(res) => {
-                    let mut env_map = res.exported_vars;
-                    if let Some(hook) = res.shell_hook {
-                        env_map.insert("shellHook".to_owned(), hook);
-                    }
-                    run_shell_with_env(&res.bin_dirs, &env_map, command)
-                }
+                Ok(res) => run_dev_shell(&res, command, ignore_environment, &keep, &unset),
                 Err(msg) => {
                     eprintln!("error: {msg}");
                     ExitCode::FAILURE
@@ -1692,6 +1942,8 @@ fn main() -> ExitCode {
 
         Commands::PrintDevEnv {
             target,
+            packages,
+            json,
             cache,
             daemon,
             stats,
@@ -1702,8 +1954,11 @@ fn main() -> ExitCode {
             let use_cache = cache || cfg.enable_cache;
             let opt_pairs = to_pairs(&cli_options);
             let ov_pairs = to_pairs(&cli_override_inputs);
+            let arg_pairs = to_pairs(&nix_args);
+            let argstr_pairs = to_pairs(&nix_argstrs);
             match devenv::compute_dev_env(
                 target.as_deref(),
+                &packages,
                 use_cache,
                 daemon,
                 &cfg,
@@ -1712,12 +1967,19 @@ fn main() -> ExitCode {
                 &opt_pairs,
                 &ov_pairs,
                 &include,
+                &arg_pairs,
+                &argstr_pairs,
+                cli.impure,
                 extract_drv_paths,
                 apply_cli_overrides_pairs,
                 apply_includes,
             ) {
                 Ok(res) => {
-                    print!("{}", res.bash_script);
+                    if json {
+                        println!("{}", res.render_nix_json());
+                    } else {
+                        print!("{}", res.bash_script);
+                    }
                     if stats {
                         eprintln!(
                             "jix print-dev-env: {:.2}ms ({})",
@@ -2058,6 +2320,104 @@ fn main() -> ExitCode {
             rebuild::run_rebuild(
                 opts,
                 &cache_db_path(&cfg),
+                apply_cli_overrides_pairs,
+                apply_includes,
+                extract_drv_paths,
+            )
+        }
+
+        Commands::Deploy {
+            hosts,
+            flake,
+            action,
+            host_maps,
+            dry_run,
+            rollback_on_fail,
+            health_cmd,
+            darwin,
+            sudo,
+            no_sudo,
+            cache,
+            include,
+        } => {
+            let cfg = JixConfig::load();
+            let opts = deploy::DeployOptions {
+                hosts,
+                flake,
+                action,
+                host_maps,
+                dry_run,
+                rollback_on_fail,
+                health_cmd,
+                darwin,
+                sudo,
+                no_sudo,
+                cache,
+                include,
+                store_override: store_override.map(str::to_owned),
+                show_trace,
+                cli_options: to_pairs(&cli_options),
+                cli_override_inputs: to_pairs(&cli_override_inputs),
+            };
+            deploy::run_deploy(
+                opts,
+                &cache_db_path(&cfg),
+                apply_cli_overrides_pairs,
+                apply_includes,
+                extract_drv_paths,
+            )
+        }
+
+        Commands::Generations {
+            action,
+            profile,
+            home_manager,
+            json,
+        } => match action.unwrap_or(GenerationsCommands::List) {
+            GenerationsCommands::List => {
+                generations::run_list(profile.as_deref(), home_manager, json)
+            }
+            GenerationsCommands::Diff { gen_a, gen_b } => generations::run_diff(
+                &gen_a,
+                &gen_b,
+                profile.as_deref(),
+                home_manager,
+                json,
+                store_override,
+            ),
+            GenerationsCommands::Rollback {
+                generation,
+                dry_run,
+                no_sudo,
+            } => generations::run_rollback(
+                generation,
+                dry_run,
+                profile.as_deref(),
+                home_manager,
+                no_sudo,
+                store_override,
+            ),
+        },
+
+        Commands::Which { cmd, json, refresh } => which_cmd::run_which(&cmd, json, refresh),
+
+        Commands::Comma {
+            cmd,
+            flake,
+            include,
+            args,
+        } => {
+            let cfg = JixConfig::load();
+            which_cmd::run_comma(
+                &cmd,
+                &args,
+                &flake,
+                &cache_db_path(&cfg),
+                store_override,
+                &to_pairs(&cli_options),
+                &to_pairs(&cli_override_inputs),
+                &include,
+                show_trace,
                 apply_cli_overrides_pairs,
                 apply_includes,
                 extract_drv_paths,
@@ -2532,18 +2892,42 @@ fn main() -> ExitCode {
                     &to_pairs(&cli_override_inputs),
                     &cache_db_path(&cfg),
                 ),
-                FlakeCommands::Update {
-                    input,
+                FlakeCommands::Lock {
                     dir,
+                    dry_run,
+                    native,
+                } => flake_update::run_flake_update_with_opts(
+                    &dir,
+                    &flake_update::FlakeUpdateOptions {
+                        inputs: Vec::new(),
+                        dry_run,
+                        native_only: native,
+                        lock_only: true,
+                        why_changed: false,
+                        target_attr: None,
+                        store_override: store_override.map(str::to_owned),
+                        cli_options: to_pairs(&cli_options),
+                    },
+                ),
+                FlakeCommands::Update {
+                    inputs,
+                    dir,
+                    dry_run,
+                    native,
                     why_changed,
                     target_attr,
-                } => flake_update::run_flake_update(
+                } => flake_update::run_flake_update_with_opts(
                     &dir,
-                    input.as_deref(),
-                    why_changed,
-                    target_attr.as_deref(),
-                    store_override,
-                    &to_pairs(&cli_options),
+                    &flake_update::FlakeUpdateOptions {
+                        inputs,
+                        dry_run,
+                        native_only: native,
+                        lock_only: false,
+                        why_changed,
+                        target_attr,
+                        store_override: store_override.map(str::to_owned),
+                        cli_options: to_pairs(&cli_options),
+                    },
                 ),
             }
         }
@@ -3004,6 +3388,222 @@ mod tests {
                 assert!(darwin);
             }
             _ => panic!("expected Rebuild"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_v020_flake_deploy_generations_which_and_comma() {
+        // `jix flake lock --dry-run --native`
+        let cli = Cli::try_parse_from(["jix", "flake", "lock", "--dry-run", "--native"]).unwrap();
+        match cli.command {
+            Commands::Flake {
+                action:
+                    FlakeCommands::Lock {
+                        dry_run, native, ..
+                    },
+            } => {
+                assert!(dry_run);
+                assert!(native);
+            }
+            _ => panic!("expected Flake Lock"),
+        }
+
+        // `jix flake update nixpkgs home-manager --dry-run --why-changed`
+        let cli = Cli::try_parse_from([
+            "jix",
+            "flake",
+            "update",
+            "nixpkgs",
+            "home-manager",
+            "--dry-run",
+            "--why-changed",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Flake {
+                action:
+                    FlakeCommands::Update {
+                        inputs,
+                        dry_run,
+                        why_changed,
+                        ..
+                    },
+            } => {
+                assert_eq!(inputs, vec!["nixpkgs", "home-manager"]);
+                assert!(dry_run);
+                assert!(why_changed);
+            }
+            _ => panic!("expected Flake Update"),
+        }
+
+        // `jix deploy web1 web2 --host-map web1=ops@10.0.0.1 --rollback-on-fail --health-cmd "true" --dry-run`
+        let cli = Cli::try_parse_from([
+            "jix",
+            "deploy",
+            "web1",
+            "web2",
+            "--flake",
+            "/etc/fleet",
+            "--host-map",
+            "web1=ops@10.0.0.1",
+            "--host-map",
+            "web2=ops@10.0.0.2:2222",
+            "--rollback-on-fail",
+            "--health-cmd",
+            "systemctl is-system-running",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Deploy {
+                hosts,
+                flake,
+                host_maps,
+                rollback_on_fail,
+                health_cmd,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(hosts, vec!["web1", "web2"]);
+                assert_eq!(flake, "/etc/fleet");
+                assert_eq!(
+                    host_maps,
+                    vec!["web1=ops@10.0.0.1", "web2=ops@10.0.0.2:2222"]
+                );
+                assert!(rollback_on_fail);
+                assert_eq!(health_cmd.as_deref(), Some("systemctl is-system-running"));
+                assert!(dry_run);
+            }
+            _ => panic!("expected Deploy"),
+        }
+
+        // `jix generations` (defaults to list), `diff`, and `rollback`
+        let cli = Cli::try_parse_from(["jix", "generations", "--home-manager", "--json"]).unwrap();
+        match cli.command {
+            Commands::Generations {
+                action,
+                home_manager,
+                json,
+                ..
+            } => {
+                assert!(action.is_none());
+                assert!(home_manager);
+                assert!(json);
+            }
+            _ => panic!("expected Generations"),
+        }
+
+        let cli = Cli::try_parse_from(["jix", "generations", "diff", "140", "142"]).unwrap();
+        match cli.command {
+            Commands::Generations {
+                action: Some(GenerationsCommands::Diff { gen_a, gen_b }),
+                ..
+            } => {
+                assert_eq!(gen_a, "140");
+                assert_eq!(gen_b, "142");
+            }
+            _ => panic!("expected Generations Diff"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["jix", "generations", "rollback", "140", "--dry-run"]).unwrap();
+        match cli.command {
+            Commands::Generations {
+                action:
+                    Some(GenerationsCommands::Rollback {
+                        generation,
+                        dry_run,
+                        ..
+                    }),
+                ..
+            } => {
+                assert_eq!(generation, Some(140));
+                assert!(dry_run);
+            }
+            _ => panic!("expected Generations Rollback"),
+        }
+
+        // `jix which rg --json`
+        let cli = Cli::try_parse_from(["jix", "which", "rg", "--json", "--refresh"]).unwrap();
+        match cli.command {
+            Commands::Which { cmd, json, refresh } => {
+                assert_eq!(cmd, "rg");
+                assert!(json);
+                assert!(refresh);
+            }
+            _ => panic!("expected Which"),
+        }
+
+        // `jix , jq -r .version flake.lock` and `jix comma cowsay hi`
+        let cli = Cli::try_parse_from(["jix", ",", "jq", "-r", ".version", "flake.lock"]).unwrap();
+        match cli.command {
+            Commands::Comma { cmd, args, .. } => {
+                assert_eq!(cmd, "jq");
+                assert_eq!(args, vec!["-r", ".version", "flake.lock"]);
+            }
+            _ => panic!("expected Comma via `,`"),
+        }
+        let cli = Cli::try_parse_from(["jix", "comma", "cowsay", "hello"]).unwrap();
+        match cli.command {
+            Commands::Comma { cmd, args, .. } => {
+                assert_eq!(cmd, "cowsay");
+                assert_eq!(args, vec!["hello"]);
+            }
+            _ => panic!("expected Comma via `comma`"),
+        }
+
+        // `jix print-dev-env -p jq curl --json --impure`
+        let cli = Cli::try_parse_from([
+            "jix",
+            "print-dev-env",
+            "-p",
+            "jq",
+            "curl",
+            "--json",
+            "--impure",
+        ])
+        .unwrap();
+        assert!(cli.impure);
+        match cli.command {
+            Commands::PrintDevEnv { packages, json, .. } => {
+                assert_eq!(packages, vec!["jq", "curl"]);
+                assert!(json);
+            }
+            _ => panic!("expected PrintDevEnv"),
+        }
+
+        // `jix develop -p ripgrep -i -k TERM -u PYTHONPATH -c rg --version`
+        let cli = Cli::try_parse_from([
+            "jix",
+            "develop",
+            "-p",
+            "ripgrep",
+            "-i",
+            "-k",
+            "TERM",
+            "-u",
+            "PYTHONPATH",
+            "-c",
+            "rg",
+            "--version",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Develop {
+                packages,
+                ignore_environment,
+                keep,
+                unset,
+                command,
+                ..
+            } => {
+                assert_eq!(packages, vec!["ripgrep"]);
+                assert!(ignore_environment);
+                assert_eq!(keep, vec!["TERM"]);
+                assert_eq!(unset, vec!["PYTHONPATH"]);
+                assert_eq!(command, Some(vec!["rg".to_owned(), "--version".to_owned()]));
+            }
+            _ => panic!("expected Develop"),
         }
     }
 }

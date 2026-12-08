@@ -8,7 +8,7 @@
 //! (`~1-2 ms` warm hit!), validating `flake.nix`, `flake.lock`, `shell.nix`, `default.nix`,
 //! and all realized `/nix/store/` paths so `direnv` shell entry is instantaneous.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write as IoWrite};
 use std::path::{Path, PathBuf};
@@ -16,19 +16,115 @@ use std::time::{Duration, Instant};
 
 use jix_cache::EvalCache;
 use jix_vm::{
-    JixConfig, NixDaemonClient, Vm, build_derivation_with_store, detect_current_system,
+    JixConfig, NixDaemonClient, Vm, build_derivations_with_store, detect_current_system,
     eval_installable, load_drv, parse_installable,
 };
+
+/// Versioned L2 cache key prefix for rendered dev-env scripts (bump whenever rendering/realization
+/// semantics change so stale entries from older `jix` versions automatically invalidate).
+pub const DEVENV_CACHE_KEY_PREFIX: &str = "jix-env:v2:";
+
+/// Build a complete L2 cache key for a dev-env evaluation that distinguishes CLI overrides,
+/// `-p` packages, `-I` search paths, `--arg`/`--argstr`, `--impure`, and `NIX_PATH`.
+#[allow(clippy::too_many_arguments)]
+pub fn make_dev_env_cache_key(
+    resolved_target: &str,
+    packages: &[String],
+    options: &[(String, String)],
+    override_inputs: &[(String, String)],
+    includes: &[String],
+    nix_args: &[(String, String)],
+    nix_argstrs: &[(String, String)],
+    impure: bool,
+) -> String {
+    let mut raw = String::from(DEVENV_CACHE_KEY_PREFIX);
+    if packages.is_empty() {
+        raw.push_str(resolved_target);
+    } else {
+        raw.push_str("pkgs:");
+        raw.push_str(&packages.join(","));
+    }
+    if impure {
+        raw.push_str("|impure=1");
+    }
+    if !options.is_empty() {
+        raw.push_str("|opt=");
+        for (k, v) in options {
+            let _ = write!(raw, "{k}={v};");
+        }
+    }
+    if !override_inputs.is_empty() {
+        raw.push_str("|ov=");
+        for (k, v) in override_inputs {
+            let _ = write!(raw, "{k}={v};");
+        }
+    }
+    if !includes.is_empty() {
+        raw.push_str("|I=");
+        raw.push_str(&includes.join(":"));
+    }
+    if !nix_args.is_empty() {
+        raw.push_str("|arg=");
+        for (k, v) in nix_args {
+            let _ = write!(raw, "{k}={v};");
+        }
+    }
+    if !nix_argstrs.is_empty() {
+        raw.push_str("|argstr=");
+        for (k, v) in nix_argstrs {
+            let _ = write!(raw, "{k}={v};");
+        }
+    }
+    if let Ok(np) = std::env::var("NIX_PATH")
+        && !np.is_empty()
+    {
+        raw.push_str("|NIX_PATH=");
+        raw.push_str(&np);
+    }
+    EvalCache::make_key(&raw, false, false, true)
+}
+
+/// Build a synthetic Nix expression for `jix print-dev-env -p pkg1 pkg2 ...` (`use nix -p ...`).
+pub fn build_packages_shell_expr(packages: &[String]) -> Result<String, String> {
+    if packages.is_empty() {
+        return Err("no packages specified for -p/--packages".to_owned());
+    }
+    let mut cleaned = Vec::with_capacity(packages.len());
+    for pkg in packages {
+        let p = pkg.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if !p
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
+        {
+            return Err(format!("invalid package attribute name '{p}'"));
+        }
+        cleaned.push(p.to_owned());
+    }
+    if cleaned.is_empty() {
+        return Err("no valid packages specified for -p/--packages".to_owned());
+    }
+    Ok(format!(
+        "let pkgs = if (builtins.tryEval <nixpkgs>).success then import <nixpkgs> {{}} else (builtins.getFlake \"nixpkgs\").legacyPackages.${{builtins.currentSystem}}; in {{ buildInputs = with pkgs; [ {} ]; }}",
+        cleaned.join(" ")
+    ))
+}
 
 /// Internal Nix/stdenv derivation env keys that should NOT be exported verbatim into a user's
 /// interactive shell (they belong to the Nix builder sandbox, not `direnv`).
 const SKIP_ENV_KEYS: &[&str] = &[
+    "__ignoreNulls",
     "__json",
     "__structuredAttrs",
+    "allowSubstitutes",
     "args",
     "buildCommand",
     "buildInputs",
     "builder",
+    "checkCollisionContents",
+    "chosenOutputs",
     "cmakeFlags",
     "configureFlags",
     "depsBuildBuild",
@@ -42,18 +138,25 @@ const SKIP_ENV_KEYS: &[&str] = &[
     "doCheck",
     "doInstallCheck",
     "dontUnpack",
+    "extraOutputsToInstall",
+    "extraPathsFrom",
+    "extraPrefix",
     "ignoreCollisions",
+    "ignoreSingleFileOutputs",
+    "includeClosures",
     "manifest",
     "mesonFlags",
     "name",
     "nativeBuildInputs",
     "out",
+    "outputChecks",
     "outputs",
     "passAsFile",
     "patches",
     "paths",
     "pathsToLink",
     "phases",
+    "pkgs",
     "postBuild",
     "preferLocalBuild",
     "propagatedBuildInputs",
@@ -63,8 +166,380 @@ const SKIP_ENV_KEYS: &[&str] = &[
     "stdenv",
     "strictDeps",
     "system",
-    "extraOutputsToInstall",
+    "userHook",
 ];
+
+#[derive(Clone, Debug)]
+struct DevInputDrv {
+    drv_path: String,
+    output_name: String,
+    out_path: String,
+    /// True for PATH/build-input packages (`buildInputs`, `nativeBuildInputs`, `packages`, `paths`,
+    /// `inputsFrom`, etc.); false for string-context-only deps of `shellHook` or exported env vars
+    /// (e.g. `${pkgs.busybox}/bin/tr` or `${_UV_SITE}`), which MUST be realized & GC-rooted
+    /// without polluting `$PATH`.
+    add_to_path: bool,
+}
+
+fn push_drv_from_context(vm: &Vm, ctx_id: u32, add_to_path: bool, dst: &mut Vec<DevInputDrv>) {
+    for elem in vm.heap.contexts.get(ctx_id) {
+        match *elem {
+            jix_value::ContextElement::DrvOutput { drv_path, output } => {
+                let dp = vm.interner.resolve(drv_path).to_owned();
+                let out_name = vm.interner.resolve(output).to_owned();
+                let op = load_drv(vm, &dp)
+                    .ok()
+                    .and_then(|p| p.outputs.get(&out_name).map(|(o, _, _)| o.clone()))
+                    .unwrap_or_default();
+                dst.push(DevInputDrv {
+                    drv_path: dp,
+                    output_name: out_name,
+                    out_path: op,
+                    add_to_path,
+                });
+            }
+            jix_value::ContextElement::AllDrvOutputs(drv_path) => {
+                let dp = vm.interner.resolve(drv_path).to_owned();
+                if let Ok(parsed) = load_drv(vm, &dp) {
+                    for (out_name, (op, _, _)) in parsed.outputs {
+                        dst.push(DevInputDrv {
+                            drv_path: dp.clone(),
+                            output_name: out_name,
+                            out_path: op,
+                            add_to_path,
+                        });
+                    }
+                }
+            }
+            jix_value::ContextElement::Plain(_) => {}
+        }
+    }
+}
+
+fn extract_output_name(vm: &mut Vm, aid: jix_value::AttrSetId) -> String {
+    let on_sym = vm.interner.intern("outputName");
+    if let Some(ov) = vm.heap.attrset_get(aid, on_sym)
+        && let Ok(ov) = vm.force(ov)
+        && let Some((sid, _)) = vm.heap.get_string(ov)
+    {
+        let s = vm.interner.resolve(sid);
+        if !s.is_empty() {
+            return s.to_owned();
+        }
+    }
+    "out".to_owned()
+}
+
+fn collect_drvs_from_value(
+    vm: &mut Vm,
+    val: jix_value::Value,
+    add_to_path: bool,
+    dst: &mut Vec<DevInputDrv>,
+    extract_drv_fn: &impl Fn(
+        &mut Vm,
+        jix_value::Value,
+    ) -> Result<(String, String, Option<String>), String>,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(v) = vm.force(val) else {
+        return;
+    };
+    if let Some(lid) = v.as_list() {
+        let items: Vec<_> = vm.heap.list(lid).to_vec();
+        for item in items {
+            collect_drvs_from_value(vm, item, add_to_path, dst, extract_drv_fn, depth + 1);
+        }
+        return;
+    }
+    if let Some(aid) = v.as_attrset() {
+        if let Ok((dp, op, _)) = extract_drv_fn(vm, v) {
+            let out_name = extract_output_name(vm, aid);
+            dst.push(DevInputDrv {
+                drv_path: dp.clone(),
+                output_name: out_name.clone(),
+                out_path: op,
+                add_to_path,
+            });
+            if add_to_path {
+                // Also inspect `meta.outputsToInstall` (e.g. `["bin" "man"]`) and sibling `"bin"`
+                // output for multi-output derivations (like `curl`, `openssl`, `jq`) whose default
+                // output is `"out"` while binaries live in `"bin"`.
+                let mut extra_outs: Vec<String> = Vec::new();
+                let meta_sym = vm.interner.intern("meta");
+                if let Some(mv) = vm.heap.attrset_get(aid, meta_sym)
+                    && let Ok(mv) = vm.force(mv)
+                    && let Some(maid) = mv.as_attrset()
+                {
+                    let oti_sym = vm.interner.intern("outputsToInstall");
+                    if let Some(ov) = vm.heap.attrset_get(maid, oti_sym)
+                        && let Ok(ov) = vm.force(ov)
+                        && let Some(olid) = ov.as_list()
+                    {
+                        let oitems: Vec<_> = vm.heap.list(olid).to_vec();
+                        for oi in oitems {
+                            if let Ok(oiv) = vm.force(oi)
+                                && let Some((sid, _)) = vm.heap.get_string(oiv)
+                            {
+                                let s = vm.interner.resolve(sid).to_owned();
+                                if s != out_name && !extra_outs.contains(&s) {
+                                    extra_outs.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                if out_name == "out" && !extra_outs.iter().any(|s| s == "bin") {
+                    extra_outs.push("bin".to_owned());
+                }
+                for extra in extra_outs {
+                    let sym = vm.interner.intern(&extra);
+                    if let Some(sub) = vm.heap.attrset_get(aid, sym)
+                        && let Ok(sub_v) = vm.force(sub)
+                        && let Ok((sub_dp, sub_op, _)) = extract_drv_fn(vm, sub_v)
+                        && sub_dp == dp
+                    {
+                        dst.push(DevInputDrv {
+                            drv_path: sub_dp,
+                            output_name: extra,
+                            out_path: sub_op,
+                            add_to_path: true,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        // Handle `pkgs.buildEnv` `{ name = ...; path = drv; priority = ...; }` entries
+        let path_sym = vm.interner.intern("path");
+        if let Some(pv) = vm.heap.attrset_get(aid, path_sym) {
+            collect_drvs_from_value(vm, pv, add_to_path, dst, extract_drv_fn, depth + 1);
+        }
+        return;
+    }
+    if let Some((_, ctx_id)) = vm.heap.get_string(v)
+        && ctx_id != 0
+    {
+        push_drv_from_context(vm, ctx_id, add_to_path, dst);
+    }
+}
+
+/// Extract all `/nix/store/<32-char-hash>-<name>` root store paths appearing in a shell string
+/// or exported env var value.
+fn extract_store_paths_from_text(text: &str, out: &mut BTreeSet<String>) {
+    const PREFIX: &str = "/nix/store/";
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = text[i..].find(PREFIX) {
+        let start = i + rel;
+        let name_start = start + PREFIX.len();
+        if name_start + 33 <= bytes.len() && bytes[name_start + 32] == b'-' {
+            let mut end = name_start + 33;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end > name_start + 33 {
+                out.insert(text[start..end].to_owned());
+            }
+            i = end;
+        } else {
+            i = name_start;
+        }
+    }
+}
+
+/// Parse `__structuredAttrs` JSON (`parsed.env["__json"]`) into shell env exports and optional `shellHook`.
+fn extract_structured_attrs_env(
+    json_str: &str,
+    exported_vars: &mut BTreeMap<String, String>,
+    shell_hook: &mut Option<String>,
+) {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json_str)
+    else {
+        return;
+    };
+    if shell_hook.is_none()
+        && let Some(serde_json::Value::String(h)) = map.get("shellHook")
+    {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            *shell_hook = Some(trimmed.to_owned());
+        }
+    }
+    for (k, v) in map {
+        if SKIP_ENV_KEYS.contains(&k.as_str()) || !is_valid_shell_ident(&k) {
+            continue;
+        }
+        let val_str = match v {
+            serde_json::Value::String(s) => Some(s),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            serde_json::Value::Bool(true) => Some("1".to_owned()),
+            _ => None,
+        };
+        if let Some(s) = val_str {
+            exported_vars.entry(k).or_insert(s);
+        }
+    }
+}
+
+/// Extract simple literal `export KEY=VAL` lines from a package's `nix-support/setup-hook`
+/// without executing stdenv-only shell helper functions (`addEnvHooks`, `addToSearchPath`, etc.).
+fn extract_safe_setup_hook_exports(hook_text: &str, exported_vars: &mut BTreeMap<String, String>) {
+    const ALLOWED_HOOK_VARS: &[&str] = &[
+        "JAVA_HOME",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "LIBCLANG_PATH",
+        "PKG_CONFIG",
+        "SSL_CERT_FILE",
+        "NIX_SSL_CERT_FILE",
+        "LOCALE_ARCHIVE",
+        "CARGO_HOME",
+        "RUST_SRC_PATH",
+        "GOROOT",
+    ];
+    for raw_line in hook_text.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("export ") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((k, v)) = rest.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if !ALLOWED_HOOK_VARS.contains(&key) || !is_valid_shell_ident(key) {
+            continue;
+        }
+        let val = v.trim().trim_end_matches(';').trim();
+        // Reject dynamic shell substitutions or expansions so we never emit broken syntax
+        if val.contains("$(") || val.contains('`') || val.contains('$') {
+            continue;
+        }
+        let unquoted = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        if !unquoted.is_empty() {
+            exported_vars
+                .entry(key.to_owned())
+                .or_insert_with(|| unquoted.to_owned());
+        }
+    }
+}
+
+/// Extract mutable local file paths read during evaluation from `TracedVfs` so `direnv`
+/// automatically watches transitive local imports (`./pins/*.json`, `./overlays/*.nix`, etc.).
+fn collect_watched_local_files(vm: &Vm) -> Vec<String> {
+    let Some(ref vfs) = vm.vfs_trace else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for path_str in vfs.file_hashes.keys() {
+        if path_str.starts_with("/nix/store/")
+            || path_str.contains("/.direnv/")
+            || path_str.starts_with("/etc/")
+            || path_str.starts_with("/proc/")
+        {
+            continue;
+        }
+        let p = Path::new(path_str);
+        if p.is_file() {
+            files.push(path_str.clone());
+        }
+    }
+    files
+}
+
+#[derive(Default)]
+struct DevSearchPaths {
+    bin_dirs: Vec<PathBuf>,
+    pkg_config_dirs: Vec<PathBuf>,
+    python_dirs: Vec<PathBuf>,
+    include_dirs: Vec<PathBuf>,
+    lib_dirs: Vec<PathBuf>,
+    cmake_prefix_dirs: Vec<PathBuf>,
+    xdg_data_dirs: Vec<PathBuf>,
+    aclocal_dirs: Vec<PathBuf>,
+    man_dirs: Vec<PathBuf>,
+    gi_typelib_dirs: Vec<PathBuf>,
+}
+
+impl DevSearchPaths {
+    fn to_prepend_map(&self) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        let join_colon = |dirs: &[PathBuf]| -> String {
+            dirs.iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(":")
+        };
+        if !self.bin_dirs.is_empty() {
+            m.insert("PATH".to_owned(), join_colon(&self.bin_dirs));
+        }
+        if !self.pkg_config_dirs.is_empty() {
+            m.insert(
+                "PKG_CONFIG_PATH".to_owned(),
+                join_colon(&self.pkg_config_dirs),
+            );
+        }
+        if !self.python_dirs.is_empty() {
+            m.insert("PYTHONPATH".to_owned(), join_colon(&self.python_dirs));
+        }
+        if !self.include_dirs.is_empty() {
+            let flags = self
+                .include_dirs
+                .iter()
+                .map(|p| format!("-isystem {}", p.display()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            m.insert("NIX_CFLAGS_COMPILE".to_owned(), flags);
+        }
+        if !self.lib_dirs.is_empty() {
+            let flags = self
+                .lib_dirs
+                .iter()
+                .map(|p| format!("-L{}", p.display()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            m.insert("NIX_LDFLAGS".to_owned(), flags);
+        }
+        if !self.cmake_prefix_dirs.is_empty() {
+            m.insert(
+                "CMAKE_PREFIX_PATH".to_owned(),
+                join_colon(&self.cmake_prefix_dirs),
+            );
+        }
+        if !self.xdg_data_dirs.is_empty() {
+            m.insert("XDG_DATA_DIRS".to_owned(), join_colon(&self.xdg_data_dirs));
+        }
+        if !self.aclocal_dirs.is_empty() {
+            m.insert("ACLOCAL_PATH".to_owned(), join_colon(&self.aclocal_dirs));
+        }
+        if !self.man_dirs.is_empty() {
+            m.insert("MANPATH".to_owned(), join_colon(&self.man_dirs));
+        }
+        if !self.gi_typelib_dirs.is_empty() {
+            m.insert(
+                "GI_TYPELIB_PATH".to_owned(),
+                join_colon(&self.gi_typelib_dirs),
+            );
+        }
+        m
+    }
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DevEnvResult {
@@ -72,7 +547,66 @@ pub struct DevEnvResult {
     pub bin_dirs: Vec<PathBuf>,
     pub exported_vars: BTreeMap<String, String>,
     pub shell_hook: Option<String>,
+    #[serde(default)]
+    pub watched_files: Vec<String>,
+    #[serde(default)]
+    pub path_vars: BTreeMap<String, String>,
     pub from_cache: bool,
+}
+
+impl DevEnvResult {
+    /// Render upstream-compatible `nix print-dev-env --json` output:
+    /// `{ "variables": { "<NAME>": { "type": "exported" | "var", "value": "..." } }, "bashFunctions": {} }`.
+    pub fn render_nix_json(&self) -> String {
+        let mut vars = serde_json::Map::new();
+        for (k, v) in &self.path_vars {
+            let merged = if k == "PATH" {
+                match std::env::var("PATH") {
+                    Ok(cur) if !cur.is_empty() => format!("{v}:{cur}"),
+                    _ => v.clone(),
+                }
+            } else if k == "NIX_CFLAGS_COMPILE" || k == "NIX_LDFLAGS" {
+                match std::env::var(k) {
+                    Ok(cur) if !cur.is_empty() => format!("{v} {cur}"),
+                    _ => v.clone(),
+                }
+            } else {
+                match std::env::var(k) {
+                    Ok(cur) if !cur.is_empty() => format!("{v}:{cur}"),
+                    _ => v.clone(),
+                }
+            };
+            vars.insert(
+                k.clone(),
+                serde_json::json!({ "type": "exported", "value": merged }),
+            );
+        }
+        for (k, v) in &self.exported_vars {
+            vars.insert(
+                k.clone(),
+                serde_json::json!({ "type": "exported", "value": v }),
+            );
+        }
+        vars.insert(
+            "IN_NIX_SHELL".to_owned(),
+            serde_json::json!({ "type": "exported", "value": "impure" }),
+        );
+        vars.insert(
+            "IN_JIX_SHELL".to_owned(),
+            serde_json::json!({ "type": "exported", "value": "1" }),
+        );
+        if let Some(ref hook) = self.shell_hook {
+            vars.insert(
+                "shellHook".to_owned(),
+                serde_json::json!({ "type": "var", "value": hook }),
+            );
+        }
+        let root = serde_json::json!({
+            "variables": vars,
+            "bashFunctions": {},
+        });
+        serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_owned())
+    }
 }
 
 fn is_quiet_env() -> bool {
@@ -135,12 +669,16 @@ fn finish_status_line(msg: &str) {
 }
 
 /// Evaluate a dev environment inside an existing (potentially warm `jixd`) `Vm`,
-/// realize missing inputs, pin GC-safe indirect roots, and return `DevEnvResult`.
+/// realize missing inputs in a single parallel batch, pin GC-safe indirect roots,
+/// collect transitive local watched files, and return `DevEnvResult`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_dev_env_in_vm(
     vm: &mut Vm,
     cwd: &Path,
     resolved_target: &str,
+    packages: &[String],
+    nix_args: &[(String, String)],
+    nix_argstrs: &[(String, String)],
     cache_path: &Path,
     store_override: Option<&str>,
     show_progress: bool,
@@ -150,70 +688,90 @@ pub fn compute_dev_env_in_vm(
     ) -> Result<(String, String, Option<String>), String>,
 ) -> Result<DevEnvResult, String> {
     let t_start = Instant::now();
-    let label = display_target_label(resolved_target, cwd);
+    let label = if packages.is_empty() {
+        display_target_label(resolved_target, cwd)
+    } else {
+        format!("-p {}", packages.join(" "))
+    };
     if show_progress {
-        emit_status_inline(&format!("jix: evaluating {label}..."));
+        emit_status_inline(&format!("jix-env: evaluating {label}..."));
     }
 
-    let val = if let Some(inst) = parse_installable(resolved_target) {
+    let val = if !packages.is_empty() {
+        let expr = build_packages_shell_expr(packages)?;
+        vm.eval_str(&expr).map_err(|e| e.to_string())?
+    } else if let Some(inst) = parse_installable(resolved_target) {
         eval_devshell_installable(vm, &inst)?
     } else {
         let path = PathBuf::from(resolved_target);
         let mut v = vm.eval_file(&path).map_err(|e| e.to_string())?;
-        // Auto-call top-level `{ pkgs ? ... }: ...` functions with `{}` (matching `nix-shell`)
+        // Auto-call top-level `{ pkgs ? ... }: ...` functions with CLI `--arg`/`--argstr` or `{}`
         if v.tag() == jix_value::ValueTag::Closure {
-            v = vm.call_with_empty_set(v).map_err(|e| e.to_string())?;
+            if nix_args.is_empty() && nix_argstrs.is_empty() {
+                v = vm.call_with_empty_set(v).map_err(|e| e.to_string())?;
+            } else {
+                let mut pairs: Vec<(String, jix_value::Value)> = Vec::new();
+                for (name, expr_str) in nix_args {
+                    let av = vm.eval_str(expr_str).map_err(|e| e.to_string())?;
+                    pairs.push((name.clone(), av));
+                }
+                for (name, s) in nix_argstrs {
+                    let sid = vm.interner.intern(s);
+                    pairs.push((name.clone(), jix_value::Value::string_plain(sid)));
+                }
+                v = vm
+                    .call_with_attr_args(v, pairs)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         v
     };
 
-    let mut bin_dirs: Vec<PathBuf> = Vec::new();
-    let mut pkg_config_dirs: Vec<PathBuf> = Vec::new();
     let mut exported_vars: BTreeMap<String, String> = BTreeMap::new();
     let mut shell_hook: Option<String> = None;
     let mut realized_store_paths: BTreeSet<String> = BTreeSet::new();
 
     // Extract derivation inputs from the evaluated value (mkShell, buildEnv, or plain derivation)
-    let mut input_drvs_to_realize: Vec<(String, String)> = Vec::new();
+    let mut input_drvs_to_realize: Vec<DevInputDrv> = Vec::new();
+
+    const PATH_INPUT_ATTRS: &[&str] = &[
+        "nativeBuildInputs",
+        "buildInputs",
+        "packages",
+        "paths",
+        "propagatedBuildInputs",
+        "propagatedNativeBuildInputs",
+        "depsBuildBuild",
+        "depsHostHost",
+        "depsTargetTarget",
+    ];
 
     // Check attrset fields (`nativeBuildInputs`, `buildInputs`, `packages`, `paths`, `inputsFrom`, `env`, `shellHook`)
     if let Some(aid) = val.as_attrset() {
         let collect_list_drvs = |vm: &mut Vm,
                                  set_id: jix_value::AttrSetId,
                                  attrs: &[&str],
-                                 dst: &mut Vec<(String, String)>| {
+                                 dst: &mut Vec<DevInputDrv>| {
             for attr in attrs {
                 let sym = vm.interner.intern(attr);
-                if let Some(lv) = vm.heap.attrset_get(set_id, sym)
-                    && let Ok(lv) = vm.force(lv)
-                    && let Some(lid) = lv.as_list()
-                {
-                    let items: Vec<_> = vm.heap.list(lid).to_vec();
-                    for item in items {
-                        if let Ok(iv) = vm.force(item)
-                            && let Ok((dp, op, _)) = extract_drv_fn(vm, iv)
-                        {
-                            dst.push((dp, op));
-                        }
-                    }
+                if let Some(lv) = vm.heap.attrset_get(set_id, sym) {
+                    collect_drvs_from_value(vm, lv, true, dst, &extract_drv_fn, 0);
                 }
             }
         };
 
-        collect_list_drvs(
-            vm,
-            aid,
-            &[
-                "nativeBuildInputs",
-                "buildInputs",
-                "packages",
-                "paths",
-                "propagatedBuildInputs",
-                "propagatedNativeBuildInputs",
-                "depsBuildBuild",
-            ],
-            &mut input_drvs_to_realize,
-        );
+        collect_list_drvs(vm, aid, PATH_INPUT_ATTRS, &mut input_drvs_to_realize);
+
+        // Also check `drvAttrs` if top-level didn't expose the build inputs directly
+        if input_drvs_to_realize.is_empty() {
+            let da_sym = vm.interner.intern("drvAttrs");
+            if let Some(dav) = vm.heap.attrset_get(aid, da_sym)
+                && let Ok(dav) = vm.force(dav)
+                && let Some(daid) = dav.as_attrset()
+            {
+                collect_list_drvs(vm, daid, PATH_INPUT_ATTRS, &mut input_drvs_to_realize);
+            }
+        }
 
         // Also unpack `inputsFrom` (used heavily by `pkgs.mkShell { inputsFrom = [ pkg ]; }`)
         let if_sym = vm.interner.intern("inputsFrom");
@@ -241,12 +799,15 @@ pub fn compute_dev_env_in_vm(
             }
         }
 
-        // Check `shellHook`
+        // Check `shellHook` (and realize any string-context deps like `${pkgs.busybox}/bin/tr` or `${_UV_SITE}`!)
         let hook_sym = vm.interner.intern("shellHook");
         if let Some(hv) = vm.heap.attrset_get(aid, hook_sym)
             && let Ok(hv) = vm.force(hv)
-            && let Some((sid, _)) = vm.heap.get_string(hv)
+            && let Some((sid, ctx_id)) = vm.heap.get_string(hv)
         {
+            if ctx_id != 0 {
+                push_drv_from_context(vm, ctx_id, false, &mut input_drvs_to_realize);
+            }
             let h = vm.interner.resolve(sid).trim().to_owned();
             if !h.is_empty() {
                 shell_hook = Some(h);
@@ -265,7 +826,10 @@ pub fn compute_dev_env_in_vm(
                     && let Ok(kv) = vm.force(kv)
                 {
                     let kname = vm.interner.resolve(k).to_owned();
-                    if let Some((sid, _)) = vm.heap.get_string(kv) {
+                    if let Some((sid, ctx_id)) = vm.heap.get_string(kv) {
+                        if ctx_id != 0 {
+                            push_drv_from_context(vm, ctx_id, false, &mut input_drvs_to_realize);
+                        }
                         exported_vars.insert(kname, vm.interner.resolve(sid).to_owned());
                     } else if let Some(n) = vm.heap.get_int(kv) {
                         exported_vars.insert(kname, n.to_string());
@@ -275,10 +839,15 @@ pub fn compute_dev_env_in_vm(
         }
     }
 
-    // Also inspect the top-level derivation's own ATerm env for custom env vars (like `mkShell { FOO = "bar"; }`)
+    // Also inspect the top-level derivation's own ATerm env & `__structuredAttrs` (`__json`)
+    // for custom env vars (e.g. `mkShell { FOO = "bar"; }` or `buildEnv.overrideAttrs (_: { NIXUP = ...; } // uvEnvVars)`),
+    // and ensure every store path referenced in `shellHook` / exported env vars is realized.
     if let Ok((drv_path, _out_path, _)) = extract_drv_fn(vm, val)
         && let Ok(parsed) = load_drv(vm, &drv_path)
     {
+        if let Some(json_str) = parsed.env.get("__json") {
+            extract_structured_attrs_env(json_str, &mut exported_vars, &mut shell_hook);
+        }
         for (k, v) in &parsed.env {
             if !SKIP_ENV_KEYS.contains(&k.as_str()) && is_valid_shell_ident(k) {
                 exported_vars.entry(k.clone()).or_insert_with(|| v.clone());
@@ -292,95 +861,187 @@ pub fn compute_dev_env_in_vm(
                 shell_hook = Some(trimmed.to_owned());
             }
         }
-        // If no explicit list attrs were found (e.g. custom derivation), fall back to `inputDrvs`
-        if input_drvs_to_realize.is_empty() {
-            for dep_drv in parsed.input_drvs.keys() {
-                if let Ok(dep_parsed) = load_drv(vm, dep_drv)
-                    && let Some((op, _, _)) = dep_parsed.outputs.get("out")
-                {
-                    input_drvs_to_realize.push((dep_drv.clone(), op.clone()));
+
+        let has_path_inputs = input_drvs_to_realize.iter().any(|d| d.add_to_path);
+
+        // Collect every `/nix/store/<hash>-<name>` path referenced in `shellHook` or exported env vars
+        // (handles ATerm / `__structuredAttrs` strings like `${pkgs.busybox}/bin/tr` and `${_UV_SITE}`
+        // whose derivations are in `parsed.input_drvs` rather than `buildInputs`).
+        let mut referenced_store_paths = BTreeSet::new();
+        if let Some(ref hook) = shell_hook {
+            extract_store_paths_from_text(hook, &mut referenced_store_paths);
+        }
+        for v in exported_vars.values() {
+            extract_store_paths_from_text(v, &mut referenced_store_paths);
+        }
+
+        if !has_path_inputs || !referenced_store_paths.is_empty() {
+            for (dep_drv, req_outputs) in &parsed.input_drvs {
+                let Ok(dep_parsed) = load_drv(vm, dep_drv) else {
+                    continue;
+                };
+                let outs: Vec<&str> = if req_outputs.is_empty() {
+                    vec!["out"]
+                } else {
+                    req_outputs.iter().map(String::as_str).collect()
+                };
+                for out_name in outs {
+                    let Some((op, _, _)) = dep_parsed.outputs.get(out_name) else {
+                        continue;
+                    };
+                    if !has_path_inputs {
+                        input_drvs_to_realize.push(DevInputDrv {
+                            drv_path: dep_drv.clone(),
+                            output_name: out_name.to_owned(),
+                            out_path: op.clone(),
+                            add_to_path: true,
+                        });
+                    } else if referenced_store_paths.contains(op) {
+                        input_drvs_to_realize.push(DevInputDrv {
+                            drv_path: dep_drv.clone(),
+                            output_name: out_name.to_owned(),
+                            out_path: op.clone(),
+                            add_to_path: false,
+                        });
+                    }
                 }
             }
         }
     }
 
-    // Pre-check all input derivations on a single `nix-daemon` connection first so we know
-    // up front how many missing inputs need realization (and can report `[k/N]` + live nom TUI).
-    let mut seen_drvs = BTreeSet::new();
-    let mut missing_drvs: Vec<(String, String)> = Vec::new();
-    let mut daemon_check = NixDaemonClient::connect_configured(store_override, &vm.config).ok();
-    for (dp, op) in input_drvs_to_realize {
-        if !seen_drvs.insert(dp.clone()) {
-            continue;
+    // Deduplicate by `(drv_path, output_name)` while preserving exact user-declared insertion order!
+    let mut ordered_inputs: Vec<DevInputDrv> = Vec::with_capacity(input_drvs_to_realize.len());
+    let mut dedup_idx: HashMap<(String, String), usize> = HashMap::new();
+    for item in input_drvs_to_realize {
+        let key = (item.drv_path.clone(), item.output_name.clone());
+        if let Some(&idx) = dedup_idx.get(&key) {
+            let slot = &mut ordered_inputs[idx];
+            if slot.out_path.is_empty() && !item.out_path.is_empty() {
+                slot.out_path = item.out_path;
+            }
+            slot.add_to_path |= item.add_to_path;
+        } else {
+            dedup_idx.insert(key, ordered_inputs.len());
+            ordered_inputs.push(item);
         }
-        let already_valid = if !op.is_empty() {
+    }
+
+    // Pre-check all input derivations on a single `nix-daemon` connection first so we know
+    // up front how many missing inputs need parallel batch realization.
+    let mut resolved_outputs: Vec<Option<String>> = vec![None; ordered_inputs.len()];
+    let mut missing_indices: Vec<usize> = Vec::new();
+    let mut daemon_check = NixDaemonClient::connect_configured(store_override, &vm.config).ok();
+    for (idx, item) in ordered_inputs.iter().enumerate() {
+        let already_valid = if !item.out_path.is_empty() {
             if let Some(ref mut c) = daemon_check {
-                c.is_valid_path(&op).unwrap_or(false)
+                c.is_valid_path(&item.out_path).unwrap_or(false)
             } else {
-                Path::new(&op).exists()
+                Path::new(&item.out_path).exists()
             }
         } else {
             false
         };
 
         if already_valid {
-            realized_store_paths.insert(op);
+            resolved_outputs[idx] = Some(item.out_path.clone());
         } else {
-            missing_drvs.push((dp, op));
+            missing_indices.push(idx);
         }
     }
 
-    if !missing_drvs.is_empty() {
+    if !missing_indices.is_empty() {
         // Drop check client before building so we don't hold two connections unnecessarily.
         daemon_check = None;
-        let total = missing_drvs.len();
+        let total = missing_indices.len();
         if show_progress {
-            finish_status_line(&format!(
-                "jix: realizing {total} missing devShell input{}...",
-                if total == 1 { "" } else { "s" }
+            if total == 1 {
+                finish_status_line(&format!(
+                    "jix-env: realizing {}...",
+                    short_drv_name(&ordered_inputs[missing_indices[0]].drv_path)
+                ));
+            } else {
+                finish_status_line(&format!(
+                    "jix-env: realizing {total} missing devShell inputs in parallel..."
+                ));
+            }
+        }
+        let batch_targets: Vec<(String, String, String)> = missing_indices
+            .iter()
+            .map(|&i| {
+                let it = &ordered_inputs[i];
+                (
+                    it.drv_path.clone(),
+                    it.output_name.clone(),
+                    it.out_path.clone(),
+                )
+            })
+            .collect();
+        let outcomes =
+            build_derivations_with_store(vm, &batch_targets, store_override, show_progress)
+                .map_err(|e| format!("failed to realize {total} devShell input(s): {e}"))?;
+        if outcomes.len() != missing_indices.len() {
+            return Err(format!(
+                "devShell batch realization returned {} outcomes for {} inputs",
+                outcomes.len(),
+                missing_indices.len()
             ));
         }
-        for (idx, (dp, op)) in missing_drvs.into_iter().enumerate() {
-            if show_progress {
-                eprintln!("jix: [{}/{}] {}", idx + 1, total, short_drv_name(&dp));
-            }
-            match build_derivation_with_store(vm, &dp, "out", &op, store_override, show_progress) {
-                Ok(o) => {
-                    realized_store_paths.insert(o.output_path);
-                }
-                Err(_) => continue,
-            }
+        for (&orig_idx, outcome) in missing_indices.iter().zip(outcomes) {
+            resolved_outputs[orig_idx] = Some(outcome.output_path);
         }
     }
 
-    // BFS transitive `nix-support/propagated-build-inputs` & `propagated-native-build-inputs`
-    // so C headers, pkg-config files, Python site-packages, and transitive CLI tools are included!
-    let mut queue: std::collections::VecDeque<String> =
-        realized_store_paths.iter().cloned().collect();
-    let mut visited_store: BTreeSet<String> = realized_store_paths.clone();
-    let mut python_dirs: Vec<PathBuf> = Vec::new();
-    let mut include_dirs: Vec<PathBuf> = Vec::new();
-    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    // Assemble realized store paths in exact user-declared order for PATH/search-path precedence,
+    // while keeping `realized_store_paths` (BTreeSet) for GC roots & VFS deps.
+    let mut ordered_path_stores: Vec<String> = Vec::new();
+    let mut visited_store: HashSet<String> = HashSet::new();
+    for (item, maybe_op) in ordered_inputs.iter().zip(resolved_outputs) {
+        let Some(op) = maybe_op else {
+            continue;
+        };
+        if op.is_empty() {
+            continue;
+        }
+        realized_store_paths.insert(op.clone());
+        if item.add_to_path && visited_store.insert(op.clone()) {
+            ordered_path_stores.push(op);
+        }
+    }
+
+    // Ordered BFS over transitive `nix-support/propagated-build-inputs` & `propagated-native-build-inputs`
+    // for PATH/build-input packages: preserves user-declared order, populates standard stdenv search
+    // paths (`PATH`, `PKG_CONFIG_PATH`, `PYTHONPATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`,
+    // `CMAKE_PREFIX_PATH`, `XDG_DATA_DIRS`, `ACLOCAL_PATH`, `MANPATH`, `GI_TYPELIB_PATH`),
+    // detects `stdenv.cc` / `JAVA_HOME` / macOS `SDKROOT`, and extracts safe `setup-hook` exports.
+    let mut queue: std::collections::VecDeque<String> = ordered_path_stores.into_iter().collect();
+    let mut search = DevSearchPaths::default();
 
     while let Some(sp) = queue.pop_front() {
         let root = PathBuf::from(&sp);
         let b = root.join("bin");
-        if b.exists() && !bin_dirs.contains(&b) {
-            bin_dirs.push(b);
+        if b.exists() && !search.bin_dirs.contains(&b) {
+            search.bin_dirs.push(b);
         }
         for pc in &[root.join("lib/pkgconfig"), root.join("share/pkgconfig")] {
-            if pc.exists() && !pkg_config_dirs.contains(pc) {
-                pkg_config_dirs.push(pc.clone());
+            if pc.exists() && !search.pkg_config_dirs.contains(pc) {
+                search.pkg_config_dirs.push(pc.clone());
             }
         }
         let inc = root.join("include");
-        if inc.exists() && !include_dirs.contains(&inc) {
-            include_dirs.push(inc);
+        if inc.exists() && !search.include_dirs.contains(&inc) {
+            search.include_dirs.push(inc);
         }
         let lib = root.join("lib");
         if lib.exists() {
-            if !lib_dirs.contains(&lib) {
-                lib_dirs.push(lib.clone());
+            if !search.lib_dirs.contains(&lib) {
+                search.lib_dirs.push(lib.clone());
+            }
+            if lib.join("cmake").exists() && !search.cmake_prefix_dirs.contains(&root) {
+                search.cmake_prefix_dirs.push(root.clone());
+            }
+            let gi = lib.join("girepository-1.0");
+            if gi.exists() && !search.gi_typelib_dirs.contains(&gi) {
+                search.gi_typelib_dirs.push(gi);
             }
             // Detect Python `lib/python3.*/site-packages`
             if let Ok(rd) = std::fs::read_dir(&lib) {
@@ -388,12 +1049,81 @@ pub fn compute_dev_env_in_vm(
                     let fname = ent.file_name().to_string_lossy().into_owned();
                     if fname.starts_with("python") {
                         let sp_dir = ent.path().join("site-packages");
-                        if sp_dir.exists() && !python_dirs.contains(&sp_dir) {
-                            python_dirs.push(sp_dir);
+                        if sp_dir.exists() && !search.python_dirs.contains(&sp_dir) {
+                            search.python_dirs.push(sp_dir);
                         }
                     }
                 }
             }
+        }
+        let share = root.join("share");
+        if share.exists() {
+            if share.join("cmake").exists() && !search.cmake_prefix_dirs.contains(&root) {
+                search.cmake_prefix_dirs.push(root.clone());
+            }
+            let aclocal = share.join("aclocal");
+            if aclocal.exists() && !search.aclocal_dirs.contains(&aclocal) {
+                search.aclocal_dirs.push(aclocal);
+            }
+            let man = share.join("man");
+            if man.exists() && !search.man_dirs.contains(&man) {
+                search.man_dirs.push(man);
+            }
+            if [
+                "applications",
+                "glib-2.0",
+                "icons",
+                "mime",
+                "bash-completion",
+                "zsh",
+                "fish",
+            ]
+            .iter()
+            .any(|sub| share.join(sub).exists())
+                && !search.xdg_data_dirs.contains(&share)
+            {
+                search.xdg_data_dirs.push(share);
+            }
+        }
+
+        // Detect cc-wrapper (`stdenv.cc`), JDK (`JAVA_HOME`), macOS SDK (`SDKROOT`), and safe `setup-hook` exports
+        if root.join("nix-support/orig-cc").exists() {
+            exported_vars
+                .entry("NIX_CC".to_owned())
+                .or_insert_with(|| sp.clone());
+            let cc_bin = root.join("bin/cc");
+            if cc_bin.exists() {
+                exported_vars
+                    .entry("CC".to_owned())
+                    .or_insert_with(|| cc_bin.to_string_lossy().into_owned());
+            }
+            let cxx_bin = root.join("bin/c++");
+            if cxx_bin.exists() {
+                exported_vars
+                    .entry("CXX".to_owned())
+                    .or_insert_with(|| cxx_bin.to_string_lossy().into_owned());
+            }
+        }
+        if root.join("lib/openjdk").exists() {
+            exported_vars
+                .entry("JAVA_HOME".to_owned())
+                .or_insert_with(|| root.join("lib/openjdk").to_string_lossy().into_owned());
+        } else if root.join("bin/javac").exists() {
+            exported_vars
+                .entry("JAVA_HOME".to_owned())
+                .or_insert_with(|| sp.clone());
+        }
+        let mac_sdk = root.join("Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk");
+        if mac_sdk.exists() {
+            exported_vars
+                .entry("SDKROOT".to_owned())
+                .or_insert_with(|| mac_sdk.to_string_lossy().into_owned());
+            exported_vars
+                .entry("DEVELOPER_DIR".to_owned())
+                .or_insert_with(|| sp.clone());
+        }
+        if let Ok(hook_txt) = std::fs::read_to_string(root.join("nix-support/setup-hook")) {
+            extract_safe_setup_hook_exports(&hook_txt, &mut exported_vars);
         }
 
         // Propagated inputs files in `nix-support/`
@@ -415,9 +1145,18 @@ pub fn compute_dev_env_in_vm(
         }
     }
 
+    // Collect mutable local file dependencies BEFORE recording store paths so `direnv`
+    // automatically reloads whenever any imported local `.nix` / `.json` / `.toml` changes!
+    let watched_files = collect_watched_local_files(vm);
+
     // Pin indirect GC roots (just like `nix-direnv`) so `nix-collect-garbage` never deletes cached devShell inputs!
     if !realized_store_paths.is_empty() {
-        let gc_dir = gc_roots_dir_for(cwd, resolved_target, cache_path);
+        let gc_target = if packages.is_empty() {
+            resolved_target.to_owned()
+        } else {
+            format!("pkgs:{}", packages.join(","))
+        };
+        let gc_dir = gc_roots_dir_for(cwd, &gc_target, cache_path);
         let symlinks = write_gc_root_symlinks(&gc_dir, &realized_store_paths);
         if !symlinks.is_empty() {
             let mut client = daemon_check
@@ -438,19 +1177,17 @@ pub fn compute_dev_env_in_vm(
         }
     }
 
+    let path_vars = search.to_prepend_map();
     let bash_script = render_bash_dev_env(
-        &bin_dirs,
-        &pkg_config_dirs,
-        &python_dirs,
-        &include_dirs,
-        &lib_dirs,
+        &path_vars,
         &exported_vars,
+        &watched_files,
         shell_hook.as_deref(),
     );
 
     if show_progress {
         finish_status_line(&format!(
-            "jix: dev-env ready in {} ({} store path{}, GC-rooted)",
+            "jix-env: ready in {} ({} store path{}, GC-rooted)",
             format_duration_short(t_start.elapsed()),
             realized_store_paths.len(),
             if realized_store_paths.len() == 1 {
@@ -463,19 +1200,22 @@ pub fn compute_dev_env_in_vm(
 
     Ok(DevEnvResult {
         bash_script,
-        bin_dirs,
+        bin_dirs: search.bin_dirs,
         exported_vars,
         shell_hook,
+        watched_files,
+        path_vars,
         from_cache: false,
     })
 }
 
-/// Resolve and evaluate a dev environment target (flake ref, `shell.nix`, or `default.nix`),
-/// realizing any missing input store paths via `nix-daemon`, pinning GC-safe indirect roots,
+/// Resolve and evaluate a dev environment target (flake ref, `shell.nix`, `default.nix`, or `-p` packages),
+/// realizing any missing input store paths in parallel via `nix-daemon`, pinning GC-safe indirect roots,
 /// and returning an eval-able bash script plus structured `PATH` / env vars.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_dev_env(
     target: Option<&str>,
+    packages: &[String],
     use_cache: bool,
     use_daemon: bool,
     cfg: &JixConfig,
@@ -484,6 +1224,9 @@ pub fn compute_dev_env(
     cli_options: &[(String, String)],
     cli_override_inputs: &[(String, String)],
     includes: &[String],
+    nix_args: &[(String, String)],
+    nix_argstrs: &[(String, String)],
+    impure: bool,
     extract_drv_fn: impl Fn(
         &mut Vm,
         jix_value::Value,
@@ -492,11 +1235,24 @@ pub fn compute_dev_env(
     apply_includes_fn: impl Fn(&mut Vm, Vec<String>),
 ) -> Result<DevEnvResult, String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let resolved_target = resolve_dev_target(target, &cwd);
+    let resolved_target = if packages.is_empty() {
+        resolve_dev_target(target, &cwd)
+    } else {
+        String::new()
+    };
 
     // 1. Lock-free L2 cache fast path (~1-2 ms!)
     let cache_handle = if use_cache {
-        let key = EvalCache::make_key(&format!("devenv:{resolved_target}"), false, false, true);
+        let key = make_dev_env_cache_key(
+            &resolved_target,
+            packages,
+            cli_options,
+            cli_override_inputs,
+            includes,
+            nix_args,
+            nix_argstrs,
+            impure,
+        );
         if let Ok(db) = EvalCache::open(cache_path) {
             if let Ok(Some(cached_json)) = db.lookup(&key)
                 && let Ok(cached) = serde_json::from_str::<CachedDevEnv>(&cached_json)
@@ -506,6 +1262,8 @@ pub fn compute_dev_env(
                     bin_dirs: cached.bin_dirs.into_iter().map(PathBuf::from).collect(),
                     exported_vars: cached.exported_vars,
                     shell_hook: cached.shell_hook,
+                    watched_files: cached.watched_files,
+                    path_vars: cached.path_vars,
                     from_cache: true,
                 });
             }
@@ -518,7 +1276,11 @@ pub fn compute_dev_env(
     };
 
     let show_progress = !is_quiet_env();
-    let target_label = display_target_label(&resolved_target, &cwd);
+    let target_label = if packages.is_empty() {
+        display_target_label(&resolved_target, &cwd)
+    } else {
+        format!("-p {}", packages.join(" "))
+    };
 
     // 2. Resident `jixd` fast path on L2 cache miss (~50-150ms instead of ~3.9s!):
     // Used when `--daemon` or `use-daemon = true`, OR opportunistically if `jixd` is already running!
@@ -539,16 +1301,20 @@ pub fn compute_dev_env(
         if daemon_ready {
             let t_daemon = Instant::now();
             if show_progress {
-                emit_status_inline(&format!("jix: evaluating {target_label} (via jixd)..."));
+                emit_status_inline(&format!("jix-env: evaluating {target_label} (via jixd)..."));
             }
             let req = crate::eval_daemon::DaemonRequest::DevEnv {
                 cwd: cwd.to_string_lossy().into_owned(),
                 resolved_target: resolved_target.clone(),
+                packages: packages.to_vec(),
                 use_cache,
                 store_override: store_override.map(ToOwned::to_owned),
                 include: includes.to_vec(),
                 options: cli_options.to_vec(),
                 override_inputs: cli_override_inputs.to_vec(),
+                nix_args: nix_args.to_vec(),
+                nix_argstrs: nix_argstrs.to_vec(),
+                impure,
             };
             if let Ok(crate::eval_daemon::DaemonResponse::DevEnvResult {
                 ok: true,
@@ -558,7 +1324,7 @@ pub fn compute_dev_env(
             {
                 if show_progress {
                     finish_status_line(&format!(
-                        "jix: dev-env ready in {} ({} bin dir{}, via jixd)",
+                        "jix-env: ready in {} ({} bin dir{}, via jixd)",
                         format_duration_short(t_daemon.elapsed()),
                         res.bin_dirs.len(),
                         if res.bin_dirs.len() == 1 { "" } else { "s" }
@@ -569,14 +1335,14 @@ pub fn compute_dev_env(
         }
     }
 
-    // 3. Local VM fallback with VFS tracing + L1.5 cache
+    // 3. Local VM fallback with VFS tracing (always on so `watch_file` catches transitive local imports!) + L1.5 cache
     let mut vm = Vm::new();
     apply_overrides_fn(&mut vm, store_override, cli_options, cli_override_inputs);
-    if let Some((ref db, _)) = cache_handle {
-        vm.enable_vfs_tracing();
-        if vm.config.enable_l15_cache {
-            vm.attach_l15_cache(db);
-        }
+    vm.enable_vfs_tracing();
+    if let Some((ref db, _)) = cache_handle
+        && vm.config.enable_l15_cache
+    {
+        vm.attach_l15_cache(db);
     }
     apply_includes_fn(&mut vm, includes.to_vec());
 
@@ -584,6 +1350,9 @@ pub fn compute_dev_env(
         &mut vm,
         &cwd,
         &resolved_target,
+        packages,
+        nix_args,
+        nix_argstrs,
         cache_path,
         store_override,
         show_progress,
@@ -617,6 +1386,8 @@ pub fn commit_cached_dev_env(
             .collect(),
         exported_vars: result.exported_vars.clone(),
         shell_hook: result.shell_hook.clone(),
+        watched_files: result.watched_files.clone(),
+        path_vars: result.path_vars.clone(),
     };
     if let Ok(json) = serde_json::to_string(&cached) {
         let _ = db.commit(key, &vfs.into_entry(json));
@@ -800,71 +1571,44 @@ fn sh_quote(s: &str) -> String {
 }
 
 fn render_bash_dev_env(
-    bin_dirs: &[PathBuf],
-    pkg_config_dirs: &[PathBuf],
-    python_dirs: &[PathBuf],
-    include_dirs: &[PathBuf],
-    lib_dirs: &[PathBuf],
+    path_vars: &BTreeMap<String, String>,
     exported_vars: &BTreeMap<String, String>,
+    watched_files: &[String],
     shell_hook: Option<&str>,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Generated by jix print-dev-env");
-    if !bin_dirs.is_empty() {
-        let joined: String = bin_dirs
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(":");
-        let _ = writeln!(out, "export PATH={}:\"$PATH\"", sh_quote(&joined));
+    if !watched_files.is_empty() {
+        let _ = writeln!(out, "if declare -F watch_file >/dev/null 2>&1; then");
+        for chunk in watched_files.chunks(64) {
+            let quoted: Vec<String> = chunk.iter().map(|f| sh_quote(f)).collect();
+            let _ = writeln!(out, "  watch_file {}", quoted.join(" "));
+        }
+        let _ = writeln!(out, "fi");
     }
-    if !pkg_config_dirs.is_empty() {
-        let joined: String = pkg_config_dirs
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(":");
-        let _ = writeln!(
-            out,
-            "export PKG_CONFIG_PATH={}${{PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}}",
-            sh_quote(&joined)
-        );
+    // Emit `PATH` first, then other colon- or space-delimited search paths in deterministic order.
+    if let Some(p) = path_vars.get("PATH") {
+        let _ = writeln!(out, "export PATH={}:\"$PATH\"", sh_quote(p));
     }
-    if !python_dirs.is_empty() {
-        let joined: String = python_dirs
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(":");
-        let _ = writeln!(
-            out,
-            "export PYTHONPATH={}${{PYTHONPATH:+:$PYTHONPATH}}",
-            sh_quote(&joined)
-        );
+    const COLON_VARS: &[&str] = &[
+        "PKG_CONFIG_PATH",
+        "PYTHONPATH",
+        "CMAKE_PREFIX_PATH",
+        "XDG_DATA_DIRS",
+        "ACLOCAL_PATH",
+        "MANPATH",
+        "GI_TYPELIB_PATH",
+    ];
+    for &var in COLON_VARS {
+        if let Some(v) = path_vars.get(var) {
+            let _ = writeln!(out, "export {var}={}${{{var}:+:${var}}}", sh_quote(v));
+        }
     }
-    if !include_dirs.is_empty() {
-        let flags: String = include_dirs
-            .iter()
-            .map(|p| format!("-isystem {}", p.display()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let _ = writeln!(
-            out,
-            "export NIX_CFLAGS_COMPILE={}${{NIX_CFLAGS_COMPILE:+ $NIX_CFLAGS_COMPILE}}",
-            sh_quote(&flags)
-        );
-    }
-    if !lib_dirs.is_empty() {
-        let flags: String = lib_dirs
-            .iter()
-            .map(|p| format!("-L{}", p.display()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let _ = writeln!(
-            out,
-            "export NIX_LDFLAGS={}${{NIX_LDFLAGS:+ $NIX_LDFLAGS}}",
-            sh_quote(&flags)
-        );
+    const SPACE_VARS: &[&str] = &["NIX_CFLAGS_COMPILE", "NIX_LDFLAGS"];
+    for &var in SPACE_VARS {
+        if let Some(v) = path_vars.get(var) {
+            let _ = writeln!(out, "export {var}={}${{{var}:+ ${var}}}", sh_quote(v));
+        }
     }
     for (k, v) in exported_vars {
         let _ = writeln!(out, "export {k}={}", sh_quote(v));
@@ -883,6 +1627,10 @@ struct CachedDevEnv {
     bin_dirs: Vec<String>,
     exported_vars: BTreeMap<String, String>,
     shell_hook: Option<String>,
+    #[serde(default)]
+    watched_files: Vec<String>,
+    #[serde(default)]
+    path_vars: BTreeMap<String, String>,
 }
 
 /// Print a drop-in `direnv` stdlib integration (`~/.config/direnv/lib/jix.sh`).
@@ -896,7 +1644,8 @@ pub fn direnv_rc_snippet() -> &'static str {
 #   use jix                     # auto-detects shell.nix, flake.nix, or default.nix (~1-2 ms cached!)
 #   use jix || use nix          # try jix, fall back cleanly to upstream nix on any error
 #   use jix .# || use flake     # try jix flake devShell, fall back cleanly to `use flake`
-#   use jix .#dev               # explicit flake devShell
+#   use jix .#dev --impure      # explicit flake devShell with flags
+#   use jix -p jq curl          # ad-hoc nixpkgs packages (drop-in for `use nix -p ...`)
 #   use jix default.nix
 #
 # To make existing `.envrc` files with `use nix` / `use flake` automatically try jix first
@@ -904,18 +1653,13 @@ pub fn direnv_rc_snippet() -> &'static str {
 #   export JIX_OVERRIDE_DIRENV=1
 
 use_jix() {
-  local target="${1:-}"
   for f in flake.nix flake.lock shell.nix default.nix; do
     if [[ -f "$f" ]]; then
       watch_file "$f"
     fi
   done
   local env_script
-  if [[ -n "$target" ]]; then
-    env_script="$(jix print-dev-env --cache "$target")" || return 1
-  else
-    env_script="$(jix print-dev-env --cache)" || return 1
-  fi
+  env_script="$(jix print-dev-env --cache "$@")" || return 1
   eval "$env_script"
 }
 
@@ -946,12 +1690,11 @@ if [[ "${JIX_OVERRIDE_DIRENV:-0}" == "1" ]]; then
   }
 
   use_flake() {
-    local target="${1:-.#}"
-    # Skip non-flag flake ref (e.g. `use flake .#dev` or `use flake`)
-    if [[ "$target" == -* ]]; then
-      target=".#"
+    if [[ $# -gt 0 && "$1" != -* ]]; then
+      use_jix "$@" && return 0
+    else
+      use_jix ".#" "$@" && return 0
     fi
-    use_jix "$target" && return 0
     if declare -F _jix_orig_use_flake >/dev/null 2>&1; then
       log_status "jix failed; falling back to upstream use_flake"
       _jix_orig_use_flake "$@"
@@ -1026,5 +1769,194 @@ mod tests {
         );
         assert_eq!(format_duration_short(Duration::from_millis(185)), "185ms");
         assert_eq!(format_duration_short(Duration::from_millis(1420)), "1.42s");
+    }
+
+    #[test]
+    fn extract_store_paths_and_structured_attrs_env_handles_buildenv_override_attrs() {
+        let json = r#"{
+            "NIXUP": "0.0.8",
+            "_UV_SITE": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-uv-venv/lib/python3.13/site-packages",
+            "CUSTOM_NUM": 42,
+            "CUSTOM_FLAG": true,
+            "checkCollisionContents": true,
+            "allowSubstitutes": false,
+            "pkgs": [{"paths": ["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-jq-1.8"]}],
+            "outputs": ["out"],
+            "shellHook": "export PATH=$(echo $PATH | /nix/store/rjv1jyks2bqvvrrr4pz2dwxpnba3qq61-busybox-1.37.0/bin/tr ':' '\\n')\nln -sf /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-uv-venv/lib/python3.13/site-packages .direnv/site"
+        }"#;
+
+        let mut exported = BTreeMap::new();
+        let mut hook = None;
+        extract_structured_attrs_env(json, &mut exported, &mut hook);
+
+        assert_eq!(exported.get("NIXUP").map(String::as_str), Some("0.0.8"));
+        assert_eq!(
+            exported.get("_UV_SITE").map(String::as_str),
+            Some(
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-uv-venv/lib/python3.13/site-packages"
+            )
+        );
+        assert_eq!(exported.get("CUSTOM_NUM").map(String::as_str), Some("42"));
+        assert_eq!(exported.get("CUSTOM_FLAG").map(String::as_str), Some("1"));
+        assert!(!exported.contains_key("checkCollisionContents"));
+        assert!(!exported.contains_key("allowSubstitutes"));
+        assert!(!exported.contains_key("pkgs"));
+        assert!(!exported.contains_key("outputs"));
+        assert!(hook.as_deref().unwrap().contains("busybox-1.37.0/bin/tr"));
+
+        let mut refs = BTreeSet::new();
+        extract_store_paths_from_text(hook.as_deref().unwrap(), &mut refs);
+        for v in exported.values() {
+            extract_store_paths_from_text(v, &mut refs);
+        }
+        assert!(refs.contains("/nix/store/rjv1jyks2bqvvrrr4pz2dwxpnba3qq61-busybox-1.37.0"));
+        assert!(refs.contains("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-uv-venv"));
+    }
+
+    #[test]
+    fn collect_drvs_flattens_nested_lists_unwraps_buildenv_path_and_preserves_output_name() {
+        let mut vm = Vm::new();
+        let expr = r#"
+            let
+              d1 = builtins.derivation { name = "pkg-a"; builder = "/bin/sh"; system = "x86_64-linux"; };
+              d2 = builtins.derivation { name = "pkg-b"; builder = "/bin/sh"; system = "x86_64-linux"; outputs = [ "out" "bin" ]; };
+            in [ [ d1 ] { name = "wrapped"; path = d2.bin; priority = 5; } ]
+        "#;
+        let val = vm.eval_str(expr).unwrap();
+        let mut out = Vec::new();
+        collect_drvs_from_value(
+            &mut vm,
+            val,
+            true,
+            &mut out,
+            &|vm, v| crate::extract_drv_paths(vm, v),
+            0,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].output_name, "out");
+        assert!(out[0].drv_path.ends_with("-pkg-a.drv"));
+        assert_eq!(out[1].output_name, "bin");
+        assert!(out[1].drv_path.ends_with("-pkg-b.drv"));
+        assert!(out[0].add_to_path && out[1].add_to_path);
+    }
+
+    #[test]
+    fn collect_drvs_discovers_sibling_bin_output_for_multi_output_packages() {
+        let mut vm = Vm::new();
+        let expr = r#"
+            let
+              d = builtins.derivation { name = "curl-test"; builder = "/bin/sh"; system = "x86_64-linux"; outputs = [ "out" "bin" "man" ]; };
+            in [ d ]
+        "#;
+        let val = vm.eval_str(expr).unwrap();
+        let mut out = Vec::new();
+        collect_drvs_from_value(
+            &mut vm,
+            val,
+            true,
+            &mut out,
+            &|vm, v| crate::extract_drv_paths(vm, v),
+            0,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].output_name, "out");
+        assert_eq!(out[1].output_name, "bin");
+    }
+
+    #[test]
+    fn cache_key_distinguishes_overrides_packages_and_impure() {
+        let k_base = make_dev_env_cache_key("/p/default.nix", &[], &[], &[], &[], &[], &[], false);
+        let k_impure = make_dev_env_cache_key("/p/default.nix", &[], &[], &[], &[], &[], &[], true);
+        let k_ov = make_dev_env_cache_key(
+            "/p/default.nix",
+            &[],
+            &[],
+            &[("nixpkgs".to_owned(), "github:NixOS/nixpkgs".to_owned())],
+            &[],
+            &[],
+            &[],
+            false,
+        );
+        let k_pkgs = make_dev_env_cache_key(
+            "",
+            &["jq".to_owned(), "curl".to_owned()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            false,
+        );
+        assert_ne!(k_base, k_impure);
+        assert_ne!(k_base, k_ov);
+        assert_ne!(k_base, k_pkgs);
+    }
+
+    #[test]
+    fn packages_shell_expr_validates_and_renders() {
+        let expr =
+            build_packages_shell_expr(&["jq".to_owned(), "python3Packages.httpx".to_owned()])
+                .unwrap();
+        assert!(expr.contains("with pkgs; [ jq python3Packages.httpx ]"));
+        assert!(build_packages_shell_expr(&["jq; rm -rf /".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn safe_setup_hook_exports_and_nix_json_and_watch_file_rendering() {
+        let mut exported = BTreeMap::new();
+        extract_safe_setup_hook_exports(
+            "addEnvHooks \"$hostOffset\" foo\nexport JAVA_HOME=\"/nix/store/aaaa-jdk/lib/openjdk\"\nexport SDKROOT='/nix/store/bbbb-sdk'\nexport LIBCLANG_PATH=$(bad)\nexport RANDOM_VAR=ignored\n",
+            &mut exported,
+        );
+        assert_eq!(
+            exported.get("JAVA_HOME").map(String::as_str),
+            Some("/nix/store/aaaa-jdk/lib/openjdk")
+        );
+        assert_eq!(
+            exported.get("SDKROOT").map(String::as_str),
+            Some("/nix/store/bbbb-sdk")
+        );
+        assert!(!exported.contains_key("LIBCLANG_PATH"));
+        assert!(!exported.contains_key("RANDOM_VAR"));
+
+        let mut path_vars = BTreeMap::new();
+        path_vars.insert(
+            "PATH".to_owned(),
+            "/nix/store/zzz-first/bin:/nix/store/aaa-second/bin".to_owned(),
+        );
+        path_vars.insert(
+            "CMAKE_PREFIX_PATH".to_owned(),
+            "/nix/store/ccc-cmake-pkg".to_owned(),
+        );
+        let watched = vec![
+            "/repo/default.nix".to_owned(),
+            "/repo/pins/jpetrucciani.json".to_owned(),
+        ];
+        let bash = render_bash_dev_env(&path_vars, &exported, &watched, Some("echo hi"));
+        assert!(bash.contains("watch_file '/repo/default.nix' '/repo/pins/jpetrucciani.json'"));
+        assert!(bash.contains(
+            "export PATH='/nix/store/zzz-first/bin:/nix/store/aaa-second/bin':\"$PATH\""
+        ));
+        assert!(bash.contains("export CMAKE_PREFIX_PATH='/nix/store/ccc-cmake-pkg'${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"));
+        assert!(bash.contains("export JAVA_HOME='/nix/store/aaaa-jdk/lib/openjdk'"));
+
+        let res = DevEnvResult {
+            bash_script: bash,
+            bin_dirs: vec![PathBuf::from("/nix/store/zzz-first/bin")],
+            exported_vars: exported,
+            shell_hook: Some("echo hi".to_owned()),
+            watched_files: watched,
+            path_vars,
+            from_cache: false,
+        };
+        let json: serde_json::Value = serde_json::from_str(&res.render_nix_json()).unwrap();
+        assert_eq!(json["variables"]["JAVA_HOME"]["type"], "exported");
+        assert_eq!(
+            json["variables"]["JAVA_HOME"]["value"],
+            "/nix/store/aaaa-jdk/lib/openjdk"
+        );
+        assert_eq!(json["variables"]["shellHook"]["type"], "var");
+        assert_eq!(json["variables"]["shellHook"]["value"], "echo hi");
+        assert!(json["bashFunctions"].is_object());
     }
 }

@@ -5,7 +5,8 @@
 //! - Remote SSH daemon (`ssh-ng://[user@]host[:port]` via `ssh ... nix-daemon --stdio`)
 //!
 //! Supports `wopIsValidPath (1)`, `wopAddToStore (7, framed NAR)`, `wopAddTextToStore (8)`,
-//! `wopBuildPaths (9)`, and `wopSetOptions (19)`.
+//! `wopBuildPaths (9)`, `wopAddIndirectRoot (12)`, `wopSetOptions (19)`,
+//! `wopCollectGarbage (20)`, and `wopQueryPathInfo (26)`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{BufReader, BufWriter, IsTerminal, Read, Write};
@@ -27,6 +28,7 @@ const WOP_ADD_TEXT_TO_STORE: u64 = 8;
 const WOP_BUILD_PATHS: u64 = 9;
 const WOP_ADD_INDIRECT_ROOT: u64 = 12;
 const WOP_SET_OPTIONS: u64 = 19;
+const WOP_COLLECT_GARBAGE: u64 = 20;
 const WOP_QUERY_PATH_INFO: u64 = 26;
 
 const STDERR_NEXT: u64 = 0x6f6c_6d67;
@@ -144,6 +146,15 @@ pub struct BuildOutcome {
     pub was_already_valid: bool,
     pub drvs_uploaded: usize,
     pub srcs_uploaded: usize,
+}
+
+/// Garbage collection action for `wopCollectGarbage (20)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcAction {
+    ReturnLive = 0,
+    ReturnDead = 1,
+    DeleteDead = 2,
+    DeleteSpecific = 3,
 }
 
 /// Metadata returned by `nix-daemon` for a valid `/nix/store/...` path (`wopQueryPathInfo`).
@@ -528,6 +539,45 @@ impl NixDaemonClient {
         Ok(())
     }
 
+    /// Run Nix store garbage collection natively over the daemon protocol via
+    /// `wopCollectGarbage (20)` (protocol 1.35).
+    ///
+    /// Wire format:
+    /// - Request: `opcode(20)`, `action`, `pathsToDelete`, `ignoreLiveness`, `maxFreed`,
+    ///   and 3 obsolete `u64` zeros.
+    /// - Stderr stream (`process_stderr`).
+    /// - Response: `deleted_paths` (`Vec<String>`), `bytes_freed` (`u64`), and 1 obsolete `u64`.
+    pub fn collect_garbage(
+        &mut self,
+        action: GcAction,
+        paths_to_delete: &[String],
+        ignore_liveness: bool,
+        max_freed: u64,
+        verbose: bool,
+    ) -> Result<(Vec<String>, u64), String> {
+        self.w_u64(WOP_COLLECT_GARBAGE)?;
+        self.w_u64(action as u64)?;
+        self.w_strings(paths_to_delete)?;
+        self.w_u64(u64::from(ignore_liveness))?;
+        self.w_u64(max_freed)?;
+        self.w_u64(0)?; // obsolete
+        self.w_u64(0)?; // obsolete
+        self.w_u64(0)?; // obsolete
+        self.flush()?;
+        self.process_stderr(verbose)?;
+
+        let deleted_paths = self.r_strings()?;
+        let bytes_freed = self.r_u64()?;
+        let _obsolete_blocks_freed = self.r_u64()?;
+        Ok((deleted_paths, bytes_freed))
+    }
+
+    /// Convenience wrapper for full dead-path garbage collection (`gcDeleteDead = 2`,
+    /// `pathsToDelete = []`, `ignoreLiveness = false`, `maxFreed = u64::MAX`).
+    pub fn collect_garbage_dead(&mut self, verbose: bool) -> Result<(Vec<String>, u64), String> {
+        self.collect_garbage(GcAction::DeleteDead, &[], false, u64::MAX, verbose)
+    }
+
     fn process_stderr(&mut self, print_logs: bool) -> Result<(), String> {
         let is_tty = std::io::stderr().is_terminal();
         let renderer = BuildProgressRenderer::new(
@@ -758,6 +808,15 @@ impl NixDaemonClient {
     fn r_string(&mut self) -> Result<String, String> {
         let b = self.r_bytes()?;
         Ok(String::from_utf8_lossy(&b).into_owned())
+    }
+
+    fn r_strings(&mut self) -> Result<Vec<String>, String> {
+        let count = self.r_u64()? as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.r_string()?);
+        }
+        Ok(out)
     }
 }
 
@@ -1703,5 +1762,73 @@ mod tests {
         let out = String::from_utf8(r.writer).unwrap();
         assert!(out.contains("\x1b[2A\x1b[J"));
         assert!(!out.contains("✓ finished:"));
+    }
+
+    #[test]
+    fn mock_stdio_daemon_collect_garbage_wire_framing() {
+        use std::sync::{Arc, Mutex};
+
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Mock server reply: handshake + wopCollectGarbage + follow-up wopIsValidPath
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&WORKER_MAGIC_2.to_le_bytes());
+        reply.extend_from_slice(&0x0123u64.to_le_bytes()); // protocol 1.35
+        push_wire_str(&mut reply, "2.24.0");
+        reply.extend_from_slice(&1u64.to_le_bytes()); // trust
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+
+        // wopCollectGarbage reply: optional STDERR_NEXT log + STDERR_LAST + deleted paths + bytes_freed + obsolete 0
+        reply.extend_from_slice(&STDERR_NEXT.to_le_bytes());
+        push_wire_str(&mut reply, "finding garbage collector roots...\n");
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+        let p1 = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-old-pkg-1.0";
+        let p2 = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-unused-lib-2.0";
+        reply.extend_from_slice(&2u64.to_le_bytes());
+        push_wire_str(&mut reply, p1);
+        push_wire_str(&mut reply, p2);
+        reply.extend_from_slice(&12_345_678u64.to_le_bytes()); // bytes_freed
+        reply.extend_from_slice(&0u64.to_le_bytes()); // obsolete blocks_freed
+
+        // Follow-up wopIsValidPath(false) proves stream alignment stayed exact
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+        reply.extend_from_slice(&0u64.to_le_bytes());
+
+        let sent = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let reader = Box::new(Cursor::new(reply));
+        let writer = Box::new(SharedBuf(Arc::clone(&sent)));
+
+        let mut client = NixDaemonClient::from_streams(reader, writer, None).unwrap();
+        let handshake_len = sent.lock().unwrap().len();
+
+        let (deleted, bytes_freed) = client.collect_garbage_dead(false).unwrap();
+        assert_eq!(deleted, vec![p1.to_owned(), p2.to_owned()]);
+        assert_eq!(bytes_freed, 12_345_678);
+
+        // Verify exact request wire framing for wopCollectGarbage (opcode 20):
+        // [opcode=20, action=2, pathsToDelete.len=0, ignoreLiveness=0, maxFreed=u64::MAX, 0, 0, 0]
+        let sent_bytes = sent.lock().unwrap();
+        let req_bytes = &sent_bytes[handshake_len..];
+        assert_eq!(req_bytes.len(), 8 * 8);
+        let words: Vec<u64> = req_bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        assert_eq!(words, vec![WOP_COLLECT_GARBAGE, 2, 0, 0, u64::MAX, 0, 0, 0]);
+        drop(sent_bytes);
+
+        // Stream stays perfectly aligned for subsequent RPCs
+        assert!(!client.is_valid_path(p1).unwrap());
     }
 }

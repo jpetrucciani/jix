@@ -30,11 +30,19 @@ pub enum DaemonRequest {
     DevEnv {
         cwd: String,
         resolved_target: String,
+        #[serde(default)]
+        packages: Vec<String>,
         use_cache: bool,
         store_override: Option<String>,
         include: Vec<String>,
         options: Vec<(String, String)>,
         override_inputs: Vec<(String, String)>,
+        #[serde(default)]
+        nix_args: Vec<(String, String)>,
+        #[serde(default)]
+        nix_argstrs: Vec<(String, String)>,
+        #[serde(default)]
+        impure: bool,
     },
     WatchEval {
         cwd: String,
@@ -366,11 +374,15 @@ pub mod unix {
                 DaemonRequest::DevEnv {
                     cwd,
                     resolved_target,
+                    packages,
                     use_cache,
                     store_override,
                     include,
                     options,
                     override_inputs,
+                    nix_args,
+                    nix_argstrs,
+                    impure,
                 } => {
                     requests_served += 1;
                     let t0 = Instant::now();
@@ -382,15 +394,16 @@ pub mod unix {
                         &options,
                         &override_inputs,
                     );
-                    apply_includes_fn(&mut vm, include);
-                    if use_cache {
-                        vm.enable_vfs_tracing();
-                    }
+                    apply_includes_fn(&mut vm, include.clone());
+                    vm.enable_vfs_tracing();
 
                     let resp = match crate::devenv::compute_dev_env_in_vm(
                         &mut vm,
                         &cwd_path,
                         &resolved_target,
+                        &packages,
+                        &nix_args,
+                        &nix_argstrs,
                         cache_path,
                         store_override.as_deref(),
                         false,
@@ -401,11 +414,15 @@ pub mod unix {
                                 && let Some(vfs) = vm.take_vfs_trace()
                                 && let Ok(db) = EvalCache::open(cache_path)
                             {
-                                let key = EvalCache::make_key(
-                                    &format!("devenv:{resolved_target}"),
-                                    false,
-                                    false,
-                                    true,
+                                let key = crate::devenv::make_dev_env_cache_key(
+                                    &resolved_target,
+                                    &packages,
+                                    &options,
+                                    &override_inputs,
+                                    &include,
+                                    &nix_args,
+                                    &nix_argstrs,
+                                    impure,
                                 );
                                 crate::devenv::commit_cached_dev_env(&db, &key, &result, vfs);
                             }

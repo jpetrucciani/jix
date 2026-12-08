@@ -1,24 +1,276 @@
-//! Smart `jix flake update --why-changed`.
+//! Native parallel `jix flake lock` & `jix flake update` (with `--dry-run`, `--native`, and `--why-changed`).
 //!
-//! When `--why-changed` is enabled:
-//! 1. Evaluates the target attribute (default: `packages.<system>.default`, falling back to
-//!    first package / first check / `devShells.<system>.default`) BEFORE updating `flake.lock`
-//!    and snapshots its `drvPath` + all in-memory `PendingDrv` ATerms.
-//! 2. Runs `nix flake update` (optionally scoped to a single `input`).
-//! 3. Re-evaluates the target AFTER updating, merges before+after `pending_drvs` into one VM,
-//!    and runs `jix_vm::diff_derivations` to show exactly what will rebuild and why!
+//! Resolves `github`, `gitlab`, `sourcehut`, and `tarball` flake inputs concurrently using
+//! `rayon` + `curl` HTTP requests:
+//! 1. Queries latest commit SHA and `lastModified` timestamp from GitHub/GitLab APIs
+//!    (honoring `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, and `access-tokens` from `nix.conf`).
+//! 2. Downloads source tarballs in parallel, unpacks to a temp directory, computes canonical
+//!    NAR SHA-256 SRI hashes via `jix_vm::nar`, and uploads to `/nix/store` via
+//!    `NixDaemonClient::add_path_to_store` (skipping upload if already valid in `/nix/store`).
+//! 3. Prints a crisp input diff table (`nixpkgs: e155c02 -> cb0825c (+2d newer)`) and writes
+//!    `flake.lock` atomically.
+//! 4. Falls back cleanly to `nix flake update` / `nix flake lock` for unsupported input schemes
+//!    (`hg`, `svn`, `git` SSH, etc.) unless `--native` is explicitly requested.
+//! 5. Supports `--why-changed` to snapshot and diff derivations before & after updating!
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use jix_syntax::{Ast, AttrSegment, Binding, Expr, ExprId, StringPart, parse};
 use jix_value::Value;
+use jix_vm::nar::{compute_nar_store_path, convert_hash, nar_sha256_hex_filtered};
 use jix_vm::{
-    Installable, Vm, collect_drv_closure, detect_current_system, diff_derivations, eval_flake,
-    eval_installable,
+    Installable, JixConfig, NixDaemonClient, Vm, collect_drv_closure, detect_current_system,
+    diff_derivations, eval_flake, eval_installable,
 };
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
-/// Update a flake's lockfile and optionally explain every derivation rebuild triggered by the update.
+/// Options for `jix flake update` and `jix flake lock`.
+#[derive(Clone, Debug, Default)]
+pub struct FlakeUpdateOptions {
+    pub inputs: Vec<String>,
+    pub dry_run: bool,
+    pub native_only: bool,
+    pub lock_only: bool,
+    pub why_changed: bool,
+    pub target_attr: Option<String>,
+    pub store_override: Option<String>,
+    pub cli_options: Vec<(String, String)>,
+}
+
+/// Complete Nix v7 `flake.lock` representation preserving all unknown fields deterministically.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FlakeLockFile {
+    pub nodes: BTreeMap<String, LockNode>,
+    pub root: String,
+    pub version: u64,
+}
+
+impl Default for FlakeLockFile {
+    fn default() -> Self {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "root".to_owned(),
+            LockNode {
+                flake: None,
+                inputs: BTreeMap::new(),
+                locked: None,
+                original: None,
+                extra: BTreeMap::new(),
+            },
+        );
+        Self {
+            nodes,
+            root: "root".to_owned(),
+            version: 7,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LockNode {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flake: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, LockInputRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked: Option<LockRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original: Option<LockRef>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, JsonValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LockInputRef {
+    NodeName(String),
+    Follows(Vec<String>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockRef {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "narHash", skip_serializing_if = "Option::is_none")]
+    pub nar_hash: Option<String>,
+    #[serde(rename = "lastModified", skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<i64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, JsonValue>,
+}
+
+/// Statically extracted input declaration from `flake.nix`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeclaredInput {
+    pub url: Option<String>,
+    pub flake: Option<bool>,
+    pub follows: Option<Vec<String>>,
+    pub input_follows: BTreeMap<String, Vec<String>>,
+}
+
+/// Classification of a single input diff entry for terminal rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputChangeStatus {
+    Updated,
+    Locked,
+    UpToDate,
+}
+
+/// One row in the flake update/lock diff summary table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputDiffRow {
+    pub name: String,
+    pub kind: String,
+    pub old_rev: Option<String>,
+    pub new_rev: Option<String>,
+    pub old_last_modified: Option<i64>,
+    pub new_last_modified: Option<i64>,
+    pub status: InputChangeStatus,
+    pub uploaded_to_store: bool,
+}
+
+/// Resolved commit metadata returned from a forge API or remote query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedCommit {
+    pub rev: String,
+    pub last_modified: i64,
+}
+
+/// Main entry point for `jix flake update` and `jix flake lock`.
+pub fn run_flake_update_with_opts(flake_dir: &Path, opts: &FlakeUpdateOptions) -> ExitCode {
+    if !flake_dir.join("flake.nix").exists() {
+        eprintln!("error: no 'flake.nix' found in '{}'", flake_dir.display());
+        return ExitCode::FAILURE;
+    }
+
+    let why_changed = opts.why_changed && !opts.dry_run && !opts.lock_only;
+    let flake_ref = flake_dir.to_string_lossy().into_owned();
+    let sys = detect_current_system().to_owned();
+
+    // 1. Optional BEFORE snapshot for `--why-changed`
+    let before_snap = if why_changed {
+        let mut vm_before = Vm::new();
+        apply_opts(
+            &mut vm_before,
+            opts.store_override.as_deref(),
+            &opts.cli_options,
+        );
+        let resolved_attr = match resolve_target_attr(
+            &mut vm_before,
+            &flake_ref,
+            &sys,
+            opts.target_attr.as_deref(),
+        ) {
+            Ok(a) => a,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        };
+        eprintln!("jix flake update: snapshotting '{resolved_attr}' before update...");
+        let before_drv = match eval_attr_drv_path(&mut vm_before, &flake_ref, &resolved_attr) {
+            Ok(d) => d,
+            Err(msg) => {
+                eprintln!("error evaluating '{resolved_attr}' before update: {msg}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let before_pending = std::mem::take(&mut vm_before.pending_drvs);
+        std::mem::forget(vm_before);
+        Some((resolved_attr, before_drv, before_pending))
+    } else {
+        None
+    };
+
+    // 2. Run native parallel lock/update (or clean fallback to `nix` for unsupported schemes)
+    let update_code = execute_native_or_fallback(flake_dir, opts);
+    if update_code != ExitCode::SUCCESS {
+        return update_code;
+    }
+
+    // 3. Optional AFTER snapshot & semantic derivation diff for `--why-changed`
+    if let Some((resolved_attr, before_drv, before_pending)) = before_snap {
+        eprintln!("jix flake update: re-evaluating '{resolved_attr}' after update...");
+        let mut vm_after = Vm::new();
+        apply_opts(
+            &mut vm_after,
+            opts.store_override.as_deref(),
+            &opts.cli_options,
+        );
+        let after_drv = match eval_attr_drv_path(&mut vm_after, &flake_ref, &resolved_attr) {
+            Ok(d) => d,
+            Err(msg) => {
+                eprintln!("error evaluating '{resolved_attr}' after update: {msg}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        for (k, v) in before_pending {
+            vm_after.pending_drvs.entry(k).or_insert(v);
+        }
+
+        if before_drv == after_drv {
+            println!(
+                "\njix flake update --why-changed ({resolved_attr}): no rebuild needed! Derivation unchanged:\n  {after_drv}"
+            );
+            std::mem::forget(vm_after);
+            return ExitCode::SUCCESS;
+        }
+
+        let before_set: HashSet<String> = collect_drv_closure(&vm_after, &before_drv)
+            .into_iter()
+            .map(|(drv, _, _)| drv)
+            .collect();
+        let after_set: HashSet<String> = collect_drv_closure(&vm_after, &after_drv)
+            .into_iter()
+            .map(|(drv, _, _)| drv)
+            .collect();
+        let new_or_changed = after_set.difference(&before_set).count();
+
+        println!(
+            "\njix flake update --why-changed ({resolved_attr}): {new_or_changed} derivation(s) in closure will rebuild:"
+        );
+        match diff_derivations(&vm_after, &before_drv, &after_drv, 8) {
+            Ok(diff_text) => {
+                print!("{diff_text}");
+                std::mem::forget(vm_after);
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("error diffing derivations: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+/// Backward-compatible convenience wrapper for callers passing single optional input.
+#[allow(dead_code)]
 pub fn run_flake_update(
     flake_dir: &Path,
     input: Option<&str>,
@@ -27,101 +279,1503 @@ pub fn run_flake_update(
     store_override: Option<&str>,
     options: &[(String, String)],
 ) -> ExitCode {
-    if !flake_dir.join("flake.nix").exists() {
-        eprintln!("error: no 'flake.nix' found in '{}'", flake_dir.display());
-        return ExitCode::FAILURE;
-    }
+    let opts = FlakeUpdateOptions {
+        inputs: input.into_iter().map(str::to_owned).collect(),
+        dry_run: false,
+        native_only: false,
+        lock_only: false,
+        why_changed,
+        target_attr: target_attr.map(str::to_owned),
+        store_override: store_override.map(str::to_owned),
+        cli_options: options.to_vec(),
+    };
+    run_flake_update_with_opts(flake_dir, &opts)
+}
 
-    if !why_changed {
-        return invoke_nix_flake_update(flake_dir, input);
-    }
-
-    let flake_ref = flake_dir.to_string_lossy().into_owned();
-    let sys = detect_current_system().to_owned();
-
-    // 1. Evaluate BEFORE snapshot
-    let mut vm_before = Vm::new();
-    apply_opts(&mut vm_before, store_override, options);
-
-    let resolved_attr = match resolve_target_attr(&mut vm_before, &flake_ref, &sys, target_attr) {
-        Ok(a) => a,
-        Err(msg) => {
-            eprintln!("error: {msg}");
+fn execute_native_or_fallback(flake_dir: &Path, opts: &FlakeUpdateOptions) -> ExitCode {
+    let lock_path = flake_dir.join("flake.lock");
+    let flake_nix_src = match std::fs::read_to_string(flake_dir.join("flake.nix")) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read flake.nix: {e}");
             return ExitCode::FAILURE;
         }
     };
+    let declared = parse_flake_nix_inputs(&flake_nix_src);
 
-    eprintln!("jix flake update: snapshotting '{resolved_attr}' before update...");
-    let before_drv = match eval_attr_drv_path(&mut vm_before, &flake_ref, &resolved_attr) {
-        Ok(d) => d,
-        Err(msg) => {
-            eprintln!("error evaluating '{resolved_attr}' before update: {msg}");
-            return ExitCode::FAILURE;
+    let mut lock = if lock_path.exists() {
+        match std::fs::read_to_string(&lock_path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<FlakeLockFile>(&s).map_err(|e| e.to_string()))
+        {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("error: failed to parse '{}': {e}", lock_path.display());
+                return ExitCode::FAILURE;
+            }
         }
-    };
-    let before_pending = std::mem::take(&mut vm_before.pending_drvs);
-    std::mem::forget(vm_before);
-
-    // 2. Run `nix flake update`
-    let update_code = invoke_nix_flake_update(flake_dir, input);
-    if update_code != ExitCode::SUCCESS {
-        return update_code;
-    }
-
-    // 3. Evaluate AFTER snapshot & compute semantic derivation DAG diff
-    eprintln!("jix flake update: re-evaluating '{resolved_attr}' after update...");
-    let mut vm_after = Vm::new();
-    apply_opts(&mut vm_after, store_override, options);
-
-    let after_drv = match eval_attr_drv_path(&mut vm_after, &flake_ref, &resolved_attr) {
-        Ok(d) => d,
-        Err(msg) => {
-            eprintln!("error evaluating '{resolved_attr}' after update: {msg}");
-            return ExitCode::FAILURE;
-        }
+    } else {
+        FlakeLockFile::default()
     };
 
-    // Combine before + after pending_drvs in a single VM so `diff_derivations` and
-    // `collect_drv_closure` can traverse both DAGs purely in memory.
-    for (k, v) in before_pending {
-        vm_after.pending_drvs.entry(k).or_insert(v);
+    // Merge any newly declared inputs from `flake.nix` that aren't in `flake.lock` yet.
+    let mut newly_added_nodes: HashSet<String> = HashSet::new();
+    let mut unsupported_reasons: Vec<String> = Vec::new();
+    let root_key = lock.root.clone();
+    lock.nodes.entry(root_key.clone()).or_default();
+
+    for (name, decl) in &declared {
+        let already_in_root = lock
+            .nodes
+            .get(&root_key)
+            .is_some_and(|r| r.inputs.contains_key(name));
+        if already_in_root {
+            continue;
+        }
+        if let Some(ref follows_path) = decl.follows {
+            if let Some(root_node) = lock.nodes.get_mut(&root_key) {
+                root_node
+                    .inputs
+                    .insert(name.clone(), LockInputRef::Follows(follows_path.clone()));
+            }
+            continue;
+        }
+        let Some(ref url) = decl.url else {
+            continue;
+        };
+        match parse_flake_input_url(url) {
+            Ok(orig_ref) => {
+                if !is_native_resolvable(&orig_ref, None) {
+                    unsupported_reasons.push(format!("{name} ({})", orig_ref.kind));
+                }
+                let node_name = allocate_unique_node_name(&lock.nodes, name);
+                let mut node_inputs = BTreeMap::new();
+                for (sub_k, sub_follows) in &decl.input_follows {
+                    node_inputs.insert(sub_k.clone(), LockInputRef::Follows(sub_follows.clone()));
+                }
+                lock.nodes.insert(
+                    node_name.clone(),
+                    LockNode {
+                        flake: decl.flake,
+                        inputs: node_inputs,
+                        locked: None,
+                        original: Some(orig_ref),
+                        extra: BTreeMap::new(),
+                    },
+                );
+                if let Some(root_node) = lock.nodes.get_mut(&root_key) {
+                    root_node
+                        .inputs
+                        .insert(name.clone(), LockInputRef::NodeName(node_name.clone()));
+                }
+                newly_added_nodes.insert(node_name);
+            }
+            Err(reason) => {
+                unsupported_reasons.push(format!("{name} ({reason})"));
+            }
+        }
     }
 
-    if before_drv == after_drv {
-        println!(
-            "\njix flake update --why-changed ({resolved_attr}): no rebuild needed! Derivation unchanged:\n  {after_drv}"
+    // Select target nodes to resolve.
+    let target_nodes: Vec<String> = if opts.lock_only {
+        // `jix flake lock`: resolve ONLY unlocked inputs without bumping already-locked ones!
+        lock.nodes
+            .iter()
+            .filter(|(k, node)| {
+                k.as_str() != root_key.as_str()
+                    && (node.locked.is_none() || newly_added_nodes.contains(k.as_str()))
+                    && node.original.is_some()
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    } else if opts.inputs.is_empty() {
+        lock.nodes
+            .iter()
+            .filter(|(k, node)| k.as_str() != root_key.as_str() && node.original.is_some())
+            .map(|(k, _)| k.clone())
+            .collect()
+    } else {
+        let mut selected = Vec::new();
+        let root_inputs = lock
+            .nodes
+            .get(&root_key)
+            .map(|r| r.inputs.clone())
+            .unwrap_or_default();
+        for req in &opts.inputs {
+            if let Some(LockInputRef::NodeName(mapped)) = root_inputs.get(req) {
+                selected.push(mapped.clone());
+            } else if lock.nodes.contains_key(req) && req != &root_key {
+                selected.push(req.clone());
+            } else {
+                eprintln!(
+                    "error: flake input '{req}' not found in '{}' or 'flake.nix'",
+                    lock_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+        selected
+    };
+
+    // Check whether any targeted node needs unsupported schemes (hg/svn/git SSH/etc.).
+    for node_name in &target_nodes {
+        if let Some(node) = lock.nodes.get(node_name)
+            && let Some(ref orig) = node.original
+            && !is_native_resolvable(orig, node.locked.as_ref())
+        {
+            unsupported_reasons.push(format!("{node_name} ({})", orig.kind));
+        }
+    }
+
+    if !unsupported_reasons.is_empty() {
+        if opts.native_only {
+            eprintln!(
+                "error: --native requested, but unsupported flake input type(s) found: {}",
+                unsupported_reasons.join(", ")
+            );
+            return ExitCode::FAILURE;
+        }
+        eprintln!(
+            "jix flake {}: input(s) [{}] require upstream Nix fetcher; falling back to `nix flake {}`...",
+            if opts.lock_only { "lock" } else { "update" },
+            unsupported_reasons.join(", "),
+            if opts.lock_only { "lock" } else { "update" },
         );
-        std::mem::forget(vm_after);
+        if opts.dry_run {
+            eprintln!("(dry-run: skipping fallback `nix` write)");
+            return ExitCode::SUCCESS;
+        }
+        return if opts.lock_only {
+            invoke_nix_flake_lock(flake_dir)
+        } else {
+            invoke_nix_flake_update(flake_dir, &opts.inputs)
+        };
+    }
+
+    if target_nodes.is_empty() {
+        if opts.lock_only {
+            println!("jix flake lock: all inputs are already locked.");
+        } else {
+            println!("jix flake update: no updatable inputs found.");
+        }
         return ExitCode::SUCCESS;
     }
 
-    let before_set: HashSet<String> = collect_drv_closure(&vm_after, &before_drv)
-        .into_iter()
-        .map(|(drv, _, _)| drv)
-        .collect();
-    let after_set: HashSet<String> = collect_drv_closure(&vm_after, &after_drv)
-        .into_iter()
-        .map(|(drv, _, _)| drv)
-        .collect();
-    let new_or_changed = after_set.difference(&before_set).count();
+    let mut cfg = JixConfig::load();
+    if let Some(ref s) = opts.store_override {
+        cfg.store = Some(s.clone());
+    }
+    for (k, v) in &opts.cli_options {
+        cfg.apply_option(k, v);
+    }
 
-    println!(
-        "\njix flake update --why-changed ({resolved_attr}): {new_or_changed} derivation(s) in closure will rebuild:"
+    let verb = if opts.lock_only {
+        "locking"
+    } else {
+        "updating"
+    };
+    eprintln!(
+        "jix flake {}: {verb} {} input(s) in parallel...",
+        if opts.lock_only { "lock" } else { "update" },
+        target_nodes.len()
     );
-    match diff_derivations(&vm_after, &before_drv, &after_drv, 8) {
-        Ok(diff_text) => {
-            print!("{diff_text}");
-            std::mem::forget(vm_after);
-            ExitCode::SUCCESS
+
+    // Prepare immutable work items for rayon parallel resolution.
+    let work_items: Vec<(String, LockRef, Option<LockRef>)> = target_nodes
+        .iter()
+        .filter_map(|name| {
+            let node = lock.nodes.get(name)?;
+            let orig = node.original.clone()?;
+            Some((name.clone(), orig, node.locked.clone()))
+        })
+        .collect();
+
+    let results: Vec<Result<(String, LockRef, InputDiffRow), String>> = work_items
+        .par_iter()
+        .enumerate()
+        .map(|(idx, (name, orig, old_locked))| {
+            resolve_input_native(
+                idx,
+                name,
+                orig,
+                old_locked.as_ref(),
+                opts.dry_run,
+                opts.store_override.as_deref(),
+                &cfg,
+            )
+        })
+        .collect();
+
+    let mut rows: Vec<InputDiffRow> = Vec::with_capacity(results.len());
+    let mut any_changed = !newly_added_nodes.is_empty();
+    let mut errors: Vec<String> = Vec::new();
+
+    for res in results {
+        match res {
+            Ok((node_name, new_locked, row)) => {
+                if row.status != InputChangeStatus::UpToDate {
+                    any_changed = true;
+                }
+                if let Some(node) = lock.nodes.get_mut(&node_name) {
+                    node.locked = Some(new_locked);
+                }
+                rows.push(row);
+            }
+            Err(e) => errors.push(e),
         }
-        Err(e) => {
-            eprintln!("error diffing derivations: {e}");
-            ExitCode::FAILURE
+    }
+
+    if !errors.is_empty() {
+        for e in &errors {
+            eprintln!("error: {e}");
         }
+        return ExitCode::FAILURE;
+    }
+
+    let use_color = std::io::stdout().is_terminal();
+    print!(
+        "{}",
+        format_input_diff_table(&rows, opts.dry_run, use_color)
+    );
+
+    if opts.dry_run {
+        return ExitCode::SUCCESS;
+    }
+
+    if (any_changed || !lock_path.exists())
+        && let Err(e) = write_flake_lock_atomic(&lock_path, &lock)
+    {
+        eprintln!("error: failed to write '{}': {e}", lock_path.display());
+        return ExitCode::FAILURE;
+    }
+
+    ExitCode::SUCCESS
+}
+
+/// Write `flake.lock` atomically via a PID-scoped temp file + `rename`.
+pub fn write_flake_lock_atomic(lock_path: &Path, lock: &FlakeLockFile) -> Result<(), String> {
+    let mut json = serde_json::to_string_pretty(lock)
+        .map_err(|e| format!("failed to serialize flake.lock: {e}"))?;
+    json.push('\n');
+    let tmp_path = lock_path.with_extension(format!("lock.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, json.as_bytes()).map_err(|e| {
+        format!(
+            "failed to write temp lockfile '{}': {e}",
+            tmp_path.display()
+        )
+    })?;
+    std::fs::rename(&tmp_path, lock_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "failed to rename '{}' to '{}': {e}",
+            tmp_path.display(),
+            lock_path.display()
+        )
+    })
+}
+
+fn allocate_unique_node_name(nodes: &BTreeMap<String, LockNode>, base: &str) -> String {
+    if !nodes.contains_key(base) {
+        return base.to_owned();
+    }
+    for n in 2..10_000 {
+        let candidate = format!("{base}_{n}");
+        if !nodes.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}_new")
+}
+
+/// Returns true if an input can be resolved natively without invoking `nix`.
+pub fn is_native_resolvable(orig: &LockRef, old_locked: Option<&LockRef>) -> bool {
+    match orig.kind.as_str() {
+        "github" | "gitlab" | "sourcehut" | "tarball" => true,
+        "indirect" => old_locked.is_some_and(|l| {
+            matches!(
+                l.kind.as_str(),
+                "github" | "gitlab" | "sourcehut" | "tarball"
+            )
+        }),
+        _ => false,
     }
 }
 
-fn invoke_nix_flake_update(flake_dir: &Path, input: Option<&str>) -> ExitCode {
+/// Resolve an access token for `host` (e.g. `"github.com"`, `"gitlab.com"`) from environment
+/// variables (`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`) or `nix.conf` `access-tokens` /
+/// `extra-access-tokens`.
+pub fn resolve_access_token(host: &str, cfg: &JixConfig) -> Option<String> {
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "github.com" {
+        for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+            if let Ok(tok) = std::env::var(var) {
+                let t = tok.trim();
+                if !t.is_empty() {
+                    return Some(t.to_owned());
+                }
+            }
+        }
+    } else if host_lower == "gitlab.com"
+        && let Ok(tok) = std::env::var("GITLAB_TOKEN")
+    {
+        let t = tok.trim();
+        if !t.is_empty() {
+            return Some(t.to_owned());
+        }
+    }
+
+    for key in ["access-tokens", "extra-access-tokens"] {
+        if let Some(raw) = cfg.raw_nix_settings.get(key) {
+            for entry in raw.split_whitespace() {
+                if let Some((h, tok)) = entry.split_once('=')
+                    && h.eq_ignore_ascii_case(&host_lower)
+                {
+                    let cleaned = tok
+                        .strip_prefix("PAT:")
+                        .or_else(|| tok.strip_prefix("OAuth2:"))
+                        .unwrap_or(tok)
+                        .trim();
+                    if !cleaned.is_empty() {
+                        return Some(cleaned.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve one flake input natively: query latest revision + timestamp, download & unpack tarball
+/// if changed (and not `--dry-run`), compute NAR hash, and upload to `/nix/store` if missing.
+fn resolve_input_native(
+    idx: usize,
+    name: &str,
+    orig: &LockRef,
+    old_locked: Option<&LockRef>,
+    dry_run: bool,
+    store_override: Option<&str>,
+    cfg: &JixConfig,
+) -> Result<(String, LockRef, InputDiffRow), String> {
+    // Normalize `indirect` inputs using their existing locked forge metadata.
+    let effective = if orig.kind == "indirect" {
+        let mut merged = old_locked
+            .cloned()
+            .ok_or_else(|| format!("indirect input '{name}' has no locked target"))?;
+        merged.rev = orig.rev.clone();
+        merged.git_ref = orig.git_ref.clone();
+        merged
+    } else {
+        orig.clone()
+    };
+
+    let old_rev = old_locked.and_then(|l| l.rev.clone());
+    let old_lm = old_locked.and_then(|l| l.last_modified);
+
+    match effective.kind.as_str() {
+        "github" => {
+            let owner = effective
+                .owner
+                .as_deref()
+                .ok_or_else(|| format!("github input '{name}' missing owner"))?;
+            let repo = effective
+                .repo
+                .as_deref()
+                .ok_or_else(|| format!("github input '{name}' missing repo"))?;
+            let host = effective.host.as_deref().unwrap_or("github.com");
+            let token = resolve_access_token(host, cfg);
+            let commit = fetch_github_commit(
+                host,
+                owner,
+                repo,
+                effective.rev.as_deref().or(effective.git_ref.as_deref()),
+                token.as_deref(),
+            )?;
+
+            let unchanged = old_rev.as_deref() == Some(commit.rev.as_str())
+                && old_locked.and_then(|l| l.nar_hash.as_deref()).is_some();
+
+            if unchanged {
+                let kept = old_locked.cloned().unwrap_or_default();
+                let row = InputDiffRow {
+                    name: name.to_owned(),
+                    kind: "github".to_owned(),
+                    old_rev,
+                    new_rev: Some(commit.rev),
+                    old_last_modified: old_lm,
+                    new_last_modified: Some(commit.last_modified),
+                    status: InputChangeStatus::UpToDate,
+                    uploaded_to_store: false,
+                };
+                return Ok((name.to_owned(), kept, row));
+            }
+
+            let (nar_hash, uploaded) = if dry_run {
+                (String::new(), false)
+            } else {
+                let tarball_url = if token.is_some() {
+                    if host == "github.com" {
+                        format!(
+                            "https://api.github.com/repos/{owner}/{repo}/tarball/{}",
+                            commit.rev
+                        )
+                    } else {
+                        format!(
+                            "https://{host}/api/v3/repos/{owner}/{repo}/tarball/{}",
+                            commit.rev
+                        )
+                    }
+                } else {
+                    format!(
+                        "https://{host}/{owner}/{repo}/archive/{}.tar.gz",
+                        commit.rev
+                    )
+                };
+                let auth = token
+                    .as_deref()
+                    .map(|t| format!("Authorization: Bearer {t}"));
+                download_hash_and_upload(
+                    idx,
+                    name,
+                    &tarball_url,
+                    auth.as_deref(),
+                    store_override,
+                    cfg,
+                )?
+            };
+
+            let mut new_locked = LockRef {
+                kind: "github".to_owned(),
+                owner: Some(owner.to_owned()),
+                repo: Some(repo.to_owned()),
+                git_ref: None,
+                rev: Some(commit.rev.clone()),
+                host: effective.host.clone(),
+                url: None,
+                dir: effective.dir.clone(),
+                id: None,
+                nar_hash: if nar_hash.is_empty() {
+                    old_locked.and_then(|l| l.nar_hash.clone())
+                } else {
+                    Some(nar_hash)
+                },
+                last_modified: Some(commit.last_modified),
+                extra: BTreeMap::new(),
+            };
+            if new_locked.host.as_deref() == Some("github.com") {
+                new_locked.host = None;
+            }
+
+            let status = if old_locked.is_none() {
+                InputChangeStatus::Locked
+            } else {
+                InputChangeStatus::Updated
+            };
+            let row = InputDiffRow {
+                name: name.to_owned(),
+                kind: "github".to_owned(),
+                old_rev,
+                new_rev: Some(commit.rev),
+                old_last_modified: old_lm,
+                new_last_modified: Some(commit.last_modified),
+                status,
+                uploaded_to_store: uploaded,
+            };
+            Ok((name.to_owned(), new_locked, row))
+        }
+        "gitlab" => {
+            let owner = effective
+                .owner
+                .as_deref()
+                .ok_or_else(|| format!("gitlab input '{name}' missing owner"))?;
+            let repo = effective
+                .repo
+                .as_deref()
+                .ok_or_else(|| format!("gitlab input '{name}' missing repo"))?;
+            let host = effective.host.as_deref().unwrap_or("gitlab.com");
+            let token = resolve_access_token(host, cfg);
+            let commit = fetch_gitlab_commit(
+                host,
+                owner,
+                repo,
+                effective.rev.as_deref().or(effective.git_ref.as_deref()),
+                token.as_deref(),
+            )?;
+
+            let unchanged = old_rev.as_deref() == Some(commit.rev.as_str())
+                && old_locked.and_then(|l| l.nar_hash.as_deref()).is_some();
+
+            if unchanged {
+                let kept = old_locked.cloned().unwrap_or_default();
+                let row = InputDiffRow {
+                    name: name.to_owned(),
+                    kind: "gitlab".to_owned(),
+                    old_rev,
+                    new_rev: Some(commit.rev),
+                    old_last_modified: old_lm,
+                    new_last_modified: Some(commit.last_modified),
+                    status: InputChangeStatus::UpToDate,
+                    uploaded_to_store: false,
+                };
+                return Ok((name.to_owned(), kept, row));
+            }
+
+            let (nar_hash, uploaded) = if dry_run {
+                (String::new(), false)
+            } else {
+                let encoded = percent_encode_project(owner, repo);
+                let tarball_url = format!(
+                    "https://{host}/api/v4/projects/{encoded}/repository/archive.tar.gz?sha={}",
+                    commit.rev
+                );
+                let auth = token.as_deref().map(|t| format!("PRIVATE-TOKEN: {t}"));
+                download_hash_and_upload(
+                    idx,
+                    name,
+                    &tarball_url,
+                    auth.as_deref(),
+                    store_override,
+                    cfg,
+                )?
+            };
+
+            let mut new_locked = LockRef {
+                kind: "gitlab".to_owned(),
+                owner: Some(owner.to_owned()),
+                repo: Some(repo.to_owned()),
+                git_ref: None,
+                rev: Some(commit.rev.clone()),
+                host: effective.host.clone(),
+                url: None,
+                dir: effective.dir.clone(),
+                id: None,
+                nar_hash: if nar_hash.is_empty() {
+                    old_locked.and_then(|l| l.nar_hash.clone())
+                } else {
+                    Some(nar_hash)
+                },
+                last_modified: Some(commit.last_modified),
+                extra: BTreeMap::new(),
+            };
+            if new_locked.host.as_deref() == Some("gitlab.com") {
+                new_locked.host = None;
+            }
+
+            let status = if old_locked.is_none() {
+                InputChangeStatus::Locked
+            } else {
+                InputChangeStatus::Updated
+            };
+            let row = InputDiffRow {
+                name: name.to_owned(),
+                kind: "gitlab".to_owned(),
+                old_rev,
+                new_rev: Some(commit.rev),
+                old_last_modified: old_lm,
+                new_last_modified: Some(commit.last_modified),
+                status,
+                uploaded_to_store: uploaded,
+            };
+            Ok((name.to_owned(), new_locked, row))
+        }
+        "sourcehut" => {
+            let owner = effective
+                .owner
+                .as_deref()
+                .ok_or_else(|| format!("sourcehut input '{name}' missing owner"))?;
+            let repo = effective
+                .repo
+                .as_deref()
+                .ok_or_else(|| format!("sourcehut input '{name}' missing repo"))?;
+            let host = effective.host.as_deref().unwrap_or("git.sr.ht");
+            let commit = fetch_sourcehut_commit(
+                host,
+                owner,
+                repo,
+                effective.rev.as_deref().or(effective.git_ref.as_deref()),
+            )?;
+
+            let unchanged = old_rev.as_deref() == Some(commit.rev.as_str())
+                && old_locked.and_then(|l| l.nar_hash.as_deref()).is_some();
+
+            if unchanged {
+                let kept = old_locked.cloned().unwrap_or_default();
+                let row = InputDiffRow {
+                    name: name.to_owned(),
+                    kind: "sourcehut".to_owned(),
+                    old_rev,
+                    new_rev: Some(commit.rev),
+                    old_last_modified: old_lm,
+                    new_last_modified: Some(commit.last_modified),
+                    status: InputChangeStatus::UpToDate,
+                    uploaded_to_store: false,
+                };
+                return Ok((name.to_owned(), kept, row));
+            }
+
+            let (nar_hash, uploaded) = if dry_run {
+                (String::new(), false)
+            } else {
+                let tarball_url = format!(
+                    "https://{host}/{owner}/{repo}/archive/{}.tar.gz",
+                    commit.rev
+                );
+                download_hash_and_upload(idx, name, &tarball_url, None, store_override, cfg)?
+            };
+
+            let mut new_locked = LockRef {
+                kind: "sourcehut".to_owned(),
+                owner: Some(owner.to_owned()),
+                repo: Some(repo.to_owned()),
+                git_ref: None,
+                rev: Some(commit.rev.clone()),
+                host: effective.host.clone(),
+                url: None,
+                dir: effective.dir.clone(),
+                id: None,
+                nar_hash: if nar_hash.is_empty() {
+                    old_locked.and_then(|l| l.nar_hash.clone())
+                } else {
+                    Some(nar_hash)
+                },
+                last_modified: Some(commit.last_modified),
+                extra: BTreeMap::new(),
+            };
+            if new_locked.host.as_deref() == Some("git.sr.ht") {
+                new_locked.host = None;
+            }
+
+            let status = if old_locked.is_none() {
+                InputChangeStatus::Locked
+            } else {
+                InputChangeStatus::Updated
+            };
+            let row = InputDiffRow {
+                name: name.to_owned(),
+                kind: "sourcehut".to_owned(),
+                old_rev,
+                new_rev: Some(commit.rev),
+                old_last_modified: old_lm,
+                new_last_modified: Some(commit.last_modified),
+                status,
+                uploaded_to_store: uploaded,
+            };
+            Ok((name.to_owned(), new_locked, row))
+        }
+        "tarball" => {
+            let url = effective
+                .url
+                .as_deref()
+                .ok_or_else(|| format!("tarball input '{name}' missing url"))?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let old_hash = old_locked.and_then(|l| l.nar_hash.clone());
+
+            let (nar_hash, uploaded) = if dry_run {
+                (old_hash.clone().unwrap_or_default(), false)
+            } else {
+                download_hash_and_upload(idx, name, url, None, store_override, cfg)?
+            };
+
+            let status = if old_locked.is_none() {
+                InputChangeStatus::Locked
+            } else if !dry_run && old_hash.as_deref() == Some(nar_hash.as_str()) {
+                InputChangeStatus::UpToDate
+            } else {
+                InputChangeStatus::Updated
+            };
+
+            let new_locked = LockRef {
+                kind: "tarball".to_owned(),
+                owner: None,
+                repo: None,
+                git_ref: None,
+                rev: None,
+                host: None,
+                url: Some(url.to_owned()),
+                dir: effective.dir.clone(),
+                id: None,
+                nar_hash: if nar_hash.is_empty() {
+                    old_hash.clone()
+                } else {
+                    Some(nar_hash.clone())
+                },
+                last_modified: Some(now),
+                extra: BTreeMap::new(),
+            };
+            let row = InputDiffRow {
+                name: name.to_owned(),
+                kind: "tarball".to_owned(),
+                old_rev: old_hash,
+                new_rev: Some(if nar_hash.is_empty() {
+                    url.to_owned()
+                } else {
+                    nar_hash
+                }),
+                old_last_modified: old_lm,
+                new_last_modified: Some(now),
+                status,
+                uploaded_to_store: uploaded,
+            };
+            Ok((name.to_owned(), new_locked, row))
+        }
+        other => Err(format!(
+            "unsupported flake input type '{other}' for input '{name}'"
+        )),
+    }
+}
+
+fn curl_get_json(url: &str, auth_header: Option<&str>) -> Result<JsonValue, String> {
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "45",
+        "-H",
+        "User-Agent: jix/0.2",
+        "-H",
+        "Accept: application/json",
+    ]);
+    if let Some(hdr) = auth_header {
+        cmd.arg("-H").arg(hdr);
+    }
+    cmd.arg(url);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run `curl` for '{url}': {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "HTTP GET '{url}' failed (exit {}): {}",
+            out.status.code().unwrap_or(1),
+            stderr.trim()
+        ));
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("invalid JSON response from '{url}': {e}"))
+}
+
+fn fetch_github_commit(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    ref_or_rev: Option<&str>,
+    token: Option<&str>,
+) -> Result<ResolvedCommit, String> {
+    let target_ref = ref_or_rev.unwrap_or("HEAD");
+    let api_url = if host == "github.com" {
+        format!("https://api.github.com/repos/{owner}/{repo}/commits/{target_ref}")
+    } else {
+        format!("https://{host}/api/v3/repos/{owner}/{repo}/commits/{target_ref}")
+    };
+    let auth = token.map(|t| format!("Authorization: Bearer {t}"));
+    let json = curl_get_json(&api_url, auth.as_deref())?;
+    parse_github_commit_json(&json)
+}
+
+/// Parse a GitHub `/repos/{owner}/{repo}/commits/{ref}` API JSON payload.
+pub fn parse_github_commit_json(json: &JsonValue) -> Result<ResolvedCommit, String> {
+    let sha = json
+        .get("sha")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub commit response missing 'sha'".to_owned())?;
+    let date_str = json
+        .pointer("/commit/committer/date")
+        .or_else(|| json.pointer("/commit/author/date"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "GitHub commit response missing commit date".to_owned())?;
+    let last_modified = parse_iso8601_utc(date_str)?;
+    Ok(ResolvedCommit {
+        rev: sha.to_owned(),
+        last_modified,
+    })
+}
+
+fn percent_encode_project(owner: &str, repo: &str) -> String {
+    format!("{owner}/{repo}").replace('/', "%2F")
+}
+
+fn fetch_gitlab_commit(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    ref_or_rev: Option<&str>,
+    token: Option<&str>,
+) -> Result<ResolvedCommit, String> {
+    let encoded = percent_encode_project(owner, repo);
+    let target_ref = ref_or_rev.unwrap_or("HEAD");
+    let api_url =
+        format!("https://{host}/api/v4/projects/{encoded}/repository/commits/{target_ref}");
+    let auth = token.map(|t| format!("PRIVATE-TOKEN: {t}"));
+    let json = curl_get_json(&api_url, auth.as_deref())?;
+    parse_gitlab_commit_json(&json)
+}
+
+/// Parse a GitLab `/api/v4/projects/{id}/repository/commits/{ref}` API JSON payload.
+pub fn parse_gitlab_commit_json(json: &JsonValue) -> Result<ResolvedCommit, String> {
+    let id = json
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitLab commit response missing 'id'".to_owned())?;
+    let date_str = json
+        .get("committed_date")
+        .or_else(|| json.get("created_at"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "GitLab commit response missing 'committed_date'".to_owned())?;
+    let last_modified = parse_iso8601_utc(date_str)?;
+    Ok(ResolvedCommit {
+        rev: id.to_owned(),
+        last_modified,
+    })
+}
+
+fn fetch_sourcehut_commit(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    ref_or_rev: Option<&str>,
+) -> Result<ResolvedCommit, String> {
+    if let Some(r) = ref_or_rev
+        && r.len() == 40
+        && r.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        return Ok(ResolvedCommit {
+            rev: r.to_ascii_lowercase(),
+            last_modified: now,
+        });
+    }
+    let repo_url = format!("https://{host}/{owner}/{repo}");
+    let target = ref_or_rev.unwrap_or("HEAD");
+    let out = Command::new("git")
+        .args(["ls-remote", &repo_url, target])
+        .output()
+        .map_err(|e| format!("failed to run `git ls-remote` for '{repo_url}': {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "`git ls-remote {repo_url} {target}` failed: {}",
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let rev = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("could not resolve ref '{target}' from '{repo_url}'"))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Ok(ResolvedCommit {
+        rev: rev.to_owned(),
+        last_modified: now,
+    })
+}
+
+/// Download a tarball URL via `curl`, unpack to a temp dir, compute canonical NAR SRI hash
+/// (`jix_vm::nar`), and upload to `/nix/store` via `NixDaemonClient::add_path_to_store`
+/// (skipping upload if already valid in `/nix/store`!).
+fn download_hash_and_upload(
+    idx: usize,
+    name: &str,
+    url: &str,
+    auth_header: Option<&str>,
+    store_override: Option<&str>,
+    cfg: &JixConfig,
+) -> Result<(String, bool), String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_root = std::env::temp_dir().join(format!(
+        "jix-flake-upd-{}-{idx}-{nonce}",
+        std::process::id()
+    ));
+    let archive_path = tmp_root.join("archive.tar");
+    let extract_dir = tmp_root.join("unpack");
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("failed to create temp dir '{}': {e}", extract_dir.display()))?;
+
+    let result = (|| {
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "300",
+            "-H",
+            "User-Agent: jix/0.2",
+        ]);
+        if let Some(hdr) = auth_header {
+            cmd.arg("-H").arg(hdr);
+        }
+        cmd.arg("-o").arg(&archive_path).arg(url);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to download '{name}' from '{url}': {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "failed to download '{name}' from '{url}': {}",
+                stderr.trim()
+            ));
+        }
+
+        // Unpack archive (supports .tar.gz, .tar.xz, .tar.bz2, .tar.zst, plain .tar; fallback unzip)
+        let tar_out = Command::new("tar")
+            .arg("-xf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&extract_dir)
+            .output()
+            .map_err(|e| format!("failed to unpack archive for '{name}': {e}"))?;
+        if !tar_out.status.success() {
+            let unzip_ok = Command::new("unzip")
+                .args(["-q"])
+                .arg(&archive_path)
+                .arg("-d")
+                .arg(&extract_dir)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !unzip_ok {
+                let stderr = String::from_utf8_lossy(&tar_out.stderr);
+                return Err(format!(
+                    "failed to unpack archive for '{name}' from '{url}': {}",
+                    stderr.trim()
+                ));
+            }
+        }
+
+        // Strip single top-level directory (matching upstream Nix `fetchTarball` / flake input layout).
+        let source_root = strip_single_top_dir(&extract_dir);
+
+        let nar_hex = nar_sha256_hex_filtered(&source_root, None)
+            .map_err(|e| format!("failed to compute NAR hash for '{name}': {e}"))?;
+        let nar_sri = convert_hash(&nar_hex, Some("sha256"), "sri")?;
+        let expected_store_path = compute_nar_store_path(&source_root, Some("source"))
+            .map_err(|e| format!("failed to compute store path for '{name}': {e}"))?;
+
+        let mut uploaded = false;
+        if let Ok(mut client) = NixDaemonClient::connect_configured(store_override, cfg) {
+            let already_valid = client.is_valid_path(&expected_store_path).unwrap_or(false);
+            if !already_valid {
+                client
+                    .add_path_to_store("source", &source_root, None)
+                    .map_err(|e| {
+                        format!("failed to upload '{name}' to /nix/store via nix-daemon: {e}")
+                    })?;
+                uploaded = true;
+            }
+        }
+
+        Ok((nar_sri, uploaded))
+    })();
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    result
+}
+
+fn strip_single_top_dir(dir: &Path) -> PathBuf {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        if entries.len() == 1 && entries[0].is_dir() {
+            return entries[0].clone();
+        }
+    }
+    dir.to_path_buf()
+}
+
+/// Parse an RFC 3339 / ISO 8601 UTC (or fixed offset) timestamp like `"2025-02-10T14:23:01Z"` or
+/// `"2025-02-10T16:23:01+02:00"` into Unix epoch seconds (pure Rust, zero external crates).
+pub fn parse_iso8601_utc(raw: &str) -> Result<i64, String> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return Err(format!("invalid ISO 8601 timestamp '{raw}'"));
+    }
+    let year: i64 = s[0..4]
+        .parse()
+        .map_err(|_| format!("invalid year in '{raw}'"))?;
+    let month: u32 = s[5..7]
+        .parse()
+        .map_err(|_| format!("invalid month in '{raw}'"))?;
+    let day: u32 = s[8..10]
+        .parse()
+        .map_err(|_| format!("invalid day in '{raw}'"))?;
+    let hour: i64 = s[11..13]
+        .parse()
+        .map_err(|_| format!("invalid hour in '{raw}'"))?;
+    let min: i64 = s[14..16]
+        .parse()
+        .map_err(|_| format!("invalid minute in '{raw}'"))?;
+    let sec: i64 = s[17..19]
+        .parse()
+        .map_err(|_| format!("invalid second in '{raw}'"))?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return Err(format!("out-of-range timestamp '{raw}'"));
+    }
+
+    // Parse optional fractional seconds and timezone (`Z` or `+HH:MM` / `-HH:MM`).
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_end = after_dot
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_dot.len());
+        rest = &after_dot[digits_end..];
+    }
+    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 {
+        let sign = if rest.starts_with('+') { 1 } else { -1 };
+        let tz_h: i64 = rest[1..3]
+            .parse()
+            .map_err(|_| format!("invalid tz hour in '{raw}'"))?;
+        let tz_m_slice = if rest.as_bytes()[3] == b':' {
+            &rest[4..6]
+        } else {
+            &rest[3..5]
+        };
+        let tz_m: i64 = tz_m_slice
+            .parse()
+            .map_err(|_| format!("invalid tz minute in '{raw}'"))?;
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        0
+    };
+
+    let days = days_from_civil(year, month, day);
+    Ok(days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_secs)
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Parse a flake input URL string (e.g. `github:NixOS/nixpkgs/nixos-unstable`,
+/// `gitlab:owner/repo?ref=main`, `sourcehut:~user/repo`, `https://.../foo.tar.gz`) into a `LockRef`.
+pub fn parse_flake_input_url(raw: &str) -> Result<LockRef, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty flake input URL".to_owned());
+    }
+    let (base, query) = trimmed.split_once('?').unwrap_or((trimmed, ""));
+    let mut params: BTreeMap<String, String> = BTreeMap::new();
+    for kv in query.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = kv.split_once('=') {
+            params.insert(k.to_owned(), v.to_owned());
+        }
+    }
+
+    if let Some(rest) = base.strip_prefix("github:") {
+        return parse_forge_shorthand("github", rest, &params);
+    }
+    if let Some(rest) = base.strip_prefix("gitlab:") {
+        return parse_forge_shorthand("gitlab", rest, &params);
+    }
+    if let Some(rest) = base.strip_prefix("sourcehut:") {
+        return parse_forge_shorthand("sourcehut", rest, &params);
+    }
+    if let Some(rest) = base.strip_prefix("tarball+") {
+        return Ok(LockRef {
+            kind: "tarball".to_owned(),
+            url: Some(if query.is_empty() {
+                rest.to_owned()
+            } else {
+                format!("{rest}?{query}")
+            }),
+            dir: params.get("dir").cloned(),
+            ..LockRef::default()
+        });
+    }
+    if base.starts_with("https://") || base.starts_with("http://") {
+        return Ok(LockRef {
+            kind: "tarball".to_owned(),
+            url: Some(trimmed.to_owned()),
+            dir: params.get("dir").cloned(),
+            ..LockRef::default()
+        });
+    }
+    if base.starts_with("git+") {
+        return Ok(LockRef {
+            kind: "git".to_owned(),
+            url: Some(trimmed.to_owned()),
+            ..LockRef::default()
+        });
+    }
+    if base.starts_with("hg+") {
+        return Ok(LockRef {
+            kind: "hg".to_owned(),
+            url: Some(trimmed.to_owned()),
+            ..LockRef::default()
+        });
+    }
+    if base.starts_with("svn+") {
+        return Ok(LockRef {
+            kind: "svn".to_owned(),
+            url: Some(trimmed.to_owned()),
+            ..LockRef::default()
+        });
+    }
+    if base.starts_with("path:") || base.starts_with('/') || base.starts_with("./") {
+        return Ok(LockRef {
+            kind: "path".to_owned(),
+            url: Some(trimmed.to_owned()),
+            ..LockRef::default()
+        });
+    }
+    // Indirect flake registry reference (e.g. `nixpkgs` or `nixpkgs/nixos-unstable`)
+    if !base.contains(':') {
+        let (id, git_ref) = match base.split_once('/') {
+            Some((i, r)) if !r.is_empty() => (i, Some(r.to_owned())),
+            _ => (base, params.get("ref").cloned()),
+        };
+        return Ok(LockRef {
+            kind: "indirect".to_owned(),
+            id: Some(id.to_owned()),
+            git_ref,
+            rev: params.get("rev").cloned(),
+            ..LockRef::default()
+        });
+    }
+
+    Err(format!("unsupported URL scheme in '{raw}'"))
+}
+
+fn parse_forge_shorthand(
+    kind: &str,
+    rest: &str,
+    params: &BTreeMap<String, String>,
+) -> Result<LockRef, String> {
+    let parts: Vec<&str> = rest.trim_matches('/').split('/').collect();
+    if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return Err(format!("invalid {kind} reference '{kind}:{rest}'"));
+    }
+    let owner = parts[0].to_owned();
+    let repo = parts[1].to_owned();
+    let mut git_ref = params.get("ref").cloned();
+    let mut rev = params.get("rev").cloned();
+
+    if parts.len() >= 3 {
+        let tail = parts[2..].join("/");
+        if tail.len() == 40 && tail.bytes().all(|b| b.is_ascii_hexdigit()) {
+            rev = Some(tail.to_ascii_lowercase());
+        } else if !tail.is_empty() {
+            git_ref = Some(tail);
+        }
+    }
+
+    Ok(LockRef {
+        kind: kind.to_owned(),
+        owner: Some(owner),
+        repo: Some(repo),
+        git_ref,
+        rev,
+        host: params.get("host").cloned(),
+        dir: params.get("dir").cloned(),
+        ..LockRef::default()
+    })
+}
+
+/// Statically extract declared `inputs` from a `flake.nix` source string using `jix_syntax::parse`.
+pub fn parse_flake_nix_inputs(src: &str) -> BTreeMap<String, DeclaredInput> {
+    let Ok(ast) = parse(src) else {
+        return BTreeMap::new();
+    };
+    let mut out: BTreeMap<String, DeclaredInput> = BTreeMap::new();
+    let Expr::AttrSet { bindings, .. } = ast.expr(ast.root) else {
+        return out;
+    };
+    for binding in ast.bindings(bindings) {
+        let Binding::Attr { path, value, .. } = *binding else {
+            continue;
+        };
+        let Some(segs) = static_attr_path(&ast, src, path) else {
+            continue;
+        };
+        if segs.first().map(String::as_str) != Some("inputs") {
+            continue;
+        }
+        collect_input_path(&ast, src, &segs[1..], value, &mut out);
+    }
+    out
+}
+
+fn collect_input_path(
+    ast: &Ast,
+    src: &str,
+    segs: &[String],
+    val: ExprId,
+    out: &mut BTreeMap<String, DeclaredInput>,
+) {
+    match segs {
+        [] => {
+            if let Expr::AttrSet { bindings, .. } = ast.expr(val) {
+                for b in ast.bindings(bindings) {
+                    if let Binding::Attr { path, value, .. } = *b
+                        && let Some(child_segs) = static_attr_path(ast, src, path)
+                    {
+                        collect_input_path(ast, src, &child_segs, value, out);
+                    }
+                }
+            }
+        }
+        [name] => {
+            if let Some(s) = static_string_expr(ast, src, val) {
+                out.entry(name.clone()).or_default().url = Some(s);
+            } else if let Expr::AttrSet { bindings, .. } = ast.expr(val) {
+                let _ = out.entry(name.clone()).or_default();
+                for b in ast.bindings(bindings) {
+                    if let Binding::Attr { path, value, .. } = *b
+                        && let Some(sub) = static_attr_path(ast, src, path)
+                    {
+                        let mut combined = Vec::with_capacity(1 + sub.len());
+                        combined.push(name.clone());
+                        combined.extend(sub);
+                        collect_input_path(ast, src, &combined, value, out);
+                    }
+                }
+            }
+        }
+        [name, field] => {
+            let entry = out.entry(name.clone()).or_default();
+            match field.as_str() {
+                "url" => {
+                    if let Some(s) = static_string_expr(ast, src, val) {
+                        entry.url = Some(s);
+                    }
+                }
+                "flake" => {
+                    if let Expr::Ident(span) = ast.expr(val) {
+                        let txt = &src[span.start as usize..span.end as usize];
+                        if txt == "false" {
+                            entry.flake = Some(false);
+                        } else if txt == "true" {
+                            entry.flake = Some(true);
+                        }
+                    }
+                }
+                "follows" => {
+                    if let Some(s) = static_string_expr(ast, src, val) {
+                        entry.follows = Some(s.split('/').map(str::to_owned).collect());
+                    }
+                }
+                "inputs" => {
+                    if let Expr::AttrSet { bindings, .. } = ast.expr(val) {
+                        for b in ast.bindings(bindings) {
+                            if let Binding::Attr { path, value, .. } = *b
+                                && let Some(sub) = static_attr_path(ast, src, path)
+                            {
+                                let mut combined = vec![name.clone(), "inputs".to_owned()];
+                                combined.extend(sub);
+                                collect_input_path(ast, src, &combined, value, out);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        [name, mid, sub_input, leaf] if mid == "inputs" && leaf == "follows" => {
+            if let Some(s) = static_string_expr(ast, src, val) {
+                out.entry(name.clone())
+                    .or_default()
+                    .input_follows
+                    .insert(sub_input.clone(), s.split('/').map(str::to_owned).collect());
+            }
+        }
+        [name, mid, sub_input] if mid == "inputs" => {
+            if let Expr::AttrSet { bindings, .. } = ast.expr(val) {
+                for b in ast.bindings(bindings) {
+                    if let Binding::Attr { path, value, .. } = *b
+                        && let Some(sub) = static_attr_path(ast, src, path)
+                        && sub == ["follows"]
+                        && let Some(s) = static_string_expr(ast, src, value)
+                    {
+                        out.entry(name.clone())
+                            .or_default()
+                            .input_follows
+                            .insert(sub_input.clone(), s.split('/').map(str::to_owned).collect());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn static_attr_path(ast: &Ast, src: &str, range: jix_syntax::Range) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for seg in ast.attr_segments(range) {
+        match *seg {
+            AttrSegment::Ident(sp) => out.push(src[sp.start as usize..sp.end as usize].to_owned()),
+            AttrSegment::String { parts, .. } => {
+                out.push(static_string_parts(ast, parts)?);
+            }
+            AttrSegment::Dynamic { .. } => return None,
+        }
+    }
+    Some(out)
+}
+
+fn static_string_expr(ast: &Ast, src: &str, expr: ExprId) -> Option<String> {
+    match ast.expr(expr) {
+        Expr::String(parts) => static_string_parts(ast, parts),
+        Expr::Uri(sp) => Some(src[sp.start as usize..sp.end as usize].to_owned()),
+        _ => None,
+    }
+}
+
+fn static_string_parts(ast: &Ast, parts: jix_syntax::Range) -> Option<String> {
+    let mut out = String::new();
+    for p in ast.string_parts(parts) {
+        match *p {
+            StringPart::Literal(sid) => out.push_str(ast.str(sid)),
+            StringPart::Interp(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Format a relative age delta between two Unix timestamps (e.g. `"+2d newer"`, `"+5h newer"`,
+/// `"-1d older"`, `"same time"`).
+pub fn format_age_delta(old_ts: Option<i64>, new_ts: Option<i64>) -> String {
+    let (Some(old), Some(new)) = (old_ts, new_ts) else {
+        return String::new();
+    };
+    let diff = new - old;
+    if diff == 0 {
+        return "same time".to_owned();
+    }
+    let (sign, word) = if diff > 0 {
+        ("+", "newer")
+    } else {
+        ("-", "older")
+    };
+    let abs = diff.unsigned_abs();
+    if abs >= 86_400 {
+        format!("{sign}{}d {word}", abs / 86_400)
+    } else if abs >= 3_600 {
+        format!("{sign}{}h {word}", abs / 3_600)
+    } else if abs >= 60 {
+        format!("{sign}{}m {word}", abs / 60)
+    } else {
+        format!("{sign}{abs}s {word}")
+    }
+}
+
+fn short_rev(rev: &str) -> &str {
+    if rev.len() >= 7 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        &rev[..7]
+    } else if rev.len() > 20 {
+        &rev[..20]
+    } else {
+        rev
+    }
+}
+
+/// Format the crisp flake input diff table for terminal output.
+pub fn format_input_diff_table(rows: &[InputDiffRow], dry_run: bool, use_color: bool) -> String {
+    let (bold, green, cyan, yellow, dim, reset) = if use_color {
+        (
+            "\x1b[1m", "\x1b[32m", "\x1b[36m", "\x1b[33m", "\x1b[2m", "\x1b[0m",
+        )
+    } else {
+        ("", "", "", "", "", "")
+    };
+
+    let mut out = String::new();
+    let header_tag = if dry_run { " (dry-run)" } else { "" };
+    let _ = writeln!(out, "{bold}Flake Input Changes{header_tag}:{reset}");
+
+    let updated = rows
+        .iter()
+        .filter(|r| r.status == InputChangeStatus::Updated)
+        .count();
+    let locked = rows
+        .iter()
+        .filter(|r| r.status == InputChangeStatus::Locked)
+        .count();
+    let unchanged = rows
+        .iter()
+        .filter(|r| r.status == InputChangeStatus::UpToDate)
+        .count();
+
+    for row in rows {
+        match row.status {
+            InputChangeStatus::Updated => {
+                let old_s = row.old_rev.as_deref().map(short_rev).unwrap_or("none");
+                let new_s = row.new_rev.as_deref().map(short_rev).unwrap_or("none");
+                let delta = format_age_delta(row.old_last_modified, row.new_last_modified);
+                let delta_str = if delta.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {cyan}({delta}){reset}")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {green}↑{reset} {bold}{}{reset}: {yellow}{old_s}{reset} -> {green}{new_s}{reset}{delta_str}",
+                    row.name
+                );
+            }
+            InputChangeStatus::Locked => {
+                let new_s = row.new_rev.as_deref().map(short_rev).unwrap_or("none");
+                let _ = writeln!(
+                    out,
+                    "  {green}+{reset} {bold}{}{reset}: {dim}<unlocked>{reset} -> {green}{new_s}{reset} {cyan}(locked){reset}",
+                    row.name
+                );
+            }
+            InputChangeStatus::UpToDate => {
+                let cur_s = row.new_rev.as_deref().map(short_rev).unwrap_or("none");
+                let _ = writeln!(
+                    out,
+                    "  {dim}· {}:{reset} {dim}{cur_s} (up to date){reset}",
+                    row.name
+                );
+            }
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\n{dim}Summary: {updated} updated, {locked} locked, {unchanged} up to date{reset}{}",
+        if dry_run {
+            " (dry-run: flake.lock not modified)"
+        } else {
+            ""
+        }
+    );
+    out
+}
+
+fn invoke_nix_flake_update(flake_dir: &Path, inputs: &[String]) -> ExitCode {
     let mut cmd = Command::new("nix");
     cmd.args([
         "--extra-experimental-features",
@@ -129,7 +1783,7 @@ fn invoke_nix_flake_update(flake_dir: &Path, input: Option<&str>) -> ExitCode {
         "flake",
         "update",
     ]);
-    if let Some(inp) = input {
+    for inp in inputs {
         cmd.arg(inp);
     }
     cmd.current_dir(flake_dir);
@@ -139,6 +1793,26 @@ fn invoke_nix_flake_update(flake_dir: &Path, input: Option<&str>) -> ExitCode {
         Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
         Err(e) => {
             eprintln!("error: failed to run `nix flake update`: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn invoke_nix_flake_lock(flake_dir: &Path) -> ExitCode {
+    let mut cmd = Command::new("nix");
+    cmd.args([
+        "--extra-experimental-features",
+        "nix-command flakes",
+        "flake",
+        "lock",
+    ]);
+    cmd.current_dir(flake_dir);
+
+    match cmd.status() {
+        Ok(st) if st.success() => ExitCode::SUCCESS,
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!("error: failed to run `nix flake lock`: {e}");
             ExitCode::FAILURE
         }
     }
@@ -193,7 +1867,7 @@ fn resolve_target_attr(
     }
 
     Err(format!(
-        "could not auto-detect a target derivation under packages.{sys} / checks.{sys} / devShells.{sys}; pass `--target <attr>`"
+        "could not auto-detect a target derivation under packages.{sys} / checks.{sys} / devShells.{sys}; pass `--target-attr <attr>`"
     ))
 }
 
@@ -265,5 +1939,234 @@ mod tests {
             run_flake_update(&dir, None, false, None, None, &[]),
             ExitCode::FAILURE
         );
+    }
+
+    #[test]
+    fn parse_forge_and_tarball_urls() {
+        let gh = parse_flake_input_url("github:NixOS/nixpkgs/nixos-unstable").unwrap();
+        assert_eq!(gh.kind, "github");
+        assert_eq!(gh.owner.as_deref(), Some("NixOS"));
+        assert_eq!(gh.repo.as_deref(), Some("nixpkgs"));
+        assert_eq!(gh.git_ref.as_deref(), Some("nixos-unstable"));
+        assert_eq!(gh.rev, None);
+        assert!(is_native_resolvable(&gh, None));
+
+        let pinned = parse_flake_input_url(
+            "github:NixOS/nixpkgs/cb0825c000000000000000000000000000000001?dir=lib",
+        )
+        .unwrap();
+        assert_eq!(
+            pinned.rev.as_deref(),
+            Some("cb0825c000000000000000000000000000000001")
+        );
+        assert_eq!(pinned.dir.as_deref(), Some("lib"));
+
+        let gl = parse_flake_input_url("gitlab:org/proj/main?host=gitlab.example.com").unwrap();
+        assert_eq!(gl.kind, "gitlab");
+        assert_eq!(gl.host.as_deref(), Some("gitlab.example.com"));
+        assert_eq!(gl.git_ref.as_deref(), Some("main"));
+        assert!(is_native_resolvable(&gl, None));
+
+        let srht = parse_flake_input_url("sourcehut:~sircmpwn/hare").unwrap();
+        assert_eq!(srht.kind, "sourcehut");
+        assert_eq!(srht.owner.as_deref(), Some("~sircmpwn"));
+        assert_eq!(srht.repo.as_deref(), Some("hare"));
+        assert!(is_native_resolvable(&srht, None));
+
+        let tb = parse_flake_input_url("https://example.com/archive.tar.gz").unwrap();
+        assert_eq!(tb.kind, "tarball");
+        assert!(is_native_resolvable(&tb, None));
+
+        let ssh_git = parse_flake_input_url("git+ssh://git@github.com/org/private.git").unwrap();
+        assert_eq!(ssh_git.kind, "git");
+        assert!(!is_native_resolvable(&ssh_git, None));
+    }
+
+    #[test]
+    fn parse_github_and_gitlab_commit_responses_and_iso8601() {
+        let gh_json: JsonValue = serde_json::json!({
+            "sha": "cb0825c1234567890abcdef1234567890abcdef1",
+            "commit": {
+                "committer": {
+                    "date": "2025-02-10T14:23:01Z"
+                }
+            }
+        });
+        let c = parse_github_commit_json(&gh_json).unwrap();
+        assert_eq!(c.rev, "cb0825c1234567890abcdef1234567890abcdef1");
+        assert_eq!(c.last_modified, 1_739_197_381);
+
+        let gl_json: JsonValue = serde_json::json!({
+            "id": "deadbeef1234567890abcdef1234567890abcdef",
+            "committed_date": "2025-02-10T16:23:01+02:00"
+        });
+        let gc = parse_gitlab_commit_json(&gl_json).unwrap();
+        assert_eq!(gc.rev, "deadbeef1234567890abcdef1234567890abcdef");
+        assert_eq!(gc.last_modified, 1_739_197_381);
+    }
+
+    #[test]
+    fn parse_nix_conf_access_tokens() {
+        let mut cfg = JixConfig::default();
+        cfg.parse_nix_conf_str(
+            "access-tokens = github.example.com=PAT:tok_abc gitlab.example.com=OAuth2:gl_xyz\n",
+            None,
+        );
+        assert_eq!(
+            resolve_access_token("github.example.com", &cfg).as_deref(),
+            Some("tok_abc")
+        );
+        assert_eq!(
+            resolve_access_token("gitlab.example.com", &cfg).as_deref(),
+            Some("gl_xyz")
+        );
+        assert_eq!(resolve_access_token("other.example.com", &cfg), None);
+    }
+
+    #[test]
+    fn parse_flake_nix_declared_inputs_statically() {
+        let src = r#"{
+          description = "demo";
+          inputs = {
+            nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+            home-manager = {
+              url = "github:nix-community/home-manager";
+              inputs.nixpkgs.follows = "nixpkgs";
+            };
+            my-src = {
+              url = "https://example.com/src.tar.gz";
+              flake = false;
+            };
+          };
+          outputs = { self, nixpkgs, ... }: {};
+        }"#;
+        let inputs = parse_flake_nix_inputs(src);
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(
+            inputs["nixpkgs"].url.as_deref(),
+            Some("github:NixOS/nixpkgs/nixos-unstable")
+        );
+        assert_eq!(
+            inputs["home-manager"].url.as_deref(),
+            Some("github:nix-community/home-manager")
+        );
+        assert_eq!(
+            inputs["home-manager"].input_follows.get("nixpkgs"),
+            Some(&vec!["nixpkgs".to_owned()])
+        );
+        assert_eq!(inputs["my-src"].flake, Some(false));
+    }
+
+    #[test]
+    fn input_diff_table_and_age_delta_formatting() {
+        assert_eq!(
+            format_age_delta(Some(1_000_000), Some(1_172_800)),
+            "+2d newer"
+        );
+        assert_eq!(
+            format_age_delta(Some(1_000_000), Some(1_018_000)),
+            "+5h newer"
+        );
+        assert_eq!(
+            format_age_delta(Some(1_086_400), Some(1_000_000)),
+            "-1d older"
+        );
+        assert_eq!(
+            format_age_delta(Some(1_000_000), Some(1_000_000)),
+            "same time"
+        );
+
+        let rows = vec![
+            InputDiffRow {
+                name: "nixpkgs".to_owned(),
+                kind: "github".to_owned(),
+                old_rev: Some("e155c02111111111111111111111111111111111".to_owned()),
+                new_rev: Some("cb0825c222222222222222222222222222222222".to_owned()),
+                old_last_modified: Some(1_700_000_000),
+                new_last_modified: Some(1_700_172_800),
+                status: InputChangeStatus::Updated,
+                uploaded_to_store: true,
+            },
+            InputDiffRow {
+                name: "flake-utils".to_owned(),
+                kind: "github".to_owned(),
+                old_rev: None,
+                new_rev: Some("b1d9fd0333333333333333333333333333333333".to_owned()),
+                old_last_modified: None,
+                new_last_modified: Some(1_700_000_000),
+                status: InputChangeStatus::Locked,
+                uploaded_to_store: true,
+            },
+            InputDiffRow {
+                name: "rust-overlay".to_owned(),
+                kind: "github".to_owned(),
+                old_rev: Some("a1b2c3d444444444444444444444444444444444".to_owned()),
+                new_rev: Some("a1b2c3d444444444444444444444444444444444".to_owned()),
+                old_last_modified: Some(1_700_000_000),
+                new_last_modified: Some(1_700_000_000),
+                status: InputChangeStatus::UpToDate,
+                uploaded_to_store: false,
+            },
+        ];
+
+        let table = format_input_diff_table(&rows, true, false);
+        assert!(table.contains("nixpkgs: e155c02 -> cb0825c (+2d newer)"));
+        assert!(table.contains("flake-utils: <unlocked> -> b1d9fd0 (locked)"));
+        assert!(table.contains("rust-overlay: a1b2c3d (up to date)"));
+        assert!(table.contains("dry-run: flake.lock not modified"));
+    }
+
+    #[test]
+    fn atomic_lockfile_write_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("jix-lock-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("flake.lock");
+
+        let mut lock = FlakeLockFile::default();
+        lock.nodes.insert(
+            "nixpkgs".to_owned(),
+            LockNode {
+                flake: None,
+                inputs: BTreeMap::new(),
+                locked: Some(LockRef {
+                    kind: "github".to_owned(),
+                    owner: Some("NixOS".to_owned()),
+                    repo: Some("nixpkgs".to_owned()),
+                    rev: Some("cb0825c000000000000000000000000000000000".to_owned()),
+                    nar_hash: Some("sha256-test=".to_owned()),
+                    last_modified: Some(1_700_000_000),
+                    ..LockRef::default()
+                }),
+                original: Some(LockRef {
+                    kind: "github".to_owned(),
+                    owner: Some("NixOS".to_owned()),
+                    repo: Some("nixpkgs".to_owned()),
+                    git_ref: Some("nixos-unstable".to_owned()),
+                    ..LockRef::default()
+                }),
+                extra: BTreeMap::new(),
+            },
+        );
+        lock.nodes.get_mut("root").unwrap().inputs.insert(
+            "nixpkgs".to_owned(),
+            LockInputRef::NodeName("nixpkgs".to_owned()),
+        );
+
+        write_flake_lock_atomic(&lock_path, &lock).unwrap();
+        let read_back: FlakeLockFile =
+            serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(read_back.version, 7);
+        assert_eq!(
+            read_back.nodes["nixpkgs"]
+                .locked
+                .as_ref()
+                .unwrap()
+                .rev
+                .as_deref(),
+            Some("cb0825c000000000000000000000000000000000")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

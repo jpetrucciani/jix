@@ -4,11 +4,12 @@
 //! - Real-time parse, compile, `jix lint`, and live call-argument diagnostics (`publishDiagnostics`)
 //! - Quick-fix code actions (`textDocument/codeAction`) for `jix lint` findings and misspelled call arguments
 //! - Completions for 120+ Nix builtins, globals, keywords, local bindings, live flake/`hex`/`pkgs`/`lib` attrsets, call-site function arguments (`builtins.functionArgs`), and NixOS/Home-Manager options
-//! - Rich hover documentation for builtins, local bindings, live `jixd` values/signatures, and NixOS/Home-Manager options
+//! - Rich hover documentation for builtins, local bindings, live `jixd` values/signatures, live `hex` Kubernetes YAML previews, and NixOS/Home-Manager options
+//! - Semantic highlighting (`textDocument/semanticTokens/full`) distinguishing namespaces, variables, parameters, properties, functions, keywords, literals, operators, and `with`-bound macros
 //! - Document symbols outline (`let` & attrset bindings)
 //! - Workspace-wide symbol search (`workspace/symbol`) across `.nix` files
 //! - Go-to-definition for local bindings, relative `.nix` imports, flake inputs (`flake.nix` <-> `flake.lock`), and live flake/`hex`/`pkgs` attributes (`builtins.unsafeGetAttrPos` / `meta.position`)
-//! - Lexical references (`textDocument/references`), safe rename (`textDocument/prepareRename` & `textDocument/rename`), and type inlay hints (`textDocument/inlayHint`)
+//! - Workspace-wide lexical & cross-file `import` references (`textDocument/references`), safe rename (`textDocument/prepareRename` & `textDocument/rename`), and type inlay hints (`textDocument/inlayHint`)
 //! - In-memory TTL cache for `jixd` queries with automatic invalidation on `flake.nix` / `flake.lock` / `.jix-lsp.toml` save
 //! - Document formatting (`textDocument/formatting`) via `nixfmt`/`nixpkgs-fmt`/`alejandra` or safe built-in formatter
 
@@ -37,6 +38,7 @@ const JIXD_MAX_CACHE_ENTRIES: usize = 512;
 const JIXD_MAX_TIMEOUT_MS: u64 = 2000;
 const JIXD_DIAG_TIMEOUT_MS: u64 = 800;
 const JIXD_INLAY_TIMEOUT_MS: u64 = 500;
+const HEX_YAML_PREVIEW_MAX_LINES: usize = 60;
 
 #[derive(Clone, Copy, Debug)]
 struct BuiltinDoc {
@@ -1165,6 +1167,7 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                             "documentFormattingProvider": true,
                             "workspaceSymbolProvider": true,
                             "codeActionProvider": true,
+                            "semanticTokensProvider": semantic_tokens_provider_json(),
                             "completionProvider": {
                                 "triggerCharacters": [".", ":"]
                             }
@@ -1455,7 +1458,17 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .unwrap_or(true);
                     let refs = docs
                         .get(uri)
-                        .map(|t| compute_references(uri, t, line, col, include_declaration))
+                        .map(|t| {
+                            compute_references_in_workspace(
+                                uri,
+                                t,
+                                line,
+                                col,
+                                include_declaration,
+                                &workspace_roots,
+                                &docs,
+                            )
+                        })
                         .unwrap_or_default();
                     let _ = write_rpc_message(
                         writer,
@@ -1505,10 +1518,17 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/newName")
                         .and_then(Json::as_str)
                         .unwrap_or("");
-                    let resp = match docs
-                        .get(uri)
-                        .map(|t| compute_rename(uri, t, line, col, new_name))
-                    {
+                    let resp = match docs.get(uri).map(|t| {
+                        compute_rename_in_workspace(
+                            uri,
+                            t,
+                            line,
+                            col,
+                            new_name,
+                            &workspace_roots,
+                            &docs,
+                        )
+                    }) {
                         Some(Ok(Some(edit))) => {
                             json!({ "jsonrpc": "2.0", "id": req_id, "result": edit })
                         }
@@ -1609,6 +1629,26 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                     let _ = write_rpc_message(
                         writer,
                         &json!({ "jsonrpc": "2.0", "id": req_id, "result": actions }),
+                    );
+                }
+            }
+            "textDocument/semanticTokens/full" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let data = docs
+                        .get(uri)
+                        .map(|t| compute_semantic_tokens_full(t))
+                        .unwrap_or_default();
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "data": data }
+                        }),
                     );
                 }
             }
@@ -4949,6 +4989,699 @@ fn try_jixd_eval_preview_cached(
     None
 }
 
+// --- Live `hex` Kubernetes YAML Hover Preview ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HexCallTarget {
+    call_span: Span,
+    callee_display: String,
+    resolved_display: Option<String>,
+}
+
+fn expr_references_hex(
+    ast: &Ast,
+    src: &str,
+    id: ExprId,
+    aliases: &HashMap<String, Vec<String>>,
+    depth: usize,
+) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    match ast.expr(id) {
+        Expr::Ident(sp) => {
+            let name = sp.slice(src);
+            if name == "hex" {
+                return true;
+            }
+            let resolved = resolve_alias_chain(&[name.to_owned()], aliases);
+            resolved.first().map(String::as_str) == Some("hex")
+        }
+        Expr::Select {
+            target, default, ..
+        } => {
+            expr_references_hex(ast, src, target, aliases, depth + 1)
+                || default.is_some_and(|d| expr_references_hex(ast, src, d, aliases, depth + 1))
+        }
+        Expr::HasAttr { target, .. } => expr_references_hex(ast, src, target, aliases, depth + 1),
+        Expr::Apply { func, arg } => {
+            expr_references_hex(ast, src, func, aliases, depth + 1)
+                || expr_references_hex(ast, src, arg, aliases, depth + 1)
+        }
+        Expr::Lambda { body, .. } | Expr::Assert { body, .. } | Expr::With { body, .. } => {
+            expr_references_hex(ast, src, body, aliases, depth + 1)
+        }
+        Expr::LetIn { bindings, body } => {
+            ast.bindings(bindings).iter().any(|b| match *b {
+                Binding::Attr { value, .. } => {
+                    expr_references_hex(ast, src, value, aliases, depth + 1)
+                }
+                Binding::Inherit {
+                    from: Some(from_id),
+                    ..
+                } => expr_references_hex(ast, src, from_id, aliases, depth + 1),
+                Binding::Inherit { from: None, .. } => false,
+            }) || expr_references_hex(ast, src, body, aliases, depth + 1)
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_references_hex(ast, src, cond, aliases, depth + 1)
+                || expr_references_hex(ast, src, then_branch, aliases, depth + 1)
+                || expr_references_hex(ast, src, else_branch, aliases, depth + 1)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_references_hex(ast, src, lhs, aliases, depth + 1)
+                || expr_references_hex(ast, src, rhs, aliases, depth + 1)
+        }
+        Expr::Unary { operand, .. } => expr_references_hex(ast, src, operand, aliases, depth + 1),
+        Expr::List(items) => ast
+            .expr_list(items)
+            .iter()
+            .any(|&e| expr_references_hex(ast, src, e, aliases, depth + 1)),
+        Expr::AttrSet { bindings, .. } => ast.bindings(bindings).iter().any(|b| match *b {
+            Binding::Attr { value, .. } => expr_references_hex(ast, src, value, aliases, depth + 1),
+            Binding::Inherit {
+                from: Some(from_id),
+                ..
+            } => expr_references_hex(ast, src, from_id, aliases, depth + 1),
+            Binding::Inherit { from: None, .. } => false,
+        }),
+        _ => false,
+    }
+}
+
+fn collect_local_hex_helpers(
+    ast: &Ast,
+    src: &str,
+    aliases: &HashMap<String, Vec<String>>,
+) -> HashSet<String> {
+    let mut helpers = HashSet::new();
+    for expr in &ast.exprs {
+        if let Expr::LetIn { bindings, .. } = *expr {
+            for b in ast.bindings(bindings) {
+                if let Binding::Attr { path, value, .. } = *b {
+                    let segs = ast.attr_segments(path);
+                    if segs.len() == 1
+                        && let Some(name) = attr_segment_static_name(ast, segs[0], src)
+                        && matches!(ast.expr(value), Expr::Lambda { .. })
+                        && expr_references_hex(ast, src, value, aliases, 0)
+                    {
+                        helpers.insert(name);
+                    }
+                }
+            }
+        }
+    }
+    helpers
+}
+
+/// Detect when the hover cursor is on the callee or opening `{` of a `hex.*` / aliased `hex`
+/// builder call (or local `let` wrapper around a `hex` builder) inside a `{ hex, ... }:` file.
+fn find_hex_call_at_offset(
+    ast: &Ast,
+    src: &str,
+    off: usize,
+    top_params: &[String],
+    aliases: &HashMap<String, Vec<String>>,
+    has_hex_binding: bool,
+) -> Option<HexCallTarget> {
+    if !has_hex_binding && !top_params.iter().any(|p| p == "hex") {
+        return None;
+    }
+
+    let local_helpers = collect_local_hex_helpers(ast, src, aliases);
+    let mut best: Option<(u32, HexCallTarget)> = None;
+
+    for (idx, expr) in ast.exprs.iter().enumerate() {
+        let Expr::Apply { func, arg } = *expr else {
+            continue;
+        };
+        let call_span = ast.spans[idx];
+        let func_span = ast.span(func);
+        let arg_span = ast.span(arg);
+
+        let trigger_start = func_span.start as usize;
+        let trigger_end = if matches!(
+            ast.expr(arg),
+            Expr::AttrSet {
+                is_legacy_let: false,
+                ..
+            }
+        ) {
+            (arg_span.start as usize + 1).min(src.len())
+        } else {
+            func_span.end as usize
+        };
+
+        if off < trigger_start || off > trigger_end {
+            continue;
+        }
+
+        let Some(raw_segs) = extract_static_select_chain(ast, src, func) else {
+            continue;
+        };
+        let resolved = resolve_alias_chain(&raw_segs, aliases);
+        let callee_display = raw_segs.join(".");
+
+        let target = if resolved.len() >= 2 && resolved[0] == "hex" {
+            let resolved_str = resolved.join(".");
+            let resolved_display = (resolved_str != callee_display).then_some(resolved_str);
+            Some(HexCallTarget {
+                call_span,
+                callee_display,
+                resolved_display,
+            })
+        } else if raw_segs.len() == 1 && local_helpers.contains(&raw_segs[0]) {
+            Some(HexCallTarget {
+                call_span,
+                callee_display,
+                resolved_display: None,
+            })
+        } else {
+            None
+        };
+
+        if let Some(t) = target {
+            let span_len = call_span.end.saturating_sub(call_span.start);
+            if best
+                .as_ref()
+                .is_none_or(|(best_len, _)| span_len < *best_len)
+            {
+                best = Some((span_len, t));
+            }
+        }
+    }
+
+    best.map(|(_, t)| t)
+}
+
+/// Reconstruct a self-contained Nix expression that binds top-level parameters (`hex`, `pkgs`,
+/// `lib`, etc.) and any enclosing `let` bindings (aliases, scalars, local helper wrappers),
+/// evaluates the hovered call expression, and normalizes the result into a JSON/YAML envelope.
+fn build_hex_call_eval_expr(
+    ast: &Ast,
+    src: &str,
+    call_span: Span,
+    param_bindings: &[(String, String)],
+) -> String {
+    let mut enclosing_lets: Vec<(Span, jix_syntax::Range)> = Vec::new();
+    for (idx, expr) in ast.exprs.iter().enumerate() {
+        if let Expr::LetIn { bindings, .. } = *expr {
+            let sp = ast.spans[idx];
+            if sp.start <= call_span.start && sp.end >= call_span.end {
+                enclosing_lets.push((sp, bindings));
+            }
+        }
+    }
+    // Outermost `let` first.
+    enclosing_lets.sort_by_key(|(sp, _)| (sp.start, std::cmp::Reverse(sp.end)));
+
+    let mut inner = String::new();
+    if !param_bindings.is_empty() {
+        inner.push_str("let\n");
+        for (name, expr) in param_bindings {
+            inner.push_str("  ");
+            inner.push_str(&nix_format_attr_segment(name));
+            inner.push_str(" = (");
+            inner.push_str(expr);
+            inner.push_str(");\n");
+        }
+        inner.push_str("in\n");
+    }
+
+    for (_, bindings) in &enclosing_lets {
+        let bslice = ast.bindings(*bindings);
+        if bslice.is_empty() {
+            continue;
+        }
+        inner.push_str("let\n");
+        for b in bslice {
+            let bspan = match *b {
+                Binding::Attr { span, .. } | Binding::Inherit { span, .. } => span,
+            };
+            inner.push_str("  ");
+            inner.push_str(bspan.slice(src));
+            inner.push('\n');
+        }
+        inner.push_str("in\n");
+    }
+
+    inner.push('(');
+    inner.push_str(call_span.slice(src));
+    inner.push(')');
+
+    format!(
+        "let __jix_res = ({inner}); __jix_isDrv = v: builtins.isAttrs v && ((v.type or null) == \"derivation\"); __jix_flatten = x: if builtins.isList x then builtins.concatLists (builtins.map __jix_flatten x) else if x == null || x == \"\" then [] else [ x ]; in if builtins.isString __jix_res then {{ kind = \"yaml\"; text = __jix_res; }} else if builtins.isAttrs __jix_res && !(__jix_isDrv __jix_res) then {{ kind = \"json\"; value = __jix_res; }} else if builtins.isList __jix_res then (let __jix_items = __jix_flatten __jix_res; in if __jix_items == [] then null else if builtins.all builtins.isString __jix_items then {{ kind = \"yaml\"; text = builtins.concatStringsSep \"\\n\" __jix_items; }} else if builtins.all (v: builtins.isAttrs v && !(__jix_isDrv v)) __jix_items then {{ kind = \"json\"; value = __jix_items; }} else null) else null"
+    )
+}
+
+fn is_yaml_reserved_word(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "true"
+            | "false"
+            | "null"
+            | "~"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | "y"
+            | "n"
+            | ".nan"
+            | ".inf"
+            | "+.inf"
+            | "-.inf"
+    )
+}
+
+fn looks_like_yaml_number(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let start = if matches!(bytes[0], b'+' | b'-') {
+        1
+    } else {
+        0
+    };
+    if start >= bytes.len() {
+        return false;
+    }
+    if !bytes[start].is_ascii_digit() && bytes[start] != b'.' {
+        return false;
+    }
+    s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok()
+        || s.starts_with("0x")
+        || s.starts_with("0o")
+}
+
+fn is_safe_yaml_bare_scalar(s: &str) -> bool {
+    if s.is_empty() || is_yaml_reserved_word(s) || looks_like_yaml_number(s) {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if bytes[0].is_ascii_whitespace() || bytes[bytes.len() - 1].is_ascii_whitespace() {
+        return false;
+    }
+    if matches!(
+        bytes[0],
+        b'-' | b'?'
+            | b':'
+            | b','
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'#'
+            | b'&'
+            | b'*'
+            | b'!'
+            | b'|'
+            | b'>'
+            | b'\''
+            | b'"'
+            | b'%'
+            | b'@'
+            | b'`'
+    ) {
+        return false;
+    }
+    if s.contains(": ")
+        || s.contains(" #")
+        || s.ends_with(':')
+        || s.contains('\n')
+        || s.contains('\r')
+        || s.contains('\t')
+    {
+        return false;
+    }
+    s.chars()
+        .all(|c| !c.is_control() && !matches!(c, '"' | '\'' | '{' | '}' | '[' | ']' | ',' | '#'))
+}
+
+fn format_yaml_key(key: &str) -> String {
+    if !key.is_empty()
+        && !is_yaml_reserved_word(key)
+        && !looks_like_yaml_number(key)
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+        && !key.starts_with('-')
+    {
+        key.to_owned()
+    } else {
+        serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""))
+    }
+}
+
+fn format_yaml_inline_scalar(val: &Json) -> Option<String> {
+    match val {
+        Json::Null => Some("null".to_owned()),
+        Json::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
+        Json::Number(n) => Some(n.to_string()),
+        Json::String(s) => {
+            if s.contains('\n') {
+                None
+            } else if is_safe_yaml_bare_scalar(s) {
+                Some(s.clone())
+            } else {
+                Some(serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")))
+            }
+        }
+        Json::Array(arr) if arr.is_empty() => Some("[]".to_owned()),
+        Json::Object(map) if map.is_empty() => Some("{}".to_owned()),
+        _ => None,
+    }
+}
+
+fn k8s_key_rank(key: &str) -> usize {
+    match key {
+        "apiVersion" => 0,
+        "kind" => 1,
+        "metadata" => 2,
+        "type" => 3,
+        "spec" => 4,
+        "data" => 5,
+        "stringData" => 6,
+        "rules" => 7,
+        "roleRef" => 8,
+        "subjects" => 9,
+        _ => 100,
+    }
+}
+
+fn sorted_yaml_object_entries(map: &serde_json::Map<String, Json>) -> Vec<(&String, &Json)> {
+    let mut entries: Vec<(&String, &Json)> = map.iter().collect();
+    entries.sort_by(|(ka, _), (kb, _)| {
+        k8s_key_rank(ka)
+            .cmp(&k8s_key_rank(kb))
+            .then_with(|| ka.cmp(kb))
+    });
+    entries
+}
+
+fn push_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push(' ');
+    }
+}
+
+fn write_yaml_multiline_string(out: &mut String, s: &str, indent: usize) {
+    if s.ends_with('\n') {
+        out.push_str("|\n");
+    } else {
+        out.push_str("|-\n");
+    }
+    let trimmed = s.strip_suffix('\n').unwrap_or(s);
+    for line in trimmed.split('\n') {
+        if !line.is_empty() {
+            push_indent(out, indent);
+            out.push_str(line.strip_suffix('\r').unwrap_or(line));
+        }
+        out.push('\n');
+    }
+}
+
+fn write_yaml_object(
+    out: &mut String,
+    map: &serde_json::Map<String, Json>,
+    indent: usize,
+    skip_first_indent: bool,
+) {
+    for (idx, (k, v)) in sorted_yaml_object_entries(map).into_iter().enumerate() {
+        if idx > 0 || !skip_first_indent {
+            push_indent(out, indent);
+        }
+        out.push_str(&format_yaml_key(k));
+        out.push(':');
+        if let Some(inline) = format_yaml_inline_scalar(v) {
+            out.push(' ');
+            out.push_str(&inline);
+            out.push('\n');
+        } else if let Json::String(s) = v {
+            out.push(' ');
+            write_yaml_multiline_string(out, s, indent + 2);
+        } else {
+            out.push('\n');
+            write_yaml_value(out, v, indent + 2);
+        }
+    }
+}
+
+fn write_yaml_value(out: &mut String, val: &Json, indent: usize) {
+    if let Some(inline) = format_yaml_inline_scalar(val) {
+        push_indent(out, indent);
+        out.push_str(&inline);
+        out.push('\n');
+        return;
+    }
+    match val {
+        Json::String(s) => {
+            push_indent(out, indent);
+            write_yaml_multiline_string(out, s, indent + 2);
+        }
+        Json::Object(map) => {
+            write_yaml_object(out, map, indent, false);
+        }
+        Json::Array(arr) => {
+            for item in arr {
+                push_indent(out, indent);
+                if let Some(inline) = format_yaml_inline_scalar(item) {
+                    out.push_str("- ");
+                    out.push_str(&inline);
+                    out.push('\n');
+                } else if let Json::Object(map) = item {
+                    out.push_str("- ");
+                    write_yaml_object(out, map, indent + 2, true);
+                } else if let Json::String(s) = item {
+                    out.push_str("- ");
+                    write_yaml_multiline_string(out, s, indent + 2);
+                } else {
+                    out.push_str("-\n");
+                    write_yaml_value(out, item, indent + 2);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_raw_yaml_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized
+        .lines()
+        .map(|l| l.trim_end_matches([' ', '\t']))
+        .collect();
+    let start = lines
+        .iter()
+        .position(|l| !l.is_empty())
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    lines[start..end].join("\n")
+}
+
+/// Zero-dependency JSON-to-YAML formatter supporting single Kubernetes resources, multi-document
+/// lists of resources, and raw YAML strings (e.g. from `hex.toYAMLDoc`), with line capping.
+fn json_to_yaml_preview(val: &Json, max_lines: usize) -> String {
+    let rendered = match val {
+        Json::String(s) => normalize_raw_yaml_text(s),
+        Json::Array(arr) if !arr.is_empty() && arr.iter().all(Json::is_object) => {
+            let mut out = String::new();
+            for item in arr {
+                out.push_str("---\n");
+                write_yaml_value(&mut out, item, 0);
+            }
+            out.trim_end().to_owned()
+        }
+        other => {
+            let mut out = String::new();
+            write_yaml_value(&mut out, other, 0);
+            out.trim_end().to_owned()
+        }
+    };
+    cap_yaml_preview_lines(&rendered, max_lines)
+}
+
+fn cap_yaml_preview_lines(yaml: &str, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let lines: Vec<&str> = yaml.lines().collect();
+    if lines.len() <= max_lines {
+        return yaml.to_owned();
+    }
+    let remaining = lines.len() - max_lines;
+    let mut out = lines[..max_lines].join("\n");
+    out.push_str(&format!("\n… (+{remaining} more lines)"));
+    out
+}
+
+fn strip_yaml_scalar_quotes(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
+fn extract_k8s_resources_from_yaml(yaml: &str) -> Vec<(String, Option<String>)> {
+    let mut resources = Vec::new();
+    let mut cur_kind: Option<String> = None;
+    let mut cur_name: Option<String> = None;
+    let mut in_metadata = false;
+    let mut metadata_indent = 0usize;
+
+    let flush = |kind: &mut Option<String>,
+                 name: &mut Option<String>,
+                 out: &mut Vec<(String, Option<String>)>| {
+        if let Some(k) = kind.take() {
+            out.push((k, name.take()));
+        } else {
+            *name = None;
+        }
+    };
+
+    for raw_line in yaml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed == "---" || trimmed.starts_with("--- ") {
+            flush(&mut cur_kind, &mut cur_name, &mut resources);
+            in_metadata = false;
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        if indent == 0 {
+            in_metadata = false;
+            if let Some(rest) = trimmed.strip_prefix("kind:") {
+                let val = strip_yaml_scalar_quotes(rest);
+                if !val.is_empty() {
+                    cur_kind = Some(val);
+                }
+            } else if trimmed == "metadata:" || trimmed.starts_with("metadata:") {
+                in_metadata = true;
+                metadata_indent = indent;
+            }
+        } else if in_metadata {
+            if indent <= metadata_indent {
+                in_metadata = false;
+            } else if cur_name.is_none()
+                && let Some(rest) = trimmed.strip_prefix("name:")
+            {
+                let val = strip_yaml_scalar_quotes(rest);
+                if !val.is_empty() {
+                    cur_name = Some(val);
+                }
+            }
+        }
+    }
+    flush(&mut cur_kind, &mut cur_name, &mut resources);
+    resources
+}
+
+fn extract_k8s_resources_from_json(val: &Json) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    match val {
+        Json::String(yaml) => return extract_k8s_resources_from_yaml(yaml),
+        Json::Object(map) => {
+            if let Some(kind) = map.get("kind").and_then(Json::as_str) {
+                let name = map
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Json::as_str)
+                    .map(str::to_owned);
+                out.push((kind.to_owned(), name));
+            }
+        }
+        Json::Array(arr) => {
+            for item in arr {
+                out.extend(extract_k8s_resources_from_json(item));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn format_hex_yaml_hover_markdown(
+    callee_display: &str,
+    resolved_display: Option<&str>,
+    eval_result: &Json,
+    max_lines: usize,
+) -> Option<String> {
+    if eval_result.is_null() {
+        return None;
+    }
+    // Unwrap `{ "kind": "yaml", "text": ... }` or `{ "kind": "json", "value": ... }` envelope.
+    let owned_payload;
+    let payload: &Json = match eval_result.get("kind").and_then(Json::as_str) {
+        Some("yaml") => {
+            let text = eval_result.get("text").and_then(Json::as_str)?;
+            owned_payload = Json::String(text.to_owned());
+            &owned_payload
+        }
+        Some("json") => eval_result.get("value")?,
+        _ => eval_result,
+    };
+
+    let yaml = json_to_yaml_preview(payload, max_lines);
+    if yaml.trim().is_empty() {
+        return None;
+    }
+
+    let resources = extract_k8s_resources_from_json(payload);
+    let summary = if resources.is_empty() {
+        "**hex YAML preview**".to_owned()
+    } else {
+        let noun = if resources.len() == 1 {
+            "Kubernetes resource"
+        } else {
+            "Kubernetes resources"
+        };
+        let labels: Vec<String> = resources
+            .iter()
+            .take(5)
+            .map(|(kind, name)| match name {
+                Some(n) => format!("{kind}/{n}"),
+                None => kind.clone(),
+            })
+            .collect();
+        let more = if resources.len() > 5 {
+            format!(", … (+{} more)", resources.len() - 5)
+        } else {
+            String::new()
+        };
+        format!(
+            "**hex YAML preview** ({} {noun}: {}{more})",
+            resources.len(),
+            labels.join(", ")
+        )
+    };
+
+    let callee_line = if let Some(res) = resolved_display {
+        format!("**`{callee_display}`** *(→ `{res}`)*")
+    } else {
+        format!("**`{callee_display}`**")
+    };
+
+    Some(format!(
+        "{summary}\n\n{callee_line}\n\n```yaml\n{yaml}\n```"
+    ))
+}
+
 // --- Hover ---
 
 #[cfg(test)]
@@ -4967,7 +5700,7 @@ fn compute_hover_with_cache(
 ) -> Option<Json> {
     let off = line_col_to_offset(text, line, col);
     let dotted = dotted_expr_at(text, off);
-    let word = word_at(text, off)?;
+    let word = word_at(text, off);
 
     // 1. Qualified `builtins.<name>` documentation
     if let Some(expr_chain) = dotted
@@ -4992,6 +5725,60 @@ fn compute_hover_with_cache(
     );
     let top_params = extract_top_level_params(text);
     let aliases = extract_local_aliases(text);
+
+    // 1b. Live `hex` Kubernetes YAML hover preview when hovering a `hex.*` / aliased builder call
+    //     or its opening `{` inside a `{ hex, ... }:` file (when `jixd` is running).
+    if let Ok(ast) = parse(text)
+        && let Some(hex_call) = find_hex_call_at_offset(
+            &ast,
+            text,
+            off,
+            &top_params,
+            &aliases,
+            lsp_config.bindings.contains_key("hex"),
+        )
+        && let Some(hex_root_expr) = build_param_root_expr(
+            "hex",
+            &top_params,
+            flake_ref.as_deref(),
+            &lsp_config,
+            file_path.as_deref(),
+        )
+    {
+        let mut param_bindings = vec![("hex".to_owned(), hex_root_expr)];
+        for p in &top_params {
+            if p == "hex" {
+                continue;
+            }
+            if let Some(pexpr) = build_param_root_expr(
+                p,
+                &top_params,
+                flake_ref.as_deref(),
+                &lsp_config,
+                file_path.as_deref(),
+            ) {
+                param_bindings.push((p.clone(), pexpr));
+            }
+        }
+        let eval_expr = build_hex_call_eval_expr(&ast, text, hex_call.call_span, &param_bindings);
+        if let Some(val) = try_jixd_eval_json_cached(cache, uri, &eval_expr, JIXD_MAX_TIMEOUT_MS)
+            && let Some(md) = format_hex_yaml_hover_markdown(
+                &hex_call.callee_display,
+                hex_call.resolved_display.as_deref(),
+                &val,
+                HEX_YAML_PREVIEW_MAX_LINES,
+            )
+        {
+            return Some(json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": md
+                }
+            }));
+        }
+    }
+
+    let word = word?;
 
     // 2. Live hover for flake / `hex` / `pkgs` / `lib` / `config` / aliased dotted chains (when `jixd` is running)
     if let Some(expr_chain) = dotted {
@@ -6471,8 +7258,371 @@ fn collect_call_arg_findings_for_doc(
     collect_call_arg_findings_with_resolver(ast, text, &mut resolver)
 }
 
-// --- Lexical References (`textDocument/references`) ---
+// --- Workspace-Wide Cross-File Import Helpers ---
 
+fn normalize_path_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonical_or_normalized_path(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| normalize_path_lexical(path))
+}
+
+/// Find the top-level exported `Expr::AttrSet` bindings of a Nix file (unwrapping top-level
+/// lambdas, `let`, `with`, and `assert` expressions).
+fn find_top_level_exported_attrset(ast: &Ast) -> Option<(jix_syntax::Range, bool)> {
+    let mut cur = ast.root;
+    for _ in 0..8 {
+        match ast.expr(cur) {
+            Expr::AttrSet {
+                bindings,
+                is_rec,
+                is_legacy_let: false,
+            } => return Some((bindings, is_rec)),
+            Expr::Lambda { body, .. }
+            | Expr::LetIn { body, .. }
+            | Expr::With { body, .. }
+            | Expr::Assert { body, .. } => {
+                cur = body;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Collect top-level exported static identifier attribute keys `(name, span)` in a Nix file.
+fn collect_top_level_exported_attrs(ast: &Ast, src: &str) -> Vec<(String, Span)> {
+    let Some((bindings, _)) = find_top_level_exported_attrset(ast) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for b in ast.bindings(bindings) {
+        if let Binding::Attr { path, .. } = *b {
+            let segs = ast.attr_segments(path);
+            if let Some(&AttrSegment::Ident(sp)) = segs.first() {
+                out.push((sp.slice(src).to_owned(), sp));
+            }
+        }
+    }
+    out
+}
+
+/// Check if `offset` lies on a top-level exported attribute key (e.g. `foo` in `{ foo = 1; }`).
+fn find_top_level_exported_attr_at(ast: &Ast, src: &str, offset: usize) -> Option<(String, Span)> {
+    let off = offset as u32;
+    let mut best: Option<(String, Span)> = None;
+    for (name, sp) in collect_top_level_exported_attrs(ast, src) {
+        let interior = off >= sp.start && off < sp.end;
+        let boundary = off == sp.end && !sp.is_empty();
+        if !interior && !boundary {
+            continue;
+        }
+        match &best {
+            None => best = Some((name, sp)),
+            Some((_, prev)) => {
+                let prev_interior = off >= prev.start && off < prev.end;
+                if interior && !prev_interior {
+                    best = Some((name, sp));
+                }
+            }
+        }
+    }
+    best
+}
+
+fn static_relative_path_literal(ast: &Ast, id: ExprId) -> Option<String> {
+    let Expr::Path {
+        parts,
+        is_home: false,
+    } = ast.expr(id)
+    else {
+        return None;
+    };
+    let mut s = String::new();
+    for p in ast.string_parts(parts) {
+        match *p {
+            StringPart::Literal(sid) => s.push_str(ast.str(sid)),
+            StringPart::Interp(_) => return None,
+        }
+    }
+    if s.starts_with("./") || s.starts_with("../") {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn is_import_builtin_expr(ast: &Ast, src: &str, id: ExprId) -> bool {
+    match ast.expr(id) {
+        Expr::Ident(sp) => sp.slice(src) == "import",
+        Expr::Select {
+            target,
+            path,
+            default: None,
+        } => {
+            if let Expr::Ident(tsp) = ast.expr(target)
+                && tsp.slice(src) == "builtins"
+            {
+                let segs = ast.attr_segments(path);
+                segs.len() == 1
+                    && attr_segment_static_name(ast, segs[0], src).as_deref() == Some("import")
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// If `expr_id` is `import ./rel.nix` (or `import ./rel.nix { ... }` / `builtins.import ./rel.nix`),
+/// return the resolved canonical/normalized target file path.
+fn resolve_import_target_in_expr(
+    ast: &Ast,
+    src: &str,
+    expr_id: ExprId,
+    importer_dir: &Path,
+) -> Option<PathBuf> {
+    let mut cur = expr_id;
+    for _ in 0..5 {
+        match ast.expr(cur) {
+            Expr::Apply { func, arg } => {
+                if is_import_builtin_expr(ast, src, func)
+                    && let Some(rel) = static_relative_path_literal(ast, arg)
+                {
+                    let mut target = importer_dir.join(&rel);
+                    if target.is_dir() {
+                        target = target.join("default.nix");
+                    }
+                    return Some(canonical_or_normalized_path(&target));
+                }
+                cur = func;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+enum CrossFileAttrRef {
+    /// Direct attribute segment in `m.foo`, `(import ./lib.nix).foo`, or `m ? foo`.
+    SelectIdent(Span),
+    /// Attribute segment in `inherit (import ./lib.nix) foo;` or `inherit (m) foo;`.
+    InheritFromAttr {
+        attr_span: Span,
+        binding_span: Span,
+        binding_idx: usize,
+        from_expr: ExprId,
+    },
+}
+
+/// Find all references to attribute `attr_name` imported from `target_canonical` within a single
+/// workspace `.nix` file (`other_ast`, `other_src`), respecting lexical shadowing via `ScopeAnalysis`.
+fn find_cross_file_attr_refs_in_doc(
+    other_ast: &Ast,
+    other_src: &str,
+    other_path: &Path,
+    target_canonical: &Path,
+    attr_name: &str,
+) -> Vec<CrossFileAttrRef> {
+    let Some(importer_dir) = other_path.parent() else {
+        return Vec::new();
+    };
+
+    let scopes = analyze_scopes(other_ast, other_src);
+
+    // 1. Identify lexical symbols bound to `import ./<target>` (transitively through simple aliases).
+    let mut imported_syms: HashSet<usize> = HashSet::new();
+    for (sym_id, sym) in scopes.symbols.iter().enumerate() {
+        if let Some(rhs) = sym.rhs_expr
+            && resolve_import_target_in_expr(other_ast, other_src, rhs, importer_dir).as_deref()
+                == Some(target_canonical)
+        {
+            imported_syms.insert(sym_id);
+        }
+    }
+    // Propagate through `let alias = m;` aliases (bounded fixed-point).
+    for _ in 0..8 {
+        let mut changed = false;
+        for (sym_id, sym) in scopes.symbols.iter().enumerate() {
+            if imported_syms.contains(&sym_id) {
+                continue;
+            }
+            if let Some(rhs) = sym.rhs_expr
+                && let Expr::Ident(rhs_sp) = other_ast.expr(rhs)
+                && let Some(&target_sym) = scopes.ident_resolutions.get(&rhs_sp)
+                && imported_syms.contains(&target_sym)
+            {
+                imported_syms.insert(sym_id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let expr_matches_target = |expr_id: ExprId| -> bool {
+        if let Expr::Ident(sp) = other_ast.expr(expr_id)
+            && let Some(&sym_id) = scopes.ident_resolutions.get(&sp)
+            && imported_syms.contains(&sym_id)
+        {
+            return true;
+        }
+        resolve_import_target_in_expr(other_ast, other_src, expr_id, importer_dir).as_deref()
+            == Some(target_canonical)
+    };
+
+    let mut refs = Vec::new();
+
+    // 2. Scan `Expr::Select` and `Expr::HasAttr` on imported modules.
+    for expr in &other_ast.exprs {
+        match *expr {
+            Expr::Select { target, path, .. } | Expr::HasAttr { target, path } => {
+                if expr_matches_target(target)
+                    && let Some(&AttrSegment::Ident(sp)) = other_ast.attr_segments(path).first()
+                    && sp.slice(other_src) == attr_name
+                {
+                    refs.push(CrossFileAttrRef::SelectIdent(sp));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Scan `inherit (import ./<target>) foo;` and `inherit (m) foo;` bindings.
+    for (binding_idx, b) in other_ast.bindings.iter().enumerate() {
+        if let Binding::Inherit {
+            from: Some(from_expr),
+            attrs,
+            span: binding_span,
+        } = *b
+            && expr_matches_target(from_expr)
+        {
+            for &seg in other_ast.attr_segments(attrs) {
+                if let AttrSegment::Ident(attr_span) = seg
+                    && attr_span.slice(other_src) == attr_name
+                {
+                    refs.push(CrossFileAttrRef::InheritFromAttr {
+                        attr_span,
+                        binding_span,
+                        binding_idx,
+                        from_expr,
+                    });
+                }
+            }
+        }
+    }
+
+    refs
+}
+
+/// Collect candidate workspace `.nix` files (bounded by `MAX_WORKSPACE_FILES`), overlaying open
+/// editor buffers and excluding the current file itself.
+fn collect_other_workspace_nix_docs(
+    current_uri: &str,
+    current_canonical: &Path,
+    workspace_roots: &[PathBuf],
+    open_docs: &HashMap<String, String>,
+) -> Vec<(String, PathBuf, String)> {
+    let mut docs_out: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut visited_paths: HashSet<PathBuf> = HashSet::new();
+    visited_paths.insert(current_canonical.to_path_buf());
+
+    let files = walk_workspace_nix_files(workspace_roots, MAX_WORKSPACE_FILES);
+    for path in files {
+        let canon = canonical_or_normalized_path(&path);
+        if !visited_paths.insert(canon.clone()) {
+            continue;
+        }
+        let uri = path_to_uri(&path);
+        if uri == current_uri {
+            continue;
+        }
+        let text = if let Some(buf) = open_docs.get(&uri) {
+            buf.clone()
+        } else {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > MAX_WORKSPACE_FILE_BYTES {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            content
+        };
+        docs_out.push((uri, canon, text));
+    }
+
+    for (uri, text) in open_docs {
+        if uri == current_uri {
+            continue;
+        }
+        if docs_out.len() >= MAX_WORKSPACE_FILES {
+            break;
+        }
+        let Some(path) = uri_to_path(uri) else {
+            continue;
+        };
+        let canon = canonical_or_normalized_path(&path);
+        if !visited_paths.insert(canon.clone()) {
+            continue;
+        }
+        docs_out.push((uri.clone(), canon, text.clone()));
+    }
+
+    docs_out.sort_by(|a, b| a.0.cmp(&b.0));
+    docs_out
+}
+
+/// Determine if the cursor targets a top-level exported attribute key (either directly on a
+/// non-rec/rec attrset key or via a `RecAttr` reference whose declaration is a top-level key).
+fn resolve_top_level_exported_attr(
+    ast: &Ast,
+    src: &str,
+    off: usize,
+    scopes: &ScopeAnalysis,
+    local_occ: Option<SymbolOccurrence>,
+) -> Option<(String, Span)> {
+    if let Some(found) = find_top_level_exported_attr_at(ast, src, off) {
+        return Some(found);
+    }
+    if let Some(occ) = local_occ {
+        let sym = &scopes.symbols[occ.symbol_id];
+        if sym.kind == LocalBindingKind::RecAttr {
+            let top_attrs = collect_top_level_exported_attrs(ast, src);
+            for &o in &scopes.occurrences {
+                if o.symbol_id == occ.symbol_id
+                    && o.kind == OccurrenceKind::Decl
+                    && top_attrs
+                        .iter()
+                        .any(|(n, sp)| n == &sym.name && *sp == o.span)
+                {
+                    return Some((sym.name.clone(), o.span));
+                }
+            }
+        }
+    }
+    None
+}
+
+// --- Lexical & Cross-File References (`textDocument/references`) ---
+
+#[cfg(test)]
 fn compute_references(
     uri: &str,
     text: &str,
@@ -6480,50 +7630,118 @@ fn compute_references(
     col: usize,
     include_declaration: bool,
 ) -> Vec<Json> {
+    compute_references_in_workspace(
+        uri,
+        text,
+        line,
+        col,
+        include_declaration,
+        &[],
+        &HashMap::new(),
+    )
+}
+
+fn compute_references_in_workspace(
+    uri: &str,
+    text: &str,
+    line: usize,
+    col: usize,
+    include_declaration: bool,
+    workspace_roots: &[PathBuf],
+    open_docs: &HashMap<String, String>,
+) -> Vec<Json> {
     let Ok(ast) = parse(text) else {
         return Vec::new();
     };
     let off = line_col_to_offset(text, line, col);
     let scopes = analyze_scopes(&ast, text);
-    let Some(target_occ) = scopes.find_occurrence_at(off) else {
-        return Vec::new();
-    };
-    let sym_id = target_occ.symbol_id;
+    let local_occ = scopes.find_occurrence_at(off);
+    let exported_attr = resolve_top_level_exported_attr(&ast, text, off, &scopes, local_occ);
 
-    let mut spans: Vec<Span> = scopes
-        .occurrences
-        .iter()
-        .filter(|occ| {
-            occ.symbol_id == sym_id && (include_declaration || occ.kind != OccurrenceKind::Decl)
-        })
-        .map(|occ| occ.span)
-        .collect();
-    spans.sort_by_key(|sp| (sp.start, sp.end));
-    spans.dedup();
+    let mut locations: Vec<Json> = Vec::new();
+    let mut local_spans: Vec<Span> = Vec::new();
 
-    spans
-        .into_iter()
-        .map(|sp| {
-            json!({
-                "uri": uri,
-                "range": span_to_range_json(text, sp.start as usize, sp.end as usize)
+    if let Some(target_occ) = local_occ {
+        let sym_id = target_occ.symbol_id;
+        for occ in &scopes.occurrences {
+            if occ.symbol_id == sym_id && (include_declaration || occ.kind != OccurrenceKind::Decl)
+            {
+                local_spans.push(occ.span);
+            }
+        }
+    } else if let Some((_, decl_span)) = &exported_attr
+        && include_declaration
+    {
+        local_spans.push(*decl_span);
+    }
+
+    local_spans.sort_by_key(|sp| (sp.start, sp.end));
+    local_spans.dedup();
+    for sp in local_spans {
+        locations.push(json!({
+            "uri": uri,
+            "range": span_to_range_json(text, sp.start as usize, sp.end as usize)
+        }));
+    }
+
+    // Cross-file scan when cursor is on a top-level exported attribute key.
+    if let Some((attr_name, _)) = exported_attr
+        && let Some(cur_path) = uri_to_path(uri)
+    {
+        let target_canonical = canonical_or_normalized_path(&cur_path);
+        for (other_uri, other_path, other_text) in
+            collect_other_workspace_nix_docs(uri, &target_canonical, workspace_roots, open_docs)
+        {
+            let Ok(other_ast) = parse(&other_text) else {
+                continue;
+            };
+            let mut spans: Vec<Span> = find_cross_file_attr_refs_in_doc(
+                &other_ast,
+                &other_text,
+                &other_path,
+                &target_canonical,
+                &attr_name,
+            )
+            .into_iter()
+            .map(|r| match r {
+                CrossFileAttrRef::SelectIdent(sp)
+                | CrossFileAttrRef::InheritFromAttr { attr_span: sp, .. } => sp,
             })
-        })
-        .collect()
+            .collect();
+            spans.sort_by_key(|sp| (sp.start, sp.end));
+            spans.dedup();
+            for sp in spans {
+                locations.push(json!({
+                    "uri": other_uri,
+                    "range": span_to_range_json(&other_text, sp.start as usize, sp.end as usize)
+                }));
+            }
+        }
+    }
+
+    locations
 }
 
-// --- Safe Rename (`textDocument/prepareRename` & `textDocument/rename`) ---
+// --- Safe Single-File & Cross-File Rename (`textDocument/prepareRename` & `textDocument/rename`) ---
 
 fn compute_prepare_rename(text: &str, line: usize, col: usize) -> Option<Json> {
     let ast = parse(text).ok()?;
     let off = line_col_to_offset(text, line, col);
     let scopes = analyze_scopes(&ast, text);
-    let occ = scopes.find_occurrence_at(off)?;
-    let sym = &scopes.symbols[occ.symbol_id];
-    Some(json!({
-        "range": span_to_range_json(text, occ.span.start as usize, occ.span.end as usize),
-        "placeholder": sym.name
-    }))
+    if let Some(occ) = scopes.find_occurrence_at(off) {
+        let sym = &scopes.symbols[occ.symbol_id];
+        return Some(json!({
+            "range": span_to_range_json(text, occ.span.start as usize, occ.span.end as usize),
+            "placeholder": sym.name
+        }));
+    }
+    if let Some((name, sp)) = find_top_level_exported_attr_at(&ast, text, off) {
+        return Some(json!({
+            "range": span_to_range_json(text, sp.start as usize, sp.end as usize),
+            "placeholder": name
+        }));
+    }
+    None
 }
 
 fn rewrite_inherit_binding(
@@ -6556,12 +7774,25 @@ fn rewrite_inherit_binding(
     }
 }
 
+#[cfg(test)]
 fn compute_rename(
     uri: &str,
     text: &str,
     line: usize,
     col: usize,
     new_name: &str,
+) -> Result<Option<Json>, String> {
+    compute_rename_in_workspace(uri, text, line, col, new_name, &[], &HashMap::new())
+}
+
+fn compute_rename_in_workspace(
+    uri: &str,
+    text: &str,
+    line: usize,
+    col: usize,
+    new_name: &str,
+    workspace_roots: &[PathBuf],
+    open_docs: &HashMap<String, String>,
 ) -> Result<Option<Json>, String> {
     if !is_bare_nix_attr_ident(new_name) {
         return Err(format!("invalid Nix identifier `{new_name}`"));
@@ -6571,13 +7802,18 @@ fn compute_rename(
     };
     let off = line_col_to_offset(text, line, col);
     let scopes = analyze_scopes(&ast, text);
-    let Some(target_occ) = scopes.find_occurrence_at(off) else {
+    let local_occ = scopes.find_occurrence_at(off);
+    let exported_attr = resolve_top_level_exported_attr(&ast, text, off, &scopes, local_occ);
+
+    let old_name = if let Some(occ) = local_occ {
+        scopes.symbols[occ.symbol_id].name.clone()
+    } else if let Some((ref name, _)) = exported_attr {
+        name.clone()
+    } else {
         return Ok(None);
     };
-    let sym_id = target_occ.symbol_id;
-    let sym = &scopes.symbols[sym_id];
 
-    if sym.name == new_name {
+    if old_name == new_name {
         return Ok(Some(json!({ "changes": {} })));
     }
 
@@ -6585,86 +7821,102 @@ fn compute_rename(
     let mut inherit_self_groups: HashMap<usize, (Span, HashSet<Span>)> = HashMap::new();
     let mut inherit_decl_handled = false;
 
-    for &occ in &scopes.occurrences {
-        if occ.symbol_id != sym_id {
-            continue;
-        }
-        match occ.kind {
-            OccurrenceKind::IdentRef => {
-                raw_edits.push((
-                    occ.span.start as usize,
-                    occ.span.end as usize,
-                    new_name.to_owned(),
-                ));
+    if let Some(target_occ) = local_occ {
+        let sym_id = target_occ.symbol_id;
+        let sym = &scopes.symbols[sym_id];
+
+        for &occ in &scopes.occurrences {
+            if occ.symbol_id != sym_id {
+                continue;
             }
-            OccurrenceKind::InheritSelfRef {
-                binding_span,
-                binding_idx,
-            } => {
-                inherit_self_groups
-                    .entry(binding_idx)
-                    .or_insert_with(|| (binding_span, HashSet::new()))
-                    .1
-                    .insert(occ.span);
-            }
-            OccurrenceKind::Decl => match sym.kind {
-                LocalBindingKind::LetInherit {
-                    binding_span,
-                    binding_idx,
-                    from_expr,
-                }
-                | LocalBindingKind::RecInherit {
-                    binding_span,
-                    binding_idx,
-                    from_expr,
-                } => {
-                    if !inherit_decl_handled {
-                        inherit_decl_handled = true;
-                        let mut removed = HashSet::new();
-                        removed.insert(occ.span);
-                        let expanded = if let Some(from_id) = from_expr {
-                            let from_raw = ast.span(from_id).slice(text);
-                            let from_access = match ast.expr(from_id) {
-                                Expr::Ident(_) | Expr::Select { default: None, .. } => {
-                                    from_raw.to_owned()
-                                }
-                                _ => format!("({from_raw})"),
-                            };
-                            let attr_seg = nix_format_attr_segment(&sym.name);
-                            format!("{new_name} = {from_access}.{attr_seg};")
-                        } else {
-                            format!("{new_name} = {};", sym.name)
-                        };
-                        let replacement =
-                            rewrite_inherit_binding(&ast, text, binding_idx, &removed, &expanded);
-                        raw_edits.push((
-                            binding_span.start as usize,
-                            binding_span.end as usize,
-                            replacement,
-                        ));
-                    }
-                }
-                _ => {
+            match occ.kind {
+                OccurrenceKind::IdentRef => {
                     raw_edits.push((
                         occ.span.start as usize,
                         occ.span.end as usize,
                         new_name.to_owned(),
                     ));
                 }
-            },
+                OccurrenceKind::InheritSelfRef {
+                    binding_span,
+                    binding_idx,
+                } => {
+                    inherit_self_groups
+                        .entry(binding_idx)
+                        .or_insert_with(|| (binding_span, HashSet::new()))
+                        .1
+                        .insert(occ.span);
+                }
+                OccurrenceKind::Decl => match sym.kind {
+                    LocalBindingKind::LetInherit {
+                        binding_span,
+                        binding_idx,
+                        from_expr,
+                    }
+                    | LocalBindingKind::RecInherit {
+                        binding_span,
+                        binding_idx,
+                        from_expr,
+                    } => {
+                        if !inherit_decl_handled {
+                            inherit_decl_handled = true;
+                            let mut removed = HashSet::new();
+                            removed.insert(occ.span);
+                            let expanded = if let Some(from_id) = from_expr {
+                                let from_raw = ast.span(from_id).slice(text);
+                                let from_access = match ast.expr(from_id) {
+                                    Expr::Ident(_) | Expr::Select { default: None, .. } => {
+                                        from_raw.to_owned()
+                                    }
+                                    _ => format!("({from_raw})"),
+                                };
+                                let attr_seg = nix_format_attr_segment(&sym.name);
+                                format!("{new_name} = {from_access}.{attr_seg};")
+                            } else {
+                                format!("{new_name} = {};", sym.name)
+                            };
+                            let replacement = rewrite_inherit_binding(
+                                &ast,
+                                text,
+                                binding_idx,
+                                &removed,
+                                &expanded,
+                            );
+                            raw_edits.push((
+                                binding_span.start as usize,
+                                binding_span.end as usize,
+                                replacement,
+                            ));
+                        }
+                    }
+                    _ => {
+                        raw_edits.push((
+                            occ.span.start as usize,
+                            occ.span.end as usize,
+                            new_name.to_owned(),
+                        ));
+                    }
+                },
+            }
         }
-    }
 
-    for (binding_idx, (binding_span, removed_spans)) in inherit_self_groups {
-        // Keep the exported attribute name identical (`old = newName;`) so attrset semantics stay 100% valid!
-        let attr_key = nix_format_attr_segment(&sym.name);
-        let expanded = format!("{attr_key} = {new_name};");
-        let replacement =
-            rewrite_inherit_binding(&ast, text, binding_idx, &removed_spans, &expanded);
+        for (binding_idx, (binding_span, removed_spans)) in inherit_self_groups {
+            // Keep the exported attribute name identical (`old = newName;`) so attrset semantics stay 100% valid!
+            let attr_key = nix_format_attr_segment(&sym.name);
+            let expanded = format!("{attr_key} = {new_name};");
+            let replacement =
+                rewrite_inherit_binding(&ast, text, binding_idx, &removed_spans, &expanded);
+            raw_edits.push((
+                binding_span.start as usize,
+                binding_span.end as usize,
+                replacement,
+            ));
+        }
+    } else if let Some((_, decl_span)) = &exported_attr {
         raw_edits.push((
-            binding_span.start as usize,
-            binding_span.end as usize,
-            replacement,
+            decl_span.start as usize,
+            decl_span.end as usize,
+            new_name.to_owned(),
         ));
     }
 
@@ -6683,6 +7935,92 @@ fn compute_rename(
 
     let mut changes = serde_json::Map::new();
     changes.insert(uri.to_owned(), Json::Array(text_edits));
+
+    // Cross-file rename edits when renaming a top-level exported attribute key.
+    if let Some((attr_name, _)) = exported_attr
+        && let Some(cur_path) = uri_to_path(uri)
+    {
+        let target_canonical = canonical_or_normalized_path(&cur_path);
+        for (other_uri, other_path, other_text) in
+            collect_other_workspace_nix_docs(uri, &target_canonical, workspace_roots, open_docs)
+        {
+            let Ok(other_ast) = parse(&other_text) else {
+                continue;
+            };
+            let xrefs = find_cross_file_attr_refs_in_doc(
+                &other_ast,
+                &other_text,
+                &other_path,
+                &target_canonical,
+                &attr_name,
+            );
+            if xrefs.is_empty() {
+                continue;
+            }
+            let mut file_edits: Vec<(usize, usize, String)> = Vec::new();
+            let mut inherit_groups: HashMap<usize, (Span, ExprId, HashSet<Span>)> = HashMap::new();
+
+            for xref in xrefs {
+                match xref {
+                    CrossFileAttrRef::SelectIdent(sp) => {
+                        file_edits.push((sp.start as usize, sp.end as usize, new_name.to_owned()));
+                    }
+                    CrossFileAttrRef::InheritFromAttr {
+                        attr_span,
+                        binding_span,
+                        binding_idx,
+                        from_expr,
+                    } => {
+                        inherit_groups
+                            .entry(binding_idx)
+                            .or_insert_with(|| (binding_span, from_expr, HashSet::new()))
+                            .2
+                            .insert(attr_span);
+                    }
+                }
+            }
+
+            for (binding_idx, (binding_span, from_expr, removed_spans)) in inherit_groups {
+                let from_raw = other_ast.span(from_expr).slice(&other_text);
+                let from_access = match other_ast.expr(from_expr) {
+                    Expr::Ident(_) | Expr::Select { default: None, .. } => from_raw.to_owned(),
+                    _ => format!("({from_raw})"),
+                };
+                let local_key = nix_format_attr_segment(&attr_name);
+                let new_seg = nix_format_attr_segment(new_name);
+                let expanded = format!("{local_key} = {from_access}.{new_seg};");
+                let replacement = rewrite_inherit_binding(
+                    &other_ast,
+                    &other_text,
+                    binding_idx,
+                    &removed_spans,
+                    &expanded,
+                );
+                file_edits.push((
+                    binding_span.start as usize,
+                    binding_span.end as usize,
+                    replacement,
+                ));
+            }
+
+            file_edits.sort_by_key(|(s, e, _)| (*s, *e));
+            file_edits.dedup();
+
+            if !file_edits.is_empty() {
+                let edits_json: Vec<Json> = file_edits
+                    .into_iter()
+                    .map(|(s, e, rep)| {
+                        json!({
+                            "range": span_to_range_json(&other_text, s, e),
+                            "newText": rep
+                        })
+                    })
+                    .collect();
+                changes.insert(other_uri, Json::Array(edits_json));
+            }
+        }
+    }
+
     Ok(Some(json!({ "changes": changes })))
 }
 
@@ -7019,6 +8357,762 @@ fn compute_inlay_hints_for_doc(
     };
 
     compute_inlay_hints_with_preview_fn(text, req_start, req_end, &mut preview_fn)
+}
+
+// --- Semantic Highlighting (`textDocument/semanticTokens/full`) ---
+
+const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "namespace", // 0
+    "variable",  // 1
+    "parameter", // 2
+    "property",  // 3
+    "function",  // 4
+    "keyword",   // 5
+    "string",    // 6
+    "number",    // 7
+    "operator",  // 8
+    "macro",     // 9
+];
+
+const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &[
+    "declaration",    // bit 0
+    "defaultLibrary", // bit 1
+    "readonly",       // bit 2
+];
+
+const ST_NAMESPACE: u32 = 0;
+const ST_VARIABLE: u32 = 1;
+const ST_PARAMETER: u32 = 2;
+const ST_PROPERTY: u32 = 3;
+const ST_FUNCTION: u32 = 4;
+const ST_KEYWORD: u32 = 5;
+const ST_STRING: u32 = 6;
+const ST_NUMBER: u32 = 7;
+const ST_OPERATOR: u32 = 8;
+const ST_MACRO: u32 = 9;
+
+const SM_DECLARATION: u32 = 1 << 0;
+const SM_DEFAULT_LIBRARY: u32 = 1 << 1;
+const SM_READONLY: u32 = 1 << 2;
+
+fn semantic_tokens_provider_json() -> Json {
+    json!({
+        "legend": {
+            "tokenTypes": SEMANTIC_TOKEN_TYPES,
+            "tokenModifiers": SEMANTIC_TOKEN_MODIFIERS
+        },
+        "full": true
+    })
+}
+
+struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self { line_starts }
+    }
+
+    fn line_col_utf16(&self, text: &str, byte_offset: usize) -> (u32, u32) {
+        let off = byte_offset.min(text.len());
+        let line = match self.line_starts.binary_search(&off) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line_start = self.line_starts[line];
+        let col = text[line_start..off].encode_utf16().count();
+        (line as u32, col as u32)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RawSemanticToken {
+    start: usize,
+    end: usize,
+    token_type: u32,
+    modifiers: u32,
+    priority: u8,
+}
+
+fn is_dsl_namespace_root(name: &str) -> bool {
+    matches!(
+        name,
+        "hex" | "pkgs" | "lib" | "config" | "inputs" | "self" | "options"
+    )
+}
+
+struct SemanticTokenCollector<'a> {
+    ast: &'a Ast,
+    src: &'a str,
+    scopes: &'a ScopeAnalysis,
+    namespace_syms: HashSet<usize>,
+    decl_sym_by_span: HashMap<Span, usize>,
+    inherit_ref_by_span: HashMap<Span, usize>,
+    tokens: Vec<RawSemanticToken>,
+}
+
+impl<'a> SemanticTokenCollector<'a> {
+    fn new(ast: &'a Ast, src: &'a str, scopes: &'a ScopeAnalysis) -> Self {
+        let mut decl_sym_by_span = HashMap::new();
+        let mut inherit_ref_by_span = HashMap::new();
+        for &occ in &scopes.occurrences {
+            match occ.kind {
+                OccurrenceKind::Decl => {
+                    decl_sym_by_span.insert(occ.span, occ.symbol_id);
+                }
+                OccurrenceKind::InheritSelfRef { .. } => {
+                    inherit_ref_by_span.insert(occ.span, occ.symbol_id);
+                }
+                OccurrenceKind::IdentRef => {}
+            }
+        }
+
+        // Identify top-level flake/DSL namespace parameters (`hex`, `pkgs`, `lib`, `config`, etc.).
+        let mut namespace_syms = HashSet::new();
+        let mut cur = ast.root;
+        for _ in 0..4 {
+            match ast.expr(cur) {
+                Expr::Lambda { param, .. } => {
+                    match param {
+                        Param::Ident(sp) => {
+                            if is_dsl_namespace_root(sp.slice(src))
+                                && let Some(&sym_id) = decl_sym_by_span.get(&sp)
+                            {
+                                namespace_syms.insert(sym_id);
+                            }
+                        }
+                        Param::Pattern { bind, formals, .. } => {
+                            for fp in ast.formal_params(formals) {
+                                if is_dsl_namespace_root(fp.name.slice(src))
+                                    && let Some(&sym_id) = decl_sym_by_span.get(&fp.name)
+                                {
+                                    namespace_syms.insert(sym_id);
+                                }
+                            }
+                            if let Some(b_sp) = bind
+                                && is_dsl_namespace_root(b_sp.slice(src))
+                                && let Some(&sym_id) = decl_sym_by_span.get(&b_sp)
+                            {
+                                namespace_syms.insert(sym_id);
+                            }
+                        }
+                    }
+                    break;
+                }
+                Expr::LetIn { body, .. } | Expr::With { body, .. } | Expr::Assert { body, .. } => {
+                    cur = body;
+                }
+                _ => break,
+            }
+        }
+
+        Self {
+            ast,
+            src,
+            scopes,
+            namespace_syms,
+            decl_sym_by_span,
+            inherit_ref_by_span,
+            tokens: Vec::new(),
+        }
+    }
+
+    fn push_span(&mut self, span: Span, token_type: u32, modifiers: u32) {
+        let s = span.start as usize;
+        let e = (span.end as usize).min(self.src.len());
+        if s < e {
+            self.tokens.push(RawSemanticToken {
+                start: s,
+                end: e,
+                token_type,
+                modifiers,
+                priority: 0,
+            });
+        }
+    }
+
+    fn classify_symbol(&self, sym_id: usize) -> (u32, u32) {
+        if self.namespace_syms.contains(&sym_id) {
+            return (ST_NAMESPACE, 0);
+        }
+        let sym = &self.scopes.symbols[sym_id];
+        match sym.kind {
+            LocalBindingKind::LambdaIdent
+            | LocalBindingKind::LambdaFormal
+            | LocalBindingKind::LambdaBind => (ST_PARAMETER, 0),
+            LocalBindingKind::LetAttr | LocalBindingKind::RecAttr => {
+                if sym
+                    .rhs_expr
+                    .is_some_and(|rhs| matches!(self.ast.expr(rhs), Expr::Lambda { .. }))
+                {
+                    (ST_FUNCTION, 0)
+                } else {
+                    (ST_VARIABLE, 0)
+                }
+            }
+            LocalBindingKind::LetInherit { from_expr, .. }
+            | LocalBindingKind::RecInherit { from_expr, .. } => {
+                if let Some(from_id) = from_expr
+                    && let Expr::Ident(fsp) = self.ast.expr(from_id)
+                    && fsp.slice(self.src) == "builtins"
+                    && let Some(doc) = lookup_builtin_doc(&sym.name)
+                {
+                    return if doc.is_constant {
+                        (ST_VARIABLE, SM_DEFAULT_LIBRARY | SM_READONLY)
+                    } else {
+                        (ST_FUNCTION, SM_DEFAULT_LIBRARY)
+                    };
+                }
+                (ST_VARIABLE, 0)
+            }
+        }
+    }
+
+    fn classify_free_ident(&self, name: &str, with_depth: usize) -> (u32, u32) {
+        if name == "builtins" {
+            return (ST_NAMESPACE, SM_DEFAULT_LIBRARY);
+        }
+        if matches!(name, "true" | "false" | "null") {
+            return (ST_KEYWORD, SM_READONLY);
+        }
+        if let Some(doc) = lookup_builtin_doc(name)
+            && doc.top_level
+        {
+            return if doc.is_constant {
+                (ST_VARIABLE, SM_DEFAULT_LIBRARY | SM_READONLY)
+            } else {
+                (ST_FUNCTION, SM_DEFAULT_LIBRARY)
+            };
+        }
+        if with_depth > 0 {
+            return (ST_MACRO, 0);
+        }
+        if is_dsl_namespace_root(name) {
+            return (ST_NAMESPACE, 0);
+        }
+        (ST_VARIABLE, 0)
+    }
+
+    fn visit_string_or_path(
+        &mut self,
+        full_span: Span,
+        parts: jix_syntax::Range,
+        with_depth: usize,
+    ) {
+        let pslice = self.ast.string_parts(parts);
+        let interps: Vec<ExprId> = pslice
+            .iter()
+            .filter_map(|p| match *p {
+                StringPart::Interp(e) => Some(e),
+                StringPart::Literal(_) => None,
+            })
+            .collect();
+
+        if interps.is_empty() {
+            self.push_span(full_span, ST_STRING, 0);
+            return;
+        }
+
+        let bytes = self.src.as_bytes();
+        let full_start = full_span.start as usize;
+        let full_end = (full_span.end as usize).min(bytes.len());
+        let mut cursor = full_start;
+
+        for e in interps {
+            let esp = self.ast.span(e);
+            let e_start = esp.start as usize;
+            let e_end = (esp.end as usize).min(full_end);
+
+            // Walk backward from `e_start` over whitespace to locate `${`.
+            let mut open_pos = e_start;
+            while open_pos > cursor && bytes[open_pos - 1].is_ascii_whitespace() {
+                open_pos -= 1;
+            }
+            if open_pos >= 2 && bytes[open_pos - 2] == b'$' && bytes[open_pos - 1] == b'{' {
+                open_pos -= 2;
+            }
+            if cursor < open_pos {
+                self.push_span(Span::new(cursor as u32, open_pos as u32), ST_STRING, 0);
+            }
+
+            self.visit_expr(e, with_depth);
+
+            // Walk forward from `e_end` over whitespace to locate closing `}`.
+            let mut close_pos = e_end;
+            while close_pos < full_end && bytes[close_pos].is_ascii_whitespace() {
+                close_pos += 1;
+            }
+            if close_pos < full_end && bytes[close_pos] == b'}' {
+                close_pos += 1;
+            }
+            cursor = close_pos.max(cursor);
+        }
+
+        if cursor < full_end {
+            self.push_span(Span::new(cursor as u32, full_end as u32), ST_STRING, 0);
+        }
+    }
+
+    fn visit_attr_segments(
+        &mut self,
+        path: jix_syntax::Range,
+        is_builtins_target: bool,
+        is_decl: bool,
+        with_depth: usize,
+    ) {
+        let segs = self.ast.attr_segments(path);
+        for (idx, seg) in segs.iter().enumerate() {
+            match *seg {
+                AttrSegment::Ident(sp) => {
+                    if idx == 0 && is_builtins_target {
+                        let name = sp.slice(self.src);
+                        if let Some(doc) = lookup_builtin_doc(name) {
+                            let (tt, mods) = if doc.is_constant {
+                                (ST_VARIABLE, SM_DEFAULT_LIBRARY | SM_READONLY)
+                            } else {
+                                (ST_FUNCTION, SM_DEFAULT_LIBRARY)
+                            };
+                            self.push_span(sp, tt, mods);
+                            continue;
+                        }
+                    }
+                    let mods = if is_decl { SM_DECLARATION } else { 0 };
+                    self.push_span(sp, ST_PROPERTY, mods);
+                }
+                AttrSegment::String { parts, span } => {
+                    self.visit_string_or_path(span, parts, with_depth);
+                }
+                AttrSegment::Dynamic { expr, .. } => {
+                    self.visit_expr(expr, with_depth);
+                }
+            }
+        }
+    }
+
+    fn visit_bindings(
+        &mut self,
+        bindings: jix_syntax::Range,
+        is_recursive: bool,
+        with_depth: usize,
+    ) {
+        for b in self.ast.bindings(bindings) {
+            match *b {
+                Binding::Attr { path, value, .. } => {
+                    let segs = self.ast.attr_segments(path);
+                    if is_recursive && let Some(&AttrSegment::Ident(first_sp)) = segs.first() {
+                        if let Some(&sym_id) = self.decl_sym_by_span.get(&first_sp) {
+                            let (tt, mods) = self.classify_symbol(sym_id);
+                            self.push_span(first_sp, tt, mods | SM_DECLARATION);
+                        } else {
+                            self.push_span(first_sp, ST_VARIABLE, SM_DECLARATION);
+                        }
+                        for seg in segs.iter().skip(1) {
+                            match *seg {
+                                AttrSegment::Ident(sp) => {
+                                    self.push_span(sp, ST_PROPERTY, SM_DECLARATION);
+                                }
+                                AttrSegment::String { parts, span } => {
+                                    self.visit_string_or_path(span, parts, with_depth);
+                                }
+                                AttrSegment::Dynamic { expr, .. } => {
+                                    self.visit_expr(expr, with_depth);
+                                }
+                            }
+                        }
+                    } else {
+                        self.visit_attr_segments(path, false, true, with_depth);
+                    }
+                    self.visit_expr(value, with_depth);
+                }
+                Binding::Inherit { from, attrs, .. } => {
+                    let from_is_builtins = from.is_some_and(|f| {
+                        matches!(self.ast.expr(f), Expr::Ident(sp) if sp.slice(self.src) == "builtins")
+                    });
+                    if let Some(from_id) = from {
+                        self.visit_expr(from_id, with_depth);
+                    }
+                    for seg in self.ast.attr_segments(attrs) {
+                        match *seg {
+                            AttrSegment::Ident(sp) => {
+                                if is_recursive {
+                                    if let Some(&sym_id) = self.decl_sym_by_span.get(&sp) {
+                                        let (tt, mods) = self.classify_symbol(sym_id);
+                                        self.push_span(sp, tt, mods | SM_DECLARATION);
+                                    } else {
+                                        self.push_span(sp, ST_VARIABLE, SM_DECLARATION);
+                                    }
+                                } else if from.is_none() {
+                                    if let Some(&sym_id) = self.inherit_ref_by_span.get(&sp) {
+                                        let (tt, mods) = self.classify_symbol(sym_id);
+                                        self.push_span(sp, tt, mods);
+                                    } else {
+                                        let (tt, mods) = self
+                                            .classify_free_ident(sp.slice(self.src), with_depth);
+                                        self.push_span(sp, tt, mods);
+                                    }
+                                } else if from_is_builtins
+                                    && let Some(doc) = lookup_builtin_doc(sp.slice(self.src))
+                                {
+                                    let (tt, mods) = if doc.is_constant {
+                                        (ST_VARIABLE, SM_DEFAULT_LIBRARY | SM_READONLY)
+                                    } else {
+                                        (ST_FUNCTION, SM_DEFAULT_LIBRARY)
+                                    };
+                                    self.push_span(sp, tt, mods);
+                                } else {
+                                    self.push_span(sp, ST_PROPERTY, 0);
+                                }
+                            }
+                            AttrSegment::String { parts, span } => {
+                                self.visit_string_or_path(span, parts, with_depth);
+                            }
+                            AttrSegment::Dynamic { expr, .. } => {
+                                self.visit_expr(expr, with_depth);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, id: ExprId, with_depth: usize) {
+        let span = self.ast.span(id);
+        match self.ast.expr(id) {
+            Expr::Int(_) | Expr::Float(_) => {
+                self.push_span(span, ST_NUMBER, 0);
+            }
+            Expr::SearchPath(_) | Expr::Uri(_) => {
+                self.push_span(span, ST_STRING, 0);
+            }
+            Expr::String(parts) | Expr::Path { parts, .. } => {
+                self.visit_string_or_path(span, parts, with_depth);
+            }
+            Expr::Ident(sp) => {
+                if let Some(&sym_id) = self.scopes.ident_resolutions.get(&sp) {
+                    let (tt, mods) = self.classify_symbol(sym_id);
+                    self.push_span(sp, tt, mods);
+                } else {
+                    let (tt, mods) = self.classify_free_ident(sp.slice(self.src), with_depth);
+                    self.push_span(sp, tt, mods);
+                }
+            }
+            Expr::List(items) => {
+                for &e in self.ast.expr_list(items) {
+                    self.visit_expr(e, with_depth);
+                }
+            }
+            Expr::Unary { operand, .. } => {
+                self.visit_expr(operand, with_depth);
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.visit_expr(lhs, with_depth);
+                self.visit_expr(rhs, with_depth);
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.visit_expr(cond, with_depth);
+                self.visit_expr(then_branch, with_depth);
+                self.visit_expr(else_branch, with_depth);
+            }
+            Expr::Assert { cond, body } => {
+                self.visit_expr(cond, with_depth);
+                self.visit_expr(body, with_depth);
+            }
+            Expr::With { env, body } => {
+                self.visit_expr(env, with_depth);
+                self.visit_expr(body, with_depth + 1);
+            }
+            Expr::Select {
+                target,
+                path,
+                default,
+            } => {
+                let target_is_builtins = matches!(
+                    self.ast.expr(target),
+                    Expr::Ident(sp) if sp.slice(self.src) == "builtins"
+                );
+                self.visit_expr(target, with_depth);
+                self.visit_attr_segments(path, target_is_builtins, false, with_depth);
+                if let Some(d) = default {
+                    self.visit_expr(d, with_depth);
+                }
+            }
+            Expr::HasAttr { target, path } => {
+                self.visit_expr(target, with_depth);
+                self.visit_attr_segments(path, false, false, with_depth);
+            }
+            Expr::Apply { func, arg } => {
+                self.visit_expr(func, with_depth);
+                self.visit_expr(arg, with_depth);
+            }
+            Expr::Lambda { param, body } => {
+                match param {
+                    Param::Ident(sp) => {
+                        let (tt, mods) = self
+                            .decl_sym_by_span
+                            .get(&sp)
+                            .map(|&sid| self.classify_symbol(sid))
+                            .unwrap_or((ST_PARAMETER, 0));
+                        self.push_span(sp, tt, mods | SM_DECLARATION);
+                    }
+                    Param::Pattern { bind, formals, .. } => {
+                        for fp in self.ast.formal_params(formals) {
+                            let (tt, mods) = self
+                                .decl_sym_by_span
+                                .get(&fp.name)
+                                .map(|&sid| self.classify_symbol(sid))
+                                .unwrap_or((ST_PARAMETER, 0));
+                            self.push_span(fp.name, tt, mods | SM_DECLARATION);
+                            if let Some(def) = fp.default {
+                                self.visit_expr(def, with_depth);
+                            }
+                        }
+                        if let Some(b_sp) = bind {
+                            let (tt, mods) = self
+                                .decl_sym_by_span
+                                .get(&b_sp)
+                                .map(|&sid| self.classify_symbol(sid))
+                                .unwrap_or((ST_PARAMETER, 0));
+                            self.push_span(b_sp, tt, mods | SM_DECLARATION);
+                        }
+                    }
+                }
+                self.visit_expr(body, with_depth);
+            }
+            Expr::LetIn { bindings, body } => {
+                self.visit_bindings(bindings, true, with_depth);
+                self.visit_expr(body, with_depth);
+            }
+            Expr::AttrSet {
+                is_rec,
+                is_legacy_let,
+                bindings,
+            } => {
+                self.visit_bindings(bindings, is_rec || is_legacy_let, with_depth);
+            }
+        }
+    }
+}
+
+/// Scan Nix keywords and operators (respecting comments, strings, interpolations, and paths)
+/// at lower priority (`1`) so AST-classified tokens (`0`, e.g. attrset key `or` or path `/`) win.
+fn collect_lex_keywords_and_operators(src: &str, out: &mut Vec<RawSemanticToken>) {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut modes = vec![LexMode::Code { brace_depth: 0 }];
+
+    while i < len {
+        match *modes.last().unwrap_or(&LexMode::Code { brace_depth: 0 }) {
+            LexMode::DoubleString => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                    modes.push(LexMode::Code { brace_depth: 0 });
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    modes.pop();
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            LexMode::IndentedString => {
+                if bytes[i] == b'\'' && i + 1 < len && bytes[i + 1] == b'\'' {
+                    if i + 2 < len && matches!(bytes[i + 2], b'\'' | b'$') {
+                        i += 3;
+                    } else if i + 2 < len && bytes[i + 2] == b'\\' {
+                        i = (i + 4).min(len);
+                    } else {
+                        modes.pop();
+                        i += 2;
+                    }
+                } else if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                    modes.push(LexMode::Code { brace_depth: 0 });
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            LexMode::Code { brace_depth } => {
+                let b = bytes[i];
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                if b == b'#' {
+                    while i < len && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if b == b'"' {
+                    modes.push(LexMode::DoubleString);
+                    i += 1;
+                    continue;
+                }
+                if b == b'\'' && i + 1 < len && bytes[i + 1] == b'\'' {
+                    modes.push(LexMode::IndentedString);
+                    i += 2;
+                    continue;
+                }
+                if b == b'{' {
+                    if let Some(LexMode::Code { brace_depth: d }) = modes.last_mut() {
+                        *d += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'}' {
+                    if brace_depth == 0 && modes.len() > 1 {
+                        modes.pop();
+                    } else if let Some(LexMode::Code { brace_depth: d }) = modes.last_mut() {
+                        *d = d.saturating_sub(1);
+                    }
+                    i += 1;
+                    continue;
+                }
+                // Identifiers & keywords
+                if is_nix_ident_start(b) {
+                    let start = i;
+                    i += 1;
+                    while i < len && is_nix_ident_cont(bytes[i]) {
+                        i += 1;
+                    }
+                    let word = &src[start..i];
+                    if NIX_KEYWORDS.contains(&word) {
+                        out.push(RawSemanticToken {
+                            start,
+                            end: i,
+                            token_type: ST_KEYWORD,
+                            modifiers: 0,
+                            priority: 1,
+                        });
+                    }
+                    continue;
+                }
+                // Two-character operators (`//`, `++`, `==`, `!=`, `<=`, `>=`, `&&`, `||`, `->`)
+                if i + 1 < len {
+                    let two = &bytes[i..i + 2];
+                    if matches!(
+                        two,
+                        b"//" | b"++" | b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||" | b"->"
+                    ) {
+                        out.push(RawSemanticToken {
+                            start: i,
+                            end: i + 2,
+                            token_type: ST_OPERATOR,
+                            modifiers: 0,
+                            priority: 1,
+                        });
+                        i += 2;
+                        continue;
+                    }
+                }
+                // Single-character operators
+                if matches!(b, b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'!' | b'?') {
+                    out.push(RawSemanticToken {
+                        start: i,
+                        end: i + 1,
+                        token_type: ST_OPERATOR,
+                        modifiers: 0,
+                        priority: 1,
+                    });
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Compute delta-encoded LSP semantic tokens (`[deltaLine, deltaStart, length, tokenType, tokenModifiers]`)
+/// for a Nix source document.
+fn compute_semantic_tokens_full(text: &str) -> Vec<u32> {
+    let Ok(ast) = parse(text) else {
+        return Vec::new();
+    };
+    let scopes = analyze_scopes(&ast, text);
+    let mut collector = SemanticTokenCollector::new(&ast, text, &scopes);
+    collector.visit_expr(ast.root, 0);
+    let mut raw = collector.tokens;
+    collect_lex_keywords_and_operators(text, &mut raw);
+
+    // Sort by `(start, priority, end)` so AST tokens (`priority == 0`) always beat lexical fallbacks.
+    raw.sort_by_key(|t| (t.start, t.priority, t.end));
+
+    // Eliminate overlaps cleanly (keeping the earlier / higher-priority span).
+    let mut non_overlapping: Vec<RawSemanticToken> = Vec::with_capacity(raw.len());
+    let mut last_end = 0usize;
+    for tok in raw {
+        if tok.start >= tok.end || tok.start < last_end {
+            continue;
+        }
+        last_end = tok.end;
+        non_overlapping.push(tok);
+    }
+
+    // Split any multiline token into single-line UTF-16 tokens and delta-encode per LSP spec.
+    let line_index = LineIndex::new(text);
+    let mut data: Vec<u32> = Vec::with_capacity(non_overlapping.len() * 5);
+    let mut prev_line = 0u32;
+    let mut prev_col = 0u32;
+
+    for tok in non_overlapping {
+        let mut seg_start = tok.start;
+        while seg_start < tok.end {
+            let slice = &text[seg_start..tok.end];
+            let nl_rel = slice.find('\n');
+            let seg_end = match nl_rel {
+                Some(rel) => seg_start + rel,
+                None => tok.end,
+            };
+            let trimmed_end = if seg_end > seg_start && text.as_bytes()[seg_end - 1] == b'\r' {
+                seg_end - 1
+            } else {
+                seg_end
+            };
+            if trimmed_end > seg_start {
+                let len_utf16 = text[seg_start..trimmed_end].encode_utf16().count() as u32;
+                if len_utf16 > 0 {
+                    let (line, col) = line_index.line_col_utf16(text, seg_start);
+                    let delta_line = line - prev_line;
+                    let delta_start = if delta_line == 0 { col - prev_col } else { col };
+                    data.push(delta_line);
+                    data.push(delta_start);
+                    data.push(len_utf16);
+                    data.push(tok.token_type);
+                    data.push(tok.modifiers);
+                    prev_line = line;
+                    prev_col = col;
+                }
+            }
+            seg_start = match nl_rel {
+                Some(rel) => seg_start + rel + 1,
+                None => tok.end,
+            };
+        }
+    }
+
+    data
 }
 
 #[cfg(test)]
@@ -9073,5 +11167,698 @@ in
                 .and_then(Json::as_str)
                 .is_some_and(|t| t.contains("Replace `prot` with `port`"))
         }));
+    }
+
+    #[test]
+    fn hex_json_to_yaml_preview_formats_single_multi_raw_and_truncated() {
+        // 1. Single K8s resource object (verifies idiomatic K8s key ordering and bare scalars)
+        let single = json!({
+            "spec": {
+                "ports": [{ "port": 80, "targetPort": 8080 }],
+                "selector": { "app": "web" }
+            },
+            "metadata": { "name": "web-service", "namespace": "envoy-example" },
+            "kind": "Service",
+            "apiVersion": "v1"
+        });
+        let single_yaml = json_to_yaml_preview(&single, 60);
+        let expected_prefix = "apiVersion: v1\nkind: Service\nmetadata:\n  name: web-service\n  namespace: envoy-example\nspec:\n";
+        assert!(
+            single_yaml.starts_with(expected_prefix),
+            "got single YAML:\n{single_yaml}"
+        );
+        assert!(
+            single_yaml.contains("- port: 80\n      targetPort: 8080"),
+            "expected compact list-of-maps formatting:\n{single_yaml}"
+        );
+
+        let single_md = format_hex_yaml_hover_markdown(
+            "g.http.build",
+            Some("hex.k8s.gateway-api.http.build"),
+            &json!({ "kind": "json", "value": single }),
+            60,
+        )
+        .unwrap();
+        assert!(
+            single_md.contains("**hex YAML preview** (1 Kubernetes resource: Service/web-service)"),
+            "got md:\n{single_md}"
+        );
+        assert!(single_md.contains("```yaml\n"), "got md:\n{single_md}");
+
+        // 2. Multi-document K8s resource list
+        let multi = json!([
+            {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": { "name": "web", "namespace": "envoy-example" },
+                "spec": { "replicas": 2 }
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "web-service", "namespace": "envoy-example" },
+                "spec": { "type": "ClusterIP" }
+            }
+        ]);
+        let multi_yaml = json_to_yaml_preview(&multi, 60);
+        assert_eq!(
+            multi_yaml.matches("---\n").count(),
+            2,
+            "expected two YAML doc separators:\n{multi_yaml}"
+        );
+        let multi_md = format_hex_yaml_hover_markdown(
+            "hex.k8s.services.build",
+            None,
+            &json!({ "kind": "json", "value": multi }),
+            60,
+        )
+        .unwrap();
+        assert!(
+            multi_md.contains(
+                "**hex YAML preview** (2 Kubernetes resources: Deployment/web, Service/web-service)"
+            ),
+            "got multi md:\n{multi_md}"
+        );
+
+        // 3. Raw YAML string from `hex.toYAMLDoc` (with quoted scalars as produced by `hex.nix`)
+        let raw_yaml = Json::String(
+            "\n---\napiVersion: \"v1\"\nkind: \"Namespace\"\nmetadata:\n  name: \"envoy-example\"\n\n"
+                .to_owned(),
+        );
+        let raw_preview = json_to_yaml_preview(&raw_yaml, 60);
+        assert!(
+            raw_preview.starts_with("---\napiVersion:"),
+            "got:\n{raw_preview}"
+        );
+        let raw_md = format_hex_yaml_hover_markdown(
+            "hex.toYAMLDoc",
+            None,
+            &json!({ "kind": "yaml", "text": raw_yaml.as_str().unwrap() }),
+            60,
+        )
+        .unwrap();
+        assert!(
+            raw_md
+                .contains("**hex YAML preview** (1 Kubernetes resource: Namespace/envoy-example)"),
+            "got raw md:\n{raw_md}"
+        );
+
+        // 4. Line truncation with `… (+N more lines)`
+        let mut long_map = serde_json::Map::new();
+        for i in 0..80 {
+            long_map.insert(format!("key_{i:02}"), Json::from(i));
+        }
+        let capped = json_to_yaml_preview(&Json::Object(long_map), 10);
+        let capped_lines: Vec<&str> = capped.lines().collect();
+        assert_eq!(capped_lines.len(), 11, "got:\n{capped}");
+        assert_eq!(capped_lines[10], "… (+70 more lines)");
+    }
+
+    #[test]
+    fn hex_call_eval_expr_and_real_jix_vm_evaluation() {
+        let spell = r#"{ hex, ... }:
+let
+  g = hex.k8s.gateway-api;
+  e = hex.k8s.envoy-gateway;
+  namespace = "envoy-example";
+  backend = name: hex.k8s.services.build {
+    inherit name namespace;
+    port = 8080;
+  };
+in
+hex [
+  (hex.toYAMLDoc {
+    apiVersion = "v1";
+    kind = "Namespace";
+    metadata.name = namespace;
+  })
+  (g.http.build {
+    name = "web";
+    inherit namespace;
+    domain = "app.example.test";
+    service = "web-service";
+  })
+  (e.envoy_proxy.build {
+    name = "edge";
+    inherit namespace;
+    replicas = 1;
+  })
+  (backend "web")
+]
+"#;
+        let ast = parse(spell).unwrap();
+        let top_params = extract_top_level_params(spell);
+        let aliases = extract_local_aliases(spell);
+
+        // Self-contained pure-Nix mock mimicking real `jpetrucciani/hex` builders!
+        let mock_hex_expr = r#"{
+          toYAMLDoc = obj: "---\napiVersion: ${obj.apiVersion}\nkind: ${obj.kind}\nmetadata:\n  name: ${obj.metadata.name}\n";
+          k8s = {
+            gateway-api.http.build = { name, namespace ? "default", domain, service }: {
+              apiVersion = "gateway.networking.k8s.io/v1";
+              kind = "HTTPRoute";
+              metadata = { inherit name namespace; };
+              spec = { hostnames = [ domain ]; backend = service; };
+            };
+            envoy-gateway.envoy_proxy.build = { name, namespace ? "default", replicas ? 1 }: {
+              apiVersion = "gateway.envoyproxy.io/v1alpha1";
+              kind = "EnvoyProxy";
+              metadata = { inherit name namespace; };
+              spec = { inherit replicas; };
+            };
+            services.build = { name, namespace ? "default", port ? 80 }: [
+              {
+                apiVersion = "apps/v1";
+                kind = "Deployment";
+                metadata = { inherit name namespace; };
+                spec = { replicas = 1; };
+              }
+              {
+                apiVersion = "v1";
+                kind = "Service";
+                metadata = { name = "${name}-service"; inherit namespace; };
+                spec = { inherit port; };
+              }
+            ];
+          };
+        }"#;
+
+        let mut vm = jix_vm::Vm::new();
+        let param_bindings = vec![("hex".to_owned(), mock_hex_expr.to_owned())];
+
+        // 1. Hover on `g.http.build` callee -> evaluates aliased call + `namespace` let binding!
+        let http_off = spell.find("g.http.build").unwrap() + 3;
+        let http_call =
+            find_hex_call_at_offset(&ast, spell, http_off, &top_params, &aliases, false)
+                .expect("expected hex call at `g.http.build`");
+        assert_eq!(http_call.callee_display, "g.http.build");
+        assert_eq!(
+            http_call.resolved_display.as_deref(),
+            Some("hex.k8s.gateway-api.http.build")
+        );
+        let http_eval = build_hex_call_eval_expr(&ast, spell, http_call.call_span, &param_bindings);
+        let http_val = vm.eval_str(&http_eval).unwrap();
+        let http_json: Json = serde_json::from_str(&vm.format_json(http_val).unwrap()).unwrap();
+        let http_md = format_hex_yaml_hover_markdown(
+            &http_call.callee_display,
+            http_call.resolved_display.as_deref(),
+            &http_json,
+            HEX_YAML_PREVIEW_MAX_LINES,
+        )
+        .unwrap();
+        assert!(
+            http_md.contains("**hex YAML preview** (1 Kubernetes resource: HTTPRoute/web)"),
+            "got:\n{http_md}"
+        );
+        assert!(
+            http_md.contains("namespace: envoy-example"),
+            "got:\n{http_md}"
+        );
+        assert!(http_md.contains("- app.example.test"), "got:\n{http_md}");
+
+        // 2. Hover on opening `{` of `e.envoy_proxy.build {`!
+        let proxy_brace_off =
+            spell.find("e.envoy_proxy.build {").unwrap() + "e.envoy_proxy.build ".len();
+        let proxy_call =
+            find_hex_call_at_offset(&ast, spell, proxy_brace_off, &top_params, &aliases, false)
+                .expect("expected hex call on opening `{`");
+        let proxy_eval =
+            build_hex_call_eval_expr(&ast, spell, proxy_call.call_span, &param_bindings);
+        let proxy_val = vm.eval_str(&proxy_eval).unwrap();
+        let proxy_json: Json = serde_json::from_str(&vm.format_json(proxy_val).unwrap()).unwrap();
+        let proxy_md = format_hex_yaml_hover_markdown(
+            &proxy_call.callee_display,
+            proxy_call.resolved_display.as_deref(),
+            &proxy_json,
+            HEX_YAML_PREVIEW_MAX_LINES,
+        )
+        .unwrap();
+        assert!(
+            proxy_md.contains("**hex YAML preview** (1 Kubernetes resource: EnvoyProxy/edge)"),
+            "got:\n{proxy_md}"
+        );
+
+        // 3. Hover on `hex.toYAMLDoc` returning raw YAML string!
+        let yaml_off = spell.find("hex.toYAMLDoc").unwrap() + 5;
+        let yaml_call =
+            find_hex_call_at_offset(&ast, spell, yaml_off, &top_params, &aliases, false)
+                .expect("expected hex call on `hex.toYAMLDoc`");
+        let yaml_eval = build_hex_call_eval_expr(&ast, spell, yaml_call.call_span, &param_bindings);
+        let yaml_val = vm.eval_str(&yaml_eval).unwrap();
+        let yaml_json: Json = serde_json::from_str(&vm.format_json(yaml_val).unwrap()).unwrap();
+        let yaml_md = format_hex_yaml_hover_markdown(
+            &yaml_call.callee_display,
+            yaml_call.resolved_display.as_deref(),
+            &yaml_json,
+            HEX_YAML_PREVIEW_MAX_LINES,
+        )
+        .unwrap();
+        assert!(
+            yaml_md
+                .contains("**hex YAML preview** (1 Kubernetes resource: Namespace/envoy-example)"),
+            "got:\n{yaml_md}"
+        );
+
+        // 4. Hover on local hex helper `(backend "web")` -> renders multi-doc Deployment + Service!
+        let backend_off = spell.find("(backend \"web\")").unwrap() + 2;
+        let backend_call =
+            find_hex_call_at_offset(&ast, spell, backend_off, &top_params, &aliases, false)
+                .expect("expected hex call on local helper `backend`");
+        let backend_eval =
+            build_hex_call_eval_expr(&ast, spell, backend_call.call_span, &param_bindings);
+        let backend_val = vm.eval_str(&backend_eval).unwrap();
+        let backend_json: Json =
+            serde_json::from_str(&vm.format_json(backend_val).unwrap()).unwrap();
+        let backend_md = format_hex_yaml_hover_markdown(
+            &backend_call.callee_display,
+            backend_call.resolved_display.as_deref(),
+            &backend_json,
+            HEX_YAML_PREVIEW_MAX_LINES,
+        )
+        .unwrap();
+        assert!(
+            backend_md.contains(
+                "**hex YAML preview** (2 Kubernetes resources: Deployment/web, Service/web-service)"
+            ),
+            "got:\n{backend_md}"
+        );
+
+        // 5. Hovering an interior key (`domain`) inside `{ ... }` does NOT hijack inner hover!
+        let inner_off = spell.find("domain =").unwrap() + 2;
+        assert!(
+            find_hex_call_at_offset(&ast, spell, inner_off, &top_params, &aliases, false).is_none()
+        );
+    }
+
+    #[test]
+    fn semantic_tokens_full_delta_encoding_and_classification() {
+        let src = r#"{ hex, pkgs, customParam }:
+let
+  g = hex.k8s;
+  fnHelper = x: builtins.map (y: y + 1) x;
+  count = 42;
+in
+with pkgs; {
+  title = "hello-${customParam}";
+  multi = ''
+    line1
+    line2
+  '';
+  out = fnHelper [ count ] ++ [ hello ];
+  svc = g.services;
+}
+"#;
+        let data = compute_semantic_tokens_full(src);
+        assert_eq!(data.len() % 5, 0, "semantic tokens must be 5-tuples");
+        assert!(!data.is_empty());
+
+        // Decode tokens and validate strict LSP ordering, non-overlapping spans, and single-line bounds.
+        let lines: Vec<&str> = src.lines().collect();
+        let mut decoded: Vec<(u32, u32, u32, &str, u32, String)> = Vec::new();
+        let mut cur_line = 0u32;
+        let mut cur_col = 0u32;
+        let mut prev_end: Option<(u32, u32)> = None;
+
+        for &[dl, ds, len, tt, mods] in data.as_chunks::<5>().0 {
+            assert!(len > 0, "token length must be > 0");
+            cur_line += dl;
+            cur_col = if dl == 0 { cur_col + ds } else { ds };
+            if let Some((pl, pe)) = prev_end {
+                assert!(
+                    cur_line > pl || (cur_line == pl && cur_col >= pe),
+                    "overlapping or unsorted semantic tokens at ({cur_line}, {cur_col}) after ({pl}, {pe})"
+                );
+            }
+            prev_end = Some((cur_line, cur_col + len));
+
+            let line_str = lines[cur_line as usize];
+            let tok_text: String = line_str
+                .chars()
+                .skip(cur_col as usize)
+                .take(len as usize)
+                .collect();
+            let tt_name = SEMANTIC_TOKEN_TYPES[tt as usize];
+            decoded.push((cur_line, cur_col, len, tt_name, mods, tok_text));
+        }
+
+        let find_tok = |line: u32, text: &str| -> (&str, u32) {
+            decoded
+                .iter()
+                .find(|(l, _, _, _, _, t)| *l == line && t == text)
+                .map(|(_, _, _, tt, mods, _)| (*tt, *mods))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing token `{text}` on line {line}; tokens on line: {:?}",
+                        decoded
+                            .iter()
+                            .filter(|(l, ..)| *l == line)
+                            .collect::<Vec<_>>()
+                    )
+                })
+        };
+
+        // Top-level DSL roots -> `namespace` + `declaration`; regular param -> `parameter` + `declaration`
+        assert_eq!(find_tok(0, "hex"), ("namespace", SM_DECLARATION));
+        assert_eq!(find_tok(0, "pkgs"), ("namespace", SM_DECLARATION));
+        assert_eq!(find_tok(0, "customParam"), ("parameter", SM_DECLARATION));
+
+        // `let` keyword, `let` variable vs lambda function vs `builtins.*`
+        assert_eq!(find_tok(1, "let"), ("keyword", 0));
+        assert_eq!(find_tok(2, "g"), ("variable", SM_DECLARATION));
+        assert_eq!(find_tok(2, "hex"), ("namespace", 0));
+        assert_eq!(find_tok(2, "k8s"), ("property", 0));
+
+        assert_eq!(find_tok(3, "fnHelper"), ("function", SM_DECLARATION));
+        assert_eq!(find_tok(3, "x"), ("parameter", SM_DECLARATION));
+        assert_eq!(find_tok(3, "builtins"), ("namespace", SM_DEFAULT_LIBRARY));
+        assert_eq!(find_tok(3, "map"), ("function", SM_DEFAULT_LIBRARY));
+        assert_eq!(find_tok(3, "y"), ("parameter", SM_DECLARATION));
+        assert_eq!(find_tok(3, "+"), ("operator", 0));
+        assert_eq!(find_tok(3, "1"), ("number", 0));
+
+        assert_eq!(find_tok(4, "count"), ("variable", SM_DECLARATION));
+        assert_eq!(find_tok(4, "42"), ("number", 0));
+
+        // `with pkgs;` -> `hello` inside `with` is classified as `macro`!
+        assert_eq!(find_tok(6, "with"), ("keyword", 0));
+        assert_eq!(find_tok(6, "pkgs"), ("namespace", 0));
+
+        // Attrset keys -> `property` + `declaration`; interpolated param -> `parameter`!
+        assert_eq!(find_tok(7, "title"), ("property", SM_DECLARATION));
+        assert_eq!(find_tok(7, "customParam"), ("parameter", 0));
+
+        // Multiline string emits valid single-line `string` tokens across lines 8..=11
+        assert!(
+            decoded
+                .iter()
+                .any(|(l, _, _, tt, _, _)| *l == 9 && *tt == "string"),
+            "expected multiline string segment on line 9"
+        );
+
+        // `fnHelper` ref -> `function`, `count` ref -> `variable`, `++` -> `operator`, `with`-bound `hello` -> `macro`!
+        assert_eq!(find_tok(12, "out"), ("property", SM_DECLARATION));
+        assert_eq!(find_tok(12, "fnHelper"), ("function", 0));
+        assert_eq!(find_tok(12, "count"), ("variable", 0));
+        assert_eq!(find_tok(12, "++"), ("operator", 0));
+        assert_eq!(find_tok(12, "hello"), ("macro", 0));
+        assert_eq!(find_tok(13, "svc"), ("property", SM_DECLARATION));
+        assert_eq!(find_tok(13, "g"), ("variable", 0));
+        assert_eq!(find_tok(13, "services"), ("property", 0));
+    }
+
+    #[test]
+    fn cross_file_workspace_references_and_rename_across_imported_attrset() {
+        let dir = std::env::temp_dir().join(format!("jix-lsp-xfile-ref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lib_path = dir.join("lib.nix");
+        let consumer_path = dir.join("consumer.nix");
+        let rec_lib_path = dir.join("reclib.nix");
+        let rec_consumer_path = dir.join("rec_consumer.nix");
+
+        let lib_src = "{\n  foo = 10;\n  other = 5;\n}\n";
+        let consumer_src = r#"let
+  m = import ./lib.nix;
+  shadow = m: m.foo;
+  direct = (import ./lib.nix).foo;
+  inherit (import ./lib.nix) foo other;
+in
+m.foo + direct + foo + other + (shadow { foo = 1; })
+"#;
+        let rec_lib_src = "rec {\n  base = 7;\n  doubled = base * 2;\n}\n";
+        let rec_consumer_src = "let r = import ./reclib.nix; in r.base + r.doubled\n";
+
+        std::fs::write(&lib_path, lib_src).unwrap();
+        std::fs::write(&consumer_path, consumer_src).unwrap();
+        std::fs::write(&rec_lib_path, rec_lib_src).unwrap();
+        std::fs::write(&rec_consumer_path, rec_consumer_src).unwrap();
+
+        let lib_uri = path_to_uri(&lib_path);
+        let consumer_uri = path_to_uri(&consumer_path);
+        let rec_lib_uri = path_to_uri(&rec_lib_path);
+        let rec_consumer_uri = path_to_uri(&rec_consumer_path);
+        let roots = vec![dir.clone()];
+
+        // 1. `prepareRename` works on top-level exported attribute key `foo` in `lib.nix`
+        let prep = compute_prepare_rename(lib_src, 1, 3).expect("prepareRename on exported attr");
+        assert_eq!(prep.get("placeholder").and_then(Json::as_str), Some("foo"));
+
+        // 2. Cross-file `references` on `foo` in `lib.nix` (line 1, col 3):
+        //    Must find: `lib.nix` decl + `consumer.nix` line 3 (`(import ./lib.nix).foo`),
+        //    line 4 (`inherit (import ./lib.nix) foo other;`), line 6 (`m.foo`).
+        //    Must NOT include shadowed `shadow = m: m.foo;` on line 2!
+        let refs =
+            compute_references_in_workspace(&lib_uri, lib_src, 1, 3, true, &roots, &HashMap::new());
+        let lib_ref_lines: Vec<u64> = refs
+            .iter()
+            .filter(|r| r.get("uri").and_then(Json::as_str) == Some(lib_uri.as_str()))
+            .filter_map(|r| r.pointer("/range/start/line").and_then(Json::as_u64))
+            .collect();
+        let consumer_ref_lines: Vec<u64> = refs
+            .iter()
+            .filter(|r| r.get("uri").and_then(Json::as_str) == Some(consumer_uri.as_str()))
+            .filter_map(|r| r.pointer("/range/start/line").and_then(Json::as_u64))
+            .collect();
+        assert_eq!(lib_ref_lines, vec![1], "lib refs: {refs:#?}");
+        assert_eq!(
+            consumer_ref_lines,
+            vec![3, 4, 6],
+            "consumer refs (must exclude shadowed line 2): {refs:#?}"
+        );
+
+        // `includeDeclaration: false` omits `lib.nix` declaration, keeping all 3 cross-file refs.
+        let refs_no_decl = compute_references_in_workspace(
+            &lib_uri,
+            lib_src,
+            1,
+            3,
+            false,
+            &roots,
+            &HashMap::new(),
+        );
+        assert_eq!(refs_no_decl.len(), 3, "got: {refs_no_decl:#?}");
+
+        // 3. Cross-file `rename` of `foo` -> `value` updates BOTH `lib.nix` and `consumer.nix`
+        //    and preserves 100% identical Nix evaluation semantics in `jix_vm::Vm`!
+        let mut vm = jix_vm::Vm::new();
+        let before_val = vm.eval_file(&consumer_path).unwrap();
+        let before_json = vm.format_json(before_val).unwrap();
+        assert_eq!(before_json, "36");
+
+        let edit =
+            compute_rename_in_workspace(&lib_uri, lib_src, 1, 3, "value", &roots, &HashMap::new())
+                .unwrap()
+                .expect("expected WorkspaceEdit");
+
+        let new_lib = apply_workspace_edits(lib_src, &lib_uri, &edit);
+        let new_consumer = apply_workspace_edits(consumer_src, &consumer_uri, &edit);
+
+        assert!(new_lib.contains("value = 10;"), "new_lib:\n{new_lib}");
+        assert!(
+            new_consumer.contains("shadow = m: m.foo;"),
+            "shadowed lambda param must remain untouched:\n{new_consumer}"
+        );
+        assert!(
+            new_consumer.contains("(import ./lib.nix).value"),
+            "direct import select not updated:\n{new_consumer}"
+        );
+        assert!(
+            new_consumer
+                .contains("inherit (import ./lib.nix) other; foo = (import ./lib.nix).value;"),
+            "inherit from import not safely expanded:\n{new_consumer}"
+        );
+        assert!(
+            new_consumer.contains("m.value + direct + foo + other"),
+            "alias select not updated:\n{new_consumer}"
+        );
+
+        std::fs::write(&lib_path, &new_lib).unwrap();
+        std::fs::write(&consumer_path, &new_consumer).unwrap();
+        let mut vm2 = jix_vm::Vm::new();
+        let after_val = vm2.eval_file(&consumer_path).unwrap();
+        let after_json = vm2.format_json(after_val).unwrap();
+        assert_eq!(
+            after_json, before_json,
+            "cross-file rename must preserve exact evaluation result!"
+        );
+
+        // 4. `rec` top-level attrset rename updates BOTH in-file recursive uses AND cross-file imports!
+        let rec_edit = compute_rename_in_workspace(
+            &rec_lib_uri,
+            rec_lib_src,
+            1,
+            3,
+            "seed",
+            &roots,
+            &HashMap::new(),
+        )
+        .unwrap()
+        .expect("expected rec WorkspaceEdit");
+        let new_rec_lib = apply_workspace_edits(rec_lib_src, &rec_lib_uri, &rec_edit);
+        let new_rec_consumer =
+            apply_workspace_edits(rec_consumer_src, &rec_consumer_uri, &rec_edit);
+        assert_eq!(
+            new_rec_lib,
+            "rec {\n  seed = 7;\n  doubled = seed * 2;\n}\n"
+        );
+        assert_eq!(
+            new_rec_consumer,
+            "let r = import ./reclib.nix; in r.seed + r.doubled\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_rpc_loop_v020_semantic_tokens_and_cross_file_refactoring() {
+        let dir = std::env::temp_dir().join(format!("jix-lsp-v020-rpc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lib_path = dir.join("lib.nix");
+        let app_path = dir.join("app.nix");
+        let lib_src = "{ hex, ... }: { greet = \"hi\"; }\n";
+        let app_src = "let m = import ./lib.nix { hex = {}; }; in m.greet\n";
+        std::fs::write(&lib_path, lib_src).unwrap();
+        std::fs::write(&app_path, app_src).unwrap();
+
+        let root_uri = path_to_uri(&dir);
+        let lib_uri = path_to_uri(&lib_path);
+        let app_uri = path_to_uri(&app_path);
+
+        let frame = |v: Json| -> Vec<u8> {
+            let s = serde_json::to_string(&v).unwrap();
+            format!("Content-Length: {}\r\n\r\n{}", s.len(), s).into_bytes()
+        };
+
+        let mut input = Vec::new();
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": root_uri }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": lib_uri,
+                    "languageId": "nix",
+                    "version": 1,
+                    "text": lib_src
+                }
+            }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/semanticTokens/full",
+            "params": { "textDocument": { "uri": lib_uri } }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/references",
+            "params": {
+                "textDocument": { "uri": lib_uri },
+                "position": { "line": 0, "character": 17 },
+                "context": { "includeDeclaration": true }
+            }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": lib_uri },
+                "position": { "line": 0, "character": 17 },
+                "newName": "salute"
+            }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "shutdown"
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "exit"
+        })));
+
+        let mut reader = io::Cursor::new(input);
+        let mut output = Vec::new();
+        assert_eq!(run_lsp_io(&mut reader, &mut output), ExitCode::SUCCESS);
+
+        let mut out_reader = io::Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(msg) = read_rpc_message(&mut out_reader) {
+            messages.push(msg);
+        }
+
+        // 1. Verify `semanticTokensProvider` capability & legend in `initialize` response
+        let init_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(1))
+            .unwrap();
+        assert_eq!(
+            init_resp
+                .pointer("/result/capabilities/semanticTokensProvider/full")
+                .and_then(Json::as_bool),
+            Some(true)
+        );
+        let token_types: Vec<&str> = init_resp
+            .pointer("/result/capabilities/semanticTokensProvider/legend/tokenTypes")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Json::as_str)
+            .collect();
+        assert_eq!(token_types, SEMANTIC_TOKEN_TYPES);
+
+        // 2. Verify `textDocument/semanticTokens/full` response
+        let sem_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(2))
+            .unwrap();
+        let sem_data = sem_resp
+            .pointer("/result/data")
+            .and_then(Json::as_array)
+            .unwrap();
+        assert!(!sem_data.is_empty());
+        assert_eq!(sem_data.len() % 5, 0);
+
+        // 3. Verify cross-file `textDocument/references` includes both `lib.nix` and `app.nix`
+        let refs_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(3))
+            .unwrap();
+        let ref_uris: Vec<&str> = refs_resp
+            .pointer("/result")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get("uri").and_then(Json::as_str))
+            .collect();
+        assert!(ref_uris.contains(&lib_uri.as_str()), "got: {ref_uris:?}");
+        assert!(ref_uris.contains(&app_uri.as_str()), "got: {ref_uris:?}");
+
+        // 4. Verify cross-file `textDocument/rename` edits both `lib.nix` and `app.nix`
+        let ren_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(4))
+            .unwrap();
+        let result = ren_resp.get("result").unwrap();
+        assert_eq!(
+            apply_workspace_edits(lib_src, &lib_uri, result),
+            "{ hex, ... }: { salute = \"hi\"; }\n"
+        );
+        assert_eq!(
+            apply_workspace_edits(app_src, &app_uri, result),
+            "let m = import ./lib.nix { hex = {}; }; in m.salute\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

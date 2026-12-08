@@ -4,6 +4,46 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-08
+
+### Added
+
+- **Native Parallel `jix flake lock` & `jix flake update`** (`crates/jix-cli/src/flake_update.rs`):
+  - Resolves GitHub, GitLab, SourceHut, and tarball inputs in parallel via `rayon` + `curl`, computes SHA-256 NAR hashes in pure Rust (`jix_vm::nar`), registers sources directly into `/nix/store` via `NixDaemonClient::add_path_to_store`, writes canonical `flake.lock` v7 JSON, and prints a clean rev/age diff table (`--dry-run`, `--why-changed`, zero `nix` subprocess calls on the common path).
+- **Native Daemon Garbage Collection (`wopCollectGarbage`)**:
+  - Implemented Nix worker protocol opcode `20` (`wopCollectGarbage` + `GcAction`) directly in `NixDaemonClient` (`crates/jix-vm/src/daemon.rs`), powering `jix gc` dead-path collection natively with graceful `nix-store --gc` fallback.
+- **Multi-Host Fleet Deployment (`jix deploy`)** (`crates/jix-cli/src/deploy.rs`):
+  - Evaluates all target NixOS & `nix-darwin` hosts (`nixosConfigurations.*` / `darwinConfigurations.*`) in a **single shared VM** (loading `nixpkgs` once!), renders a unified fleet `diff-closures` matrix, pushes missing runtime closures over parallel `ssh-ng://`, and activates hosts with `--health-cmd` verification, automatic `--rollback-on-fail`, `--parallel`, and `--dry-run` / `--plan`.
+- **Interactive Generation Browser (`jix generations`)** (`crates/jix-cli/src/generations.rs`):
+  - `jix generations [list|diff|rollback]` parses `/nix/var/nix/profiles/system-*-link` (and custom `--profile` paths), shows creation timestamps, kernel/NixOS versions, and closure deltas between any two generations via native `diff-closures`, and switches/rolls back cleanly (`--dry-run` supported).
+- **Instant Binary Lookup & Runner (`jix which` & `jix ,` / `jix comma`)** (`crates/jix-cli/src/which_cmd.rs`):
+  - `comma` / `nix-index`-style command lookup backed by a persistent cached `bin/` index (~2.9 ms warm hits), finding which package provides a binary (`jix which jq`) or executing it on the fly without installing (`jix , jq --version`).
+- **`jix-lsp` v0.2.0 IDE Superpowers** (`crates/jix-cli/src/lsp.rs`):
+  - **Live `jpetrucciani/hex` Kubernetes YAML Hover Preview**: Hovering `(g.http.build { ... })`, `(e.envoy_proxy.build { ... })`, `(hex.toYAMLDoc { ... })`, or local `hex` wrappers evaluates the call via the cached warm `jixd` session and renders readable YAML manifests directly inside the hover popup!
+  - **Semantic Syntax Highlighting (`textDocument/semanticTokens/full`)**: Full AST-driven semantic token classification for parameters, local bindings, attrset keys, builtins, paths, strings, and operators.
+  - **Workspace-Wide Cross-File `references` & `rename`**: Follows `import ./foo.nix` edges across workspace `.nix` files so find-references and rename span imported modules cleanly.
+- **Pure-Rust Zero-Dep RFC 8032 Ed25519 `.narinfo` Signing** (`crates/jix-cli/src/ed25519.rs`, `push.rs`):
+  - Constant-time pure-Rust RFC 8032 Ed25519 signing using existing `sha2::Sha512` (verified bit-for-bit against RFC 8032 test vectors 1–3 and upstream `nix store sign`), eliminating the `nix` subprocess from `jix push --secret-key-file`.
+- **Profile-Guided Optimization (PGO) Packaging & CI** (`flake.nix`, `.github/workflows/release.yml`):
+  - Added `packages.<system>.jix-pgo` (and `overlays.default.jix-pgo`) 4-stage sandboxed PGO build in `flake.nix`, plus automated LLVM PGO generate/train/merge/use builds across all 3 release targets (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`) in GitHub Releases.
+
+### Performance
+
+- **13 Data-Driven Bytecode Superinstructions (`jix-ir` + `jix-vm`, `codec` v5)**:
+  - Added `CallBuiltin1`/`2`/`3` (with O(1) `BUILTIN_LUT` dispatch), `MakeThunk12`/`InitThunk12`/`MakeClosure12`, `MakeThunkCaptures`/`InitThunkCaptures`/`MakeClosureCaptures`, `LoadUpvalueAttrSelect`, `AttrSelectForce`, `HasAttr`, and `AllocThunks` — preserving `size_of::<Op>() == 16` while shrinking `Vm::exec_loop` codegen by **`-9.8%`** (`39.3 KiB → 35.5 KiB`).
+  - Added lock-free `Op::MatchFormals` and superinstruction execution in `ParWorker` (`crates/jix-vm/src/parallel.rs`).
+  - Cut `PartialBuiltin` allocations by **`-43.78%`** (`1.58M → 887k`) and thunks by **`-196k`** on full NixOS `voyager` eval.
+  - Interleaved A/B speedups vs `v0.1.4` (`--release --features jit`, 100% bit-for-bit hash parity): **`cfg#ALL 104 pog scripts` `-9.35%`**, **`cfg#hello.outPath` `-4.07%`**, and full NixOS **`voyager` (`18,443` drvs) `-2.43%` cold / `-1.88%` L1.5 warm**.
+
+### Fixed
+
+- **Next-Level Dev-Env & Shell Parity (`jix print-dev-env`, `jix develop`, `use jix`)**:
+  - Parsed `__structuredAttrs = true` (`__json`) in `devenv.rs` so custom env vars (`NIXUP`, `uvEnvVars`, etc.) and `shellHook` on `pkgs.buildEnv.overrideAttrs` are properly exported.
+  - Realized & GC-rooted string-context and `/nix/store/` dependencies referenced in `shellHook` and exported env vars (e.g. `${pkgs.busybox}/bin/tr` in `exportFilterPath` or `${_UV_SITE}`) without polluting `$PATH`, and switched missing-input realization to a **single parallel batch `WOP_BUILD_PATHS`** call with proper error propagation (no more silent `0 store paths`).
+  - Auto-emitted `watch_file` for every transitive local file recorded by `TracedVfs`, preserved exact user-declared `PATH` ordering (instead of store-hash alphabetical order), discovered multi-output `meta.outputsToInstall` / sibling `bin` outputs, populated `CMAKE_PREFIX_PATH` / `XDG_DATA_DIRS` / `ACLOCAL_PATH` / `MANPATH` / `GI_TYPELIB_PATH` / `NIX_CC` / `CC` / `CXX` / `JAVA_HOME` / macOS `SDKROOT` + safe `setup-hook` exports, and included CLI overrides/`NIX_PATH` in the versioned `jix-env:v2:` L2 cache key.
+  - Upgraded `jix develop` to execute `shellHook` and export all dev-env variables before `exec`ing `$SHELL` (`fish`/`zsh`/`bash`) or `-c`, added `-p`/`--packages`, `-i`/`--ignore-environment`, `-k`/`--keep`, `-u`/`--unset`, `jix print-dev-env --json`, and full flag forwarding (`use nix -p ...`, `use flake --impure`) in `direnv-rc`.
+- **GitHub Actions macOS Runner**: Updated `.github/workflows/{ci,release}.yml` from retired `macos-14` to `macos-latest`.
+
 ## [0.1.4] - 2026-12-07
 
 ### Added

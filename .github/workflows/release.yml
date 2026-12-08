@@ -58,20 +58,208 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: llvm-tools-preview
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build release binary (--features jit)
-        run: cargo build --release --locked --target ${{ matrix.target }} -p jix-cli --features jit
+      - name: Build PGO-instrumented binary (--features jit)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          PGO_DIR="${RUNNER_TEMP}/jix-pgo-${TARGET}"
+          rm -rf "${PGO_DIR}"
+          mkdir -p "${PGO_DIR}"
+          RUSTFLAGS="-Cprofile-generate=${PGO_DIR}" \
+            cargo build --release --locked --target "${TARGET}" -p jix-cli --features jit
+
+      - name: Collect and merge PGO profiles (self-contained pure-Nix workload)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          PGO_DIR="${RUNNER_TEMP}/jix-pgo-${TARGET}"
+          BIN="target/${TARGET}/release/jix"
+
+          cat <<'NIX' > "${PGO_DIR}/train.nix"
+          let
+            fix = f: let x = f x; in x;
+
+            recursiveUpdate = lhs: rhs:
+              let
+                f = attrPath:
+                  builtins.zipAttrsWith (n: values:
+                    if builtins.length values == 1 then builtins.head values
+                    else if builtins.all builtins.isAttrs values then f (attrPath ++ [ n ]) values
+                    else builtins.elemAt values (builtins.length values - 1)
+                  );
+              in f [ ] [ lhs rhs ];
+
+            mkOption = {
+              type ? "string",
+              default ? null,
+              description ? "",
+              internal ? false,
+              visible ? true,
+              readOnly ? false,
+              apply ? (x: x),
+              ...
+            }@args: {
+              inherit type default description internal visible readOnly apply;
+              _type = "option";
+              extraCount = builtins.length (builtins.attrNames args);
+            };
+
+            evalModule = {
+              name,
+              enable ? true,
+              priority ? 100,
+              tags ? [ "core" ],
+              settings ? { },
+              extraFlags ? [ ],
+              prefix ? "/nix/store",
+              version ? "1.0.0",
+              description ? "module-${name}",
+              strict ? false,
+              ...
+            }@args:
+              {
+                inherit name enable priority version description;
+                slug = "${name}-${version}";
+                path = "${prefix}/${name}-${version}";
+              } // settings // {
+                tagLine = builtins.concatStringsSep "," (tags ++ extraFlags);
+                argKeys = builtins.length (builtins.attrNames args);
+              };
+
+            indices = builtins.genList (i: i) 400;
+
+            rawAttrs = builtins.listToAttrs (map (i:
+              let
+                k = "mod_${toString i}";
+                modVal = evalModule {
+                  name = k;
+                  enable = (i - (i / 2) * 2) == 0;
+                  priority = (i * 37 + 13) - ((i * 37 + 13) / 97) * 97;
+                  tags = [ "t${toString (i - (i / 5) * 5)}" "tier-${toString (i / 50)}" ];
+                  settings = {
+                    nested = {
+                      a = i * 3;
+                      b = "val-${toString i}";
+                      c = { deep = i + 1; };
+                    };
+                    opt = mkOption {
+                      type = "int";
+                      default = i;
+                      description = "Option for ${k}";
+                    };
+                  };
+                  extraFlags = if i > 200 then [ "opt-in" "v2" ] else [ "legacy" ];
+                  version = "0.${toString (i / 10)}.${toString (i - (i / 10) * 10)}";
+                  extraUnused = i * 7;
+                };
+              in { name = k; value = modVal; }
+            ) indices);
+
+            mapped = builtins.mapAttrs (n: v:
+              recursiveUpdate v {
+                nested = {
+                  b = builtins.replaceStrings [ "-" ] [ "_" ] v.nested.b;
+                  d = builtins.stringLength v.path;
+                };
+                hash = builtins.substring 0 12 (builtins.hashString "sha256" "${n}:${v.tagLine}:${v.path}");
+              }
+            ) rawAttrs;
+
+            vals = builtins.attrValues mapped;
+            sorted = builtins.sort (a: b:
+              if a.priority != b.priority then a.priority < b.priority else a.name < b.name
+            ) vals;
+
+            merged = builtins.foldl' (acc: item: acc // { ${item.name} = item.hash; }) { } sorted;
+
+            stats = builtins.foldl' (acc: item:
+              let
+                count = acc.count + 1;
+                enabled = acc.enabled + (if item.enable then 1 else 0);
+                sum = acc.sum + item.priority + item.nested.a + item.nested.d;
+              in
+              builtins.seq count (builtins.seq enabled (builtins.seq sum {
+                inherit count enabled sum;
+              }))
+            ) { count = 0; enabled = 0; sum = 0; } sorted;
+
+            pkgsScope = fix (self: {
+              base = 42;
+              derived = builtins.foldl' (a: b: a + b) self.base (builtins.genList (i: i * 2) 200);
+              labels = builtins.concatStringsSep ";" (
+                builtins.filter (s: builtins.match ".*_[0-9]+" s != null)
+                  (builtins.attrNames merged)
+              );
+              jsonLen = builtins.stringLength (builtins.toJSON (builtins.mapAttrs (_: v: v.slug) mapped));
+            });
+          in
+          builtins.fromJSON (builtins.toJSON {
+            inherit (stats) count enabled sum;
+            derived = pkgsScope.derived;
+            labelCount = builtins.length (builtins.filter builtins.isString (builtins.split ";" pkgsScope.labels));
+            jsonLen = pkgsScope.jsonLen;
+            topName = (builtins.head sorted).name;
+          })
+          NIX
+
+          EXPECTED='{"count":400,"derived":39842,"enabled":200,"jsonLen":10481,"labelCount":400,"sum":268375,"topName":"mod_115"}'
+          for run in 1 2 3 4; do
+            OUT="$(LLVM_PROFILE_FILE="${PGO_DIR}/jix-json-${run}-%p-%m.profraw" "${BIN}" eval --json "${PGO_DIR}/train.nix")"
+            if [[ "${OUT}" != "${EXPECTED}" ]]; then
+              echo "PGO training output mismatch on run ${run}: got ${OUT}" >&2
+              exit 1
+            fi
+          done
+
+          LLVM_PROFILE_FILE="${PGO_DIR}/jix-strict-%p-%m.profraw" \
+            "${BIN}" eval --strict "${PGO_DIR}/train.nix" > /dev/null
+          LLVM_PROFILE_FILE="${PGO_DIR}/jix-fold-%p-%m.profraw" \
+            "${BIN}" eval --expr "builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i * 3 + 1) 10000)" > /dev/null
+          LLVM_PROFILE_FILE="${PGO_DIR}/jix-cli-%p-%m.profraw" \
+            "${BIN}" completions bash > /dev/null
+          LLVM_PROFILE_FILE="${PGO_DIR}/jix-direnv-%p-%m.profraw" \
+            "${BIN}" direnv-rc > /dev/null
+
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          LLVM_PROFDATA="${SYSROOT}/lib/rustlib/${HOST_TRIPLE}/bin/llvm-profdata"
+          if [[ ! -x "${LLVM_PROFDATA}" ]]; then
+            LLVM_PROFDATA="$(command -v llvm-profdata || true)"
+          fi
+          if [[ -z "${LLVM_PROFDATA}" || ! -x "${LLVM_PROFDATA}" ]]; then
+            echo "error: llvm-profdata not found (checked ${SYSROOT}/lib/rustlib/${HOST_TRIPLE}/bin/llvm-profdata)" >&2
+            exit 1
+          fi
+
+          "${LLVM_PROFDATA}" merge -o "${PGO_DIR}/merged.profdata" "${PGO_DIR}"/*.profraw
+          ls -lh "${PGO_DIR}/merged.profdata"
+
+      - name: Build PGO-optimized release binary (--features jit)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          PGO_DIR="${RUNNER_TEMP}/jix-pgo-${TARGET}"
+          RUSTFLAGS="-Cprofile-use=${PGO_DIR}/merged.profdata" \
+            cargo build --release --locked --target "${TARGET}" -p jix-cli --features jit
 
       - name: Package release archive
         shell: bash

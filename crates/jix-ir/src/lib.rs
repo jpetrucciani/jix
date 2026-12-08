@@ -6,8 +6,9 @@ mod compiler;
 mod strictness;
 
 pub use bytecode::{
-    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FlatCompiledChunks,
-    FormalDefault, FormalMatchEntry, FormalSpec, Op, ParamSpec, Reg,
+    AttrKeyStep, CaptureSource, Chunk, ChunkId, CompiledProgram, Constant, DIRECT_BUILTINS,
+    DirectBuiltinSpec, DynAttrEntry, FlatCompiledChunks, FormalDefault, FormalMatchEntry,
+    FormalSpec, Op, ParamSpec, Reg, lookup_direct_builtin, lookup_global_direct_builtin,
 };
 pub use codec::{decode_program, decode_program_into, encode_flat_program, encode_program};
 pub use compiler::{

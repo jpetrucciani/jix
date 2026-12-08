@@ -267,11 +267,13 @@ Filters out cascading store-path hash renames to highlight the exact `env`, `arg
 
 ---
 
-## 10. Smart `jix flake update --why-changed`
+## 10. Native Parallel `jix flake lock` & `jix flake update`
 
-Snapshot your target derivation before running `nix flake update`, re-evaluate afterward, and print a semantic derivation diff so you see **exactly what will rebuild and why** before committing `flake.lock`:
+Resolve GitHub, GitLab, SourceHut, and tarball inputs in parallel via `rayon` + `curl`, compute pure-Rust NAR hashes, register sources directly via `nix-daemon`, print a clean rev/age diff table, and optionally pair with `--why-changed` to see **exactly what will rebuild and why** before committing `flake.lock`:
 
 ```bash
+jix flake lock .
+jix flake update --dry-run .
 jix flake update --why-changed .#default
 jix flake update --why-changed .#nixosConfigurations.myhost.config.system.build.toplevel nixpkgs
 ```
@@ -314,10 +316,10 @@ jix watch --interval-ms 150 eval -E 'import ./expr.nix'
 `jix lsp` runs a JSON-RPC 2.0 Nix Language Server over `stdio` powered by `jix-syntax` and `jix-ir`:
 
 - **Real-time parse, compile, `jix lint` & call-argument diagnostics** with exact spans and **one-click `textDocument/codeAction` quick-fixes** (`redundant-rec`, `unused-let-binding`, `empty-let`, `unused-lambda-param`, plus live missing required args & fuzzy misspelled-arg fixes for local lambdas and `hex`/flake callees!)
-- **IDE refactoring & inlay hints**: `textDocument/references` (shadowing-aware), `textDocument/rename` (with safe `inherit` expansion), `textDocument/inlayHint` (`let` type hints), and a 15s TTL `jixd` cache with `$/cancelRequest` support
+- **IDE refactoring, semantic highlighting & inlay hints**: `textDocument/semanticTokens/full`, workspace-wide cross-file `textDocument/references` & `textDocument/rename` (following `import` edges with shadowing awareness & safe `inherit` expansion), `textDocument/inlayHint` (`let` type hints), and a 15s TTL `jixd` cache with `$/cancelRequest` support
 - **120+ Builtin hover & completion docs**: Nix type signatures, concise descriptions, and examples for `builtins.<name>` and top-level builtins (`import`, `map`, `derivation`, `fetchTarball`, etc.)
 - **Live NixOS & Home-Manager option autocomplete, hover & declaration jumps**: queries `nixosConfigurations.<host>.options` & `homeConfigurations` via warm `jixd` across dotted paths, nested attrsets, `lib.mkIf`/`lib.mkMerge`, and `home-manager.users.<user>`
-- **Flake DSL & `jpetrucciani/hex` spell support**: detects top-level `{ hex, pkgs, lib, config, ... }:` params, resolves `hex` automatically via `packages.<sys>.deps.hex` or `inputs.hex.packages.<sys>.deps.hex`, chases local `let`/`inherit` aliases (`let g = hex.k8s.gateway-api; in g.http.<Tab>`), completes call-site `{ ... }` function arguments via `builtins.functionArgs`, and jumps to definitions via `unsafeGetAttrPos`
+- **Flake DSL & `jpetrucciani/hex` spell support (with Live K8s YAML Hover Preview!)**: detects top-level `{ hex, pkgs, lib, config, ... }:` params, resolves `hex` automatically via `packages.<sys>.deps.hex` or `inputs.hex.packages.<sys>.deps.hex`, chases local `let`/`inherit` aliases (`let g = hex.k8s.gateway-api; in g.http.<Tab>`), completes call-site `{ ... }` function arguments via `builtins.functionArgs`, jumps to definitions via `unsafeGetAttrPos`, and **renders live Kubernetes YAML manifests in hover** when hovering `(g.http.build { ... })`, `(e.envoy_proxy.build { ... })`, `(hex.toYAMLDoc { ... })`, or local `hex` wrappers!
 - **Flake input jump-to-definition**: jumps from `inputs.<name>` or `outputs = { self, <name>, ... }:` in any `.nix` file to `flake.nix`, and from `flake.nix` declarations directly to the matching resolved node in `flake.lock`
 - **Document formatting (`textDocument/formatting`)**: delegates to `nixfmt` / `nixpkgs-fmt` / `alejandra` when on `PATH`, with a clean built-in fallback
 - **Workspace-wide symbol search (`workspace/symbol`)**: indexes `.nix` files across the workspace for instant cross-file navigation
@@ -419,11 +421,24 @@ Any command (`eval`, `build`, `develop`, `repl`, `cache-status`) also accepts `-
 
 ---
 
-## 17. Daily-Driver Commands (`log`, `search`, `gc`, `edit`, `eval --debugger`, Remote `rebuild`)
+## 17. Daily-Driver Commands (`deploy`, `generations`, `which`/`,`, `log`, `search`, `gc`, `edit`, `eval --debugger`, Remote `rebuild`)
 
 ```bash
 # Multi-target parallel build in one shared VM + unified live nom TUI
 jix build .#pkgA .#pkgB .#pkgC
+
+# Multi-host NixOS / nix-darwin fleet deployment (single shared VM + unified diff matrix + rollback)
+jix deploy --flake . web1 web2 --dry-run
+jix deploy --flake . web1=root@10.0.0.1 web2=root@10.0.0.2 --parallel --health-cmd "systemctl is-system-running" --rollback-on-fail
+
+# Interactive profile generation browser & native closure diff
+jix generations list
+jix generations diff 41 42
+jix generations rollback --dry-run
+
+# Instant comma / nix-index style binary lookup & one-shot execution (~2.9 ms warm)
+jix which jq
+jix , jq --version
 
 # Build logs & automatic failure phase/error extraction
 jix log nixpkgs#hello --tail 50
@@ -432,15 +447,15 @@ jix log /nix/store/...-foo.drv --raw
 # Sub-15ms fuzzy package search (persistent locked-flake index + local /nix/store badges)
 jix search ripgrep --flake nixpkgs --limit 10
 
-# Smart GC disk-space analyzer, interactive ncdu-style TUI, & safe pruning
+# Smart GC disk-space analyzer (native wopCollectGarbage), interactive ncdu-style TUI, & safe pruning
 jix gc --analyze
 jix gc --tui
 jix size --tui nixpkgs#hello
 jix store roots --json
 jix gc --keep-generations 5 --older-than 14d --dry-run
 
-# Direct S3 / Cloudflare R2 / MinIO & Cachix binary cache push
-jix push .#default --to s3://my-nix-cache --endpoint https://account.r2.cloudflarestorage.com --compression zstd
+# Direct S3 / Cloudflare R2 / MinIO (pure-Rust RFC 8032 Ed25519 signing) & Cachix binary cache push
+jix push .#default --to s3://my-nix-cache --endpoint https://account.r2.cloudflarestorage.com --secret-key-file ./cache.sec --compression zstd
 jix push .#default --to cachix://my-cache --dry-run
 
 # Open exact source file & line in $EDITOR

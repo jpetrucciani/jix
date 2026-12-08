@@ -7,12 +7,12 @@ use jix_arena::{FxHashMap, Interner, StringId};
 use jix_syntax::Span;
 
 use crate::bytecode::{
-    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FlatCompiledChunks,
-    FormalDefault, FormalMatchEntry, FormalSpec, Op, ParamSpec,
+    AttrKeyStep, CaptureSource, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry,
+    FlatCompiledChunks, FormalDefault, FormalMatchEntry, FormalSpec, Op, ParamSpec,
 };
 
 const MAGIC: &[u8; 4] = b"JIXB";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 #[inline]
 fn zigzag_encode_i32(v: i32) -> u32 {
@@ -453,6 +453,147 @@ impl<'a> Encoder<'a> {
                 self.w_u32(table_const);
                 self.w_u8(u8::from(ellipsis));
             }
+            Op::CallBuiltin1 { dst, builtin, arg } => {
+                self.w_u8(51);
+                self.w_u16(dst);
+                self.w_u16(builtin);
+                self.w_u16(arg);
+            }
+            Op::CallBuiltin2 {
+                dst,
+                builtin,
+                arg1,
+                arg2,
+            } => {
+                self.w_u8(52);
+                self.w_u16(dst);
+                self.w_u16(builtin);
+                self.w_u16(arg1);
+                self.w_u16(arg2);
+            }
+            Op::CallBuiltin3 {
+                dst,
+                builtin,
+                arg1,
+                arg2,
+                arg3,
+            } => {
+                self.w_u8(53);
+                self.w_u16(dst);
+                self.w_u16(builtin);
+                self.w_u16(arg1);
+                self.w_u16(arg2);
+                self.w_u16(arg3);
+            }
+            Op::MakeThunkCaptures {
+                dst,
+                chunk,
+                plan_const,
+            } => {
+                self.w_u8(54);
+                self.w_u16(dst);
+                self.w_rel_chunk(chunk);
+                self.w_u32(plan_const);
+            }
+            Op::InitThunkCaptures {
+                thunk,
+                chunk,
+                plan_const,
+            } => {
+                self.w_u8(55);
+                self.w_u16(thunk);
+                self.w_rel_chunk(chunk);
+                self.w_u32(plan_const);
+            }
+            Op::MakeClosureCaptures {
+                dst,
+                chunk,
+                plan_const,
+            } => {
+                self.w_u8(56);
+                self.w_u16(dst);
+                self.w_rel_chunk(chunk);
+                self.w_u32(plan_const);
+            }
+            Op::LoadUpvalueAttrSelect {
+                dst,
+                uv_idx,
+                key,
+                ic_slot,
+                force,
+            } => {
+                self.w_u8(57);
+                self.w_u16(dst);
+                self.w_u16(uv_idx);
+                self.w_sym(key);
+                self.w_u16(ic_slot);
+                self.w_u8(u8::from(force));
+            }
+            Op::AttrSelectForce {
+                dst,
+                set,
+                key,
+                ic_slot,
+            } => {
+                self.w_u8(58);
+                self.w_u16(dst);
+                self.w_u16(set);
+                self.w_sym(key);
+                self.w_u16(ic_slot);
+            }
+            Op::HasAttr {
+                dst,
+                set,
+                key,
+                ic_slot,
+            } => {
+                self.w_u8(59);
+                self.w_u16(dst);
+                self.w_u16(set);
+                self.w_sym(key);
+                self.w_u16(ic_slot);
+            }
+            Op::AllocThunks { start, len } => {
+                self.w_u8(60);
+                self.w_u16(start);
+                self.w_u16(len);
+            }
+            Op::MakeThunk12 {
+                dst,
+                chunk,
+                cap0,
+                cap1,
+            } => {
+                self.w_u8(61);
+                self.w_u16(dst);
+                self.w_rel_chunk(chunk);
+                self.w_u16(cap0);
+                self.w_u16(cap1);
+            }
+            Op::InitThunk12 {
+                thunk,
+                chunk,
+                cap0,
+                cap1,
+            } => {
+                self.w_u8(62);
+                self.w_u16(thunk);
+                self.w_rel_chunk(chunk);
+                self.w_u16(cap0);
+                self.w_u16(cap1);
+            }
+            Op::MakeClosure12 {
+                dst,
+                chunk,
+                cap0,
+                cap1,
+            } => {
+                self.w_u8(63);
+                self.w_u16(dst);
+                self.w_rel_chunk(chunk);
+                self.w_u16(cap0);
+                self.w_u16(cap1);
+            }
         }
     }
 
@@ -534,6 +675,22 @@ impl<'a> Encoder<'a> {
                         }
                         FormalDefault::EmptyList => self.w_u8(6),
                         FormalDefault::EmptyAttrSet => self.w_u8(7),
+                    }
+                }
+            }
+            Constant::CapturePlan(sources) => {
+                self.w_u8(8);
+                self.w_u32(sources.len() as u32);
+                for &src in sources {
+                    match src {
+                        CaptureSource::Local(reg) => {
+                            self.w_u8(0);
+                            self.w_u16(reg);
+                        }
+                        CaptureSource::Upvalue(idx) => {
+                            self.w_u8(1);
+                            self.w_u16(idx);
+                        }
                     }
                 }
             }
@@ -955,6 +1112,80 @@ impl<'a> Decoder<'a> {
                 table_const: self.r_u32()?,
                 ellipsis: self.r_u8()? != 0,
             }),
+            51 => Some(Op::CallBuiltin1 {
+                dst: self.r_u16()?,
+                builtin: self.r_u16()?,
+                arg: self.r_u16()?,
+            }),
+            52 => Some(Op::CallBuiltin2 {
+                dst: self.r_u16()?,
+                builtin: self.r_u16()?,
+                arg1: self.r_u16()?,
+                arg2: self.r_u16()?,
+            }),
+            53 => Some(Op::CallBuiltin3 {
+                dst: self.r_u16()?,
+                builtin: self.r_u16()?,
+                arg1: self.r_u16()?,
+                arg2: self.r_u16()?,
+                arg3: self.r_u16()?,
+            }),
+            54 => Some(Op::MakeThunkCaptures {
+                dst: self.r_u16()?,
+                chunk: self.r_chunk()?,
+                plan_const: self.r_u32()?,
+            }),
+            55 => Some(Op::InitThunkCaptures {
+                thunk: self.r_u16()?,
+                chunk: self.r_chunk()?,
+                plan_const: self.r_u32()?,
+            }),
+            56 => Some(Op::MakeClosureCaptures {
+                dst: self.r_u16()?,
+                chunk: self.r_chunk()?,
+                plan_const: self.r_u32()?,
+            }),
+            57 => Some(Op::LoadUpvalueAttrSelect {
+                dst: self.r_u16()?,
+                uv_idx: self.r_u16()?,
+                key: self.r_sym()?,
+                ic_slot: self.r_u16()?,
+                force: self.r_u8()? != 0,
+            }),
+            58 => Some(Op::AttrSelectForce {
+                dst: self.r_u16()?,
+                set: self.r_u16()?,
+                key: self.r_sym()?,
+                ic_slot: self.r_u16()?,
+            }),
+            59 => Some(Op::HasAttr {
+                dst: self.r_u16()?,
+                set: self.r_u16()?,
+                key: self.r_sym()?,
+                ic_slot: self.r_u16()?,
+            }),
+            60 => Some(Op::AllocThunks {
+                start: self.r_u16()?,
+                len: self.r_u16()?,
+            }),
+            61 => Some(Op::MakeThunk12 {
+                dst: self.r_u16()?,
+                chunk: self.r_chunk()?,
+                cap0: self.r_u16()?,
+                cap1: self.r_u16()?,
+            }),
+            62 => Some(Op::InitThunk12 {
+                thunk: self.r_u16()?,
+                chunk: self.r_chunk()?,
+                cap0: self.r_u16()?,
+                cap1: self.r_u16()?,
+            }),
+            63 => Some(Op::MakeClosure12 {
+                dst: self.r_u16()?,
+                chunk: self.r_chunk()?,
+                cap0: self.r_u16()?,
+                cap1: self.r_u16()?,
+            }),
             _ => None,
         }
     }
@@ -1032,6 +1263,19 @@ impl<'a> Decoder<'a> {
                 // keeps its O(N + M) sorted two-pointer merge invariant across L1.5 cache loads!
                 entries.sort_unstable_by_key(|e| e.name);
                 Some(Constant::FormalTable(entries))
+            }
+            8 => {
+                let n = self.r_u32()? as usize;
+                let mut sources = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let src = match self.r_u8()? {
+                        0 => CaptureSource::Local(self.r_u16()?),
+                        1 => CaptureSource::Upvalue(self.r_u16()?),
+                        _ => return None,
+                    };
+                    sources.push(src);
+                }
+                Some(Constant::CapturePlan(sources))
             }
             _ => None,
         }
@@ -1461,5 +1705,99 @@ mod tests {
         assert_eq!(decoded.root_chunk, 50 + (prog.root_chunk - 10));
         assert_eq!(dec_code.len(), code_pool.len());
         assert_eq!(dec_spans.len(), span_pool.len());
+    }
+
+    #[test]
+    fn codec_v5_superinstructions_roundtrip_and_relocation() {
+        let src = r#"
+            let
+              inherit (builtins) isAttrs mapAttrs substring;
+              a = 1 + 2;
+              b = a + 3;
+              c = b + 4;
+              s = { x = 10; y = 20; };
+              f = u: v:
+                let
+                  g = w: if s ? x && isAttrs s then (mapAttrs (_: n: n + u + v + w + c) s).x + s.x else 0;
+                in g (builtins.stringLength (substring 0 2 "hello"));
+            in f 1 2
+        "#;
+        let ast = parse(src).unwrap();
+        let int1 = Interner::new();
+        let prog1 = compile(&ast, src, &int1, 0, 20, &[]).unwrap();
+
+        let mut saw_b1 = false;
+        let mut saw_b2 = false;
+        let mut saw_b3 = false;
+        let mut saw_has_attr = false;
+        let mut saw_uv_sel = false;
+        let mut saw_sel_force = false;
+        let mut saw_captures = false;
+        let mut saw_alloc_thunks = false;
+        for ch in &prog1.chunks {
+            for &op in &ch.code {
+                match op {
+                    Op::CallBuiltin1 { .. } => saw_b1 = true,
+                    Op::CallBuiltin2 { .. } => saw_b2 = true,
+                    Op::CallBuiltin3 { .. } => saw_b3 = true,
+                    Op::HasAttr { .. } => saw_has_attr = true,
+                    Op::LoadUpvalueAttrSelect { .. } => saw_uv_sel = true,
+                    Op::AttrSelectForce { .. } => saw_sel_force = true,
+                    Op::MakeThunkCaptures { .. }
+                    | Op::InitThunkCaptures { .. }
+                    | Op::MakeClosureCaptures { .. }
+                    | Op::MakeThunk12 { .. }
+                    | Op::InitThunk12 { .. }
+                    | Op::MakeClosure12 { .. } => saw_captures = true,
+                    Op::AllocThunks { .. } => saw_alloc_thunks = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_b1, "expected Op::CallBuiltin1");
+        assert!(saw_b2, "expected Op::CallBuiltin2");
+        assert!(saw_b3, "expected Op::CallBuiltin3");
+        assert!(saw_has_attr, "expected Op::HasAttr");
+        assert!(saw_uv_sel, "expected Op::LoadUpvalueAttrSelect");
+        assert!(saw_sel_force, "expected Op::AttrSelectForce");
+        assert!(saw_captures, "expected fused capture superinstruction");
+        assert!(saw_alloc_thunks, "expected Op::AllocThunks");
+
+        let blob = encode_program(&prog1, 20, &int1);
+        assert_eq!(&blob[0..4], MAGIC);
+        assert_eq!(u32::from_le_bytes(blob[4..8].try_into().unwrap()), 5);
+
+        let int2 = Interner::new();
+        let _ = int2.intern("offset_string_to_shift_ids");
+        let prog2 = decode_program(&blob, 200, 9, &int2).expect("v5 decode must succeed");
+        assert_eq!(prog2.chunks.len(), prog1.chunks.len());
+        assert_eq!(prog2.root_chunk, 200 + (prog1.root_chunk - 20));
+
+        // Verify chunk IDs in CapturePlan ops were relocated cleanly!
+        for (c1, c2) in prog1.chunks.iter().zip(prog2.chunks.iter()) {
+            assert_eq!(c2.code.len(), c1.code.len());
+            for (&o1, &o2) in c1.code.iter().zip(c2.code.iter()) {
+                match (o1, o2) {
+                    (
+                        Op::MakeThunkCaptures { chunk: k1, .. },
+                        Op::MakeThunkCaptures { chunk: k2, .. },
+                    )
+                    | (
+                        Op::InitThunkCaptures { chunk: k1, .. },
+                        Op::InitThunkCaptures { chunk: k2, .. },
+                    )
+                    | (
+                        Op::MakeClosureCaptures { chunk: k1, .. },
+                        Op::MakeClosureCaptures { chunk: k2, .. },
+                    )
+                    | (Op::MakeThunk12 { chunk: k1, .. }, Op::MakeThunk12 { chunk: k2, .. })
+                    | (Op::InitThunk12 { chunk: k1, .. }, Op::InitThunk12 { chunk: k2, .. })
+                    | (Op::MakeClosure12 { chunk: k1, .. }, Op::MakeClosure12 { chunk: k2, .. }) => {
+                        assert_eq!(k2 - 200, k1 - 20);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }

@@ -39,7 +39,7 @@ jobs:
 
   macos:
     name: macOS (aarch64-darwin clippy & unit tests)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 

@@ -4,8 +4,12 @@
 //! - Local / remote Nix daemon (`ssh-ng://...`, `unix://...`, `daemon`) via framed `wopAddToStore`
 //! - S3-compatible object stores (`s3://<bucket>[/<prefix>]`, including AWS S3, Cloudflare R2,
 //!   and MinIO via `--endpoint <URL>`) using pure-Rust NAR serialization, `zstd`/`xz`/uncompressed
-//!   compression, `.narinfo` generation, AWS SigV4 signing (`sha2`), and `curl` HEAD/PUT
+//!   compression, `.narinfo` generation, native RFC 8032 Ed25519 `.narinfo` signing (`sha2`),
+//!   AWS SigV4 signing (`sha2`), and `curl` HEAD/PUT
 //! - Cachix binary caches (`cachix://<cache-name>`) via the Cachix HTTP API + `CACHIX_AUTH_TOKEN`
+
+#[path = "ed25519.rs"]
+pub mod ed25519;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -18,6 +22,8 @@ use clap::ValueEnum;
 use jix_vm::{JixConfig, NixDaemonClient, PathInfo, Vm, collect_drv_closure, load_drv};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+
+use self::ed25519::NixSigningKey;
 
 const NIX_B32_CHARS: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
@@ -634,7 +640,6 @@ pub struct NarInfo {
 
 /// Compute the canonical Nix narinfo signing fingerprint:
 /// `1;<store_path>;sha256:<nar_hash_nix32>;<nar_size>;<comma-separated sorted full ref paths>`.
-#[allow(dead_code)]
 pub fn narinfo_fingerprint(info: &NarInfo) -> String {
     let sorted_refs: BTreeSet<&str> = info.references.iter().map(String::as_str).collect();
     let refs_joined: Vec<&str> = sorted_refs.into_iter().collect();
@@ -686,6 +691,7 @@ pub fn format_narinfo(info: &NarInfo) -> String {
 }
 
 /// Validate a Nix secret key file (`<key-name>:<base64-secret>`) and extract `<key-name>`.
+#[allow(dead_code)]
 pub fn parse_nix_secret_key_name(contents: &str) -> Result<String, String> {
     let trimmed = contents.trim();
     let (name, secret) = trimmed.split_once(':').ok_or_else(|| {
@@ -700,64 +706,22 @@ pub fn parse_nix_secret_key_name(contents: &str) -> Result<String, String> {
     Ok(name.trim().to_owned())
 }
 
-/// Sign a local store path using `nix store sign --key-file <path>` and read back the
-/// matching `<key-name>:<sig>` signature from `nix path-info --json`.
-fn sign_store_path_with_key_file(
-    store_path: &str,
-    key_file: &Path,
-    expected_key_name: &str,
-) -> Result<String, String> {
-    let sign_out = Command::new("nix")
-        .args(["store", "sign", "--key-file"])
-        .arg(key_file)
-        .arg(store_path)
-        .output()
-        .map_err(|e| format!("failed to execute `nix store sign`: {e}"))?;
-    if !sign_out.status.success() {
-        let err = String::from_utf8_lossy(&sign_out.stderr);
-        return Err(format!(
-            "`nix store sign` failed for '{store_path}': {}",
-            err.trim()
-        ));
-    }
+/// Read and parse a Nix Ed25519 secret key file (`<key-name>:<base64-secret>`).
+pub fn load_nix_signing_key(key_file: &Path) -> Result<NixSigningKey, String> {
+    let contents = std::fs::read_to_string(key_file).map_err(|e| {
+        format!(
+            "failed reading --secret-key-file '{}': {e}",
+            key_file.display()
+        )
+    })?;
+    NixSigningKey::parse(&contents)
+}
 
-    let info_out = Command::new("nix")
-        .args(["path-info", "--json", store_path])
-        .output()
-        .map_err(|e| format!("failed to query signatures via `nix path-info --json`: {e}"))?;
-    if !info_out.status.success() {
-        let err = String::from_utf8_lossy(&info_out.stderr);
-        return Err(format!(
-            "`nix path-info --json` failed for '{store_path}': {}",
-            err.trim()
-        ));
-    }
-
-    let parsed: serde_json::Value = serde_json::from_slice(&info_out.stdout)
-        .map_err(|e| format!("failed parsing `nix path-info --json`: {e}"))?;
-    let sigs_val = if let Some(obj) = parsed.as_object() {
-        obj.get(store_path)
-            .and_then(|v| v.get("signatures"))
-            .or_else(|| obj.values().next().and_then(|v| v.get("signatures")))
-    } else if let Some(arr) = parsed.as_array() {
-        arr.first().and_then(|v| v.get("signatures"))
-    } else {
-        None
-    };
-
-    let prefix = format!("{expected_key_name}:");
-    if let Some(arr) = sigs_val.and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(s) = item.as_str()
-                && s.starts_with(&prefix)
-            {
-                return Ok(s.to_owned());
-            }
-        }
-    }
-    Err(format!(
-        "signature for key '{expected_key_name}' not found after signing '{store_path}'"
-    ))
+/// Sign a `.narinfo` record natively in pure Rust (RFC 8032 Ed25519), returning
+/// `<key-name>:<base64(64-byte-sig)>`.
+pub fn sign_narinfo(info: &NarInfo, key: &NixSigningKey) -> String {
+    let fingerprint = narinfo_fingerprint(info);
+    key.sign_fingerprint(&fingerprint)
 }
 
 struct PreparedArtifact {
@@ -770,7 +734,7 @@ fn prepare_store_artifact(
     store_path: &str,
     path_info: Option<&PathInfo>,
     compression: PushCompression,
-    secret_key: Option<(&Path, &str)>,
+    signing_key: Option<&NixSigningKey>,
 ) -> Result<PreparedArtifact, String> {
     let store_hash = extract_store_hash(store_path)
         .ok_or_else(|| format!("invalid /nix/store path '{store_path}'"))?
@@ -793,15 +757,7 @@ fn prepare_store_artifact(
         .map(|pi| pi.deriver.clone())
         .filter(|d| !d.is_empty());
 
-    let sig = if let Some((key_file, key_name)) = secret_key {
-        Some(sign_store_path_with_key_file(
-            store_path, key_file, key_name,
-        )?)
-    } else {
-        None
-    };
-
-    let nar_info = NarInfo {
+    let mut nar_info = NarInfo {
         store_path: store_path.to_owned(),
         url,
         compression: actual_comp,
@@ -811,8 +767,11 @@ fn prepare_store_artifact(
         nar_size,
         references,
         deriver,
-        sig,
+        sig: None,
     };
+    if let Some(key) = signing_key {
+        nar_info.sig = Some(sign_narinfo(&nar_info, key));
+    }
 
     Ok(PreparedArtifact {
         store_hash,
@@ -1182,15 +1141,9 @@ fn push_via_s3(
     let t0 = Instant::now();
     let (local_paths, skipped_unbuilt) = dedup_local_and_unbuilt(paths);
 
-    // Validate secret key file early if provided
-    let secret_key_name = if let Some(ref key_file) = opts.secret_key_file {
-        let contents = std::fs::read_to_string(key_file).map_err(|e| {
-            format!(
-                "failed reading --secret-key-file '{}': {e}",
-                key_file.display()
-            )
-        })?;
-        Some(parse_nix_secret_key_name(&contents)?)
+    // Load and validate Ed25519 signing key early if provided
+    let signing_key = if let Some(ref key_file) = opts.secret_key_file {
+        Some(load_nix_signing_key(key_file)?)
     } else {
         None
     };
@@ -1215,7 +1168,10 @@ fn push_via_s3(
         let _ = writeln!(
             out,
             "  signing_key:     {}",
-            secret_key_name.as_deref().unwrap_or("none")
+            signing_key
+                .as_ref()
+                .map(NixSigningKey::key_name)
+                .unwrap_or("none")
         );
         let _ = writeln!(out, "  would_upload:    {} path(s)", local_paths.len());
         if !skipped_unbuilt.is_empty() {
@@ -1247,10 +1203,7 @@ fn push_via_s3(
         .build()
         .map_err(|e| format!("failed creating S3 upload worker pool: {e}"))?;
 
-    let secret_key_ref = opts
-        .secret_key_file
-        .as_deref()
-        .zip(secret_key_name.as_deref());
+    let signing_key_ref = signing_key.as_ref();
 
     let results: Vec<Result<bool, String>> = pool.install(|| {
         local_paths
@@ -1266,7 +1219,7 @@ fn push_via_s3(
                     store_path,
                     path_infos.get(store_path),
                     opts.compression,
-                    secret_key_ref,
+                    signing_key_ref,
                 )?;
                 // Upload NAR payload first, then `.narinfo` so cache remains consistent
                 s3_put_object(
@@ -1516,14 +1469,8 @@ fn push_via_cachix(
     let t0 = Instant::now();
     let (local_paths, skipped_unbuilt) = dedup_local_and_unbuilt(paths);
 
-    let secret_key_name = if let Some(ref key_file) = opts.secret_key_file {
-        let contents = std::fs::read_to_string(key_file).map_err(|e| {
-            format!(
-                "failed reading --secret-key-file '{}': {e}",
-                key_file.display()
-            )
-        })?;
-        Some(parse_nix_secret_key_name(&contents)?)
+    let signing_key = if let Some(ref key_file) = opts.secret_key_file {
+        Some(load_nix_signing_key(key_file)?)
     } else {
         None
     };
@@ -1549,6 +1496,14 @@ fn push_via_cachix(
             out,
             "  compression:     {}",
             opts.compression.as_narinfo_str()
+        );
+        let _ = writeln!(
+            out,
+            "  signing_key:     {}",
+            signing_key
+                .as_ref()
+                .map(NixSigningKey::key_name)
+                .unwrap_or("none")
         );
         let _ = writeln!(out, "  would_upload:    {} path(s)", local_paths.len());
         if !skipped_unbuilt.is_empty() {
@@ -1589,10 +1544,7 @@ fn push_via_cachix(
     let already_present = local_paths.len().saturating_sub(to_upload.len());
 
     let path_infos = query_local_path_infos(&to_upload, cfg);
-    let secret_key_ref = opts
-        .secret_key_file
-        .as_deref()
-        .zip(secret_key_name.as_deref());
+    let signing_key_ref = signing_key.as_ref();
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(to_upload.len().clamp(1, 4))
@@ -1607,7 +1559,7 @@ fn push_via_cachix(
                     store_path,
                     path_infos.get(store_path),
                     opts.compression,
-                    secret_key_ref,
+                    signing_key_ref,
                 )?;
                 cachix_upload_artifact(cachix, &token, &artifact)
             })
@@ -1987,6 +1939,79 @@ Sig: mycache.example.org-1:AAAA==
         )
         .unwrap();
         assert!(cachix_dry.contains("jix push --dry-run -> cachix://my-cache"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_ed25519_narinfo_signing_end_to_end() {
+        let tmp =
+            std::env::temp_dir().join(format!("jix-push-ed25519-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let file = tmp.join("hello.txt");
+        std::fs::write(&file, b"hello nix\n").unwrap();
+
+        let key_file = tmp.join("cache.sec");
+        std::fs::write(
+            &key_file,
+            "jix-test-1:Ze29c9euOQEeGSMAcpVVEkLr7NcHQZmXNTDNwV5ZtoqNpA/PdMBDA7bdPyPZz2iz+65moXjYdjrenduHnjEiiA==\n",
+        )
+        .unwrap();
+
+        let key = load_nix_signing_key(&key_file).unwrap();
+        assert_eq!(key.key_name(), "jix-test-1");
+        assert_eq!(
+            key.public_key_nix(),
+            "jix-test-1:jaQPz3TAQwO23T8j2c9os/uuZqF42HY63p3bh54xIog="
+        );
+
+        let nar = serialize_nar(&file).unwrap();
+        let nar_size = nar.len() as u64;
+        let nar_hash_nix32 = encode_nix_base32(&sha256_bytes(&nar));
+        assert_eq!(nar_size, 128);
+        assert_eq!(
+            nar_hash_nix32,
+            "0qd9gwb4fpfkzh40a160wq4ibxyfd5c6saxyxi0gaasickdn6s7n"
+        );
+
+        let mut info = NarInfo {
+            store_path: "/nix/store/lp8nmnbkyv6z6fhl5izaq4l1v6z2qq1x-hello.txt".to_owned(),
+            url: format!("nar/{nar_hash_nix32}.nar"),
+            compression: PushCompression::None,
+            file_hash_nix32: nar_hash_nix32.clone(),
+            file_size: nar_size,
+            nar_hash_nix32,
+            nar_size,
+            references: Vec::new(),
+            deriver: None,
+            sig: None,
+        };
+        let sig = sign_narinfo(&info, &key);
+        assert_eq!(
+            sig,
+            "jix-test-1:jwxO3MyYCR6AY76OeKl8/Rc0LjY28Vz8DUsExRLo1f+kqibxfQxpenaGkG6xv8ZpURMKxjDu6sn5FlaIcmi6CQ=="
+        );
+        info.sig = Some(sig.clone());
+        let rendered = format_narinfo(&info);
+        assert!(rendered.contains(&format!("Sig: {sig}\n")));
+
+        // Verify dry-run validates real Ed25519 secret key file cleanly without invoking `nix`.
+        let cfg = JixConfig::default();
+        let s3_opts = PushOptions {
+            to: "s3://my-bucket/cache".to_owned(),
+            include_deps: true,
+            endpoint: None,
+            region: Some("us-east-1".to_owned()),
+            compression: PushCompression::Zstd,
+            secret_key_file: Some(key_file.clone()),
+            dry_run: true,
+        };
+        let s3_dry =
+            push_store_paths_with_options(&[file.to_string_lossy().into_owned()], &s3_opts, &cfg)
+                .unwrap();
+        assert!(s3_dry.contains("signing_key:     jix-test-1"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -7,8 +7,9 @@ use jix_syntax::{
 use thiserror::Error;
 
 use crate::bytecode::{
-    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FlatCompiledChunks,
-    FormalDefault, FormalMatchEntry, FormalSpec, Op, ParamSpec, Reg,
+    AttrKeyStep, CaptureSource, Chunk, ChunkId, CompiledProgram, Constant, DirectBuiltinSpec,
+    DynAttrEntry, FlatCompiledChunks, FormalDefault, FormalMatchEntry, FormalSpec, Op, ParamSpec,
+    Reg, lookup_direct_builtin, lookup_global_direct_builtin,
 };
 use crate::strictness::{is_param_strict, is_pure_literal, is_trivially_whnf};
 
@@ -168,11 +169,19 @@ pub fn compile(
     )
 }
 
+#[derive(Clone, Copy)]
+struct LocalBinding {
+    name: StringId,
+    reg: Reg,
+    is_strict_fn: bool,
+    builtin: Option<DirectBuiltinSpec>,
+}
+
 /// Reusable scratch buffer pools shared across compiled files in a VM session,
 /// eliminating millions of per-chunk temporary `Vec` malloc/free cycles.
 #[derive(Default)]
 pub struct CompilerScratch {
-    pool_locals: Vec<Vec<(StringId, Reg, bool)>>,
+    pool_locals: Vec<Vec<LocalBinding>>,
     pool_marks: Vec<Vec<usize>>,
     pool_upvalues: Vec<Vec<UpvalueSource>>,
     pool_code: Vec<Vec<Op>>,
@@ -197,6 +206,7 @@ pub fn compile_with_globals(
     extra_globals: &[StringId],
 ) -> Result<CompiledProgram, CompileError> {
     let mut scratch = CompilerScratch::new();
+    let builtins_sym = interner.get("builtins");
     let mut compiler = Compiler {
         ast,
         src,
@@ -205,6 +215,7 @@ pub fn compile_with_globals(
         base_chunk_id,
         base_globals,
         extra_globals,
+        builtins_sym,
         chunks: Vec::new(),
         fns: Vec::with_capacity(16),
         scratch: &mut scratch,
@@ -238,6 +249,7 @@ pub fn compile_flat_into(
 ) -> Result<FlatCompiledChunks, CompileError> {
     let saved_code_len = code_pool.len();
     let saved_span_len = span_pool.len();
+    let builtins_sym = interner.get("builtins");
     let mut compiler = Compiler {
         ast,
         src,
@@ -246,6 +258,7 @@ pub fn compile_flat_into(
         base_chunk_id,
         base_globals,
         extra_globals,
+        builtins_sym,
         chunks: Vec::new(),
         fns: Vec::with_capacity(16),
         scratch,
@@ -281,6 +294,12 @@ enum UpvalueSource {
     ParentUpvalue(u16),
 }
 
+enum CaptureEncoding {
+    Contiguous { start: Reg, len: u16 },
+    Inline12 { cap0: u16, cap1: u16 },
+    Plan(u32),
+}
+
 struct FlatPools<'p> {
     code_pool: &'p mut Vec<Op>,
     span_pool: &'p mut Vec<Span>,
@@ -289,13 +308,14 @@ struct FlatPools<'p> {
 
 struct FnState {
     chunk: Chunk,
-    /// Flat `(name, reg, is_strict_fn)` bindings + scope-depth markers (`scope_marks`)
+    /// Flat local bindings + scope-depth markers (`scope_marks`)
     /// instead of allocating a `HashMap` + `HashSet` per thunk chunk!
-    locals: Vec<(StringId, Reg, bool)>,
+    locals: Vec<LocalBinding>,
     scope_marks: Vec<usize>,
     upvalues: Vec<UpvalueSource>,
     with_depth: u32,
     next_reg: Reg,
+    has_builtin_local: bool,
 }
 
 impl FnState {
@@ -328,31 +348,54 @@ impl FnState {
     }
 
     fn bind_local(&mut self, name: StringId, reg: Reg) {
-        self.locals.push((name, reg, false));
+        self.locals.push(LocalBinding {
+            name,
+            reg,
+            is_strict_fn: false,
+            builtin: None,
+        });
+    }
+
+    fn bind_local_builtin(&mut self, name: StringId, reg: Reg, spec: DirectBuiltinSpec) {
+        self.has_builtin_local = true;
+        self.locals.push(LocalBinding {
+            name,
+            reg,
+            is_strict_fn: spec.arity == 1 && (spec.strict_mask & 1) != 0,
+            builtin: Some(spec),
+        });
     }
 
     fn mark_strict_fn(&mut self, name: StringId) {
-        for (n, _, is_strict) in self.locals.iter_mut().rev() {
-            if *n == name {
-                *is_strict = true;
+        for lb in self.locals.iter_mut().rev() {
+            if lb.name == name {
+                lb.is_strict_fn = true;
                 return;
             }
         }
     }
 
     fn lookup_local_strict(&self, name: StringId) -> Option<bool> {
-        for &(n, _, is_strict) in self.locals.iter().rev() {
-            if n == name {
-                return Some(is_strict);
+        for lb in self.locals.iter().rev() {
+            if lb.name == name {
+                return Some(lb.is_strict_fn);
             }
         }
         None
     }
 
+    fn lookup_local_binding(&self, name: StringId) -> Option<LocalBinding> {
+        self.locals
+            .iter()
+            .rev()
+            .find(|&&lb| lb.name == name)
+            .copied()
+    }
+
     fn lookup_local(&self, name: StringId) -> Option<Reg> {
-        for &(n, r, _) in self.locals.iter().rev() {
-            if n == name {
-                return Some(r);
+        for lb in self.locals.iter().rev() {
+            if lb.name == name {
+                return Some(lb.reg);
             }
         }
         None
@@ -389,6 +432,7 @@ struct Compiler<'a, 's, 'p> {
     base_chunk_id: ChunkId,
     base_globals: &'a FxHashSet<StringId>,
     extra_globals: &'a [StringId],
+    builtins_sym: Option<StringId>,
     chunks: Vec<Chunk>,
     fns: Vec<FnState>,
     scratch: &'s mut CompilerScratch,
@@ -466,6 +510,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             upvalues,
             with_depth: inherited_with,
             next_reg: 0,
+            has_builtin_local: false,
         });
     }
 
@@ -552,28 +597,422 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
         Ok(id)
     }
 
-    /// Materialize captured upvalues into a contiguous register window in the CURRENT function
-    /// and recycle the `upvalues` buffer into `self.scratch.pool_upvalues`.
-    fn materialize_upvalues(&mut self, upvalues: Vec<UpvalueSource>, span: Span) -> (Reg, u16) {
+    /// Encode captured upvalues as:
+    /// 1. `CaptureEncoding::Contiguous` — zero-copy parent-local register window (preserves
+    ///    `jix-jit` / curried-2 fast-path shape for `[ParentLocal(0)]`)
+    /// 2. `CaptureEncoding::Inline12` — 1–2 mixed local/upvalue captures packed inline in the `Op`
+    ///    (ZERO `Constant::CapturePlan`, ZERO `Vec` alloc, ZERO `key_slice_cache` slot!)
+    /// 3. `CaptureEncoding::Plan` — 3+ non-contiguous captures via `Constant::CapturePlan`.
+    fn encode_captures(&mut self, upvalues: Vec<UpvalueSource>) -> CaptureEncoding {
         if upvalues.is_empty() {
             self.recycle_upvalues(upvalues);
-            return (0, 0);
+            return CaptureEncoding::Contiguous { start: 0, len: 0 };
         }
-        let len = upvalues.len() as u16;
-        let start = self.alloc_regs(len);
-        for (i, &uv) in upvalues.iter().enumerate() {
-            let dst = start + i as u16;
-            match uv {
-                UpvalueSource::ParentLocal(src) => {
-                    self.emit(Op::Move { dst, src }, span);
+        if let UpvalueSource::ParentLocal(first) = upvalues[0] {
+            let contiguous = upvalues
+                .iter()
+                .enumerate()
+                .all(|(i, &uv)| uv == UpvalueSource::ParentLocal(first.wrapping_add(i as u16)));
+            if contiguous {
+                let len = upvalues.len() as u16;
+                self.recycle_upvalues(upvalues);
+                return CaptureEncoding::Contiguous { start: first, len };
+            }
+        }
+        if upvalues.len() <= 2 {
+            let enc = |uv: UpvalueSource| -> Option<u16> {
+                match uv {
+                    UpvalueSource::ParentLocal(r) if r < 0x7FFF => Some(r),
+                    UpvalueSource::ParentUpvalue(idx) if idx < 0x7FFF => Some(idx | 0x8000),
+                    _ => None,
                 }
-                UpvalueSource::ParentUpvalue(idx) => {
-                    self.emit(Op::LoadUpvalue { dst, idx }, span);
+            };
+            if let Some(c0) = enc(upvalues[0]) {
+                if upvalues.len() == 1 {
+                    self.recycle_upvalues(upvalues);
+                    return CaptureEncoding::Inline12 {
+                        cap0: c0,
+                        cap1: 0xFFFF,
+                    };
+                } else if let Some(c1) = enc(upvalues[1]) {
+                    self.recycle_upvalues(upvalues);
+                    return CaptureEncoding::Inline12 { cap0: c0, cap1: c1 };
                 }
             }
         }
+        let plan: Vec<CaptureSource> = upvalues
+            .iter()
+            .map(|&uv| match uv {
+                UpvalueSource::ParentLocal(r) => CaptureSource::Local(r),
+                UpvalueSource::ParentUpvalue(idx) => CaptureSource::Upvalue(idx),
+            })
+            .collect();
         self.recycle_upvalues(upvalues);
-        (start, len)
+        CaptureEncoding::Plan(self.cur_mut().chunk.add_const(Constant::CapturePlan(plan)))
+    }
+
+    fn emit_make_thunk(
+        &mut self,
+        dst: Reg,
+        chunk: ChunkId,
+        upvalues: Vec<UpvalueSource>,
+        span: Span,
+    ) {
+        match self.encode_captures(upvalues) {
+            CaptureEncoding::Contiguous {
+                start: upvalues_start,
+                len: upvalues_len,
+            } => {
+                self.emit(
+                    Op::MakeThunk {
+                        dst,
+                        chunk,
+                        upvalues_start,
+                        upvalues_len,
+                    },
+                    span,
+                );
+            }
+            CaptureEncoding::Inline12 { cap0, cap1 } => {
+                self.emit(
+                    Op::MakeThunk12 {
+                        dst,
+                        chunk,
+                        cap0,
+                        cap1,
+                    },
+                    span,
+                );
+            }
+            CaptureEncoding::Plan(plan_const) => {
+                self.emit(
+                    Op::MakeThunkCaptures {
+                        dst,
+                        chunk,
+                        plan_const,
+                    },
+                    span,
+                );
+            }
+        }
+    }
+
+    fn emit_init_thunk(
+        &mut self,
+        thunk: Reg,
+        chunk: ChunkId,
+        upvalues: Vec<UpvalueSource>,
+        span: Span,
+    ) {
+        match self.encode_captures(upvalues) {
+            CaptureEncoding::Contiguous {
+                start: upvalues_start,
+                len: upvalues_len,
+            } => {
+                self.emit(
+                    Op::InitThunk {
+                        thunk,
+                        chunk,
+                        upvalues_start,
+                        upvalues_len,
+                    },
+                    span,
+                );
+            }
+            CaptureEncoding::Inline12 { cap0, cap1 } => {
+                self.emit(
+                    Op::InitThunk12 {
+                        thunk,
+                        chunk,
+                        cap0,
+                        cap1,
+                    },
+                    span,
+                );
+            }
+            CaptureEncoding::Plan(plan_const) => {
+                self.emit(
+                    Op::InitThunkCaptures {
+                        thunk,
+                        chunk,
+                        plan_const,
+                    },
+                    span,
+                );
+            }
+        }
+    }
+
+    fn emit_make_closure(
+        &mut self,
+        dst: Reg,
+        chunk: ChunkId,
+        upvalues: Vec<UpvalueSource>,
+        span: Span,
+    ) {
+        match self.encode_captures(upvalues) {
+            CaptureEncoding::Contiguous {
+                start: upvalues_start,
+                len: upvalues_len,
+            } => {
+                self.emit(
+                    Op::MakeClosure {
+                        dst,
+                        chunk,
+                        upvalues_start,
+                        upvalues_len,
+                    },
+                    span,
+                );
+            }
+            CaptureEncoding::Inline12 { cap0, cap1 } => {
+                self.emit(
+                    Op::MakeClosure12 {
+                        dst,
+                        chunk,
+                        cap0,
+                        cap1,
+                    },
+                    span,
+                );
+            }
+            CaptureEncoding::Plan(plan_const) => {
+                self.emit(
+                    Op::MakeClosureCaptures {
+                        dst,
+                        chunk,
+                        plan_const,
+                    },
+                    span,
+                );
+            }
+        }
+    }
+
+    /// Emit `AllocThunk`, automatically coalescing consecutive placeholder allocations into `AllocThunks`.
+    fn emit_alloc_thunk(&mut self, dst: Reg, span: Span) {
+        let code = &mut self.cur_mut().chunk.code;
+        match code.last_mut() {
+            Some(Op::AllocThunk { dst: prev }) if *prev + 1 == dst => {
+                let start = *prev;
+                *code.last_mut().unwrap() = Op::AllocThunks { start, len: 2 };
+                return;
+            }
+            Some(Op::AllocThunks { start, len })
+                if (*start as u32 + *len as u32) == dst as u32 && *len < u16::MAX =>
+            {
+                *len += 1;
+                return;
+            }
+            _ => {}
+        }
+        self.emit(Op::AllocThunk { dst }, span);
+    }
+
+    /// Return the local register directly if `expr` is a lexical local variable in the current frame.
+    #[inline]
+    fn try_local_reg(&self, expr: ExprId) -> Option<Reg> {
+        let cur = self.cur();
+        if cur.locals.is_empty() {
+            return None;
+        }
+        if let Expr::Ident(id_span) = self.ast.expr(expr)
+            && let Some(sym) = self.interner.get(id_span.slice(self.src))
+        {
+            return cur.lookup_local(sym);
+        }
+        None
+    }
+
+    /// Check whether `builtins` is completely unshadowed (neither lexically nor via `scopedImport`).
+    #[inline]
+    fn is_builtins_unshadowed(&self) -> bool {
+        if !self.extra_globals.is_empty() {
+            return false;
+        }
+        if let Some(sym) = self.builtins_sym
+            && self.fns.iter().any(|f| f.lookup_local(sym).is_some())
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Resolve a call target to a known direct Nix builtin (`builtins.<fn>`, inherited
+    /// `inherit (builtins) <fn>`, top-level global builtin, or `__<fn>` dunder alias).
+    ///
+    /// Fast path: checks the pure-stack builtin name tables FIRST so ~98% of user-function
+    /// call sites perform ZERO `Interner` (`ThreadedRodeo`) hash lookups during compilation!
+    fn resolve_direct_builtin(&self, func: ExprId) -> Option<DirectBuiltinSpec> {
+        match self.ast.expr(func) {
+            Expr::Ident(id_span) => {
+                let name = id_span.slice(self.src);
+                let global_spec = if self.extra_globals.is_empty() {
+                    lookup_global_direct_builtin(name)
+                } else {
+                    None
+                };
+                let any_builtin_local = self.fns.iter().any(|f| f.has_builtin_local);
+                if global_spec.is_none() && !any_builtin_local {
+                    return None;
+                }
+                if let Some(sym) = self.interner.get(name) {
+                    for f in self.fns.iter().rev() {
+                        if let Some(lb) = f.lookup_local_binding(sym) {
+                            return lb.builtin;
+                        }
+                    }
+                }
+                global_spec
+            }
+            Expr::Select {
+                target,
+                path,
+                default: None,
+            } => {
+                if let Expr::Ident(t_span) = self.ast.expr(target)
+                    && t_span.slice(self.src) == "builtins"
+                    && let [AttrSegment::Ident(b_span)] = self.ast.attr_segments(path)
+                    && let Some(spec) = lookup_direct_builtin(b_span.slice(self.src))
+                    && self.is_builtins_unshadowed()
+                {
+                    Some(spec)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `expr` is a pure literal string (guaranteed String with zero evaluation side effects).
+    #[inline]
+    fn is_const_string_expr(&self, expr: ExprId) -> bool {
+        matches!(self.ast.expr(expr), Expr::String(parts) if self.ast.string_parts(parts).iter().all(|p| matches!(p, StringPart::Literal(_))))
+    }
+
+    /// Returns `true` if compiling `arg2` strictly before invoking 2-arg builtin `id` preserves
+    /// exact Nix evaluation order and error precedence given `arg1`.
+    fn is_arg2_safe_strict(&self, builtin_id: u16, arg1: ExprId) -> bool {
+        match builtin_id {
+            // `seq a b`: forces `a` (no type check) then `b`.
+            23 => true,
+            // String-keyed 2-arg builtins: safe if `arg1` is a pure literal string.
+            47 | 52 | 53 | 62 | 64 | 65 | 69 | 111 => self.is_const_string_expr(arg1),
+            // Function-first list builtins: safe if `arg1` is a lambda literal.
+            35 | 37 | 41 | 42 | 43 | 44 | 45 => matches!(self.ast.expr(arg1), Expr::Lambda { .. }),
+            // Numeric ops: safe if `arg1` is an integer literal.
+            10 | 11 | 12 | 13 | 17 | 18 | 19 => matches!(self.ast.expr(arg1), Expr::Int(_)),
+            _ => false,
+        }
+    }
+
+    /// Compile an operand expression into a register, reusing an existing local register directly
+    /// with zero `Op::Move` when possible.
+    fn compile_operand_reg(&mut self, expr: ExprId, strict: bool) -> Result<Reg, CompileError> {
+        if let Some(r) = self.try_local_reg(expr) {
+            return Ok(r);
+        }
+        let r = self.alloc_reg();
+        if strict {
+            self.compile_expr_impl(expr, r, true)?;
+        } else {
+            self.compile_lazy(expr, r)?;
+        }
+        Ok(r)
+    }
+
+    /// Attempt to compile an `Expr::Apply` directly into `CallBuiltin1`/`CallBuiltin2`/`CallBuiltin3`,
+    /// bypassing `LoadGlobal("builtins")`, `AttrSelect`, `PartialBuiltin` arena allocations, and `call_value`.
+    fn try_compile_direct_builtin_call(
+        &mut self,
+        func: ExprId,
+        arg: ExprId,
+        dst: Reg,
+        span: Span,
+    ) -> Result<bool, CompileError> {
+        // Arity 1: `f a`
+        if let Some(spec) = self.resolve_direct_builtin(func)
+            && spec.arity == 1
+        {
+            let saved = self.cur().next_reg;
+            let strict0 = (spec.strict_mask & 0b001) != 0;
+            let r0 = self.compile_operand_reg(arg, strict0)?;
+            self.emit(
+                Op::CallBuiltin1 {
+                    dst,
+                    builtin: spec.id,
+                    arg: r0,
+                },
+                span,
+            );
+            self.cur_mut().next_reg = saved;
+            return Ok(true);
+        }
+        // Arity 2: `(f a) b`
+        if let Expr::Apply { func: f1, arg: a1 } = self.ast.expr(func)
+            && let Some(spec) = self.resolve_direct_builtin(f1)
+            && spec.arity == 2
+        {
+            let saved = self.cur().next_reg;
+            let strict0 = (spec.strict_mask & 0b001) != 0;
+            let strict1 = (spec.strict_mask & 0b010) != 0 || self.is_arg2_safe_strict(spec.id, a1);
+            let r0 = self.compile_operand_reg(a1, strict0)?;
+            let r1 = self.compile_operand_reg(arg, strict1)?;
+            self.emit(
+                Op::CallBuiltin2 {
+                    dst,
+                    builtin: spec.id,
+                    arg1: r0,
+                    arg2: r1,
+                },
+                span,
+            );
+            self.cur_mut().next_reg = saved;
+            return Ok(true);
+        }
+        // Arity 3: `((f a) b) c`
+        if let Expr::Apply { func: f2, arg: a2 } = self.ast.expr(func)
+            && let Expr::Apply { func: f1, arg: a1 } = self.ast.expr(f2)
+            && let Some(spec) = self.resolve_direct_builtin(f1)
+            && spec.arity == 3
+        {
+            let saved = self.cur().next_reg;
+            let strict0 = (spec.strict_mask & 0b001) != 0;
+            let strict1 = spec.id == 61 && matches!(self.ast.expr(a1), Expr::Int(_));
+            let strict2 = (spec.id == 40 && matches!(self.ast.expr(a1), Expr::Lambda { .. }))
+                || (spec.id == 61
+                    && matches!(self.ast.expr(a1), Expr::Int(_))
+                    && matches!(self.ast.expr(a2), Expr::Int(_)));
+            let r0 = self.compile_operand_reg(a1, strict0)?;
+            let r1 = self.compile_operand_reg(a2, strict1)?;
+            let r2 = self.compile_operand_reg(arg, strict2)?;
+            self.emit(
+                Op::CallBuiltin3 {
+                    dst,
+                    builtin: spec.id,
+                    arg1: r0,
+                    arg2: r1,
+                    arg3: r2,
+                },
+                span,
+            );
+            self.cur_mut().next_reg = saved;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Global symbol name holding a builtin value (`"__<name>"` or `"derivation"`).
+    fn global_builtin_sym(&self, name: &str) -> StringId {
+        if name == "derivation" {
+            self.interner.intern("derivation")
+        } else {
+            let mut buf = String::with_capacity(name.len() + 2);
+            buf.push_str("__");
+            buf.push_str(name);
+            self.interner.intern(&buf)
+        }
     }
 
     fn resolve_var(&mut self, name: StringId, span: Span) -> Result<VarResolution, CompileError> {
@@ -707,18 +1146,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
 
         let (chunk, upvalues) =
             self.compile_unit_with_upvalues(expr, None, None, span, |_| Ok(()))?;
-        let saved = self.cur().next_reg;
-        let (upvalues_start, upvalues_len) = self.materialize_upvalues(upvalues, span);
-        self.emit(
-            Op::MakeThunk {
-                dst,
-                chunk,
-                upvalues_start,
-                upvalues_len,
-            },
-            span,
-        );
-        self.cur_mut().next_reg = saved;
+        self.emit_make_thunk(dst, chunk, upvalues, span);
         Ok(())
     }
 
@@ -834,8 +1262,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 else_branch,
             } => {
                 let saved = self.cur().next_reg;
-                let cond_reg = self.alloc_reg();
-                self.compile_expr(cond, cond_reg)?;
+                let cond_reg = self.compile_operand_reg(cond, true)?;
                 let jmp_else = self.emit(
                     Op::JumpIfFalse {
                         cond: cond_reg,
@@ -854,22 +1281,19 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             }
             Expr::Assert { cond, body } => {
                 let saved = self.cur().next_reg;
-                let cond_reg = self.alloc_reg();
-                self.compile_expr(cond, cond_reg)?;
+                let cond_reg = self.compile_operand_reg(cond, true)?;
                 self.emit(Op::Assert { cond: cond_reg }, self.ast.span(cond));
                 self.cur_mut().next_reg = saved;
                 self.compile_tail_expr(body, dst)
             }
             Expr::Apply { func, arg } => {
-                let saved = self.cur().next_reg;
-                let func_reg = self.alloc_reg();
-                let arg_reg = self.alloc_reg();
-                self.compile_expr(func, func_reg)?;
-                if self.is_call_arg_strict(func) {
-                    self.compile_expr(arg, arg_reg)?;
-                } else {
-                    self.compile_lazy(arg, arg_reg)?;
+                if self.try_compile_direct_builtin_call(func, arg, dst, span)? {
+                    self.emit(Op::Return { src: dst }, span);
+                    return Ok(());
                 }
+                let saved = self.cur().next_reg;
+                let func_reg = self.compile_operand_reg(func, true)?;
+                let arg_reg = self.compile_operand_reg(arg, self.is_call_arg_strict(func))?;
                 self.emit(
                     Op::TailCall {
                         callee: func_reg,
@@ -881,14 +1305,28 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 Ok(())
             }
             _ => {
-                self.compile_expr(id, dst)?;
+                if let Some(r) = self.try_local_reg(id) {
+                    self.emit(Op::Return { src: r }, span);
+                    return Ok(());
+                }
+                self.compile_expr_impl(id, dst, false)?;
                 self.emit(Op::Return { src: dst }, span);
                 Ok(())
             }
         }
     }
 
+    #[inline]
     fn compile_expr(&mut self, id: ExprId, dst: Reg) -> Result<(), CompileError> {
+        self.compile_expr_impl(id, dst, false)
+    }
+
+    fn compile_expr_impl(
+        &mut self,
+        id: ExprId,
+        dst: Reg,
+        force_select: bool,
+    ) -> Result<(), CompileError> {
         let span = self.ast.span(id);
         match self.ast.expr(id) {
             Expr::Int(n) => {
@@ -953,11 +1391,10 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             Expr::With { env, body } => self.compile_with(env, body, dst, span),
             Expr::Assert { cond, body } => {
                 let saved = self.cur().next_reg;
-                let cond_reg = self.alloc_reg();
-                self.compile_expr(cond, cond_reg)?;
+                let cond_reg = self.compile_operand_reg(cond, true)?;
                 self.emit(Op::Assert { cond: cond_reg }, self.ast.span(cond));
                 self.cur_mut().next_reg = saved;
-                self.compile_expr(body, dst)
+                self.compile_expr_impl(body, dst, force_select)
             }
             Expr::If {
                 cond,
@@ -965,8 +1402,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 else_branch,
             } => {
                 let saved = self.cur().next_reg;
-                let cond_reg = self.alloc_reg();
-                self.compile_expr(cond, cond_reg)?;
+                let cond_reg = self.compile_operand_reg(cond, true)?;
                 let jmp_else = self.emit(
                     Op::JumpIfFalse {
                         cond: cond_reg,
@@ -976,12 +1412,12 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 );
                 self.cur_mut().next_reg = saved;
 
-                self.compile_expr(then_branch, dst)?;
+                self.compile_expr_impl(then_branch, dst, force_select)?;
                 let jmp_end = self.emit(Op::Jump { offset: 0 }, span);
 
                 let else_pc = self.cur().chunk.code.len();
                 self.cur_mut().chunk.patch_jump(jmp_else, else_pc);
-                self.compile_expr(else_branch, dst)?;
+                self.compile_expr_impl(else_branch, dst, force_select)?;
 
                 let end_pc = self.cur().chunk.code.len();
                 self.cur_mut().chunk.patch_jump(jmp_end, end_pc);
@@ -989,15 +1425,12 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             }
             Expr::Lambda { param, body } => self.compile_lambda(param, body, dst, span),
             Expr::Apply { func, arg } => {
-                let saved = self.cur().next_reg;
-                let func_reg = self.alloc_reg();
-                let arg_reg = self.alloc_reg();
-                self.compile_expr(func, func_reg)?;
-                if self.is_call_arg_strict(func) {
-                    self.compile_expr(arg, arg_reg)?;
-                } else {
-                    self.compile_lazy(arg, arg_reg)?;
+                if self.try_compile_direct_builtin_call(func, arg, dst, span)? {
+                    return Ok(());
                 }
+                let saved = self.cur().next_reg;
+                let func_reg = self.compile_operand_reg(func, true)?;
+                let arg_reg = self.compile_operand_reg(arg, self.is_call_arg_strict(func))?;
                 self.emit(
                     Op::Call {
                         dst,
@@ -1013,7 +1446,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 target,
                 path,
                 default,
-            } => self.compile_select(target, path, default, dst, span),
+            } => self.compile_select(target, path, default, dst, span, force_select),
             Expr::HasAttr { target, path } => self.compile_has_attr(target, path, dst, span),
             Expr::Unary { op, operand } => {
                 // Constant folding for numeric negation
@@ -1039,8 +1472,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     }
                 }
                 let saved = self.cur().next_reg;
-                let src = self.alloc_reg();
-                self.compile_expr(operand, src)?;
+                let src = self.compile_operand_reg(operand, true)?;
                 let instr = match op {
                     UnaryOp::Not => Op::Not { dst, src },
                     UnaryOp::Neg => Op::Neg { dst, src },
@@ -1077,6 +1509,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
 
         let saved = self.cur().next_reg;
         let start = self.alloc_regs(parts.len() as u16);
+        let mut saw_interp = false;
         for (i, part) in parts.iter().enumerate() {
             let r = start + i as u16;
             match *part {
@@ -1086,7 +1519,8 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     self.emit(Op::LoadConst { dst: r, idx }, span);
                 }
                 StringPart::Interp(expr) => {
-                    self.compile_expr(expr, r)?;
+                    self.compile_expr_impl(expr, r, !saw_interp)?;
+                    saw_interp = true;
                 }
             }
         }
@@ -1128,6 +1562,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
 
         let saved = self.cur().next_reg;
         let start = self.alloc_regs(parts.len() as u16);
+        let mut saw_interp = false;
         for (i, part) in parts.iter().enumerate() {
             let r = start + i as u16;
             match *part {
@@ -1137,7 +1572,8 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     self.emit(Op::LoadConst { dst: r, idx }, span);
                 }
                 StringPart::Interp(expr) => {
-                    self.compile_expr(expr, r)?;
+                    self.compile_expr_impl(expr, r, !saw_interp)?;
+                    saw_interp = true;
                 }
             }
         }
@@ -1196,7 +1632,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
         match op {
             BinaryOp::And => {
                 // lhs && rhs -> if lhs then (assertBool rhs) else false
-                self.compile_expr(lhs, dst)?;
+                self.compile_expr_impl(lhs, dst, true)?;
                 let jmp_false = self.emit(
                     Op::JumpIfFalse {
                         cond: dst,
@@ -1204,7 +1640,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     },
                     span,
                 );
-                self.compile_expr(rhs, dst)?;
+                self.compile_expr_impl(rhs, dst, true)?;
                 // Verify RHS is boolean via JumpIfTrue/Force check:
                 let jmp_check = self.emit(
                     Op::JumpIfFalse {
@@ -1225,7 +1661,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             }
             BinaryOp::Or => {
                 // lhs || rhs -> if lhs then true else (assertBool rhs)
-                self.compile_expr(lhs, dst)?;
+                self.compile_expr_impl(lhs, dst, true)?;
                 let jmp_true = self.emit(
                     Op::JumpIfTrue {
                         cond: dst,
@@ -1233,7 +1669,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     },
                     span,
                 );
-                self.compile_expr(rhs, dst)?;
+                self.compile_expr_impl(rhs, dst, true)?;
                 let jmp_rhs_true = self.emit(
                     Op::JumpIfTrue {
                         cond: dst,
@@ -1253,7 +1689,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             }
             BinaryOp::Impl => {
                 // lhs -> rhs === (!lhs) || rhs
-                self.compile_expr(lhs, dst)?;
+                self.compile_expr_impl(lhs, dst, true)?;
                 let jmp_false = self.emit(
                     Op::JumpIfFalse {
                         cond: dst,
@@ -1261,7 +1697,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     },
                     span,
                 );
-                self.compile_expr(rhs, dst)?;
+                self.compile_expr_impl(rhs, dst, true)?;
                 let jmp_rhs_true = self.emit(
                     Op::JumpIfTrue {
                         cond: dst,
@@ -1285,8 +1721,9 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
         let saved = self.cur().next_reg;
         let lreg = self.alloc_reg();
         let rreg = self.alloc_reg();
-        self.compile_expr(lhs, lreg)?;
-        self.compile_expr(rhs, rreg)?;
+        self.compile_expr_impl(lhs, lreg, true)?;
+        let force_rhs = matches!(op, BinaryOp::Eq | BinaryOp::Neq);
+        self.compile_expr_impl(rhs, rreg, force_rhs)?;
         let instr = match op {
             BinaryOp::Add => Op::Add {
                 dst,
@@ -1382,21 +1819,26 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
         default: Option<ExprId>,
         dst: Reg,
         span: Span,
+        force_final: bool,
     ) -> Result<(), CompileError> {
         let segs: Vec<AttrSegment> = self.ast.attr_segments(path_range).to_vec();
         let saved = self.cur().next_reg;
-        let cur_reg = self.alloc_reg();
-        self.compile_expr(target, cur_reg)?;
 
         if let Some(def_expr) = default {
+            let mut src_reg = if let Some(local_r) = self.try_local_reg(target) {
+                local_r
+            } else {
+                self.compile_expr(target, dst)?;
+                dst
+            };
             let mut missing_jumps = Vec::with_capacity(segs.len());
             for seg in &segs {
                 let seg_span = seg.span();
                 if let Some(static_key) = self.try_static_attr(*seg) {
                     let j = self.emit(
                         Op::TryAttrSelect {
-                            dst: cur_reg,
-                            set: cur_reg,
+                            dst,
+                            set: src_reg,
                             key: static_key,
                             on_missing: 0,
                         },
@@ -1408,8 +1850,8 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     self.compile_attr_segment_expr(*seg, kreg)?;
                     let j = self.emit(
                         Op::TryAttrSelectDyn {
-                            dst: cur_reg,
-                            set: cur_reg,
+                            dst,
+                            set: src_reg,
                             key: kreg,
                             on_missing: 0,
                         },
@@ -1417,9 +1859,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     );
                     missing_jumps.push(j);
                 }
-            }
-            if cur_reg != dst {
-                self.emit(Op::Move { dst, src: cur_reg }, span);
+                src_reg = dst;
             }
             let jmp_done = self.emit(Op::Jump { offset: 0 }, span);
 
@@ -1427,38 +1867,94 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             for j in missing_jumps {
                 self.cur_mut().chunk.patch_jump(j, def_pc);
             }
-            self.compile_expr(def_expr, dst)?;
+            self.compile_expr_impl(def_expr, dst, force_final)?;
             let end_pc = self.cur().chunk.code.len();
             self.cur_mut().chunk.patch_jump(jmp_done, end_pc);
         } else {
-            for seg in &segs {
+            let last_idx = segs.len().saturating_sub(1);
+            let mut start_idx = 0usize;
+            let mut src_reg = dst;
+
+            if let Some(local_r) = self.try_local_reg(target) {
+                src_reg = local_r;
+            } else if !segs.is_empty()
+                && let Some(first_key) = self.try_static_attr(segs[0])
+                && let Expr::Ident(id_span) = self.ast.expr(target)
+            {
+                let name = self.interner.intern(id_span.slice(self.src));
+                match self.resolve_var(name, self.ast.span(target))? {
+                    VarResolution::Upvalue(uv_idx) => {
+                        let ic_slot = self.cur_mut().alloc_ic_slot();
+                        self.emit(
+                            Op::LoadUpvalueAttrSelect {
+                                dst,
+                                uv_idx,
+                                key: first_key,
+                                ic_slot,
+                                force: force_final && segs.len() == 1,
+                            },
+                            segs[0].span(),
+                        );
+                        start_idx = 1;
+                        src_reg = dst;
+                    }
+                    VarResolution::Local(r) => {
+                        src_reg = r;
+                    }
+                    VarResolution::Global(g) => {
+                        if id_span.slice(self.src) == "__curPos" {
+                            self.emit(Op::LoadCurPos { dst }, id_span);
+                        } else {
+                            self.emit(Op::LoadGlobal { dst, name: g }, self.ast.span(target));
+                        }
+                    }
+                    VarResolution::With(w) => {
+                        self.emit(Op::ResolveWith { dst, name: w }, self.ast.span(target));
+                    }
+                }
+            } else {
+                self.compile_expr(target, dst)?;
+            }
+
+            for (i, seg) in segs.iter().enumerate().skip(start_idx) {
                 let seg_span = seg.span();
+                let is_last = i == last_idx;
                 if let Some(static_key) = self.try_static_attr(*seg) {
                     let ic_slot = self.cur_mut().alloc_ic_slot();
-                    self.emit(
-                        Op::AttrSelect {
-                            dst: cur_reg,
-                            set: cur_reg,
-                            key: static_key,
-                            ic_slot,
-                        },
-                        seg_span,
-                    );
+                    if force_final && is_last {
+                        self.emit(
+                            Op::AttrSelectForce {
+                                dst,
+                                set: src_reg,
+                                key: static_key,
+                                ic_slot,
+                            },
+                            seg_span,
+                        );
+                    } else {
+                        self.emit(
+                            Op::AttrSelect {
+                                dst,
+                                set: src_reg,
+                                key: static_key,
+                                ic_slot,
+                            },
+                            seg_span,
+                        );
+                    }
                 } else {
                     let kreg = self.alloc_reg();
                     self.compile_attr_segment_expr(*seg, kreg)?;
                     self.emit(
                         Op::AttrSelectDyn {
-                            dst: cur_reg,
-                            set: cur_reg,
+                            dst,
+                            set: src_reg,
                             key: kreg,
                         },
                         seg_span,
                     );
                 }
-            }
-            if cur_reg != dst {
-                self.emit(Op::Move { dst, src: cur_reg }, span);
+                src_reg = dst;
             }
         }
 
@@ -1475,8 +1971,38 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
     ) -> Result<(), CompileError> {
         let segs: Vec<AttrSegment> = self.ast.attr_segments(path_range).to_vec();
         let saved = self.cur().next_reg;
+
+        // Ultra-fast single-op `set ? key` superinstruction for static single-segment predicates!
+        if segs.len() == 1
+            && let Some(static_key) = self.try_static_attr(segs[0])
+        {
+            let set_reg = if let Some(local_r) = self.try_local_reg(target) {
+                local_r
+            } else {
+                self.compile_expr(target, dst)?;
+                dst
+            };
+            let ic_slot = self.cur_mut().alloc_ic_slot();
+            self.emit(
+                Op::HasAttr {
+                    dst,
+                    set: set_reg,
+                    key: static_key,
+                    ic_slot,
+                },
+                span,
+            );
+            self.cur_mut().next_reg = saved;
+            return Ok(());
+        }
+
         let cur_reg = self.alloc_reg();
-        self.compile_expr(target, cur_reg)?;
+        let mut src_reg = if let Some(local_r) = self.try_local_reg(target) {
+            local_r
+        } else {
+            self.compile_expr(target, cur_reg)?;
+            cur_reg
+        };
 
         let mut missing_jumps = Vec::with_capacity(segs.len());
         for seg in &segs {
@@ -1485,7 +2011,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 let j = self.emit(
                     Op::TryAttrSelect {
                         dst: cur_reg,
-                        set: cur_reg,
+                        set: src_reg,
                         key: static_key,
                         on_missing: 0,
                     },
@@ -1498,7 +2024,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 let j = self.emit(
                     Op::TryAttrSelectDyn {
                         dst: cur_reg,
-                        set: cur_reg,
+                        set: src_reg,
                         key: kreg,
                         on_missing: 0,
                     },
@@ -1506,6 +2032,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 );
                 missing_jumps.push(j);
             }
+            src_reg = cur_reg;
         }
         self.emit(Op::LoadBool { dst, val: true }, span);
         let jmp_end = self.emit(Op::Jump { offset: 0 }, span);
@@ -1542,18 +2069,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                         c.cur_mut().bind_local(name, arg_reg);
                         Ok(())
                     })?;
-                let saved = self.cur().next_reg;
-                let (upvalues_start, upvalues_len) = self.materialize_upvalues(upvalues, span);
-                self.emit(
-                    Op::MakeClosure {
-                        dst,
-                        chunk,
-                        upvalues_start,
-                        upvalues_len,
-                    },
-                    span,
-                );
-                self.cur_mut().next_reg = saved;
+                self.emit_make_closure(dst, chunk, upvalues, span);
                 Ok(())
             }
             Param::Pattern {
@@ -1681,19 +2197,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                                 c.ast.span(def_expr),
                                 |_| Ok(()),
                             )?;
-                            let saved = c.cur().next_reg;
-                            let (upvalues_start, upvalues_len) =
-                                c.materialize_upvalues(def_upvalues, fspan);
-                            c.emit(
-                                Op::InitThunk {
-                                    thunk: r,
-                                    chunk: def_chunk,
-                                    upvalues_start,
-                                    upvalues_len,
-                                },
-                                fspan,
-                            );
-                            c.cur_mut().next_reg = saved;
+                            c.emit_init_thunk(r, def_chunk, def_upvalues, fspan);
                             let skip_pc = c.cur().chunk.code.len();
                             c.cur_mut().chunk.patch_jump(jmp_skip, skip_pc);
                         }
@@ -1701,18 +2205,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                         Ok(())
                     })?;
 
-                let saved = self.cur().next_reg;
-                let (upvalues_start, upvalues_len) = self.materialize_upvalues(upvalues, span);
-                self.emit(
-                    Op::MakeClosure {
-                        dst,
-                        chunk,
-                        upvalues_start,
-                        upvalues_len,
-                    },
-                    span,
-                );
-                self.cur_mut().next_reg = saved;
+                self.emit_make_closure(dst, chunk, upvalues, span);
                 Ok(())
             }
         }
@@ -1853,13 +2346,28 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             self.cur_mut().bind_local(sym, reg);
         }
 
+        // Check whether `builtins` is completely unshadowed in this `let` scope (neither
+        // in enclosing scopes, nor via `scopedImport`, nor bound by any sibling in this `let`).
+        let builtins_sym = self.builtins_sym;
+        let builtins_shadowed_by_let = builtins_sym.is_some_and(|bsym| {
+            bound_names.contains(&bsym)
+                || attr_tree.contains_key(&bsym)
+                || from_inherits
+                    .iter()
+                    .any(|(_, ks)| ks.iter().any(|&(k, _)| k == bsym))
+        });
+        let builtins_unshadowed = self.is_builtins_unshadowed() && !builtins_shadowed_by_let;
+
         // Pre-allocate registers / placeholder thunks for `inherit (src) ...` and attr bindings
         type InheritFromSlot = (ExprId, Reg, Vec<(StringId, Reg, Span)>);
         let mut from_src_regs: Vec<InheritFromSlot> = Vec::new();
         for (src_expr, keys) in from_inherits {
-            let src_reg = self.alloc_reg();
-            self.emit(Op::AllocThunk { dst: src_reg }, self.ast.span(src_expr));
-            let mut key_regs = Vec::with_capacity(keys.len());
+            let is_direct_builtins_src = builtins_unshadowed
+                && matches!(
+                    self.ast.expr(src_expr),
+                    Expr::Ident(s) if s.slice(self.src) == "builtins"
+                );
+            let mut deferred_keys: Vec<(StringId, Span)> = Vec::new();
             for (sym, kspan) in keys {
                 if !bound_names.insert(sym) {
                     return Err(CompileError {
@@ -1870,12 +2378,29 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                         span: kspan,
                     });
                 }
-                let r = self.alloc_reg();
-                self.emit(Op::AllocThunk { dst: r }, kspan);
-                self.cur_mut().bind_local(sym, r);
-                key_regs.push((sym, r, kspan));
+                if is_direct_builtins_src
+                    && let Some(spec) = lookup_direct_builtin(self.interner.resolve(sym))
+                {
+                    let r = self.alloc_reg();
+                    let gsym = self.global_builtin_sym(self.interner.resolve(sym));
+                    self.emit(Op::LoadGlobal { dst: r, name: gsym }, kspan);
+                    self.cur_mut().bind_local_builtin(sym, r, spec);
+                } else {
+                    deferred_keys.push((sym, kspan));
+                }
             }
-            from_src_regs.push((src_expr, src_reg, key_regs));
+            if !deferred_keys.is_empty() {
+                let src_reg = self.alloc_reg();
+                self.emit_alloc_thunk(src_reg, self.ast.span(src_expr));
+                let mut key_regs = Vec::with_capacity(deferred_keys.len());
+                for (sym, kspan) in deferred_keys {
+                    let r = self.alloc_reg();
+                    self.emit_alloc_thunk(r, kspan);
+                    self.cur_mut().bind_local(sym, r);
+                    key_regs.push((sym, r, kspan));
+                }
+                from_src_regs.push((src_expr, src_reg, key_regs));
+            }
         }
 
         let mut attr_slots: Vec<(StringId, Reg, StaticNode)> = Vec::new();
@@ -1890,13 +2415,34 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 });
             }
             let r = self.alloc_reg();
+            let mut direct_builtin_alias: Option<DirectBuiltinSpec> = None;
+            if let StaticNode::Leaf(expr_id, _) = &node
+                && builtins_unshadowed
+                && let Expr::Select {
+                    target,
+                    path,
+                    default: None,
+                } = self.ast.expr(*expr_id)
+                && let Expr::Ident(t_span) = self.ast.expr(target)
+                && t_span.slice(self.src) == "builtins"
+                && let [AttrSegment::Ident(b_span)] = self.ast.attr_segments(path)
+                && let Some(spec) = lookup_direct_builtin(b_span.slice(self.src))
+            {
+                let gsym = self.global_builtin_sym(b_span.slice(self.src));
+                self.emit(Op::LoadGlobal { dst: r, name: gsym }, span);
+                direct_builtin_alias = Some(spec);
+            }
+            if let Some(spec) = direct_builtin_alias {
+                self.cur_mut().bind_local_builtin(sym, r, spec);
+                continue;
+            }
             match &node {
                 StaticNode::Leaf(expr_id, _) if is_pure_literal(self.ast, *expr_id) => {
                     // Pure literal: emit directly with zero thunk overhead!
                     self.compile_expr(*expr_id, r)?;
                 }
                 _ => {
-                    self.emit(Op::AllocThunk { dst: r }, span);
+                    self.emit_alloc_thunk(r, span);
                 }
             }
             self.cur_mut().bind_local(sym, r);
@@ -1917,40 +2463,19 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             let sspan = self.ast.span(src_expr);
             let (src_chunk, src_uvs) =
                 self.compile_unit_with_upvalues(src_expr, None, None, sspan, |_| Ok(()))?;
-            let tmp_saved = self.cur().next_reg;
-            let (uv_start, uv_len) = self.materialize_upvalues(src_uvs, sspan);
-            self.emit(
-                Op::InitThunk {
-                    thunk: src_reg,
-                    chunk: src_chunk,
-                    upvalues_start: uv_start,
-                    upvalues_len: uv_len,
-                },
-                sspan,
-            );
-            self.cur_mut().next_reg = tmp_saved;
+            self.emit_init_thunk(src_reg, src_chunk, src_uvs, sspan);
 
             for (sym, r, kspan) in key_regs {
                 let sel_chunk = self.emit_select_upvalue0_thunk(sym, kspan);
-                let tmp = self.cur().next_reg;
-                let uv_reg = self.alloc_reg();
-                self.emit(
-                    Op::Move {
-                        dst: uv_reg,
-                        src: src_reg,
-                    },
-                    kspan,
-                );
                 self.emit(
                     Op::InitThunk {
                         thunk: r,
                         chunk: sel_chunk,
-                        upvalues_start: uv_reg,
+                        upvalues_start: src_reg,
                         upvalues_len: 1,
                     },
                     kspan,
                 );
-                self.cur_mut().next_reg = tmp;
             }
         }
 
@@ -1962,18 +2487,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 StaticNode::Leaf(expr_id, bspan) => {
                     let (chunk, uvs) =
                         self.compile_unit_with_upvalues(expr_id, None, None, bspan, |_| Ok(()))?;
-                    let tmp = self.cur().next_reg;
-                    let (uv_start, uv_len) = self.materialize_upvalues(uvs, bspan);
-                    self.emit(
-                        Op::InitThunk {
-                            thunk: r,
-                            chunk,
-                            upvalues_start: uv_start,
-                            upvalues_len: uv_len,
-                        },
-                        bspan,
-                    );
-                    self.cur_mut().next_reg = tmp;
+                    self.emit_init_thunk(r, chunk, uvs, bspan);
                 }
                 StaticNode::SubBindings {
                     is_rec: sub_rec,
@@ -1982,18 +2496,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 } => {
                     let (chunk, uvs) =
                         self.compile_sub_attrset_thunk(sub_rec, &sub_bindings, bspan)?;
-                    let tmp = self.cur().next_reg;
-                    let (uv_start, uv_len) = self.materialize_upvalues(uvs, bspan);
-                    self.emit(
-                        Op::InitThunk {
-                            thunk: r,
-                            chunk,
-                            upvalues_start: uv_start,
-                            upvalues_len: uv_len,
-                        },
-                        bspan,
-                    );
-                    self.cur_mut().next_reg = tmp;
+                    self.emit_init_thunk(r, chunk, uvs, bspan);
                 }
             }
         }
@@ -2342,6 +2845,8 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
         }
 
         // 2. Push recursive scope and bind all keys (allocating placeholder thunks for non-pure bindings).
+        let builtins_unshadowed = self.is_builtins_unshadowed()
+            && !self.builtins_sym.is_some_and(|bsym| seen.contains(&bsym));
         self.cur_mut().push_scope();
         let mut all_entries: Vec<(StringId, Reg, Span)> = Vec::with_capacity(seen.len());
 
@@ -2352,17 +2857,38 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
 
         let mut from_slots = Vec::new();
         for (src_expr, keys) in from_inherits {
-            let src_reg = self.alloc_reg();
-            self.emit(Op::AllocThunk { dst: src_reg }, self.ast.span(src_expr));
-            let mut key_regs = Vec::with_capacity(keys.len());
+            let is_direct_builtins_src = builtins_unshadowed
+                && matches!(
+                    self.ast.expr(src_expr),
+                    Expr::Ident(s) if s.slice(self.src) == "builtins"
+                );
+            let mut deferred = Vec::new();
             for (sym, kspan) in keys {
-                let r = self.alloc_reg();
-                self.emit(Op::AllocThunk { dst: r }, kspan);
-                self.cur_mut().bind_local(sym, r);
-                all_entries.push((sym, r, kspan));
-                key_regs.push((sym, r, kspan));
+                if is_direct_builtins_src
+                    && let Some(spec) = lookup_direct_builtin(self.interner.resolve(sym))
+                {
+                    let r = self.alloc_reg();
+                    let gsym = self.global_builtin_sym(self.interner.resolve(sym));
+                    self.emit(Op::LoadGlobal { dst: r, name: gsym }, kspan);
+                    self.cur_mut().bind_local_builtin(sym, r, spec);
+                    all_entries.push((sym, r, kspan));
+                } else {
+                    deferred.push((sym, kspan));
+                }
             }
-            from_slots.push((src_expr, src_reg, key_regs));
+            if !deferred.is_empty() {
+                let src_reg = self.alloc_reg();
+                self.emit_alloc_thunk(src_reg, self.ast.span(src_expr));
+                let mut key_regs = Vec::with_capacity(deferred.len());
+                for (sym, kspan) in deferred {
+                    let r = self.alloc_reg();
+                    self.emit_alloc_thunk(r, kspan);
+                    self.cur_mut().bind_local(sym, r);
+                    all_entries.push((sym, r, kspan));
+                    key_regs.push((sym, r, kspan));
+                }
+                from_slots.push((src_expr, src_reg, key_regs));
+            }
         }
 
         let mut attr_slots = Vec::new();
@@ -2374,7 +2900,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     self.compile_expr(*expr_id, r)?;
                 }
                 _ => {
-                    self.emit(Op::AllocThunk { dst: r }, span);
+                    self.emit_alloc_thunk(r, span);
                 }
             }
             self.cur_mut().bind_local(sym, r);
@@ -2387,40 +2913,19 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             let sspan = self.ast.span(src_expr);
             let (src_chunk, src_uvs) =
                 self.compile_unit_with_upvalues(src_expr, None, None, sspan, |_| Ok(()))?;
-            let tmp = self.cur().next_reg;
-            let (uv_start, uv_len) = self.materialize_upvalues(src_uvs, sspan);
-            self.emit(
-                Op::InitThunk {
-                    thunk: src_reg,
-                    chunk: src_chunk,
-                    upvalues_start: uv_start,
-                    upvalues_len: uv_len,
-                },
-                sspan,
-            );
-            self.cur_mut().next_reg = tmp;
+            self.emit_init_thunk(src_reg, src_chunk, src_uvs, sspan);
 
             for (sym, r, kspan) in key_regs {
                 let sel_chunk = self.emit_select_upvalue0_thunk(sym, kspan);
-                let tmp2 = self.cur().next_reg;
-                let uv = self.alloc_reg();
-                self.emit(
-                    Op::Move {
-                        dst: uv,
-                        src: src_reg,
-                    },
-                    kspan,
-                );
                 self.emit(
                     Op::InitThunk {
                         thunk: r,
                         chunk: sel_chunk,
-                        upvalues_start: uv,
+                        upvalues_start: src_reg,
                         upvalues_len: 1,
                     },
                     kspan,
                 );
-                self.cur_mut().next_reg = tmp2;
             }
         }
 
@@ -2430,18 +2935,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 StaticNode::Leaf(expr_id, bspan) => {
                     let (chunk, uvs) =
                         self.compile_unit_with_upvalues(expr_id, None, None, bspan, |_| Ok(()))?;
-                    let tmp = self.cur().next_reg;
-                    let (uv_start, uv_len) = self.materialize_upvalues(uvs, bspan);
-                    self.emit(
-                        Op::InitThunk {
-                            thunk: r,
-                            chunk,
-                            upvalues_start: uv_start,
-                            upvalues_len: uv_len,
-                        },
-                        bspan,
-                    );
-                    self.cur_mut().next_reg = tmp;
+                    self.emit_init_thunk(r, chunk, uvs, bspan);
                 }
                 StaticNode::SubBindings {
                     is_rec: sub_rec,
@@ -2450,18 +2944,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 } => {
                     let (chunk, uvs) =
                         self.compile_sub_attrset_thunk(sub_rec, &sub_bindings, bspan)?;
-                    let tmp = self.cur().next_reg;
-                    let (uv_start, uv_len) = self.materialize_upvalues(uvs, bspan);
-                    self.emit(
-                        Op::InitThunk {
-                            thunk: r,
-                            chunk,
-                            upvalues_start: uv_start,
-                            upvalues_len: uv_len,
-                        },
-                        bspan,
-                    );
-                    self.cur_mut().next_reg = tmp;
+                    self.emit_init_thunk(r, chunk, uvs, bspan);
                 }
             }
         }
@@ -2749,18 +3232,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     {
                         let (chunk, uvs) =
                             self.compile_unit_with_upvalues(value, None, None, bspan, |_| Ok(()))?;
-                        let tmp = self.cur().next_reg;
-                        let (uv_start, uv_len) = self.materialize_upvalues(uvs, bspan);
-                        self.emit(
-                            Op::InitThunk {
-                                thunk: r,
-                                chunk,
-                                upvalues_start: uv_start,
-                                upvalues_len: uv_len,
-                            },
-                            bspan,
-                        );
-                        self.cur_mut().next_reg = tmp;
+                        self.emit_init_thunk(r, chunk, uvs, bspan);
                         r
                     } else {
                         let r = self.alloc_reg();
@@ -2879,18 +3351,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     });
                 if needs_thunk {
                     let (chunk, uvs) = self.compile_sub_attrset_thunk(is_rec, &bindings, span)?;
-                    let tmp = self.cur().next_reg;
-                    let (uv_start, uv_len) = self.materialize_upvalues(uvs, span);
-                    self.emit(
-                        Op::MakeThunk {
-                            dst,
-                            chunk,
-                            upvalues_start: uv_start,
-                            upvalues_len: uv_len,
-                        },
-                        span,
-                    );
-                    self.cur_mut().next_reg = tmp;
+                    self.emit_make_thunk(dst, chunk, uvs, span);
                     Ok(())
                 } else {
                     self.compile_attrset_slice(is_rec, false, &bindings, dst, span)
@@ -3062,12 +3523,12 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             1,
             1,
             &[
-                Op::LoadUpvalue { dst: 0, idx: 0 },
-                Op::AttrSelect {
+                Op::LoadUpvalueAttrSelect {
                     dst: 0,
-                    set: 0,
+                    uv_idx: 0,
                     key,
                     ic_slot: 0,
+                    force: false,
                 },
                 Op::Return { src: 0 },
             ],

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jix_arena::{FxHashMap, StringId};
-use jix_ir::{Chunk, ChunkId, Constant, Op, ParamSpec};
+use jix_ir::{Chunk, ChunkId, Constant, FormalDefault, Op, ParamSpec};
 use jix_value::{ClosureId, FrozenHeap, ThunkClaim, ThunkId, Value, ValueTag};
 use rayon::prelude::*;
 
@@ -16,12 +16,15 @@ enum ParUpvalues {
 ///
 /// Any thunk that needs heap allocation, I/O, or encounters an error is safely reset back to
 /// `Unevaluated` for deterministic single-threaded evaluation by the main VM.
+#[allow(clippy::too_many_arguments)]
 pub fn parallel_force_thunks(
     frozen: FrozenHeap<'_>,
     chunks: &[Chunk],
     code_pool: &[Op],
     chunk_code_range: &[(u32, u32)],
     globals: &FxHashMap<StringId, Value>,
+    empty_list: Value,
+    empty_attrset: Value,
     thunks: &[ThunkId],
     #[cfg(feature = "jit")] jit: Option<&jix_jit::JitEngine>,
 ) {
@@ -36,6 +39,8 @@ pub fn parallel_force_thunks(
             code_pool,
             chunk_code_range,
             globals,
+            empty_list,
+            empty_attrset,
             worker_tid: next_tid.fetch_add(1, Ordering::Relaxed),
             reg_stack: Vec::with_capacity(64),
             #[cfg(feature = "jit")]
@@ -58,6 +63,8 @@ struct ParWorker<'a> {
     code_pool: &'a [Op],
     chunk_code_range: &'a [(u32, u32)],
     globals: &'a FxHashMap<StringId, Value>,
+    empty_list: Value,
+    empty_attrset: Value,
     worker_tid: u64,
     reg_stack: Vec<Value>,
     #[cfg(feature = "jit")]
@@ -149,18 +156,67 @@ impl<'a> ParWorker<'a> {
     fn bind_call_arg(&mut self, base: usize, chunk: &Chunk, arg: Value) -> bool {
         match &chunk.param {
             None => true,
-            Some(ParamSpec::Simple(_)) => {
+            Some(ParamSpec::Simple(_)) | Some(ParamSpec::Pattern { .. }) => {
                 if chunk.num_regs > 0 {
                     self.reg_stack[base] = arg;
                 }
                 true
             }
-            Some(ParamSpec::Pattern { .. }) => {
-                // Pattern lambdas use `Op::MatchFormals` (may allocate default thunks);
-                // bail out cleanly to the sequential VM.
-                false
+        }
+    }
+
+    fn exec_match_formals(
+        &mut self,
+        chunk_id: ChunkId,
+        base: usize,
+        set: u16,
+        table_const: u32,
+        ellipsis: bool,
+    ) -> bool {
+        let Some(v) = self.force_reg(base, set) else {
+            return false;
+        };
+        self.reg_stack[base + set as usize] = v;
+        let Some(aid) = v.as_attrset() else {
+            return false;
+        };
+        let table = match &self.chunks[chunk_id as usize].constants[table_const as usize] {
+            Constant::FormalTable(t) => t.as_slice(),
+            _ => return false,
+        };
+        let mut matched = 0usize;
+        for entry in table {
+            if let Some(val) = self.frozen.attrset_get(aid, entry.name) {
+                self.reg_stack[base + entry.dst_reg as usize] = val;
+                if let FormalDefault::Thunk(flag_reg) = entry.default {
+                    self.reg_stack[base + flag_reg as usize] = Value::bool(false);
+                }
+                matched += 1;
+            } else {
+                match entry.default {
+                    FormalDefault::Required | FormalDefault::Thunk(_) => return false,
+                    FormalDefault::Null => {
+                        self.reg_stack[base + entry.dst_reg as usize] = Value::null();
+                    }
+                    FormalDefault::Bool(b) => {
+                        self.reg_stack[base + entry.dst_reg as usize] = Value::bool(b);
+                    }
+                    FormalDefault::Int(n) => {
+                        self.reg_stack[base + entry.dst_reg as usize] = Value::int_inline(n as i64);
+                    }
+                    FormalDefault::String(s) => {
+                        self.reg_stack[base + entry.dst_reg as usize] = Value::string_plain(s);
+                    }
+                    FormalDefault::EmptyList => {
+                        self.reg_stack[base + entry.dst_reg as usize] = self.empty_list;
+                    }
+                    FormalDefault::EmptyAttrSet => {
+                        self.reg_stack[base + entry.dst_reg as usize] = self.empty_attrset;
+                    }
+                }
             }
         }
+        ellipsis || matched == self.frozen.attrset_len(aid)
     }
 
     fn run_chunk(
@@ -369,6 +425,199 @@ impl<'a> ParWorker<'a> {
                         break None;
                     };
                     self.reg_stack[base + dst as usize] = val;
+                }
+                Op::AttrSelectForce { dst, set, key, .. } => {
+                    let Some(sv) = self.force_reg(base, set) else {
+                        break None;
+                    };
+                    let Some(aid) = sv.as_attrset() else {
+                        break None;
+                    };
+                    let Some(val) = self.frozen.attrset_get(aid, key) else {
+                        break None;
+                    };
+                    let Some(forced) = (if val.is_thunk() {
+                        self.force(val)
+                    } else {
+                        Some(val)
+                    }) else {
+                        break None;
+                    };
+                    self.reg_stack[base + dst as usize] = forced;
+                }
+                Op::LoadUpvalueAttrSelect {
+                    dst,
+                    uv_idx,
+                    key,
+                    force,
+                    ..
+                } => {
+                    let raw = match upvalues {
+                        ParUpvalues::Closure(cid) => {
+                            self.frozen.closure_upvalues(cid)[uv_idx as usize]
+                        }
+                        ParUpvalues::Thunk(tid) => self.frozen.thunk_upvalue(tid, uv_idx as usize),
+                    };
+                    let Some(sv) = (if raw.is_thunk() {
+                        self.force(raw)
+                    } else {
+                        Some(raw)
+                    }) else {
+                        break None;
+                    };
+                    let Some(aid) = sv.as_attrset() else {
+                        break None;
+                    };
+                    let Some(val) = self.frozen.attrset_get(aid, key) else {
+                        break None;
+                    };
+                    let Some(out) = (if force && val.is_thunk() {
+                        self.force(val)
+                    } else {
+                        Some(val)
+                    }) else {
+                        break None;
+                    };
+                    self.reg_stack[base + dst as usize] = out;
+                }
+                Op::HasAttr { dst, set, key, .. } => {
+                    let Some(sv) = self.force_reg(base, set) else {
+                        break None;
+                    };
+                    let has = sv
+                        .as_attrset()
+                        .is_some_and(|aid| self.frozen.attrset_get(aid, key).is_some());
+                    self.reg_stack[base + dst as usize] = Value::bool(has);
+                }
+                Op::MatchFormals {
+                    set,
+                    table_const,
+                    ellipsis,
+                } => {
+                    if !self.exec_match_formals(chunk_id, base, set, table_const, ellipsis) {
+                        break None;
+                    }
+                }
+                Op::CallBuiltin1 { dst, builtin, arg } => {
+                    let Some(v) = self.force_reg(base, arg) else {
+                        break None;
+                    };
+                    let out = match builtin {
+                        0 => Value::bool(v.is_null()),
+                        1 => Value::bool(v.tag() == ValueTag::Bool),
+                        2 => Value::bool(v.tag() == ValueTag::Int),
+                        3 => Value::bool(v.tag() == ValueTag::Float),
+                        4 => Value::bool(v.tag() == ValueTag::String),
+                        5 => Value::bool(v.tag() == ValueTag::Path),
+                        6 => Value::bool(v.tag() == ValueTag::List),
+                        7 => Value::bool(v.tag() == ValueTag::AttrSet),
+                        8 => Value::bool(v.is_function()),
+                        30 => {
+                            let Some(lid) = v.as_list() else { break None };
+                            let Some(&first) = self.frozen.list(lid).first() else {
+                                break None;
+                            };
+                            let Some(f) = (if first.is_thunk() {
+                                self.force(first)
+                            } else {
+                                Some(first)
+                            }) else {
+                                break None;
+                            };
+                            f
+                        }
+                        32 => {
+                            let Some(lid) = v.as_list() else { break None };
+                            Value::int_inline(self.frozen.list(lid).len() as i64)
+                        }
+                        _ => break None,
+                    };
+                    self.reg_stack[base + dst as usize] = out;
+                }
+                Op::CallBuiltin2 {
+                    dst,
+                    builtin,
+                    arg1,
+                    arg2,
+                } => {
+                    let out = match builtin {
+                        23 => {
+                            let Some(_) = self.force_reg(base, arg1) else {
+                                break None;
+                            };
+                            let Some(b) = self.force_reg(base, arg2) else {
+                                break None;
+                            };
+                            b
+                        }
+                        52 => {
+                            let Some(k) = self.force_reg(base, arg1) else {
+                                break None;
+                            };
+                            let Some(key_sid) = k.as_plain_string() else {
+                                break None;
+                            };
+                            let Some(s) = self.force_reg(base, arg2) else {
+                                break None;
+                            };
+                            let Some(aid) = s.as_attrset() else {
+                                break None;
+                            };
+                            let Some(val) = self.frozen.attrset_get(aid, key_sid) else {
+                                break None;
+                            };
+                            let Some(f) = (if val.is_thunk() {
+                                self.force(val)
+                            } else {
+                                Some(val)
+                            }) else {
+                                break None;
+                            };
+                            f
+                        }
+                        53 => {
+                            let Some(k) = self.force_reg(base, arg1) else {
+                                break None;
+                            };
+                            let Some(key_sid) = k.as_plain_string() else {
+                                break None;
+                            };
+                            let Some(s) = self.force_reg(base, arg2) else {
+                                break None;
+                            };
+                            let Some(aid) = s.as_attrset() else {
+                                break None;
+                            };
+                            Value::bool(self.frozen.attrset_get(aid, key_sid).is_some())
+                        }
+                        34 => {
+                            let Some(l) = self.force_reg(base, arg1) else {
+                                break None;
+                            };
+                            let Some(lid) = l.as_list() else { break None };
+                            let Some(iv) = self.force_reg(base, arg2) else {
+                                break None;
+                            };
+                            let Some(idx) = iv.as_inline_int() else {
+                                break None;
+                            };
+                            let slice = self.frozen.list(lid);
+                            if idx < 0 || (idx as usize) >= slice.len() {
+                                break None;
+                            }
+                            let item = slice[idx as usize];
+                            let Some(f) = (if item.is_thunk() {
+                                self.force(item)
+                            } else {
+                                Some(item)
+                            }) else {
+                                break None;
+                            };
+                            f
+                        }
+                        _ => break None,
+                    };
+                    self.reg_stack[base + dst as usize] = out;
                 }
                 Op::TryAttrSelect {
                     dst,

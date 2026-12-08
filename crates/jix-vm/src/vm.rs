@@ -7,8 +7,8 @@ use std::rc::Rc;
 use jix_arena::{ArenaSlice, FxHashMap, FxHashSet, Interner, StringId};
 use jix_cache::{EvalCache, L15Reader, TracedVfs};
 use jix_ir::{
-    AttrKeyStep, Chunk, ChunkId, CompilerScratch, Constant, DynAttrEntry, FlatCompiledChunks,
-    FormalDefault, Op, compile_flat_into, decode_program_into, default_globals,
+    AttrKeyStep, CaptureSource, Chunk, ChunkId, CompilerScratch, Constant, DynAttrEntry,
+    FlatCompiledChunks, FormalDefault, Op, compile_flat_into, decode_program_into, default_globals,
     encode_flat_program,
 };
 use jix_syntax::{Span, parse};
@@ -27,6 +27,37 @@ use crate::format::{format_nix_value, value_to_json};
 use crate::parallel::parallel_force_thunks;
 use crate::profiler::EvalProfiler;
 use crate::source::{SourceId, SourceMap};
+
+/// O(1) compile-time lookup table mapping raw `u16` builtin IDs to `BuiltinId`
+/// (replaces the O(106) linear scan in `BuiltinId::from_u16` on every builtin call).
+const BUILTIN_LUT: [Option<BuiltinId>; 128] = {
+    let mut lut = [None; 128];
+    let mut i = 0;
+    while i < BuiltinId::ALL.len() {
+        let b = BuiltinId::ALL[i];
+        lut[b as usize] = Some(b);
+        i += 1;
+    }
+    lut[BuiltinId::Derivation as usize] = Some(BuiltinId::Derivation);
+    lut
+};
+
+#[inline(always)]
+pub(crate) fn builtin_from_u16_fast(raw: u16) -> Option<BuiltinId> {
+    BUILTIN_LUT.get(raw as usize).copied().flatten()
+}
+
+// Compile-time guarantee for the branchless `Op::CallBuiltin1` `builtin <= 7` tag fast path.
+const _: () = {
+    assert!(ValueTag::Null as u16 == BuiltinId::IsNull as u16);
+    assert!(ValueTag::Bool as u16 == BuiltinId::IsBool as u16);
+    assert!(ValueTag::Int as u16 == BuiltinId::IsInt as u16);
+    assert!(ValueTag::Float as u16 == BuiltinId::IsFloat as u16);
+    assert!(ValueTag::String as u16 == BuiltinId::IsString as u16);
+    assert!(ValueTag::Path as u16 == BuiltinId::IsPath as u16);
+    assert!(ValueTag::List as u16 == BuiltinId::IsList as u16);
+    assert!(ValueTag::AttrSet as u16 == BuiltinId::IsAttrs as u16);
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum FrameUpvalues {
@@ -1474,6 +1505,8 @@ impl Vm {
                             &self.code_pool,
                             &self.chunk_code_range,
                             &self.globals,
+                            self.empty_list,
+                            self.empty_attrset,
                             &pending_thunks,
                             #[cfg(feature = "jit")]
                             self.jit.as_ref(),
@@ -1526,6 +1559,8 @@ impl Vm {
                 &self.code_pool,
                 &self.chunk_code_range,
                 &self.globals,
+                self.empty_list,
+                self.empty_attrset,
                 &pending_thunks,
                 #[cfg(feature = "jit")]
                 self.jit.as_ref(),
@@ -1717,7 +1752,8 @@ impl Vm {
                         }
                         Constant::KeyList(_)
                         | Constant::DynAttrPlan(_)
-                        | Constant::FormalTable(_) => {
+                        | Constant::FormalTable(_)
+                        | Constant::CapturePlan(_) => {
                             unreachable!("non-value constant loaded via LoadConst")
                         }
                     };
@@ -2020,25 +2056,8 @@ impl Vm {
                     len,
                     is_home,
                 } => {
-                    let span = self.span_pool[op_pc];
-                    let mut buf = String::new();
-                    for i in 0..len as usize {
-                        let v = self.reg_stack[base + start as usize + i];
-                        let (part, ctx) =
-                            self.coerce_to_string_opts(v, false, false, span, source_id)?;
-                        if ctx != 0 {
-                            return Err(EvalError::runtime(
-                                RuntimeErrorKind::Other,
-                                "a string that refers to a store path cannot be appended to a path",
-                                source_id,
-                                span,
-                            ));
-                        }
-                        buf.push_str(&part);
-                    }
-                    let resolved = self.resolve_path_literal(&buf, is_home, source_id);
-                    let pid = self.heap.alloc_path(&resolved);
-                    self.reg_stack[base + dst as usize] = Value::path(pid);
+                    let v = self.exec_concat_paths(base, op_pc, source_id, start, len, is_home)?;
+                    self.reg_stack[base + dst as usize] = v;
                 }
 
                 // --- Lists ---
@@ -2141,15 +2160,10 @@ impl Vm {
                     regs_start,
                     regs_len,
                 } => {
-                    let plan: Vec<DynAttrEntry> =
-                        match &self.chunks[chunk_id as usize].constants[plan_const as usize] {
-                            Constant::DynAttrPlan(p) => p.clone(),
-                            _ => unreachable!(),
-                        };
-                    let s = base + regs_start as usize;
-                    let window: Vec<Value> = self.reg_stack[s..s + regs_len as usize].to_vec();
-                    let aid = self.build_dynamic_attrset(&plan, &window, source_id)?;
-                    self.reg_stack[base + dst as usize] = Value::attrset(aid);
+                    let v = self.exec_make_dyn_attrset(
+                        chunk_id, base, source_id, plan_const, regs_start, regs_len,
+                    )?;
+                    self.reg_stack[base + dst as usize] = v;
                 }
                 Op::AttrSelect {
                     dst,
@@ -2173,46 +2187,12 @@ impl Vm {
                         Some(val) => {
                             self.reg_stack[base + dst as usize] = val;
                         }
-                        None => {
-                            let span = self.span_pool[op_pc];
-                            let missing = self.interner.resolve(key).to_owned();
-                            let mut err = EvalError::runtime(
-                                RuntimeErrorKind::MissingAttribute,
-                                format!("attribute '{missing}' missing"),
-                                source_id,
-                                span,
-                            );
-                            if let Some(suggestion) = self.suggest_attr_key(aid, &missing) {
-                                err = err.with_hint(format!("did you mean '{suggestion}'?"));
-                            }
-                            return Err(err);
-                        }
+                        None => return Err(self.missing_attr_err(aid, key, op_pc, source_id)),
                     }
                 }
                 Op::AttrSelectDyn { dst, set, key } => {
-                    let span = self.span_pool[op_pc];
-                    let aid =
-                        self.expect_attrset(self.reg_stack[base + set as usize], span, source_id)?;
-                    let (key_sid, _) =
-                        self.expect_string(self.reg_stack[base + key as usize], span, source_id)?;
-                    match self.heap.attrset_get(aid, key_sid) {
-                        Some(val) => {
-                            self.reg_stack[base + dst as usize] = val;
-                        }
-                        None => {
-                            let missing = self.interner.resolve(key_sid).to_owned();
-                            let mut err = EvalError::runtime(
-                                RuntimeErrorKind::MissingAttribute,
-                                format!("attribute '{missing}' missing"),
-                                source_id,
-                                span,
-                            );
-                            if let Some(suggestion) = self.suggest_attr_key(aid, &missing) {
-                                err = err.with_hint(format!("did you mean '{suggestion}'?"));
-                            }
-                            return Err(err);
-                        }
-                    }
+                    let v = self.exec_attr_select_dyn(base, op_pc, source_id, set, key)?;
+                    self.reg_stack[base + dst as usize] = v;
                 }
                 Op::TryAttrSelect {
                     dst,
@@ -2344,38 +2324,14 @@ impl Vm {
                     }
                 }
                 Op::CheckNoExtraAttrs { set, allowed_const } => {
-                    let aid = self.reg_stack[base + set as usize].as_attrset().unwrap();
-                    let allowed =
-                        match &self.chunks[chunk_id as usize].constants[allowed_const as usize] {
-                            Constant::KeyList(ks) => ks.as_slice(),
-                            _ => unreachable!(),
-                        };
-                    // Both `keys` and `allowed` are sorted ascending by `StringId` -> O(n + m) merge!
-                    let keys = self.heap.attrset_keys(aid);
-                    let mut j = 0;
-                    for &k in keys {
-                        while j < allowed.len() && allowed[j] < k {
-                            j += 1;
-                        }
-                        if j >= allowed.len() || allowed[j] != k {
-                            let span = self.span_pool[op_pc];
-                            let bad = self.interner.resolve(k).to_owned();
-                            let mut err = EvalError::runtime(
-                                RuntimeErrorKind::TypeError,
-                                format!("function called with unexpected argument '{bad}'"),
-                                source_id,
-                                span,
-                            );
-                            if let Some(suggestion) = suggest_closest(
-                                &bad,
-                                allowed.iter().map(|&s| self.interner.resolve(s)),
-                            ) {
-                                err = err.with_hint(format!("did you mean '{suggestion}'?"));
-                            }
-                            return Err(err);
-                        }
-                        j += 1;
-                    }
+                    self.exec_check_no_extra_attrs(
+                        chunk_id,
+                        base,
+                        op_pc,
+                        source_id,
+                        set,
+                        allowed_const,
+                    )?;
                 }
                 Op::RequireAttr { dst, set, key } => {
                     let aid = self.reg_stack[base + set as usize].as_attrset().unwrap();
@@ -2518,8 +2474,627 @@ impl Vm {
                 Op::Return { src } => {
                     return Ok(self.reg_stack[base + src as usize]);
                 }
+
+                // --- Superinstructions ---
+                Op::CallBuiltin1 { dst, builtin, arg } => {
+                    let v = self.reg_stack[base + arg as usize];
+                    // Ultra-hot branchless fast path for WHNF type predicates (0..=7 match
+                    // `ValueTag` discriminants 1-to-1!), `isFunction` (8), `typeOf` (9), `length` (32).
+                    if !self.debug_mode && !v.is_thunk() {
+                        if builtin <= 7 {
+                            self.reg_stack[base + dst as usize] =
+                                Value::bool((v.tag() as u16) == builtin);
+                            continue;
+                        } else if builtin == 8 {
+                            self.reg_stack[base + dst as usize] = Value::bool(v.is_function());
+                            continue;
+                        } else if builtin == 9 {
+                            self.reg_stack[base + dst as usize] =
+                                Value::string_plain(self.syms.type_name_sym(v.tag()));
+                            continue;
+                        } else if builtin == 32
+                            && let Some(lid) = v.as_list()
+                        {
+                            self.reg_stack[base + dst as usize] =
+                                Value::int_inline(self.heap.list(lid).len() as i64);
+                            continue;
+                        }
+                    }
+                    let res = self.exec_direct_builtin(builtin, &[v], op_pc, source_id)?;
+                    self.reg_stack[base + dst as usize] = res;
+                }
+                Op::CallBuiltin2 {
+                    dst,
+                    builtin,
+                    arg1,
+                    arg2,
+                } => {
+                    let a1 = self.reg_stack[base + arg1 as usize];
+                    let a2 = self.reg_stack[base + arg2 as usize];
+                    // Inline fast paths for `hasAttr` (53) & `seq` (23) when operands are WHNF.
+                    if !self.debug_mode {
+                        if builtin == 53
+                            && let (Some(key), Some(aid)) = (a1.as_plain_string(), a2.as_attrset())
+                        {
+                            self.reg_stack[base + dst as usize] =
+                                Value::bool(self.heap.attrset_get(aid, key).is_some());
+                            continue;
+                        } else if builtin == 23 && !a1.is_thunk() && !a2.is_thunk() {
+                            self.reg_stack[base + dst as usize] = a2;
+                            continue;
+                        }
+                    }
+                    let res = self.exec_direct_builtin(builtin, &[a1, a2], op_pc, source_id)?;
+                    self.reg_stack[base + dst as usize] = res;
+                }
+                Op::CallBuiltin3 {
+                    dst,
+                    builtin,
+                    arg1,
+                    arg2,
+                    arg3,
+                } => {
+                    let a1 = self.reg_stack[base + arg1 as usize];
+                    let a2 = self.reg_stack[base + arg2 as usize];
+                    let a3 = self.reg_stack[base + arg3 as usize];
+                    let res = self.exec_direct_builtin(builtin, &[a1, a2, a3], op_pc, source_id)?;
+                    self.reg_stack[base + dst as usize] = res;
+                }
+                Op::MakeThunkCaptures {
+                    dst,
+                    chunk,
+                    plan_const,
+                } => {
+                    let tid = self.exec_make_thunk_captures(
+                        chunk_id,
+                        base,
+                        frame_upvalues,
+                        chunk,
+                        plan_const,
+                    );
+                    self.reg_stack[base + dst as usize] = Value::thunk(tid);
+                }
+                Op::InitThunkCaptures {
+                    thunk,
+                    chunk,
+                    plan_const,
+                } => {
+                    let tid = self.reg_stack[base + thunk as usize]
+                        .as_thunk()
+                        .expect("InitThunkCaptures expects placeholder thunk");
+                    self.exec_init_thunk_captures(
+                        chunk_id,
+                        base,
+                        frame_upvalues,
+                        tid,
+                        chunk,
+                        plan_const,
+                    );
+                }
+                Op::MakeClosureCaptures {
+                    dst,
+                    chunk,
+                    plan_const,
+                } => {
+                    let cid = self.exec_make_closure_captures(
+                        chunk_id,
+                        base,
+                        frame_upvalues,
+                        chunk,
+                        plan_const,
+                    );
+                    self.reg_stack[base + dst as usize] = Value::closure(cid);
+                }
+                Op::LoadUpvalueAttrSelect {
+                    dst,
+                    uv_idx,
+                    key,
+                    ic_slot,
+                    force,
+                } => {
+                    let sv = match frame_upvalues {
+                        FrameUpvalues::Closure(cid) => {
+                            self.heap.closure_upvalues(cid)[uv_idx as usize]
+                        }
+                        FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalue(tid, uv_idx as usize),
+                        FrameUpvalues::None => {
+                            unreachable!("LoadUpvalueAttrSelect without closure/thunk")
+                        }
+                    };
+                    let aid = match sv.as_attrset() {
+                        Some(id) => id,
+                        None => {
+                            let span = self.span_pool[op_pc];
+                            self.expect_attrset(sv, span, source_id)?
+                        }
+                    };
+                    let ic_idx = self.chunk_ic_base[chunk_id as usize] + ic_slot as usize;
+                    match self
+                        .heap
+                        .attrset_get_pic(aid, key, &mut self.ic_table[ic_idx])
+                    {
+                        Some(val) => {
+                            let out = if force && val.is_thunk() {
+                                self.force(val)?
+                            } else {
+                                val
+                            };
+                            self.reg_stack[base + dst as usize] = out;
+                        }
+                        None => return Err(self.missing_attr_err(aid, key, op_pc, source_id)),
+                    }
+                }
+                Op::AttrSelectForce {
+                    dst,
+                    set,
+                    key,
+                    ic_slot,
+                } => {
+                    let sv = self.reg_stack[base + set as usize];
+                    let aid = match sv.as_attrset() {
+                        Some(id) => id,
+                        None => {
+                            let span = self.span_pool[op_pc];
+                            self.expect_attrset(sv, span, source_id)?
+                        }
+                    };
+                    let ic_idx = self.chunk_ic_base[chunk_id as usize] + ic_slot as usize;
+                    match self
+                        .heap
+                        .attrset_get_pic(aid, key, &mut self.ic_table[ic_idx])
+                    {
+                        Some(val) => {
+                            let out = if val.is_thunk() {
+                                self.force(val)?
+                            } else {
+                                val
+                            };
+                            self.reg_stack[base + dst as usize] = out;
+                        }
+                        None => return Err(self.missing_attr_err(aid, key, op_pc, source_id)),
+                    }
+                }
+                Op::HasAttr {
+                    dst,
+                    set,
+                    key,
+                    ic_slot,
+                } => {
+                    let sv = self.reg_stack[base + set as usize];
+                    let set_val = if sv.is_thunk() { self.force(sv)? } else { sv };
+                    let has = if let Some(aid) = set_val.as_attrset() {
+                        let ic_idx = self.chunk_ic_base[chunk_id as usize] + ic_slot as usize;
+                        self.heap
+                            .attrset_get_pic(aid, key, &mut self.ic_table[ic_idx])
+                            .is_some()
+                    } else {
+                        false
+                    };
+                    self.reg_stack[base + dst as usize] = Value::bool(has);
+                }
+                Op::AllocThunks { start, len } => {
+                    let s = base + start as usize;
+                    for i in 0..len as usize {
+                        let tid = self.heap.alloc_placeholder_thunk();
+                        self.reg_stack[s + i] = Value::thunk(tid);
+                    }
+                }
+                Op::MakeThunk12 {
+                    dst,
+                    chunk,
+                    cap0,
+                    cap1,
+                } => {
+                    let tid = self.exec_make_thunk12(base, frame_upvalues, chunk, cap0, cap1);
+                    self.reg_stack[base + dst as usize] = Value::thunk(tid);
+                }
+                Op::InitThunk12 {
+                    thunk,
+                    chunk,
+                    cap0,
+                    cap1,
+                } => {
+                    let tid = self.reg_stack[base + thunk as usize]
+                        .as_thunk()
+                        .expect("InitThunk12 expects placeholder thunk");
+                    self.exec_init_thunk12(base, frame_upvalues, tid, chunk, cap0, cap1);
+                }
+                Op::MakeClosure12 {
+                    dst,
+                    chunk,
+                    cap0,
+                    cap1,
+                } => {
+                    let cid = self.exec_make_closure12(base, frame_upvalues, chunk, cap0, cap1);
+                    self.reg_stack[base + dst as usize] = Value::closure(cid);
+                }
             }
         }
+    }
+
+    #[inline(never)]
+    fn exec_concat_paths(
+        &mut self,
+        base: usize,
+        op_pc: usize,
+        source_id: SourceId,
+        start: u16,
+        len: u16,
+        is_home: bool,
+    ) -> Result<Value, EvalError> {
+        let span = self.span_pool[op_pc];
+        let mut buf = String::new();
+        for i in 0..len as usize {
+            let v = self.reg_stack[base + start as usize + i];
+            let (part, ctx) = self.coerce_to_string_opts(v, false, false, span, source_id)?;
+            if ctx != 0 {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::Other,
+                    "a string that refers to a store path cannot be appended to a path",
+                    source_id,
+                    span,
+                ));
+            }
+            buf.push_str(&part);
+        }
+        let resolved = self.resolve_path_literal(&buf, is_home, source_id);
+        let pid = self.heap.alloc_path(&resolved);
+        Ok(Value::path(pid))
+    }
+
+    #[inline(never)]
+    fn exec_make_dyn_attrset(
+        &mut self,
+        chunk_id: ChunkId,
+        base: usize,
+        source_id: SourceId,
+        plan_const: u32,
+        regs_start: u16,
+        regs_len: u16,
+    ) -> Result<Value, EvalError> {
+        let plan: Vec<DynAttrEntry> =
+            match &self.chunks[chunk_id as usize].constants[plan_const as usize] {
+                Constant::DynAttrPlan(p) => p.clone(),
+                _ => unreachable!(),
+            };
+        let s = base + regs_start as usize;
+        let window: Vec<Value> = self.reg_stack[s..s + regs_len as usize].to_vec();
+        let aid = self.build_dynamic_attrset(&plan, &window, source_id)?;
+        Ok(Value::attrset(aid))
+    }
+
+    #[inline(never)]
+    fn exec_attr_select_dyn(
+        &mut self,
+        base: usize,
+        op_pc: usize,
+        source_id: SourceId,
+        set: u16,
+        key: u16,
+    ) -> Result<Value, EvalError> {
+        let span = self.span_pool[op_pc];
+        let aid = self.expect_attrset(self.reg_stack[base + set as usize], span, source_id)?;
+        let (key_sid, _) =
+            self.expect_string(self.reg_stack[base + key as usize], span, source_id)?;
+        match self.heap.attrset_get(aid, key_sid) {
+            Some(val) => Ok(val),
+            None => Err(self.missing_attr_err(aid, key_sid, op_pc, source_id)),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_check_no_extra_attrs(
+        &self,
+        chunk_id: ChunkId,
+        base: usize,
+        op_pc: usize,
+        source_id: SourceId,
+        set: u16,
+        allowed_const: u32,
+    ) -> Result<(), EvalError> {
+        let aid = self.reg_stack[base + set as usize].as_attrset().unwrap();
+        let allowed = match &self.chunks[chunk_id as usize].constants[allowed_const as usize] {
+            Constant::KeyList(ks) => ks.as_slice(),
+            _ => unreachable!(),
+        };
+        let keys = self.heap.attrset_keys(aid);
+        let mut j = 0;
+        for &k in keys {
+            while j < allowed.len() && allowed[j] < k {
+                j += 1;
+            }
+            if j >= allowed.len() || allowed[j] != k {
+                let span = self.span_pool[op_pc];
+                let bad = self.interner.resolve(k).to_owned();
+                let mut err = EvalError::runtime(
+                    RuntimeErrorKind::TypeError,
+                    format!("function called with unexpected argument '{bad}'"),
+                    source_id,
+                    span,
+                );
+                if let Some(suggestion) =
+                    suggest_closest(&bad, allowed.iter().map(|&s| self.interner.resolve(s)))
+                {
+                    err = err.with_hint(format!("did you mean '{suggestion}'?"));
+                }
+                return Err(err);
+            }
+            j += 1;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn exec_make_thunk12(
+        &mut self,
+        base: usize,
+        frame_upvalues: FrameUpvalues,
+        chunk: ChunkId,
+        cap0: u16,
+        cap1: u16,
+    ) -> ThunkId {
+        let ws = self.current_with_slice();
+        let parent_uvs: &[Value] = match frame_upvalues {
+            FrameUpvalues::Closure(cid) => self.heap.closure_upvalues(cid),
+            FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalues(tid),
+            FrameUpvalues::None => &[],
+        };
+        let v0 = if (cap0 & 0x8000) == 0 {
+            self.reg_stack[base + cap0 as usize]
+        } else {
+            parent_uvs[(cap0 & 0x7FFF) as usize]
+        };
+        if cap1 == 0xFFFF {
+            self.heap.alloc_thunk_with_slice(chunk, &[v0], ws)
+        } else {
+            let v1 = if (cap1 & 0x8000) == 0 {
+                self.reg_stack[base + cap1 as usize]
+            } else {
+                parent_uvs[(cap1 & 0x7FFF) as usize]
+            };
+            self.heap.alloc_thunk_with_slice(chunk, &[v0, v1], ws)
+        }
+    }
+
+    #[inline(never)]
+    fn exec_init_thunk12(
+        &mut self,
+        base: usize,
+        frame_upvalues: FrameUpvalues,
+        tid: ThunkId,
+        chunk: ChunkId,
+        cap0: u16,
+        cap1: u16,
+    ) {
+        let ws = self.current_with_slice();
+        let parent_uvs: &[Value] = match frame_upvalues {
+            FrameUpvalues::Closure(cid) => self.heap.closure_upvalues(cid),
+            FrameUpvalues::Thunk(ptid) => self.heap.thunk_upvalues(ptid),
+            FrameUpvalues::None => &[],
+        };
+        let v0 = if (cap0 & 0x8000) == 0 {
+            self.reg_stack[base + cap0 as usize]
+        } else {
+            parent_uvs[(cap0 & 0x7FFF) as usize]
+        };
+        if cap1 == 0xFFFF {
+            self.heap.init_thunk_with_slice(tid, chunk, &[v0], ws);
+        } else {
+            let v1 = if (cap1 & 0x8000) == 0 {
+                self.reg_stack[base + cap1 as usize]
+            } else {
+                parent_uvs[(cap1 & 0x7FFF) as usize]
+            };
+            self.heap.init_thunk_with_slice(tid, chunk, &[v0, v1], ws);
+        }
+    }
+
+    #[inline(never)]
+    fn exec_make_closure12(
+        &mut self,
+        base: usize,
+        frame_upvalues: FrameUpvalues,
+        chunk: ChunkId,
+        cap0: u16,
+        cap1: u16,
+    ) -> ClosureId {
+        let ws = self.current_with_slice();
+        let parent_uvs: &[Value] = match frame_upvalues {
+            FrameUpvalues::Closure(cid) => self.heap.closure_upvalues(cid),
+            FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalues(tid),
+            FrameUpvalues::None => &[],
+        };
+        let v0 = if (cap0 & 0x8000) == 0 {
+            self.reg_stack[base + cap0 as usize]
+        } else {
+            parent_uvs[(cap0 & 0x7FFF) as usize]
+        };
+        if cap1 == 0xFFFF {
+            self.heap.alloc_closure_with_slice(chunk, &[v0], ws)
+        } else {
+            let v1 = if (cap1 & 0x8000) == 0 {
+                self.reg_stack[base + cap1 as usize]
+            } else {
+                parent_uvs[(cap1 & 0x7FFF) as usize]
+            };
+            self.heap.alloc_closure_with_slice(chunk, &[v0, v1], ws)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn missing_attr_err(
+        &self,
+        aid: AttrSetId,
+        key: StringId,
+        op_pc: usize,
+        source_id: SourceId,
+    ) -> EvalError {
+        let span = self.span_pool[op_pc];
+        let missing = self.interner.resolve(key).to_owned();
+        let mut err = EvalError::runtime(
+            RuntimeErrorKind::MissingAttribute,
+            format!("attribute '{missing}' missing"),
+            source_id,
+            span,
+        );
+        if let Some(suggestion) = self.suggest_attr_key(aid, &missing) {
+            err = err.with_hint(format!("did you mean '{suggestion}'?"));
+        }
+        err
+    }
+
+    /// Out-of-line direct builtin invocation for `CallBuiltin1`/`CallBuiltin2`/`CallBuiltin3`,
+    /// preserving exact `debug_mode` spans and error stack frames without bloating `exec_loop`.
+    #[inline(never)]
+    fn exec_direct_builtin(
+        &mut self,
+        raw_id: u16,
+        args: &[Value],
+        op_pc: usize,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let span = self.span_pool[op_pc];
+        if self.debug_mode {
+            self.debug_update_call_span(source_id, span);
+        }
+        let bid = builtin_from_u16_fast(raw_id).expect("valid builtin id");
+        self.exec_builtin(bid, args, span, source_id)
+            .map_err(|mut e| {
+                e.push_trace(StackFrameInfo {
+                    description: format!("while calling builtin '{}'", bid.name()),
+                    source_id,
+                    span,
+                });
+                e
+            })
+    }
+
+    /// Out-of-line upvalue gather + `alloc_thunk_with_slice` for `Op::MakeThunkCaptures`.
+    #[inline(never)]
+    fn exec_make_thunk_captures(
+        &mut self,
+        chunk_id: ChunkId,
+        base: usize,
+        frame_upvalues: FrameUpvalues,
+        target_chunk: ChunkId,
+        plan_const: u32,
+    ) -> ThunkId {
+        let ws = self.current_with_slice();
+        let mut stack_buf = [Value::null(); 8];
+        let mut heap_buf: Vec<Value> = Vec::new();
+        let len = self.gather_captures(
+            chunk_id,
+            base,
+            frame_upvalues,
+            plan_const,
+            &mut stack_buf,
+            &mut heap_buf,
+        );
+        let uvs = if len <= stack_buf.len() {
+            &stack_buf[..len]
+        } else {
+            &heap_buf[..]
+        };
+        self.heap.alloc_thunk_with_slice(target_chunk, uvs, ws)
+    }
+
+    /// Out-of-line upvalue gather + `init_thunk_with_slice` for `Op::InitThunkCaptures`.
+    #[inline(never)]
+    fn exec_init_thunk_captures(
+        &mut self,
+        chunk_id: ChunkId,
+        base: usize,
+        frame_upvalues: FrameUpvalues,
+        tid: ThunkId,
+        target_chunk: ChunkId,
+        plan_const: u32,
+    ) {
+        let ws = self.current_with_slice();
+        let mut stack_buf = [Value::null(); 8];
+        let mut heap_buf: Vec<Value> = Vec::new();
+        let len = self.gather_captures(
+            chunk_id,
+            base,
+            frame_upvalues,
+            plan_const,
+            &mut stack_buf,
+            &mut heap_buf,
+        );
+        let uvs = if len <= stack_buf.len() {
+            &stack_buf[..len]
+        } else {
+            &heap_buf[..]
+        };
+        self.heap.init_thunk_with_slice(tid, target_chunk, uvs, ws);
+    }
+
+    /// Out-of-line upvalue gather + `alloc_closure_with_slice` for `Op::MakeClosureCaptures`.
+    #[inline(never)]
+    fn exec_make_closure_captures(
+        &mut self,
+        chunk_id: ChunkId,
+        base: usize,
+        frame_upvalues: FrameUpvalues,
+        target_chunk: ChunkId,
+        plan_const: u32,
+    ) -> ClosureId {
+        let ws = self.current_with_slice();
+        let mut stack_buf = [Value::null(); 8];
+        let mut heap_buf: Vec<Value> = Vec::new();
+        let len = self.gather_captures(
+            chunk_id,
+            base,
+            frame_upvalues,
+            plan_const,
+            &mut stack_buf,
+            &mut heap_buf,
+        );
+        let uvs = if len <= stack_buf.len() {
+            &stack_buf[..len]
+        } else {
+            &heap_buf[..]
+        };
+        self.heap.alloc_closure_with_slice(target_chunk, uvs, ws)
+    }
+
+    #[inline(always)]
+    fn gather_captures(
+        &self,
+        chunk_id: ChunkId,
+        base: usize,
+        frame_upvalues: FrameUpvalues,
+        plan_const: u32,
+        stack_buf: &mut [Value; 8],
+        heap_buf: &mut Vec<Value>,
+    ) -> usize {
+        let plan = match &self.chunks[chunk_id as usize].constants[plan_const as usize] {
+            Constant::CapturePlan(p) => p.as_slice(),
+            _ => unreachable!(),
+        };
+        let parent_uvs: &[Value] = match frame_upvalues {
+            FrameUpvalues::Closure(cid) => self.heap.closure_upvalues(cid),
+            FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalues(tid),
+            FrameUpvalues::None => &[],
+        };
+        let len = plan.len();
+        if len <= stack_buf.len() {
+            for (slot, &src) in stack_buf[..len].iter_mut().zip(plan.iter()) {
+                *slot = match src {
+                    CaptureSource::Local(r) => self.reg_stack[base + r as usize],
+                    CaptureSource::Upvalue(idx) => parent_uvs[idx as usize],
+                };
+            }
+        } else {
+            heap_buf.reserve(len);
+            for &src in plan {
+                heap_buf.push(match src {
+                    CaptureSource::Local(r) => self.reg_stack[base + r as usize],
+                    CaptureSource::Upvalue(idx) => parent_uvs[idx as usize],
+                });
+            }
+        }
+        len
     }
 
     /// Out-of-line implementation of `Op::MatchFormals` so `exec_loop` keeps a minimal
@@ -2876,7 +3451,7 @@ impl Vm {
             }
             ValueTag::Builtin => {
                 let (raw_id, partial_opt) = callee.as_builtin().unwrap();
-                let bid = BuiltinId::from_u16(raw_id).expect("valid builtin id");
+                let bid = builtin_from_u16_fast(raw_id).expect("valid builtin id");
                 // Stack-allocated argument array (max Nix builtin arity is 3 -> ZERO Vec mallocs!).
                 let mut args_buf = [Value::null(); 4];
                 let mut n = 0usize;
@@ -4313,5 +4888,153 @@ mod tests {
         assert_eq!(vm.heap.get_int(v2), Some(200));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_builtins_table_matches_builtin_id_exact() {
+        assert!(
+            std::mem::size_of::<Op>() <= 16,
+            "Op size regressed: {} bytes",
+            std::mem::size_of::<Op>()
+        );
+        for &(name, spec) in jix_ir::DIRECT_BUILTINS {
+            let bid = BuiltinId::from_u16(spec.id)
+                .unwrap_or_else(|| panic!("invalid BuiltinId {} for '{}'", spec.id, name));
+            assert_eq!(
+                builtin_from_u16_fast(spec.id),
+                Some(bid),
+                "BUILTIN_LUT mismatch for '{}'",
+                name
+            );
+            assert_eq!(bid.name(), name, "name mismatch for id {}", spec.id);
+            assert_eq!(
+                bid.arity(),
+                spec.arity as usize,
+                "arity mismatch for '{}'",
+                name
+            );
+            assert_eq!(
+                jix_ir::lookup_direct_builtin(name),
+                Some(spec),
+                "lookup_direct_builtin mismatch for '{}'",
+                name
+            );
+        }
+        // Every BuiltinId::ALL + Derivation must be in BUILTIN_LUT and DIRECT_BUILTINS!
+        for &bid in BuiltinId::ALL {
+            assert_eq!(builtin_from_u16_fast(bid as u16), Some(bid));
+            assert!(
+                jix_ir::lookup_direct_builtin(bid.name()).is_some(),
+                "missing '{}' from DIRECT_BUILTINS",
+                bid.name()
+            );
+        }
+        assert_eq!(
+            builtin_from_u16_fast(BuiltinId::Derivation as u16),
+            Some(BuiltinId::Derivation)
+        );
+    }
+
+    #[test]
+    fn superinstructions_shadowing_laziness_and_parallel_match_formals() {
+        let mut vm = Vm::new();
+
+        // Shadowing `builtins` & top-level globals must NOT trigger direct builtin dispatch.
+        let v1 = vm
+            .eval_str("let builtins = { isAttrs = _: 99; }; in builtins.isAttrs 1")
+            .unwrap();
+        assert_eq!(vm.heap.get_int(v1), Some(99));
+        let v2 = vm
+            .eval_str(
+                "let builtins = { length = _: 77; }; inherit (builtins) length; in length [1 2]",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.get_int(v2), Some(77));
+        let v3 = vm.eval_str("let map = a: b: a + b; in map 3 4").unwrap();
+        assert_eq!(vm.heap.get_int(v3), Some(7));
+
+        // Laziness & error-precedence semantics must stay 100% exact.
+        assert_eq!(
+            vm.eval_str(r#"(builtins.tryEval (throw "boom")).success"#)
+                .unwrap()
+                .as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            vm.eval_str(r#"builtins.elem (throw "boom") []"#)
+                .unwrap()
+                .as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            vm.eval_str(r#"builtins.length (builtins.map (throw "boom") [])"#)
+                .unwrap()
+                .as_inline_int(),
+            Some(0)
+        );
+        assert_eq!(
+            vm.eval_str(
+                r#"builtins.length (builtins.attrNames (builtins.mapAttrs (throw "boom") {}))"#
+            )
+            .unwrap()
+            .as_inline_int(),
+            Some(0)
+        );
+        assert_eq!(
+            vm.eval_str(r#"builtins.traceVerbose (throw "boom") 42"#)
+                .unwrap()
+                .as_inline_int(),
+            Some(42)
+        );
+        let err_type = vm
+            .eval_str(r#"builtins.hasAttr 123 (throw "boom")"#)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_type,
+                EvalError::Runtime {
+                    kind: RuntimeErrorKind::TypeError,
+                    ..
+                }
+            ),
+            "expected TypeError before forcing arg2, got: {err_type:?}"
+        );
+        let err_deep = vm
+            .eval_str(r#"builtins.deepSeq [ (throw "first") ] (throw "second")"#)
+            .unwrap_err();
+        assert!(
+            err_deep.to_string().contains("first"),
+            "expected 'first', got: {err_deep}"
+        );
+        let err_ctx = vm
+            .eval_str(r#"builtins.addErrorContext "outer ctx" (throw "inner")"#)
+            .unwrap_err();
+        if let EvalError::Runtime { trace, .. } = &err_ctx {
+            assert!(
+                trace.iter().any(|f| f.description.contains("outer ctx")),
+                "expected 'outer ctx' in trace: {trace:?}"
+            );
+        } else {
+            panic!("expected runtime error");
+        }
+
+        // Parallel `ParWorker` execution with `Op::MatchFormals`, `HasAttr`, `AttrSelectForce`,
+        // `LoadUpvalueAttrSelect`, `CallBuiltin1`, and `CallBuiltin2`.
+        let par_val = vm
+            .eval_str(
+                r#"
+                let
+                  inherit (builtins) isAttrs hasAttr getAttr length;
+                  f = { x, y ? 10, z ? [] }:
+                    if (isAttrs x) && (x ? k) && (hasAttr "k" x)
+                    then (getAttr "k" x) + y + (length z)
+                    else 0;
+                  xs = builtins.genList (i: f { x = { k = i; }; }) 32;
+                in builtins.deepSeq xs (builtins.foldl' (a: b: a + b) 0 xs)
+                "#,
+            )
+            .unwrap();
+        // sum_{i=0..31} (i + 10) = 496 + 320 = 816
+        assert_eq!(par_val.as_inline_int(), Some(816));
     }
 }
