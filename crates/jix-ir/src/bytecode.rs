@@ -413,3 +413,13 @@ pub struct CompiledProgram {
     pub chunks: Vec<Chunk>,
     pub root_chunk: ChunkId,
 }
+
+/// Flat-pool compilation result whose ops and spans were written directly into
+/// caller-owned contiguous `code_pool` and `span_pool` buffers (avoiding per-chunk
+/// `Vec<Op>` / `Vec<Span>` heap allocations for ~95% of chunks).
+#[derive(Clone, Debug)]
+pub struct FlatCompiledChunks {
+    pub chunks: Vec<Chunk>,
+    pub code_ranges: Vec<(u32, u32)>,
+    pub root_chunk: ChunkId,
+}

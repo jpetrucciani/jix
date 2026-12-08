@@ -1,4 +1,4 @@
-use jix_arena::{ArenaBox, ArenaSlice, BumpArena, StringId};
+use jix_arena::{ArenaSlice, BumpArena, StringId};
 
 use crate::attrset::{AttrEntry, AttrSet, Closure, LINEAR_SCAN_THRESHOLD, PartialBuiltin};
 use crate::context::StringContextTable;
@@ -6,6 +6,54 @@ use crate::thunk::{ClaimOutcome, Thunk};
 use crate::value::{
     AttrSetId, BigIntId, ClosureId, CtxStringId, ListId, PartialBuiltinId, PathId, ThunkId, Value,
 };
+
+const THUNK_SLAB_SHIFT: usize = 12;
+const THUNK_SLAB_SIZE: usize = 1 << THUNK_SLAB_SHIFT; // 4096 * 32B = 128 KiB per slab
+const THUNK_SLAB_MASK: usize = THUNK_SLAB_SIZE - 1;
+
+/// Fixed-block slab for 32-byte `Thunk` objects (128 KiB per block).
+///
+/// Eliminates the 8-byte-per-thunk `Vec<ArenaBox<Thunk>>` pointer table (~128 MB on `voyager`),
+/// removes one pointer indirection on every `force`/`LoadUpvalue`, avoids `Vec` doubling
+/// copies, and keeps every `Thunk` address immovable for the lifetime of `ValueHeap`.
+struct ThunkSlab {
+    slabs: Vec<Vec<Thunk>>,
+    len: usize,
+}
+
+impl ThunkSlab {
+    fn new() -> Self {
+        Self {
+            slabs: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, thunk: Thunk) -> ThunkId {
+        let id = ThunkId(self.len as u32);
+        if self.slabs.last().is_none_or(|s| s.len() == THUNK_SLAB_SIZE) {
+            let mut slab = Vec::with_capacity(THUNK_SLAB_SIZE);
+            slab.push(thunk);
+            self.slabs.push(slab);
+        } else {
+            self.slabs.last_mut().unwrap().push(thunk);
+        }
+        self.len += 1;
+        id
+    }
+
+    #[inline]
+    fn get(&self, id: ThunkId) -> &Thunk {
+        let idx = id.0 as usize;
+        &self.slabs[idx >> THUNK_SLAB_SHIFT][idx & THUNK_SLAB_MASK]
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
 
 /// Evaluation heap combining a `BumpArena` for zero-GC region allocation,
 /// compact SoA `AttrSet`s with zero `HashMap` drop overhead,
@@ -20,7 +68,7 @@ pub struct ValueHeap {
     lists: Vec<ArenaSlice<Value>>,
     attrsets: Vec<AttrSet>,
     closures: Vec<Closure>,
-    thunks: Vec<ArenaBox<Thunk>>,
+    thunks: ThunkSlab,
     partials: Vec<PartialBuiltin>,
     /// Reusable scratch buffers to avoid heap `Vec` malloc/free on `//`, `++`,
     /// `intersectAttrs`, `removeAttrs`, and `alloc_attrset_sorted`.
@@ -45,7 +93,7 @@ impl ValueHeap {
             lists: Vec::new(),
             attrsets: Vec::new(),
             closures: Vec::new(),
-            thunks: Vec::new(),
+            thunks: ThunkSlab::new(),
             partials: Vec::new(),
             scratch_keys: Vec::with_capacity(64),
             scratch_vals: Vec::with_capacity(64),
@@ -62,7 +110,7 @@ impl ValueHeap {
             lists: Vec::new(),
             attrsets: Vec::new(),
             closures: Vec::new(),
-            thunks: Vec::new(),
+            thunks: ThunkSlab::new(),
             partials: Vec::new(),
             scratch_keys: Vec::with_capacity(64),
             scratch_vals: Vec::with_capacity(64),
@@ -413,6 +461,9 @@ impl ValueHeap {
         if rk.len() == 1 {
             let target = rk[0];
             if let Ok(pos) = lk.binary_search(&target) {
+                if lv[pos].identical(rv[0]) {
+                    return lhs;
+                }
                 self.scratch_vals.clear();
                 self.scratch_vals.extend_from_slice(lv);
                 self.scratch_vals[pos] = rv[0];
@@ -449,6 +500,13 @@ impl ValueHeap {
                 }
             }
             if all_exist {
+                if positions[..rk.len()]
+                    .iter()
+                    .enumerate()
+                    .all(|(j, &(pos, _))| lv[pos].identical(rv[j]))
+                {
+                    return lhs;
+                }
                 // Single memcpy of values + patch overridden slots + ZERO key allocation!
                 self.scratch_vals.clear();
                 self.scratch_vals.extend_from_slice(lv);
@@ -545,6 +603,9 @@ impl ValueHeap {
 
     /// Set intersection (`builtins.intersectAttrs a b`, values from `b`) using scratch buffers.
     pub fn attrset_intersect(&mut self, a: AttrSetId, b: AttrSetId) -> AttrSetId {
+        if a == b {
+            return b;
+        }
         let aset = self.attrsets[a.0 as usize];
         let bset = self.attrsets[b.0 as usize];
         if aset.is_empty() || bset.is_empty() {
@@ -614,6 +675,9 @@ impl ValueHeap {
                     j += 1;
                 }
             }
+        }
+        if self.scratch_keys.len() == bk.len() {
+            return b;
         }
         let keys_slice = self.arena.alloc_slice_copy(&self.scratch_keys);
         let vals_slice = self.arena.alloc_slice_copy(&self.scratch_vals);
@@ -800,8 +864,29 @@ impl ValueHeap {
         upvalues: &[Value],
         with_stack: &[Value],
     ) -> ThunkId {
-        let with_stack = self.arena.alloc_slice_copy(with_stack);
-        self.alloc_thunk_with_slice(chunk_id, upvalues, with_stack)
+        if with_stack.is_empty() {
+            self.alloc_thunk_with_slice(chunk_id, upvalues, ArenaSlice::empty())
+        } else if with_stack.len() == 1 && upvalues.len() <= 1 {
+            self.thunks
+                .push(Thunk::new_inline_with1(chunk_id, upvalues, with_stack[0]))
+        } else {
+            let with_stack = self.arena.alloc_slice_copy(with_stack);
+            self.alloc_thunk_with_slice(chunk_id, upvalues, with_stack)
+        }
+    }
+
+    /// Allocate a specialized 32-byte inline `call2(func, Value::string_plain(key), arg2)` thunk
+    /// (for `builtins.mapAttrs` / `zipAttrsWith`) with ZERO arena slice allocations!
+    #[inline]
+    pub fn alloc_call2_str_thunk(
+        &mut self,
+        chunk_id: u32,
+        func: Value,
+        key: StringId,
+        arg2: Value,
+    ) -> ThunkId {
+        self.thunks
+            .push(Thunk::new_call2_str(chunk_id, func, key, arg2))
     }
 
     #[inline]
@@ -811,19 +896,22 @@ impl ValueHeap {
         upvalues: &[Value],
         with_stack: ArenaSlice<Value>,
     ) -> ThunkId {
-        let upvalues = self.arena.alloc_slice_copy(upvalues);
-        let boxed = self.arena.alloc(Thunk::new(chunk_id, upvalues, with_stack));
-        let id = ThunkId(self.thunks.len() as u32);
-        self.thunks.push(boxed);
-        id
+        let thunk = if with_stack.is_empty() && upvalues.len() <= 2 {
+            Thunk::new_inline(chunk_id, upvalues)
+        } else if with_stack.len() == 1 && upvalues.len() <= 1 {
+            // SAFETY: `with_stack` was allocated from `self.arena` and has len == 1.
+            let with_env = unsafe { self.arena.get_slice(with_stack)[0] };
+            Thunk::new_inline_with1(chunk_id, upvalues, with_env)
+        } else {
+            let upvalues = self.arena.alloc_slice_copy(upvalues);
+            Thunk::new(chunk_id, upvalues, with_stack)
+        };
+        self.thunks.push(thunk)
     }
 
     /// Allocate an uninitialized thunk handle for recursive `let`/`rec` bindings.
     pub fn alloc_placeholder_thunk(&mut self) -> ThunkId {
-        let boxed = self.arena.alloc(Thunk::placeholder());
-        let id = ThunkId(self.thunks.len() as u32);
-        self.thunks.push(boxed);
-        id
+        self.thunks.push(Thunk::placeholder())
     }
 
     /// Initialize a placeholder thunk with its bytecode chunk and captured environment.
@@ -834,8 +922,16 @@ impl ValueHeap {
         upvalues: &[Value],
         with_stack: &[Value],
     ) {
-        let with_stack = self.arena.alloc_slice_copy(with_stack);
-        self.init_thunk_with_slice(id, chunk_id, upvalues, with_stack);
+        if with_stack.is_empty() {
+            self.init_thunk_with_slice(id, chunk_id, upvalues, ArenaSlice::empty());
+        } else if with_stack.len() == 1 && upvalues.len() <= 1 {
+            self.thunks
+                .get(id)
+                .init_inline_with1(chunk_id, upvalues, with_stack[0]);
+        } else {
+            let with_stack = self.arena.alloc_slice_copy(with_stack);
+            self.init_thunk_with_slice(id, chunk_id, upvalues, with_stack);
+        }
     }
 
     #[inline]
@@ -846,29 +942,31 @@ impl ValueHeap {
         upvalues: &[Value],
         with_stack: ArenaSlice<Value>,
     ) {
-        let upvalues = self.arena.alloc_slice_copy(upvalues);
-        let boxed = self.thunks[id.0 as usize];
-        // SAFETY: `boxed` was allocated from `self.arena`.
-        let thunk = unsafe { self.arena.get(boxed) };
-        thunk.init_body(chunk_id, upvalues, with_stack);
+        if with_stack.is_empty() && upvalues.len() <= 2 {
+            self.thunks.get(id).init_inline(chunk_id, upvalues);
+        } else if with_stack.len() == 1 && upvalues.len() <= 1 {
+            // SAFETY: `with_stack` was allocated from `self.arena` and has len == 1.
+            let with_env = unsafe { self.arena.get_slice(with_stack)[0] };
+            self.thunks
+                .get(id)
+                .init_inline_with1(chunk_id, upvalues, with_env);
+        } else {
+            let upvalues = self.arena.alloc_slice_copy(upvalues);
+            self.thunks
+                .get(id)
+                .init_body(chunk_id, upvalues, with_stack);
+        }
     }
 
     /// Safe thunk claim wrapper returning slices owned by `self`.
     #[inline]
     pub fn try_claim_thunk(&self, id: ThunkId, tid: u64) -> ThunkClaim<'_> {
-        let boxed = self.thunks[id.0 as usize];
-        // SAFETY: `boxed` was allocated from `self.arena`.
-        let thunk = unsafe { self.arena.get(boxed) };
+        let thunk = self.thunks.get(id);
         match thunk.try_claim(tid) {
             ClaimOutcome::AlreadyEvaluated(v) => ThunkClaim::AlreadyEvaluated(v),
-            ClaimOutcome::Claimed {
-                chunk_id,
-                upvalues,
-                with_stack,
-            } => {
-                // SAFETY: `upvalues` and `with_stack` were allocated from `self.arena`.
-                let upvalues = unsafe { self.arena.get_slice(upvalues) };
-                let with_stack = unsafe { self.arena.get_slice(with_stack) };
+            ClaimOutcome::Claimed { chunk_id } => {
+                let upvalues = thunk.upvalues();
+                let with_stack = thunk.with_stack();
                 ThunkClaim::Claimed {
                     chunk_id,
                     upvalues,
@@ -882,51 +980,55 @@ impl ValueHeap {
     }
 
     #[inline]
+    pub fn thunk_call2_str(&self, id: ThunkId) -> Option<(Value, StringId, Value)> {
+        self.thunks.get(id).call2_str_args()
+    }
+
+    #[inline]
+    pub fn thunk_upvalue(&self, id: ThunkId, idx: usize) -> Value {
+        self.thunks.get(id).upvalue(idx)
+    }
+
+    #[inline]
     pub fn thunk_upvalues(&self, id: ThunkId) -> &[Value] {
-        let boxed = self.thunks[id.0 as usize];
-        // SAFETY: `boxed` and its `upvalues` slice were allocated from `self.arena`.
-        let slice = unsafe { self.arena.get(boxed).upvalues_slice() };
-        unsafe { self.arena.get_slice(slice) }
+        self.thunks.get(id).upvalues()
+    }
+
+    #[inline]
+    pub fn thunk_inline_upvalues(&self, id: ThunkId) -> Option<&[Value]> {
+        self.thunks.get(id).inline_upvalues()
+    }
+
+    #[inline]
+    pub fn thunk_has_with_stack(&self, id: ThunkId) -> bool {
+        self.thunks.get(id).has_with_stack()
     }
 
     #[inline]
     pub fn thunk_with_stack(&self, id: ThunkId) -> &[Value] {
-        let boxed = self.thunks[id.0 as usize];
-        // SAFETY: `boxed` and its `with_stack` slice were allocated from `self.arena`.
-        let slice = unsafe { self.arena.get(boxed).with_stack_slice() };
-        unsafe { self.arena.get_slice(slice) }
+        self.thunks.get(id).with_stack()
     }
 
     #[inline]
     pub fn finish_thunk(&self, id: ThunkId, val: Value) {
-        let boxed = self.thunks[id.0 as usize];
-        // SAFETY: `boxed` was allocated from `self.arena`.
-        unsafe { self.arena.get(boxed) }.finish(val);
+        self.thunks.get(id).finish(val);
     }
 
     #[inline]
     pub fn reset_thunk_on_error(&self, id: ThunkId) {
-        let boxed = self.thunks[id.0 as usize];
-        // SAFETY: `boxed` was allocated from `self.arena`.
-        unsafe { self.arena.get(boxed) }.reset_on_error();
+        self.thunks.get(id).reset_on_error();
     }
 
     /// Single-threaded non-atomic thunk claim fast path (`&mut self` proves no parallel workers!).
     #[inline]
     pub fn try_claim_thunk_unsync(&mut self, id: ThunkId, tid: u64) -> ThunkClaim<'_> {
-        let boxed = self.thunks[id.0 as usize];
-        // SAFETY: `boxed` was allocated from `self.arena`, and `&mut self` proves exclusivity.
-        let thunk = unsafe { self.arena.get(boxed) };
+        let thunk = self.thunks.get(id);
+        // SAFETY: `&mut self` proves exclusive access (no concurrent worker threads).
         match unsafe { thunk.try_claim_unsync(tid) } {
             ClaimOutcome::AlreadyEvaluated(v) => ThunkClaim::AlreadyEvaluated(v),
-            ClaimOutcome::Claimed {
-                chunk_id,
-                upvalues,
-                with_stack,
-            } => {
-                // SAFETY: `upvalues` and `with_stack` were allocated from `self.arena`.
-                let upvalues = unsafe { self.arena.get_slice(upvalues) };
-                let with_stack = unsafe { self.arena.get_slice(with_stack) };
+            ClaimOutcome::Claimed { chunk_id } => {
+                let upvalues = thunk.upvalues();
+                let with_stack = thunk.with_stack();
                 ThunkClaim::Claimed {
                     chunk_id,
                     upvalues,
@@ -942,17 +1044,15 @@ impl ValueHeap {
     /// Single-threaded non-atomic thunk finish fast path (`&mut self` proves exclusivity).
     #[inline]
     pub fn finish_thunk_unsync(&mut self, id: ThunkId, val: Value) {
-        let boxed = self.thunks[id.0 as usize];
-        // SAFETY: `boxed` was allocated from `self.arena`, and `&mut self` proves exclusivity.
-        unsafe { self.arena.get(boxed).finish_unsync(val) };
+        // SAFETY: `&mut self` proves exclusivity.
+        unsafe { self.thunks.get(id).finish_unsync(val) };
     }
 
     /// Single-threaded non-atomic thunk error-reset fast path (`&mut self` proves exclusivity).
     #[inline]
     pub fn reset_thunk_on_error_unsync(&mut self, id: ThunkId) {
-        let boxed = self.thunks[id.0 as usize];
-        // SAFETY: `boxed` was allocated from `self.arena`, and `&mut self` proves exclusivity.
-        unsafe { self.arena.get(boxed).reset_on_error_unsync() };
+        // SAFETY: `&mut self` proves exclusivity.
+        unsafe { self.thunks.get(id).reset_on_error_unsync() };
     }
 
     // --- Partial Builtins ---
@@ -1068,8 +1168,23 @@ impl<'a> FrozenHeap<'a> {
     }
 
     #[inline]
+    pub fn thunk_upvalue(self, id: ThunkId, idx: usize) -> Value {
+        self.heap.thunk_upvalue(id, idx)
+    }
+
+    #[inline]
     pub fn thunk_upvalues(self, id: ThunkId) -> &'a [Value] {
         self.heap.thunk_upvalues(id)
+    }
+
+    #[inline]
+    pub fn thunk_inline_upvalues(self, id: ThunkId) -> Option<&'a [Value]> {
+        self.heap.thunk_inline_upvalues(id)
+    }
+
+    #[inline]
+    pub fn thunk_has_with_stack(self, id: ThunkId) -> bool {
+        self.heap.thunk_has_with_stack(id)
     }
 
     #[inline]
@@ -1281,5 +1396,123 @@ mod tests {
         let with_ctx = heap.make_string(p1, merged);
         assert_eq!(with_ctx.as_plain_string(), None);
         assert_eq!(heap.get_string(with_ctx), Some((p1, merged)));
+    }
+
+    #[test]
+    fn thunk_inline_upvalues_zero_one_two_and_out_of_line() {
+        let interner = Interner::new();
+        let mut heap = ValueHeap::new();
+
+        // 0, 1, 2 upvalues with empty with_stack => stored inline inside 32-byte Thunk
+        let t0 = heap.alloc_thunk(10, &[], &[]);
+        let t1 = heap.alloc_thunk(11, &[Value::int_inline(101)], &[]);
+        let t2 = heap.alloc_thunk(12, &[Value::int_inline(201), Value::int_inline(202)], &[]);
+        // 3 upvalues => out-of-line arena slice
+        let t3 = heap.alloc_thunk(
+            13,
+            &[
+                Value::int_inline(301),
+                Value::int_inline(302),
+                Value::int_inline(303),
+            ],
+            &[],
+        );
+        // 1 upvalue + 1 with_env => inline (`INLINE_WITH1_FLAG`)
+        let tw1 = heap.alloc_thunk(14, &[Value::int_inline(401)], &[Value::int_inline(999)]);
+        // 1 upvalue + 2 with_envs => out-of-line
+        let tw2 = heap.alloc_thunk(
+            15,
+            &[Value::int_inline(501)],
+            &[Value::int_inline(998), Value::int_inline(999)],
+        );
+        // Specialized inline call2_str thunk (`mapAttrs` fast path)
+        let key_sid = interner.intern("hello");
+        let tc2 =
+            heap.alloc_call2_str_thunk(1, Value::int_inline(777), key_sid, Value::int_inline(888));
+
+        assert_eq!(heap.thunk_inline_upvalues(t0).map(<[Value]>::len), Some(0));
+        assert_eq!(heap.thunk_inline_upvalues(t1).map(<[Value]>::len), Some(1));
+        assert_eq!(heap.thunk_inline_upvalues(t2).map(<[Value]>::len), Some(2));
+        assert!(heap.thunk_inline_upvalues(t3).is_none());
+        assert_eq!(heap.thunk_inline_upvalues(tw1).map(<[Value]>::len), Some(1));
+        assert!(heap.thunk_inline_upvalues(tw2).is_none());
+
+        assert!(!heap.thunk_has_with_stack(t0));
+        assert!(!heap.thunk_has_with_stack(t2));
+        assert!(!heap.thunk_has_with_stack(t3));
+        assert!(heap.thunk_has_with_stack(tw1));
+        assert!(heap.thunk_has_with_stack(tw2));
+        assert!(!heap.thunk_has_with_stack(tc2));
+
+        assert_eq!(heap.thunk_upvalue(t1, 0).as_inline_int(), Some(101));
+        assert_eq!(heap.thunk_upvalue(t2, 0).as_inline_int(), Some(201));
+        assert_eq!(heap.thunk_upvalue(t2, 1).as_inline_int(), Some(202));
+        assert_eq!(heap.thunk_upvalue(t3, 2).as_inline_int(), Some(303));
+        assert_eq!(heap.thunk_upvalue(tw1, 0).as_inline_int(), Some(401));
+        assert_eq!(heap.thunk_with_stack(tw1)[0].as_inline_int(), Some(999));
+        assert_eq!(heap.thunk_upvalue(tw2, 0).as_inline_int(), Some(501));
+        assert_eq!(heap.thunk_with_stack(tw2).len(), 2);
+
+        // Verify call2_str inline thunk extraction + upvalue(idx) + claim + reset
+        let (f, k, a2) = heap.thunk_call2_str(tc2).expect("call2_str args");
+        assert_eq!(f.as_inline_int(), Some(777));
+        assert_eq!(k, key_sid);
+        assert_eq!(a2.as_inline_int(), Some(888));
+        assert_eq!(heap.thunk_upvalue(tc2, 0).as_inline_int(), Some(777));
+        assert_eq!(heap.thunk_upvalue(tc2, 1).as_plain_string(), Some(key_sid));
+        assert_eq!(heap.thunk_upvalue(tc2, 2).as_inline_int(), Some(888));
+        assert!(matches!(
+            heap.try_claim_thunk_unsync(tc2, 1),
+            ThunkClaim::Claimed { chunk_id: 1, .. }
+        ));
+        heap.reset_thunk_on_error_unsync(tc2);
+        assert_eq!(heap.thunk_call2_str(tc2).map(|(_, k, _)| k), Some(key_sid));
+
+        // Placeholder initialized inline + error reset preserves inline upvalues
+        let ph = heap.alloc_placeholder_thunk();
+        heap.init_thunk(ph, 20, &[Value::int_inline(7), Value::int_inline(8)], &[]);
+        assert_eq!(heap.thunk_inline_upvalues(ph).map(<[Value]>::len), Some(2));
+        match heap.try_claim_thunk_unsync(ph, 1) {
+            ThunkClaim::Claimed {
+                chunk_id,
+                upvalues,
+                with_stack,
+            } => {
+                assert_eq!(chunk_id, 20);
+                assert_eq!(upvalues.len(), 2);
+                assert_eq!(upvalues[0].as_inline_int(), Some(7));
+                assert_eq!(upvalues[1].as_inline_int(), Some(8));
+                assert!(with_stack.is_empty());
+            }
+            other => panic!("expected Claimed, got {other:?}"),
+        }
+        heap.reset_thunk_on_error_unsync(ph);
+        assert_eq!(heap.thunk_upvalue(ph, 0).as_inline_int(), Some(7));
+        assert_eq!(heap.thunk_upvalue(ph, 1).as_inline_int(), Some(8));
+        assert!(matches!(
+            heap.try_claim_thunk_unsync(ph, 1),
+            ThunkClaim::Claimed { chunk_id: 20, .. }
+        ));
+        heap.finish_thunk_unsync(ph, Value::int_inline(15));
+        assert!(matches!(
+            heap.try_claim_thunk_unsync(ph, 1),
+            ThunkClaim::AlreadyEvaluated(v) if v.as_inline_int() == Some(15)
+        ));
+
+        // Placeholder initialized out-of-line
+        let ph2 = heap.alloc_placeholder_thunk();
+        heap.init_thunk(
+            ph2,
+            21,
+            &[
+                Value::int_inline(1),
+                Value::int_inline(2),
+                Value::int_inline(3),
+            ],
+            &[Value::int_inline(42)],
+        );
+        assert!(heap.thunk_inline_upvalues(ph2).is_none());
+        assert_eq!(heap.thunk_upvalue(ph2, 2).as_inline_int(), Some(3));
+        assert_eq!(heap.thunk_with_stack(ph2)[0].as_inline_int(), Some(42));
     }
 }

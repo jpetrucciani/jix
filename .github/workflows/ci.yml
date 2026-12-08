@@ -37,6 +37,29 @@ jobs:
           cargo test -p jix-cli --bin jix
           cargo test -p jix-cli --test e2e_suites
 
+  macos:
+    name: macOS (aarch64-darwin clippy & unit tests)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (--features jit)
+        run: cargo clippy --workspace --all-targets --features jit -- -D warnings
+
+      - name: Workspace & CLI unit tests
+        run: |
+          cargo test --workspace --exclude jix-cli
+          cargo test -p jix-cli --bin jix
+
   nix:
     name: Nix (flake build, LSP smoke test & differential tests)
     runs-on: ubuntu-latest

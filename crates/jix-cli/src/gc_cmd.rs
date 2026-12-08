@@ -131,6 +131,7 @@ pub struct GcOptions {
     pub older_than: Option<String>,
     pub dry_run: bool,
     pub json: bool,
+    pub tui: bool,
     pub store_override: Option<String>,
 }
 
@@ -878,7 +879,7 @@ pub fn run_store_roots(json: bool, store_override: Option<&str>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Entry point for `jix gc [--analyze] [--keep-generations N] [--older-than Nd] [--dry-run] [--json]`.
+/// Entry point for `jix gc [--tui] [--analyze] [--keep-generations N] [--older-than Nd] [--dry-run] [--json]`.
 pub fn run_gc(opts: GcOptions) -> ExitCode {
     let older_than_secs = match opts.older_than.as_deref() {
         Some(spec) => match parse_older_than_secs(spec) {
@@ -897,6 +898,36 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
     let (inputs, path_sizes) =
         query_all_root_closures(discovered, opts.store_override.as_deref(), &cfg);
     let report = analyze_root_closures(inputs, &path_sizes);
+
+    if opts.tui && !opts.json {
+        match crate::tui_explore::run_gc_tui(&report, path_sizes.clone(), opts.dry_run) {
+            Ok(crate::tui_explore::GcTuiOutcome::FallbackNonTty)
+            | Ok(crate::tui_explore::GcTuiOutcome::Quit) => return ExitCode::SUCCESS,
+            Ok(crate::tui_explore::GcTuiOutcome::PruneIndices(indices)) => {
+                let candidates: Vec<(usize, String)> = indices
+                    .into_iter()
+                    .filter(|&idx| idx < report.roots.len())
+                    .map(|idx| (idx, "marked in TUI".to_owned()))
+                    .collect();
+                let prune_set: HashSet<usize> = candidates.iter().map(|(i, _)| *i).collect();
+                let (reclaim_bytes, reclaim_paths) =
+                    compute_combined_reclaimable_bytes(&report.roots, &prune_set, &path_sizes);
+                return execute_prune_plan(
+                    &report,
+                    &candidates,
+                    reclaim_bytes,
+                    reclaim_paths,
+                    opts.dry_run,
+                    false,
+                    true,
+                );
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     let has_prune_policy = opts.keep_generations.is_some() || older_than_secs.is_some();
     let candidates = if opts.analyze {
@@ -961,11 +992,31 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    execute_prune_plan(
+        &report,
+        &candidates,
+        reclaim_bytes,
+        reclaim_paths,
+        opts.dry_run,
+        opts.json,
+        has_prune_policy,
+    )
+}
+
+fn execute_prune_plan(
+    report: &GcReport,
+    candidates: &[(usize, String)],
+    reclaim_bytes: u64,
+    reclaim_paths: usize,
+    dry_run: bool,
+    json: bool,
+    has_prune_policy: bool,
+) -> ExitCode {
     if !candidates.is_empty() {
-        if !opts.json {
+        if !json {
             println!(
                 "\n{} {} root(s) (estimated reclaimable: {} across {} store path(s)):",
-                if opts.dry_run {
+                if dry_run {
                     "Dry-run: would prune"
                 } else {
                     "Pruning"
@@ -974,7 +1025,7 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
                 format_bytes_human(reclaim_bytes),
                 reclaim_paths
             );
-            for (idx, reason) in &candidates {
+            for (idx, reason) in candidates {
                 let r = &report.roots[*idx];
                 println!(
                     "  - {} ({}, unique: {})",
@@ -984,12 +1035,12 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
                 );
             }
         }
-    } else if !opts.json && (opts.dry_run || has_prune_policy) {
+    } else if !json && (dry_run || has_prune_policy) {
         println!("\nNo GC roots matched pruning criteria.");
     }
 
-    if opts.dry_run {
-        if !opts.json {
+    if dry_run {
+        if !json {
             println!("Dry-run complete (no roots removed and `nix-store --gc` not invoked).");
         }
         return ExitCode::SUCCESS;
@@ -998,7 +1049,7 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
     // Safely remove selected symlink roots
     let mut removed = 0usize;
     let mut skipped_perm = 0usize;
-    for (idx, _reason) in &candidates {
+    for (idx, _reason) in candidates {
         let r = &report.roots[*idx];
         let p = Path::new(&r.prune_path);
         match std::fs::remove_file(p) {
@@ -1024,15 +1075,15 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
         }
     }
 
-    if removed > 0 && !opts.json {
+    if removed > 0 && !json {
         println!("Removed {removed} GC root symlink(s).");
     }
-    if skipped_perm > 0 && !opts.json {
+    if skipped_perm > 0 && !json {
         eprintln!("note: {skipped_perm} root(s) require elevated privileges to remove.");
     }
 
     // Invoke `nix-store --gc` to reclaim unreferenced store paths
-    if !opts.json {
+    if !json {
         eprintln!("jix gc: running `nix-store --gc`...");
     }
     match Command::new("nix-store").arg("--gc").status() {

@@ -7,8 +7,8 @@ use jix_syntax::{
 use thiserror::Error;
 
 use crate::bytecode::{
-    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalDefault,
-    FormalMatchEntry, FormalSpec, Op, ParamSpec, Reg,
+    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FlatCompiledChunks,
+    FormalDefault, FormalMatchEntry, FormalSpec, Op, ParamSpec, Reg,
 };
 use crate::strictness::{is_param_strict, is_pure_literal, is_trivially_whnf};
 
@@ -168,6 +168,23 @@ pub fn compile(
     )
 }
 
+/// Reusable scratch buffer pools shared across compiled files in a VM session,
+/// eliminating millions of per-chunk temporary `Vec` malloc/free cycles.
+#[derive(Default)]
+pub struct CompilerScratch {
+    pool_locals: Vec<Vec<(StringId, Reg, bool)>>,
+    pool_marks: Vec<Vec<usize>>,
+    pool_upvalues: Vec<Vec<UpvalueSource>>,
+    pool_code: Vec<Vec<Op>>,
+    pool_spans: Vec<Vec<Span>>,
+}
+
+impl CompilerScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Compile a parsed `Ast` reusing a precomputed `base_globals` set (avoids re-interning
 /// ~110 global names on every imported `.nix` file).
 pub fn compile_with_globals(
@@ -179,6 +196,7 @@ pub fn compile_with_globals(
     base_globals: &FxHashSet<StringId>,
     extra_globals: &[StringId],
 ) -> Result<CompiledProgram, CompileError> {
+    let mut scratch = CompilerScratch::new();
     let mut compiler = Compiler {
         ast,
         src,
@@ -188,9 +206,9 @@ pub fn compile_with_globals(
         base_globals,
         extra_globals,
         chunks: Vec::new(),
-        fns: Vec::new(),
-        pool_locals: Vec::new(),
-        pool_marks: Vec::new(),
+        fns: Vec::with_capacity(16),
+        scratch: &mut scratch,
+        flat: None,
     };
 
     let root_chunk = compiler.compile_unit(ast.root, None, None, ast.span(ast.root), |_| Ok(()))?;
@@ -200,10 +218,73 @@ pub fn compile_with_globals(
     })
 }
 
+/// Compile a parsed `Ast` directly into flat VM-wide `code_pool` and `span_pool` buffers,
+/// recycling per-chunk scratch `Vec`s across chunks and across files via `scratch`.
+///
+/// Only `ParamSpec::Simple(_)` chunks (~5%) retain exact-sized `Chunk::code` for `jix-jit`
+/// and curried fast-path detection; all other ~95% of chunks allocate ZERO `code`/`spans` Vecs.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_flat_into(
+    ast: &Ast,
+    src: &str,
+    interner: &Interner,
+    source_id: u32,
+    base_chunk_id: ChunkId,
+    base_globals: &FxHashSet<StringId>,
+    extra_globals: &[StringId],
+    scratch: &mut CompilerScratch,
+    code_pool: &mut Vec<Op>,
+    span_pool: &mut Vec<Span>,
+) -> Result<FlatCompiledChunks, CompileError> {
+    let saved_code_len = code_pool.len();
+    let saved_span_len = span_pool.len();
+    let mut compiler = Compiler {
+        ast,
+        src,
+        interner,
+        source_id,
+        base_chunk_id,
+        base_globals,
+        extra_globals,
+        chunks: Vec::new(),
+        fns: Vec::with_capacity(16),
+        scratch,
+        flat: Some(FlatPools {
+            code_pool,
+            span_pool,
+            ranges: Vec::new(),
+        }),
+    };
+
+    match compiler.compile_unit(ast.root, None, None, ast.span(ast.root), |_| Ok(())) {
+        Ok(root_chunk) => {
+            let code_ranges = compiler.flat.map(|f| f.ranges).unwrap_or_default();
+            Ok(FlatCompiledChunks {
+                chunks: compiler.chunks,
+                code_ranges,
+                root_chunk,
+            })
+        }
+        Err(err) => {
+            if let Some(flat) = compiler.flat {
+                flat.code_pool.truncate(saved_code_len);
+                flat.span_pool.truncate(saved_span_len);
+            }
+            Err(err)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpvalueSource {
     ParentLocal(Reg),
     ParentUpvalue(u16),
+}
+
+struct FlatPools<'p> {
+    code_pool: &'p mut Vec<Op>,
+    span_pool: &'p mut Vec<Span>,
+    ranges: Vec<(u32, u32)>,
 }
 
 struct FnState {
@@ -218,17 +299,6 @@ struct FnState {
 }
 
 impl FnState {
-    fn new(id: ChunkId, source_id: u32, span: Span, with_depth: u32) -> Self {
-        Self {
-            chunk: Chunk::new(id, source_id, span),
-            locals: Vec::new(),
-            scope_marks: Vec::new(),
-            upvalues: Vec::new(),
-            with_depth,
-            next_reg: 0,
-        }
-    }
-
     fn alloc_reg(&mut self) -> Reg {
         let r = self.next_reg;
         self.next_reg = self.next_reg.checked_add(1).expect("register overflow");
@@ -311,7 +381,7 @@ enum VarResolution {
     With(StringId),
 }
 
-struct Compiler<'a> {
+struct Compiler<'a, 's, 'p> {
     ast: &'a Ast,
     src: &'a str,
     interner: &'a Interner,
@@ -321,12 +391,11 @@ struct Compiler<'a> {
     extra_globals: &'a [StringId],
     chunks: Vec<Chunk>,
     fns: Vec<FnState>,
-    /// Reusable `Vec` pools for `FnState` across thousands of compiled thunk chunks.
-    pool_locals: Vec<Vec<(StringId, Reg, bool)>>,
-    pool_marks: Vec<Vec<usize>>,
+    scratch: &'s mut CompilerScratch,
+    flat: Option<FlatPools<'p>>,
 }
 
-impl<'a> Compiler<'a> {
+impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
     fn cur(&self) -> &FnState {
         self.fns.last().unwrap()
     }
@@ -347,6 +416,102 @@ impl<'a> Compiler<'a> {
         self.cur_mut().alloc_regs(n)
     }
 
+    fn reserve_chunk_slot(&mut self, span: Span) -> (usize, ChunkId) {
+        let local_idx = self.chunks.len();
+        let chunk_id = self.base_chunk_id + (local_idx as ChunkId);
+        self.chunks.push(Chunk::new(chunk_id, self.source_id, span));
+        if let Some(ref mut flat) = self.flat {
+            flat.ranges.push((0, 0));
+        }
+        (local_idx, chunk_id)
+    }
+
+    fn push_fn_state(
+        &mut self,
+        chunk_id: ChunkId,
+        param: Option<ParamSpec>,
+        name: Option<StringId>,
+        span: Span,
+    ) {
+        let inherited_with = self.fns.last().map(|f| f.with_depth).unwrap_or(0);
+        let mut locals = self.scratch.pool_locals.pop().unwrap_or_default();
+        locals.clear();
+        let mut scope_marks = self.scratch.pool_marks.pop().unwrap_or_default();
+        scope_marks.clear();
+        let mut upvalues = self.scratch.pool_upvalues.pop().unwrap_or_default();
+        upvalues.clear();
+        let mut chunk = Chunk::new(chunk_id, self.source_id, span);
+        if self.flat.is_some() {
+            let mut code = self
+                .scratch
+                .pool_code
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(16));
+            code.clear();
+            let mut spans = self
+                .scratch
+                .pool_spans
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(16));
+            spans.clear();
+            chunk.code = code;
+            chunk.spans = spans;
+        }
+        chunk.param = param;
+        chunk.name = name;
+        self.fns.push(FnState {
+            chunk,
+            locals,
+            scope_marks,
+            upvalues,
+            with_depth: inherited_with,
+            next_reg: 0,
+        });
+    }
+
+    fn finish_fn_state(&mut self, local_idx: usize) -> Vec<UpvalueSource> {
+        let mut finished = self.fns.pop().unwrap();
+        finished.chunk.num_upvalues = finished.upvalues.len() as u16;
+        if let Some(ref mut flat) = self.flat {
+            let start = flat.code_pool.len() as u32;
+            flat.code_pool.extend_from_slice(&finished.chunk.code);
+            flat.span_pool.extend_from_slice(&finished.chunk.spans);
+            let end = flat.code_pool.len() as u32;
+            flat.ranges[local_idx] = (start, end);
+
+            let mut spans = std::mem::take(&mut finished.chunk.spans);
+            spans.clear();
+            if spans.capacity() > 0 && self.scratch.pool_spans.len() < 32 {
+                self.scratch.pool_spans.push(spans);
+            }
+
+            let mut code = std::mem::take(&mut finished.chunk.code);
+            if matches!(finished.chunk.param, Some(ParamSpec::Simple(_))) {
+                finished.chunk.code = flat.code_pool[start as usize..end as usize].to_vec();
+            }
+            code.clear();
+            if code.capacity() > 0 && self.scratch.pool_code.len() < 32 {
+                self.scratch.pool_code.push(code);
+            }
+        }
+        let upvalues = finished.upvalues;
+        self.chunks[local_idx] = finished.chunk;
+        if finished.locals.capacity() > 0 && self.scratch.pool_locals.len() < 32 {
+            self.scratch.pool_locals.push(finished.locals);
+        }
+        if finished.scope_marks.capacity() > 0 && self.scratch.pool_marks.len() < 32 {
+            self.scratch.pool_marks.push(finished.scope_marks);
+        }
+        upvalues
+    }
+
+    fn recycle_upvalues(&mut self, mut upvalues: Vec<UpvalueSource>) {
+        upvalues.clear();
+        if upvalues.capacity() > 0 && self.scratch.pool_upvalues.len() < 32 {
+            self.scratch.pool_upvalues.push(upvalues);
+        }
+    }
+
     /// Compile a standalone chunk (top-level, thunk body, or lambda body).
     /// Returns `(chunk_id, upvalues_captured_from_parent)`.
     fn compile_unit_with_upvalues<F>(
@@ -360,42 +525,14 @@ impl<'a> Compiler<'a> {
     where
         F: FnOnce(&mut Self) -> Result<(), CompileError>,
     {
-        let local_idx = self.chunks.len();
-        let chunk_id = self.base_chunk_id + (local_idx as ChunkId);
-        // Reserve slot in `self.chunks` so nested chunks get deterministic IDs.
-        self.chunks.push(Chunk::new(chunk_id, self.source_id, span));
-
-        let inherited_with = self.fns.last().map(|f| f.with_depth).unwrap_or(0);
-        let mut locals = self.pool_locals.pop().unwrap_or_default();
-        locals.clear();
-        let mut scope_marks = self.pool_marks.pop().unwrap_or_default();
-        scope_marks.clear();
-        let mut fn_state = FnState {
-            chunk: Chunk::new(chunk_id, self.source_id, span),
-            locals,
-            scope_marks,
-            upvalues: Vec::new(),
-            with_depth: inherited_with,
-            next_reg: 0,
-        };
-        fn_state.chunk.param = param;
-        fn_state.chunk.name = name;
-        self.fns.push(fn_state);
+        let (local_idx, chunk_id) = self.reserve_chunk_slot(span);
+        self.push_fn_state(chunk_id, param, name, span);
 
         setup(self)?;
         let dst = self.alloc_reg();
         self.compile_tail_expr(body, dst)?;
 
-        let mut finished = self.fns.pop().unwrap();
-        finished.chunk.num_upvalues = finished.upvalues.len() as u16;
-        let upvalues = finished.upvalues;
-        self.chunks[local_idx] = finished.chunk;
-        if finished.locals.capacity() > 0 && self.pool_locals.len() < 32 {
-            self.pool_locals.push(finished.locals);
-        }
-        if finished.scope_marks.capacity() > 0 && self.pool_marks.len() < 32 {
-            self.pool_marks.push(finished.scope_marks);
-        }
+        let upvalues = self.finish_fn_state(local_idx);
         Ok((chunk_id, upvalues))
     }
 
@@ -410,16 +547,20 @@ impl<'a> Compiler<'a> {
     where
         F: FnOnce(&mut Self) -> Result<(), CompileError>,
     {
-        let (id, _) = self.compile_unit_with_upvalues(body, param, name, span, setup)?;
+        let (id, upvalues) = self.compile_unit_with_upvalues(body, param, name, span, setup)?;
+        self.recycle_upvalues(upvalues);
         Ok(id)
     }
 
-    /// Materialize captured upvalues into a contiguous register window in the CURRENT function.
-    fn materialize_upvalues(&mut self, upvalues: &[UpvalueSource], span: Span) -> (Reg, u16) {
+    /// Materialize captured upvalues into a contiguous register window in the CURRENT function
+    /// and recycle the `upvalues` buffer into `self.scratch.pool_upvalues`.
+    fn materialize_upvalues(&mut self, upvalues: Vec<UpvalueSource>, span: Span) -> (Reg, u16) {
         if upvalues.is_empty() {
+            self.recycle_upvalues(upvalues);
             return (0, 0);
         }
-        let start = self.alloc_regs(upvalues.len() as u16);
+        let len = upvalues.len() as u16;
+        let start = self.alloc_regs(len);
         for (i, &uv) in upvalues.iter().enumerate() {
             let dst = start + i as u16;
             match uv {
@@ -431,7 +572,8 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        (start, upvalues.len() as u16)
+        self.recycle_upvalues(upvalues);
+        (start, len)
     }
 
     fn resolve_var(&mut self, name: StringId, span: Span) -> Result<VarResolution, CompileError> {
@@ -566,7 +708,7 @@ impl<'a> Compiler<'a> {
         let (chunk, upvalues) =
             self.compile_unit_with_upvalues(expr, None, None, span, |_| Ok(()))?;
         let saved = self.cur().next_reg;
-        let (upvalues_start, upvalues_len) = self.materialize_upvalues(&upvalues, span);
+        let (upvalues_start, upvalues_len) = self.materialize_upvalues(upvalues, span);
         self.emit(
             Op::MakeThunk {
                 dst,
@@ -1401,7 +1543,7 @@ impl<'a> Compiler<'a> {
                         Ok(())
                     })?;
                 let saved = self.cur().next_reg;
-                let (upvalues_start, upvalues_len) = self.materialize_upvalues(&upvalues, span);
+                let (upvalues_start, upvalues_len) = self.materialize_upvalues(upvalues, span);
                 self.emit(
                     Op::MakeClosure {
                         dst,
@@ -1541,7 +1683,7 @@ impl<'a> Compiler<'a> {
                             )?;
                             let saved = c.cur().next_reg;
                             let (upvalues_start, upvalues_len) =
-                                c.materialize_upvalues(&def_upvalues, fspan);
+                                c.materialize_upvalues(def_upvalues, fspan);
                             c.emit(
                                 Op::InitThunk {
                                     thunk: r,
@@ -1560,7 +1702,7 @@ impl<'a> Compiler<'a> {
                     })?;
 
                 let saved = self.cur().next_reg;
-                let (upvalues_start, upvalues_len) = self.materialize_upvalues(&upvalues, span);
+                let (upvalues_start, upvalues_len) = self.materialize_upvalues(upvalues, span);
                 self.emit(
                     Op::MakeClosure {
                         dst,
@@ -1776,7 +1918,7 @@ impl<'a> Compiler<'a> {
             let (src_chunk, src_uvs) =
                 self.compile_unit_with_upvalues(src_expr, None, None, sspan, |_| Ok(()))?;
             let tmp_saved = self.cur().next_reg;
-            let (uv_start, uv_len) = self.materialize_upvalues(&src_uvs, sspan);
+            let (uv_start, uv_len) = self.materialize_upvalues(src_uvs, sspan);
             self.emit(
                 Op::InitThunk {
                     thunk: src_reg,
@@ -1821,7 +1963,7 @@ impl<'a> Compiler<'a> {
                     let (chunk, uvs) =
                         self.compile_unit_with_upvalues(expr_id, None, None, bspan, |_| Ok(()))?;
                     let tmp = self.cur().next_reg;
-                    let (uv_start, uv_len) = self.materialize_upvalues(&uvs, bspan);
+                    let (uv_start, uv_len) = self.materialize_upvalues(uvs, bspan);
                     self.emit(
                         Op::InitThunk {
                             thunk: r,
@@ -1841,7 +1983,7 @@ impl<'a> Compiler<'a> {
                     let (chunk, uvs) =
                         self.compile_sub_attrset_thunk(sub_rec, &sub_bindings, bspan)?;
                     let tmp = self.cur().next_reg;
-                    let (uv_start, uv_len) = self.materialize_upvalues(&uvs, bspan);
+                    let (uv_start, uv_len) = self.materialize_upvalues(uvs, bspan);
                     self.emit(
                         Op::InitThunk {
                             thunk: r,
@@ -2246,7 +2388,7 @@ impl<'a> Compiler<'a> {
             let (src_chunk, src_uvs) =
                 self.compile_unit_with_upvalues(src_expr, None, None, sspan, |_| Ok(()))?;
             let tmp = self.cur().next_reg;
-            let (uv_start, uv_len) = self.materialize_upvalues(&src_uvs, sspan);
+            let (uv_start, uv_len) = self.materialize_upvalues(src_uvs, sspan);
             self.emit(
                 Op::InitThunk {
                     thunk: src_reg,
@@ -2289,7 +2431,7 @@ impl<'a> Compiler<'a> {
                     let (chunk, uvs) =
                         self.compile_unit_with_upvalues(expr_id, None, None, bspan, |_| Ok(()))?;
                     let tmp = self.cur().next_reg;
-                    let (uv_start, uv_len) = self.materialize_upvalues(&uvs, bspan);
+                    let (uv_start, uv_len) = self.materialize_upvalues(uvs, bspan);
                     self.emit(
                         Op::InitThunk {
                             thunk: r,
@@ -2309,7 +2451,7 @@ impl<'a> Compiler<'a> {
                     let (chunk, uvs) =
                         self.compile_sub_attrset_thunk(sub_rec, &sub_bindings, bspan)?;
                     let tmp = self.cur().next_reg;
-                    let (uv_start, uv_len) = self.materialize_upvalues(&uvs, bspan);
+                    let (uv_start, uv_len) = self.materialize_upvalues(uvs, bspan);
                     self.emit(
                         Op::InitThunk {
                             thunk: r,
@@ -2608,7 +2750,7 @@ impl<'a> Compiler<'a> {
                         let (chunk, uvs) =
                             self.compile_unit_with_upvalues(value, None, None, bspan, |_| Ok(()))?;
                         let tmp = self.cur().next_reg;
-                        let (uv_start, uv_len) = self.materialize_upvalues(&uvs, bspan);
+                        let (uv_start, uv_len) = self.materialize_upvalues(uvs, bspan);
                         self.emit(
                             Op::InitThunk {
                                 thunk: r,
@@ -2738,7 +2880,7 @@ impl<'a> Compiler<'a> {
                 if needs_thunk {
                     let (chunk, uvs) = self.compile_sub_attrset_thunk(is_rec, &bindings, span)?;
                     let tmp = self.cur().next_reg;
-                    let (uv_start, uv_len) = self.materialize_upvalues(&uvs, span);
+                    let (uv_start, uv_len) = self.materialize_upvalues(uvs, span);
                     self.emit(
                         Op::MakeThunk {
                             dst,
@@ -2763,21 +2905,14 @@ impl<'a> Compiler<'a> {
         bindings: &[Binding],
         span: Span,
     ) -> Result<(ChunkId, Vec<UpvalueSource>), CompileError> {
-        let local_idx = self.chunks.len();
-        let chunk_id = self.base_chunk_id + (local_idx as ChunkId);
-        self.chunks.push(Chunk::new(chunk_id, self.source_id, span));
-        let inherited_with = self.fns.last().map(|f| f.with_depth).unwrap_or(0);
-        self.fns
-            .push(FnState::new(chunk_id, self.source_id, span, inherited_with));
+        let (local_idx, chunk_id) = self.reserve_chunk_slot(span);
+        self.push_fn_state(chunk_id, None, None, span);
 
         let dst = self.alloc_reg();
         self.compile_attrset_slice(is_rec, false, bindings, dst, span)?;
         self.emit(Op::Return { src: dst }, span);
 
-        let mut finished = self.fns.pop().unwrap();
-        finished.chunk.num_upvalues = finished.upvalues.len() as u16;
-        let uvs = finished.upvalues;
-        self.chunks[local_idx] = finished.chunk;
+        let uvs = self.finish_fn_state(local_idx);
         Ok((chunk_id, uvs))
     }
 
@@ -2891,61 +3026,84 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Emit a tiny thunk chunk that selects `.key` from upvalue 0 (`inherit (src) key;`).
-    fn emit_select_upvalue0_thunk(&mut self, key: StringId, span: Span) -> ChunkId {
+    fn emit_synthetic_chunk(
+        &mut self,
+        num_regs: u16,
+        num_upvalues: u16,
+        num_ic_slots: u16,
+        ops: &[Op],
+        span: Span,
+    ) -> ChunkId {
         let local_idx = self.chunks.len();
         let chunk_id = self.base_chunk_id + (local_idx as ChunkId);
         let mut chunk = Chunk::new(chunk_id, self.source_id, span);
-        chunk.num_regs = 1;
-        chunk.num_upvalues = 1;
-        chunk.num_ic_slots = 1;
-        chunk.emit(Op::LoadUpvalue { dst: 0, idx: 0 }, span);
-        chunk.emit(
-            Op::AttrSelect {
-                dst: 0,
-                set: 0,
-                key,
-                ic_slot: 0,
-            },
-            span,
-        );
-        chunk.emit(Op::Return { src: 0 }, span);
+        chunk.num_regs = num_regs;
+        chunk.num_upvalues = num_upvalues;
+        chunk.num_ic_slots = num_ic_slots;
+        if let Some(ref mut flat) = self.flat {
+            let start = flat.code_pool.len() as u32;
+            flat.code_pool.extend_from_slice(ops);
+            flat.span_pool
+                .resize(flat.span_pool.len() + ops.len(), span);
+            let end = flat.code_pool.len() as u32;
+            flat.ranges.push((start, end));
+        } else {
+            chunk.code.extend_from_slice(ops);
+            chunk.spans.resize(ops.len(), span);
+        }
         self.chunks.push(chunk);
         chunk_id
+    }
+
+    /// Emit a tiny thunk chunk that selects `.key` from upvalue 0 (`inherit (src) key;`).
+    fn emit_select_upvalue0_thunk(&mut self, key: StringId, span: Span) -> ChunkId {
+        self.emit_synthetic_chunk(
+            1,
+            1,
+            1,
+            &[
+                Op::LoadUpvalue { dst: 0, idx: 0 },
+                Op::AttrSelect {
+                    dst: 0,
+                    set: 0,
+                    key,
+                    ic_slot: 0,
+                },
+                Op::Return { src: 0 },
+            ],
+            span,
+        )
     }
 
     /// Emit a tiny thunk chunk that selects `upvalue[0].${upvalue[1]}`.
     fn emit_select_dyn_upvalue_thunk(&mut self, span: Span) -> ChunkId {
-        let local_idx = self.chunks.len();
-        let chunk_id = self.base_chunk_id + (local_idx as ChunkId);
-        let mut chunk = Chunk::new(chunk_id, self.source_id, span);
-        chunk.num_regs = 2;
-        chunk.num_upvalues = 2;
-        chunk.emit(Op::LoadUpvalue { dst: 0, idx: 0 }, span);
-        chunk.emit(Op::LoadUpvalue { dst: 1, idx: 1 }, span);
-        chunk.emit(
-            Op::AttrSelectDyn {
-                dst: 0,
-                set: 0,
-                key: 1,
-            },
+        self.emit_synthetic_chunk(
+            2,
+            2,
+            0,
+            &[
+                Op::LoadUpvalue { dst: 0, idx: 0 },
+                Op::LoadUpvalue { dst: 1, idx: 1 },
+                Op::AttrSelectDyn {
+                    dst: 0,
+                    set: 0,
+                    key: 1,
+                },
+                Op::Return { src: 0 },
+            ],
             span,
-        );
-        chunk.emit(Op::Return { src: 0 }, span);
-        self.chunks.push(chunk);
-        chunk_id
+        )
     }
 
     /// Emit a tiny thunk chunk that resolves `name` dynamically from the captured `with` stack.
     fn emit_with_lookup_thunk(&mut self, name: StringId, span: Span) -> ChunkId {
-        let local_idx = self.chunks.len();
-        let chunk_id = self.base_chunk_id + (local_idx as ChunkId);
-        let mut chunk = Chunk::new(chunk_id, self.source_id, span);
-        chunk.num_regs = 1;
-        chunk.emit(Op::ResolveWith { dst: 0, name }, span);
-        chunk.emit(Op::Return { src: 0 }, span);
-        self.chunks.push(chunk);
-        chunk_id
+        self.emit_synthetic_chunk(
+            1,
+            0,
+            0,
+            &[Op::ResolveWith { dst: 0, name }, Op::Return { src: 0 }],
+            span,
+        )
     }
 
     #[inline]

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -6,8 +7,9 @@ use std::rc::Rc;
 use jix_arena::{ArenaSlice, FxHashMap, FxHashSet, Interner, StringId};
 use jix_cache::{EvalCache, L15Reader, TracedVfs};
 use jix_ir::{
-    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalDefault, Op,
-    ParamSpec, compile_with_globals, decode_program, default_globals, encode_program,
+    AttrKeyStep, Chunk, ChunkId, CompilerScratch, Constant, DynAttrEntry, FlatCompiledChunks,
+    FormalDefault, Op, compile_flat_into, decode_program_into, default_globals,
+    encode_flat_program,
 };
 use jix_syntax::{Span, parse};
 use jix_value::{
@@ -247,6 +249,12 @@ pub struct Vm {
     pub(crate) call2_thunk_chunk: ChunkId,
     /// Cache of imported file evaluations by canonical path (when no extra scopedImport vars).
     import_cache: FxHashMap<PathBuf, Value>,
+    /// Zero-syscall cache of imported file evaluations by raw input path (checked BEFORE `canonicalize()`).
+    raw_import_cache: FxHashMap<PathBuf, Value>,
+    /// Cache of canonicalized paths and `is_dir` flags (parent-cached to avoid repeated `lstat` walks).
+    canon_path_cache: FxHashMap<PathBuf, (PathBuf, bool)>,
+    /// Reusable compiler scratch pools shared across all compiled files in this VM session.
+    compiler_scratch: CompilerScratch,
     /// Cache of evaluated flakes by canonical directory path.
     pub(crate) flake_cache: FxHashMap<PathBuf, Value>,
     /// CLI `--override-input <name> <flake-ref>` overrides.
@@ -359,6 +367,9 @@ impl Vm {
             call1_thunk_chunk: 0,
             call2_thunk_chunk: 0,
             import_cache: FxHashMap::default(),
+            raw_import_cache: FxHashMap::default(),
+            canon_path_cache: FxHashMap::default(),
+            compiler_scratch: CompilerScratch::new(),
             flake_cache: FxHashMap::default(),
             flake_input_overrides: BTreeMap::new(),
             chunk_scopes: Vec::new(),
@@ -503,12 +514,17 @@ impl Vm {
         self.debug_frames.clear();
         self.last_debug_trace.clear();
         self.profile = VmProfile::default();
-        self.import_cache
-            .retain(|p, _| p.to_string_lossy().starts_with("/nix/store/"));
-        self.flake_cache
-            .retain(|p, _| p.to_string_lossy().starts_with("/nix/store/"));
+        self.import_cache.retain(|p, _| {
+            is_immutable_store_path(p) || p.to_str().is_some_and(|s| s.starts_with("<nix/"))
+        });
+        self.raw_import_cache.retain(|p, _| {
+            is_immutable_store_path(p) || p.to_str().is_some_and(|s| s.starts_with("<nix/"))
+        });
+        self.canon_path_cache
+            .retain(|k, (v, _)| is_immutable_store_path(k) && is_immutable_store_path(v));
+        self.flake_cache.retain(|p, _| is_immutable_store_path(p));
         self.nar_path_cache
-            .retain(|(p, _), _| p.to_string_lossy().starts_with("/nix/store/"));
+            .retain(|(p, _), _| is_immutable_store_path(p));
     }
 
     /// Attach an L1.5 immutable `/nix/store/` bytecode & `readDir` cache reader.
@@ -595,24 +611,83 @@ impl Vm {
 
     /// Transparently remap a virtual interpolated `/nix/store/<pending-hash>-<name>/subpath`
     /// back to its real local `fs_path/subpath` when not yet uploaded to `/nix/store`.
-    pub(crate) fn remap_pending_store_path(&self, path: &Path) -> PathBuf {
-        if !path.exists()
-            && let Some(s) = path.to_str()
+    ///
+    /// Fast path: zero syscalls and zero allocations whenever `pending_store_paths` is empty
+    /// or does not contain the `/nix/store/<root>` prefix!
+    pub(crate) fn remap_pending_store_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        if self.pending_store_paths.is_empty() {
+            return Cow::Borrowed(path);
+        }
+        if let Some(s) = path.to_str()
             && let Some(rest) = s.strip_prefix("/nix/store/")
-            && let Some((root_name, subpath)) = match rest.split_once('/') {
-                Some((r, sub)) => Some((r, Some(sub))),
-                None => Some((rest, None)),
-            }
         {
-            let store_root = format!("/nix/store/{root_name}");
-            if let Some(pending) = self.pending_store_paths.get(&store_root) {
-                return match subpath {
+            let (root_name, subpath) = match rest.split_once('/') {
+                Some((r, sub)) => (r, Some(sub)),
+                None => (rest, None),
+            };
+            let store_root = &s[.."/nix/store/".len() + root_name.len()];
+            if let Some(pending) = self.pending_store_paths.get(store_root)
+                && !path.exists()
+            {
+                return Cow::Owned(match subpath {
                     Some(sub) => pending.fs_path.join(sub),
                     None => pending.fs_path.clone(),
-                };
+                });
             }
         }
-        path.to_path_buf()
+        Cow::Borrowed(path)
+    }
+
+    /// Parent-directory-cached `canonicalize()` + `is_dir()` resolver.
+    ///
+    /// For clean absolute paths (no `.`/`..`/`//`), caches every canonicalized ancestor
+    /// directory and checks the leaf with a single `lstat` (`symlink_metadata`) instead of
+    /// 8-12 repeated `lstat` syscalls per file, falling back to `std::fs::canonicalize()`
+    /// on any symlink or non-clean path.
+    pub(crate) fn fast_canonicalize_entry(&mut self, path: &Path) -> (PathBuf, bool) {
+        if let Some(hit) = self.canon_path_cache.get(path) {
+            return hit.clone();
+        }
+        if path == Path::new("/") {
+            return (PathBuf::from("/"), true);
+        }
+        if let Some(s) = path.to_str()
+            && is_clean_abs_path(s)
+            && let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        {
+            let (canon_parent, parent_is_dir) = self.fast_canonicalize_entry(parent);
+            if parent_is_dir {
+                let candidate = canon_parent.join(file_name);
+                if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                    && !meta.file_type().is_symlink()
+                {
+                    let is_dir = meta.is_dir();
+                    if candidate != path {
+                        self.canon_path_cache
+                            .insert(candidate.clone(), (candidate.clone(), is_dir));
+                    }
+                    self.canon_path_cache
+                        .insert(path.to_path_buf(), (candidate.clone(), is_dir));
+                    return (candidate, is_dir);
+                }
+            }
+        }
+        match path.canonicalize() {
+            Ok(canon) => {
+                let is_dir = canon.is_dir();
+                if canon != path {
+                    self.canon_path_cache
+                        .insert(canon.clone(), (canon.clone(), is_dir));
+                }
+                self.canon_path_cache
+                    .insert(path.to_path_buf(), (canon.clone(), is_dir));
+                (canon, is_dir)
+            }
+            Err(_) => {
+                let is_dir = path.is_dir();
+                (path.to_path_buf(), is_dir)
+            }
+        }
     }
 
     pub(crate) fn vfs_read_to_string(&mut self, path: &Path) -> std::io::Result<String> {
@@ -674,6 +749,8 @@ impl Vm {
 
     pub fn set_base_dir(&mut self, dir: PathBuf) {
         self.base_dir = dir;
+        self.raw_import_cache.retain(|p, _| p.is_absolute());
+        self.canon_path_cache.retain(|p, _| p.is_absolute());
     }
 
     fn init_helper_chunks(&mut self) {
@@ -910,9 +987,10 @@ impl Vm {
         if self.debug_mode && self.debug_frames.is_empty() {
             self.last_debug_trace.clear();
         }
-        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let file_path = if canon.is_dir() {
-            canon.join("default.nix")
+        let (canon, is_dir) = self.fast_canonicalize_entry(path);
+        let file_path = if is_dir {
+            let d = canon.join("default.nix");
+            self.fast_canonicalize_entry(&d).0
         } else {
             canon
         };
@@ -941,6 +1019,13 @@ impl Vm {
         span: Span,
         caller_source_id: SourceId,
     ) -> Result<Value, EvalError> {
+        // Ultra-fast zero-syscall cache hit by raw path (checked BEFORE `canonicalize()` / `stat`!).
+        if extra_scope.is_empty()
+            && let Some(&cached) = self.raw_import_cache.get(path)
+        {
+            return self.force(cached);
+        }
+
         // Handle built-in virtual `<nix/...>` files (upstream Nix corepkgs).
         if let Some(s) = path.to_str()
             && let Some(virtual_src) = match s {
@@ -952,26 +1037,87 @@ impl Vm {
             if extra_scope.is_empty()
                 && let Some(&cached) = self.import_cache.get(path)
             {
+                self.raw_import_cache.insert(path.to_path_buf(), cached);
                 return self.force(cached);
             }
             let val = self.eval_str_named(s, virtual_src)?;
             if extra_scope.is_empty() {
                 self.import_cache.insert(path.to_path_buf(), val);
+                self.raw_import_cache.insert(path.to_path_buf(), val);
             }
             return Ok(val);
         }
 
         let remapped = self.remap_pending_store_path(path);
-        let resolved = if remapped.is_dir() {
-            remapped.join("default.nix")
+        let was_remapped = matches!(remapped, Cow::Owned(_));
+
+        // Zero-syscall L1.5 fast path for immutable `/nix/store/` paths (both `.nix` files and
+        // directory imports resolving to `<dir>/default.nix`): an L1.5 entry is only written under
+        // a canonical `/nix/store/` path, so a hit proves canonicality & existence with 0 syscalls!
+        if extra_scope.is_empty()
+            && !was_remapped
+            && let Some(ref reader) = self.l15_reader
+            && let Some(s) = remapped.to_str()
+            && s.starts_with("/nix/store/")
+            && is_clean_abs_path(s)
+        {
+            let direct_hit = if s.ends_with(".nix") {
+                reader.get_bytecode(s).map(|blob| (s.to_owned(), blob))
+            } else {
+                let candidate = format!("{s}/default.nix");
+                reader
+                    .get_bytecode(&candidate)
+                    .map(|blob| (candidate, blob))
+            };
+            if let Some((canon_str, blob)) = direct_hit {
+                let canon = PathBuf::from(&canon_str);
+                if let Some(&cached) = self.import_cache.get(&canon) {
+                    self.raw_import_cache.insert(path.to_path_buf(), cached);
+                    return self.force(cached);
+                }
+                let source_id = self
+                    .sources
+                    .add(canon_str, Some(canon.clone()), String::new());
+                let base_chunk_id = self.chunks.len() as ChunkId;
+                if let Some(flat) = decode_program_into(
+                    &blob,
+                    base_chunk_id,
+                    source_id,
+                    &self.interner,
+                    &mut self.code_pool,
+                    &mut self.span_pool,
+                ) {
+                    if let Some(ref mut vfs) = self.vfs_trace {
+                        vfs.record_immutable_store_file(&canon);
+                    }
+                    self.profile.l15_bc_hits += 1;
+                    self.profile.files_loaded += 1;
+                    let chunk_id = self.load_flat_chunks(flat);
+                    let val = self
+                        .run_chunk(chunk_id, FrameUpvalues::None, None)
+                        .and_then(|v| self.force(v))?;
+                    self.import_cache.insert(canon, val);
+                    self.raw_import_cache.insert(path.to_path_buf(), val);
+                    return Ok(val);
+                }
+            }
+        }
+
+        let remapped_owned = remapped.into_owned();
+        let (canon_or_dir, is_dir) = self.fast_canonicalize_entry(&remapped_owned);
+        let canon = if is_dir {
+            let d = canon_or_dir.join("default.nix");
+            self.fast_canonicalize_entry(&d).0
         } else {
-            remapped
+            canon_or_dir
         };
-        let canon = resolved.canonicalize().unwrap_or(resolved);
 
         if extra_scope.is_empty()
             && let Some(&cached) = self.import_cache.get(&canon)
         {
+            if !was_remapped {
+                self.raw_import_cache.insert(path.to_path_buf(), cached);
+            }
             return self.force(cached);
         }
 
@@ -979,7 +1125,7 @@ impl Vm {
         let is_immutable_store = extra_scope.is_empty() && canon_str.starts_with("/nix/store/");
 
         // L1.5 persistent bytecode cache fast path for immutable `/nix/store/` files
-        // (including `NIX_PATH`'s `nixpkgs=` and locked flake inputs!): skips I/O, parse, AND compile!
+        // (including symlinked `NIX_PATH` entries like `/etc/nixpkgs-path`!): skips I/O, parse, AND compile!
         let chunk_id = if is_immutable_store
             && let Some(ref reader) = self.l15_reader
             && let Some(blob) = reader.get_bytecode(&canon_str)
@@ -988,13 +1134,20 @@ impl Vm {
                 .sources
                 .add(canon_str.clone(), Some(canon.clone()), String::new());
             let base_chunk_id = self.chunks.len() as ChunkId;
-            if let Some(prog) = decode_program(&blob, base_chunk_id, source_id, &self.interner) {
+            if let Some(flat) = decode_program_into(
+                &blob,
+                base_chunk_id,
+                source_id,
+                &self.interner,
+                &mut self.code_pool,
+                &mut self.span_pool,
+            ) {
                 if let Some(ref mut vfs) = self.vfs_trace {
                     vfs.record_immutable_store_file(&canon);
                 }
                 self.profile.l15_bc_hits += 1;
                 self.profile.files_loaded += 1;
-                self.load_compiled_program(prog)
+                self.load_flat_chunks(flat)
             } else {
                 // Corrupt/version-mismatched blob: fall through to fresh compile.
                 let t_io = std::time::Instant::now();
@@ -1057,6 +1210,9 @@ impl Vm {
             .and_then(|v| self.force(v))?;
         if extra_scope.is_empty() {
             self.import_cache.insert(canon, val);
+            if !was_remapped {
+                self.raw_import_cache.insert(path.to_path_buf(), val);
+            }
         }
         Ok(val)
     }
@@ -1067,66 +1223,64 @@ impl Vm {
         extra_globals: &[StringId],
         l15_cache_key: Option<String>,
     ) -> Result<ChunkId, EvalError> {
-        let text = self.sources.get(source_id).unwrap().text.clone();
-        let t_parse = std::time::Instant::now();
-        let ast = parse(&text).map_err(|err| EvalError::Parse { err, source_id })?;
-        self.profile.parse_ns += t_parse.elapsed().as_nanos() as u64;
         let base_chunk_id = self.chunks.len() as ChunkId;
-        let t_comp = std::time::Instant::now();
-        let prog = compile_with_globals(
-            &ast,
-            &text,
-            &self.interner,
-            source_id,
-            base_chunk_id,
-            &self.base_globals,
-            extra_globals,
-        )
-        .map_err(|err| EvalError::Compile { err, source_id })?;
-        self.profile.compile_ns += t_comp.elapsed().as_nanos() as u64;
+        let (flat, parse_ns, comp_ns) = {
+            let text = &self.sources.get(source_id).unwrap().text;
+            let t_parse = std::time::Instant::now();
+            let ast = parse(text).map_err(|err| EvalError::Parse { err, source_id })?;
+            let parse_ns = t_parse.elapsed().as_nanos() as u64;
+            let t_comp = std::time::Instant::now();
+            let flat = compile_flat_into(
+                &ast,
+                text,
+                &self.interner,
+                source_id,
+                base_chunk_id,
+                &self.base_globals,
+                extra_globals,
+                &mut self.compiler_scratch,
+                &mut self.code_pool,
+                &mut self.span_pool,
+            )
+            .map_err(|err| EvalError::Compile { err, source_id })?;
+            let comp_ns = t_comp.elapsed().as_nanos() as u64;
+            (flat, parse_ns, comp_ns)
+        };
+        self.profile.parse_ns += parse_ns;
+        self.profile.compile_ns += comp_ns;
 
         if let Some(key) = l15_cache_key {
-            let blob = encode_program(&prog, base_chunk_id, &self.interner);
+            let blob = encode_flat_program(
+                &flat,
+                &self.code_pool,
+                &self.span_pool,
+                base_chunk_id,
+                &self.interner,
+            );
             self.l15_pending_bc.push((key, blob));
         }
 
-        Ok(self.load_compiled_program(prog))
+        Ok(self.load_flat_chunks(flat))
     }
 
-    fn load_compiled_program(&mut self, prog: CompiledProgram) -> ChunkId {
-        let num_chunks = prog.chunks.len();
+    fn load_flat_chunks(&mut self, flat: FlatCompiledChunks) -> ChunkId {
+        let num_chunks = flat.chunks.len();
         self.chunks.reserve(num_chunks);
         self.chunk_code_range.reserve(num_chunks);
         self.chunk_regs_source.reserve(num_chunks);
         self.chunk_ic_base.reserve(num_chunks);
         self.chunk_const_base.reserve(num_chunks);
-        let mut total_ops = 0usize;
         let mut total_ic = 0usize;
         let mut total_consts = 0usize;
-        for c in &prog.chunks {
-            total_ops += c.code.len();
+        for c in &flat.chunks {
             total_ic += c.num_ic_slots as usize;
             total_consts += c.constants.len();
         }
-        self.code_pool.reserve(total_ops);
-        self.span_pool.reserve(total_ops);
         self.ic_table.reserve(total_ic);
         self.key_slice_cache.reserve(total_consts);
-        for mut ch in prog.chunks {
-            let code_start = self.code_pool.len() as u32;
-            self.code_pool.extend_from_slice(&ch.code);
-            self.span_pool.extend_from_slice(&ch.spans);
-            let code_end = self.code_pool.len() as u32;
-            self.chunk_code_range.push((code_start, code_end));
+        for (ch, range) in flat.chunks.into_iter().zip(flat.code_ranges) {
+            self.chunk_code_range.push(range);
             self.chunk_regs_source.push((ch.num_regs, ch.source_id));
-
-            // Release per-chunk span Vecs (100% served from `span_pool`) and release
-            // per-chunk code Vecs for all thunks & pattern lambdas (~95% of chunks).
-            // Simple 1-arg lambdas retain `ch.code` for `jix-jit` and curried fast-path detection.
-            ch.spans = Vec::new();
-            if !matches!(ch.param, Some(ParamSpec::Simple(_))) {
-                ch.code = Vec::new();
-            }
 
             let ic_len = ch.num_ic_slots as usize;
             let ic_base = self.ic_table.len();
@@ -1143,7 +1297,7 @@ impl Vm {
             self.call_counts.push(0);
             self.chunks.push(ch);
         }
-        prog.root_chunk
+        flat.root_chunk
     }
 
     /// Call a Nix function value with an attribute set constructed from `(name, Value)` pairs
@@ -1188,9 +1342,18 @@ impl Vm {
     #[inline]
     pub fn force(&mut self, mut val: Value) -> Result<Value, EvalError> {
         while let Some(tid) = val.as_thunk() {
-            let chunk_id = match self.heap.try_claim_thunk_unsync(tid, self.thread_id) {
+            let (chunk_id, call1_pair) = match self.heap.try_claim_thunk_unsync(tid, self.thread_id)
+            {
                 ThunkClaim::AlreadyEvaluated(v) => return Ok(v),
-                ThunkClaim::Claimed { chunk_id, .. } => chunk_id,
+                ThunkClaim::Claimed {
+                    chunk_id, upvalues, ..
+                } => {
+                    if chunk_id == self.call1_thunk_chunk {
+                        (chunk_id, (upvalues[0], upvalues[1]))
+                    } else {
+                        (chunk_id, (Value::null(), Value::null()))
+                    }
+                }
                 ThunkClaim::Cycle | ThunkClaim::Blackholed => {
                     return Err(EvalError::runtime(
                         RuntimeErrorKind::InfiniteRecursion,
@@ -1207,12 +1370,15 @@ impl Vm {
             };
 
             let eval_res = if chunk_id == self.call1_thunk_chunk {
-                let uvs = self.heap.thunk_upvalues(tid);
-                let (func, arg) = (uvs[0], uvs[1]);
-                self.call_value(func, arg, Span::default(), 0)
+                self.call_value(call1_pair.0, call1_pair.1, Span::default(), 0)
             } else if chunk_id == self.call2_thunk_chunk {
-                let uvs = self.heap.thunk_upvalues(tid);
-                let (func, arg1, arg2) = (uvs[0], uvs[1], uvs[2]);
+                let (func, arg1, arg2) =
+                    if let Some((func, key_sid, arg2)) = self.heap.thunk_call2_str(tid) {
+                        (func, Value::string_plain(key_sid), arg2)
+                    } else {
+                        let uvs = self.heap.thunk_upvalues(tid);
+                        (uvs[0], uvs[1], uvs[2])
+                    };
                 self.call_value(func, arg1, Span::default(), 0)
                     .and_then(|partial| self.call_value(partial, arg2, Span::default(), 0))
             } else {
@@ -1413,9 +1579,13 @@ impl Vm {
         _span: Span,
         _source_id: SourceId,
     ) -> Value {
-        let tid = self
-            .heap
-            .alloc_thunk(self.call2_thunk_chunk, &[func, arg1, arg2], &[]);
+        let tid = if let Some(key_sid) = arg1.as_plain_string() {
+            self.heap
+                .alloc_call2_str_thunk(self.call2_thunk_chunk, func, key_sid, arg2)
+        } else {
+            self.heap
+                .alloc_thunk(self.call2_thunk_chunk, &[func, arg1, arg2], &[])
+        };
         Value::thunk(tid)
     }
 
@@ -1452,8 +1622,8 @@ impl Vm {
                 }
             }
             FrameUpvalues::Thunk(tid) => {
-                let ws = self.heap.thunk_with_stack(tid);
-                if !ws.is_empty() {
+                if self.heap.thunk_has_with_stack(tid) {
+                    let ws = self.heap.thunk_with_stack(tid);
                     self.with_stack.extend_from_slice(ws);
                 }
             }
@@ -1585,7 +1755,7 @@ impl Vm {
                         FrameUpvalues::Closure(cid) => {
                             self.heap.closure_upvalues(cid)[idx as usize]
                         }
-                        FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalues(tid)[idx as usize],
+                        FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalue(tid, idx as usize),
                         FrameUpvalues::None => unreachable!("LoadUpvalue without closure/thunk"),
                     };
                     self.reg_stack[base + dst as usize] = v;
@@ -3837,6 +4007,20 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 /// Normalize a POSIX/Nix path (resolves `.` and `..`, collapses redundant slashes).
+#[inline]
+fn is_clean_abs_path(s: &str) -> bool {
+    s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains("//")
+        && !s.split('/').any(|c| c == "." || c == "..")
+}
+
+#[inline]
+fn is_immutable_store_path(p: &Path) -> bool {
+    p.to_str()
+        .is_some_and(|s| s.starts_with("/nix/store/") && !s.contains(".."))
+}
+
 pub(crate) fn normalize_path_str(p: &str) -> String {
     let is_abs = p.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
@@ -4086,5 +4270,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(val.as_bool(), Some(true));
+    }
+
+    #[test]
+    fn raw_import_cache_fast_canon_and_eviction() {
+        let dir =
+            std::env::temp_dir().join(format!("jix_vm_import_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let f_path = dir.join("sub/default.nix");
+        std::fs::write(&f_path, "41 + 1\n").unwrap();
+
+        let mut vm = Vm::new();
+        let sub_dir = dir.join("sub");
+        let (canon_dir, is_dir) = vm.fast_canonicalize_entry(&sub_dir);
+        assert!(is_dir);
+        assert_eq!(canon_dir, sub_dir.canonicalize().unwrap());
+
+        let (canon_file, is_file_dir) = vm.fast_canonicalize_entry(&f_path);
+        assert!(!is_file_dir);
+        assert_eq!(canon_file, f_path.canonicalize().unwrap());
+
+        // Import twice via directory path -> second hits `raw_import_cache` with 0 reloads!
+        let expr = format!(
+            "(import {}) + (import {})",
+            sub_dir.display(),
+            sub_dir.display()
+        );
+        let v1 = vm.eval_str(&expr).unwrap();
+        assert_eq!(vm.heap.get_int(v1), Some(84));
+        assert_eq!(vm.profile.files_loaded, 1);
+        assert!(!vm.raw_import_cache.is_empty());
+
+        // Modify mutable file + `reset_for_next_request` -> MUST evict non-/nix/store/ entries!
+        std::fs::write(&f_path, "100\n").unwrap();
+        vm.reset_for_next_request(dir.clone());
+        assert!(vm.raw_import_cache.is_empty());
+        assert!(vm.import_cache.is_empty());
+        assert!(vm.canon_path_cache.is_empty());
+
+        let v2 = vm.eval_str(&expr).unwrap();
+        assert_eq!(vm.heap.get_int(v2), Some(200));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

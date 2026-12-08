@@ -389,6 +389,230 @@ pub fn run_closure_size(
     Ok(out)
 }
 
+/// Build an interactive `BloatGraph` for `jix size --tui` / `jix bloat --tui`.
+///
+/// Prefers exact runtime references & NAR sizes via `NixDaemonClient::query_closure`
+/// (walking `PathInfo.references`) when the target output is valid locally, falling back
+/// to the pre-build `.drv` DAG (`input_drvs` + local/narinfo sizes) when unbuilt.
+pub fn build_closure_bloat_graph(
+    vm: &Vm,
+    root_drv: &str,
+    store_override: Option<&str>,
+) -> Result<crate::tui_explore::BloatGraph, String> {
+    use crate::tui_explore::{BloatGraph, BloatNode};
+
+    // Determine primary store output path (either direct store path or root drv's `out`)
+    let (root_label, primary_out, parsed_root) = if root_drv.ends_with(".drv") {
+        let parsed = load_drv(vm, root_drv)?;
+        let label = drv_display_name(root_drv, Some(&parsed));
+        let out_p = parsed
+            .outputs
+            .get("out")
+            .or_else(|| parsed.outputs.values().next())
+            .map(|(p, _, _)| p.clone());
+        (label, out_p, Some(parsed))
+    } else {
+        let label = store_short_name(root_drv).to_owned();
+        (label, Some(root_drv.to_owned()), None)
+    };
+
+    // 1. Fast path: exact runtime closure & `PathInfo.references` from `nix-daemon`
+    if let Some(ref out_path) = primary_out
+        && let Ok(mut client) = NixDaemonClient::connect_configured(store_override, &vm.config)
+        && let Ok(infos) = client.query_closure(out_path)
+        && !infos.is_empty()
+    {
+        let mut nodes = HashMap::with_capacity(infos.len());
+        let mut top_level = Vec::with_capacity(infos.len());
+        let mut total_bytes = 0u64;
+
+        for info in infos {
+            total_bytes = total_bytes.saturating_add(info.nar_size);
+            let sp = info.store_path;
+            let name = store_short_name(&sp).to_owned();
+            let references: Vec<String> =
+                info.references.into_iter().filter(|r| r != &sp).collect();
+            top_level.push(sp.clone());
+            nodes.insert(
+                sp.clone(),
+                BloatNode {
+                    store_path: sp,
+                    name,
+                    nar_size: info.nar_size,
+                    closure_size: info.nar_size,
+                    source: "local",
+                    references,
+                },
+            );
+        }
+
+        return Ok(BloatGraph {
+            root_label,
+            total_bytes,
+            nodes,
+            top_level,
+        });
+    }
+
+    // 2. Fallback: pre-build `.drv` DAG closure with `input_drvs` edges + local/narinfo sizes
+    if parsed_root.is_none() {
+        return Err(format!(
+            "store path '{root_drv}' is not valid in nix-daemon and is not a .drv"
+        ));
+    }
+
+    let raw_closure = collect_drv_closure(vm, root_drv);
+    let mut seen = HashSet::new();
+    let closure: Vec<(String, String, String)> = raw_closure
+        .into_iter()
+        .filter(|(_, out, _)| seen.insert(out.clone()))
+        .collect();
+
+    // Map each drv_path -> its output store paths so we can wire direct references between outputs
+    let mut drv_to_outs: HashMap<String, Vec<String>> = HashMap::new();
+    for (drv, out, _) in &closure {
+        drv_to_outs
+            .entry(drv.clone())
+            .or_default()
+            .push(out.clone());
+    }
+
+    let substituters: Vec<String> = if vm.config.substituters.is_empty() {
+        vec!["https://cache.nixos.org".to_owned()]
+    } else {
+        vm.config.substituters.clone()
+    };
+
+    let mut nodes: HashMap<String, BloatNode> = HashMap::with_capacity(closure.len());
+    let mut top_level: Vec<String> = Vec::with_capacity(closure.len());
+    let mut total_bytes = 0u64;
+
+    let measured: Vec<(String, String, String, u64, &'static str)> = closure
+        .into_par_iter()
+        .map(|(drv_path, out_path, name)| {
+            if Path::new(&out_path).exists() {
+                let bytes = walk_path_size(Path::new(&out_path));
+                (drv_path, out_path, name, bytes, "local")
+            } else {
+                if let Some(hash) = extract_store_hash(&out_path) {
+                    for sub in &substituters {
+                        if let Some((_file_sz, nar_sz)) = query_narinfo(sub, hash) {
+                            return (drv_path, out_path, name, nar_sz, "cache");
+                        }
+                    }
+                }
+                (drv_path, out_path, name, 0, "unbuilt")
+            }
+        })
+        .collect();
+
+    for (drv_path, out_path, name, nar_size, source) in measured {
+        total_bytes = total_bytes.saturating_add(nar_size);
+        let mut refs = Vec::new();
+        if let Ok(parsed) = load_drv(vm, &drv_path) {
+            let mut ref_seen = HashSet::new();
+            for dep_drv in parsed.input_drvs.keys() {
+                if let Some(dep_outs) = drv_to_outs.get(dep_drv) {
+                    for dep_out in dep_outs {
+                        if dep_out != &out_path && ref_seen.insert(dep_out.as_str()) {
+                            refs.push(dep_out.clone());
+                        }
+                    }
+                }
+            }
+        }
+        top_level.push(out_path.clone());
+        nodes.insert(
+            out_path.clone(),
+            BloatNode {
+                store_path: out_path,
+                name,
+                nar_size,
+                closure_size: nar_size,
+                source,
+                references: refs,
+            },
+        );
+    }
+
+    Ok(BloatGraph {
+        root_label,
+        total_bytes,
+        nodes,
+        top_level,
+    })
+}
+
+/// Launch interactive closure bloat TUI (`jix size --tui` / `jix bloat --tui`),
+/// gracefully falling back to the standard table when not connected to a TTY.
+pub fn run_closure_size_tui(
+    vm: &Vm,
+    root_drv: &str,
+    top_n: usize,
+    store_override: Option<&str>,
+) -> Result<Option<String>, String> {
+    let graph = build_closure_bloat_graph(vm, root_drv, store_override)?;
+    if crate::tui_explore::run_bloat_tui(graph.clone())? {
+        Ok(None)
+    } else if root_drv.ends_with(".drv") {
+        run_closure_size(vm, root_drv, top_n, store_override, false).map(Some)
+    } else {
+        Ok(Some(format_bloat_graph_table(&graph, top_n)))
+    }
+}
+
+fn format_bloat_graph_table(graph: &crate::tui_explore::BloatGraph, top_n: usize) -> String {
+    let mut entries: Vec<&crate::tui_explore::BloatNode> = graph.nodes.values().collect();
+    entries.sort_by(|a, b| {
+        b.nar_size
+            .cmp(&a.nar_size)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let limit = if top_n == 0 {
+        entries.len()
+    } else {
+        top_n.min(entries.len())
+    };
+    let top_entries = &entries[..limit];
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Closure Size Breakdown: {}", graph.root_label);
+    let _ = writeln!(out, "  Total outputs: {}", graph.nodes.len());
+    let _ = writeln!(out, "  Total size:    {}", human_bytes(graph.total_bytes));
+    if !top_entries.is_empty() {
+        let _ = writeln!(out, "\nTop {} largest outputs:", top_entries.len());
+        let max_bytes = top_entries
+            .iter()
+            .map(|e| e.nar_size)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let bar_width = 24usize;
+        for (i, e) in top_entries.iter().enumerate() {
+            let filled =
+                ((e.nar_size as f64 / max_bytes as f64) * bar_width as f64).round() as usize;
+            let bar: String = "█".repeat(filled) + &"░".repeat(bar_width.saturating_sub(filled));
+            let label = truncate_label(&e.name, 30);
+            let pct = if graph.total_bytes > 0 {
+                (e.nar_size as f64 / graph.total_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            let _ = writeln!(
+                out,
+                "  {:>2}. {:<30} {:>10} ({:>5.1}%) {} [{}]",
+                i + 1,
+                label,
+                human_bytes(e.nar_size),
+                pct,
+                bar,
+                e.source
+            );
+        }
+    }
+    out
+}
+
 fn drv_display_name(drv_path: &str, parsed: Option<&jix_vm::ParsedDrv>) -> String {
     if let Some(p) = parsed
         && let Some(name) = p.env.get("name")

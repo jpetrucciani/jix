@@ -4,6 +4,34 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-07
+
+### Added
+
+- **First-Class NixOS & Home-Manager Modules** (`nix/nixos-module.nix`, `nix/hm-module.nix`, exported as `nixosModules.{default,jix}` and `homeManagerModules.{default,jix}` in `flake.nix`):
+  - One-line `programs.jix.enable = true;` installs `jix` + `jix-lsp` + shell completions, wires `use jix` into `direnv` (with optional `overrideDirenv = true`), renders `/etc/nix/jix.conf` / `~/.config/jix/jix.conf`, and manages an always-warm `jixd` background daemon (`systemd.user.services.jixd` on Linux, `launchd.agents.jixd` on macOS).
+- **Next-Level `jix-lsp` IDE Superpowers**:
+  - **Live Missing, Unexpected & Misspelled Argument Diagnostics** (`source: "jix-lsp"`) for both local pattern lambdas and external flake / `jpetrucciani/hex` calls (`(hex.k8s.services.build { ... })`, `(g.http.build { ... })`), complete with Damerau-Levenshtein `"did you mean ...?"` suggestions and preferred one-click `textDocument/codeAction` quick-fixes.
+  - **15s TTL `jixd` Eval Cache & `$/cancelRequest` Hygiene**: Sub-millisecond repeated hover/completions/diagnostics with automatic invalidation on `flake.nix` / `flake.lock` / `.jix-lsp.toml` save and bounded socket timeouts.
+  - **IDE Refactoring & Inlay Hints**: `textDocument/references` (respecting lexical shadowing), `textDocument/prepareRename` & `textDocument/rename` (cleanly expanding `inherit` bindings so Nix semantics stay valid), and `textDocument/inlayHint` for `let` binding types.
+- **Interactive `ncdu`-Style TUI (`jix gc --tui` & `jix size --tui` / `jix bloat --tui`)**:
+  - Zero-new-dependency raw-terminal ANSI explorer (`nix::sys::termios`, `#![forbid(unsafe_code)]`, graceful non-TTY fallback) for marking & pruning GC roots by unique reclaimable size (`Space` / `s` / `d`) and drilling down into store closure references (`Enter` / `Backspace`).
+- **Direct S3 / R2 / MinIO & Cachix Binary Cache Push (`jix push`)**:
+  - Native `s3://<bucket>[/<prefix>]` push (pure-Rust NAR serializer, `zstd`/`xz`/uncompressed, `.narinfo` + optional `--secret-key-file` signing, AWS SigV4 via `sha2`, `--endpoint`, `--region`, `--dry-run`) and `cachix://<cache>` push (`CACHIX_AUTH_TOKEN` + `--dry-run`).
+- **macOS (`aarch64-darwin`) Support & Automated GitHub Releases**:
+  - `jix rebuild --darwin` (and automatic `darwinConfigurations.<host>` detection on macOS) for `nix-darwin` systems.
+  - Added `macos-14` (`aarch64-darwin`) CI job to `.github/workflows/ci.yml` and automated `.github/workflows/release.yml` building Linux `x86_64`/`aarch64` + macOS `aarch64` release tarballs (`jix`, `jix-lsp`, `direnvrc`, completions) with `SHA256SUMS.txt` and `CHANGELOG.md` notes on `v*` tags.
+
+### Performance
+
+- **Inline-Upvalue 32-Byte `Thunk` + Fixed-Block `ThunkSlab`**:
+  - Kept `size_of::<Thunk>() == 32` while packing 3 zero-alloc inline modes (`INLINE_UV` for 0–2 upvalues, `INLINE_CALL2_STR` for `mapAttrs`/`zipAttrsWith`, and `INLINE_WITH1` for 1-upvalue + 1-`with` thunks), plus an immovable 128 KiB block-allocated `ThunkSlab` eliminating the ~128 MB pointer table and double indirection.
+  - **Halved arena RAM (`-50%`)**: `voyager` arena drops from **`2,048 MB → 1,024 MB`** (`-222 MB` MaxRSS) and `cfg#ALL 104 pog scripts` drops from **`512 MB → 256 MB`**!
+- **Zero-Syscall `import_cache` + Fast `/nix/store/` Path Resolution + Flat-Pool Compilation**:
+  - Added `raw_import_cache` before `canonicalize()`, parent-directory-cached `fast_canonicalize_entry`, zero-syscall L1.5 `/nix/store/` fast paths, and shared `CompilerScratch` flat-pool compilation (`compile_flat_into` / `decode_program_into`).
+  - **Full NixOS `voyager` (`18,443` drvs)**: **`4.25 s` cold (`-16.3%` vs `0.1.3`)** and **`3.99 s` L1.5 warm (`-20.9%` vs `0.1.3`, under 4 seconds!)** with 100% bit-for-bit hash parity.
+  - **`cfg#hello.outPath` (cold)**: `-39.5%` vs `0.1.3`; **`cfg#ALL 104 pog scripts` (cold)**: `-24.8%` vs `0.1.3`.
+
 ## [0.1.3] - 2026-12-07
 
 ### Added

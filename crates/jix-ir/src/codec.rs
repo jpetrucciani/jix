@@ -7,8 +7,8 @@ use jix_arena::{FxHashMap, Interner, StringId};
 use jix_syntax::Span;
 
 use crate::bytecode::{
-    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FormalDefault,
-    FormalMatchEntry, FormalSpec, Op, ParamSpec,
+    AttrKeyStep, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry, FlatCompiledChunks,
+    FormalDefault, FormalMatchEntry, FormalSpec, Op, ParamSpec,
 };
 
 const MAGIC: &[u8; 4] = b"JIXB";
@@ -540,7 +540,7 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    fn encode_chunk(&mut self, ch: &Chunk) {
+    fn encode_chunk_with_slices(&mut self, ch: &Chunk, code: &[Op], spans: &[Span]) {
         self.w_rel_chunk(ch.id);
         self.w_u16(ch.num_regs);
         self.w_u16(ch.num_upvalues);
@@ -582,11 +582,11 @@ impl<'a> Encoder<'a> {
                 }
             }
         }
-        self.w_u32(ch.code.len() as u32);
-        for &op in &ch.code {
+        self.w_u32(code.len() as u32);
+        for &op in code {
             self.encode_op(op);
         }
-        for &sp in &ch.spans {
+        for &sp in spans {
             self.w_span(sp);
         }
         self.w_u32(ch.constants.len() as u32);
@@ -594,10 +594,10 @@ impl<'a> Encoder<'a> {
             self.encode_const(c);
         }
         self.w_u32(ch.key_spans.len() as u32);
-        for (const_idx, spans) in &ch.key_spans {
+        for (const_idx, kspans) in &ch.key_spans {
             self.w_u32(*const_idx);
-            self.w_u32(spans.len() as u32);
-            for &sp in spans {
+            self.w_u32(kspans.len() as u32);
+            for &sp in kspans {
                 self.w_span(sp);
             }
         }
@@ -628,9 +628,27 @@ pub fn encode_program(
 ) -> Vec<u8> {
     let mut enc = Encoder::new(interner, base_chunk_id);
     for ch in &prog.chunks {
-        enc.encode_chunk(ch);
+        enc.encode_chunk_with_slices(ch, &ch.code, &ch.spans);
     }
     enc.finish(prog.root_chunk, prog.chunks.len() as u32)
+}
+
+/// Serialize flat-pool compiled chunks directly from VM-wide `code_pool` and `span_pool`
+/// into the exact same portable binary format as `encode_program`.
+pub fn encode_flat_program(
+    flat: &FlatCompiledChunks,
+    code_pool: &[Op],
+    span_pool: &[Span],
+    base_chunk_id: ChunkId,
+    interner: &Interner,
+) -> Vec<u8> {
+    let mut enc = Encoder::new(interner, base_chunk_id);
+    for (ch, &(start, end)) in flat.chunks.iter().zip(flat.code_ranges.iter()) {
+        let s = start as usize;
+        let e = end as usize;
+        enc.encode_chunk_with_slices(ch, &code_pool[s..e], &span_pool[s..e]);
+    }
+    enc.finish(flat.root_chunk, flat.chunks.len() as u32)
 }
 
 struct Decoder<'a> {
@@ -1108,6 +1126,174 @@ impl<'a> Decoder<'a> {
             span,
         })
     }
+    fn decode_chunk_into_pools(
+        &mut self,
+        code_pool: &mut Vec<Op>,
+        span_pool: &mut Vec<Span>,
+    ) -> Option<(Chunk, (u32, u32))> {
+        let id = self.r_chunk()?;
+        let num_regs = self.r_u16()?;
+        let num_upvalues = self.r_u16()?;
+        let num_ic_slots = self.r_u16()?;
+        let param_strict = self.r_u8()? != 0;
+        let span = self.r_span()?;
+        let name = match self.r_u8()? {
+            0 => None,
+            1 => Some(self.r_sym()?),
+            _ => return None,
+        };
+        let param = match self.r_u8()? {
+            0 => None,
+            1 => Some(ParamSpec::Simple(self.r_sym()?)),
+            2 => {
+                let bind = match self.r_u8()? {
+                    0 => None,
+                    1 => Some(self.r_sym()?),
+                    _ => return None,
+                };
+                let ellipsis = self.r_u8()? != 0;
+                let n = self.r_u32()? as usize;
+                let mut formals = Vec::with_capacity(n);
+                for _ in 0..n {
+                    formals.push(FormalSpec {
+                        name: self.r_sym()?,
+                        has_default: self.r_u8()? != 0,
+                        span: self.r_span()?,
+                    });
+                }
+                Some(ParamSpec::Pattern {
+                    bind,
+                    formals,
+                    ellipsis,
+                })
+            }
+            _ => return None,
+        };
+        let code_len = self.r_u32()? as usize;
+        let code_start = code_pool.len() as u32;
+        code_pool.reserve(code_len);
+        for _ in 0..code_len {
+            code_pool.push(self.decode_op()?);
+        }
+        let code_end = code_pool.len() as u32;
+        span_pool.reserve(code_len);
+        for _ in 0..code_len {
+            span_pool.push(self.r_span()?);
+        }
+        let const_len = self.r_u32()? as usize;
+        let mut constants = Vec::with_capacity(const_len);
+        for _ in 0..const_len {
+            constants.push(self.decode_const()?);
+        }
+        let ks_len = self.r_u32()? as usize;
+        let mut key_spans = Vec::with_capacity(ks_len);
+        for _ in 0..ks_len {
+            let const_idx = self.r_u32()?;
+            let slen = self.r_u32()? as usize;
+            let mut spans_vec = Vec::with_capacity(slen);
+            for _ in 0..slen {
+                spans_vec.push(self.r_span()?);
+            }
+            key_spans.push((const_idx, spans_vec));
+        }
+        // Re-sort any `CheckNoExtraAttrs` allowed-key lists under this session's `StringId` order
+        // so `Op::CheckNoExtraAttrs` keeps its O(n + m) two-pointer merge invariant!
+        for &op in &code_pool[code_start as usize..code_end as usize] {
+            if let Op::CheckNoExtraAttrs { allowed_const, .. } = op
+                && let Some(Constant::KeyList(ks)) = constants.get_mut(allowed_const as usize)
+            {
+                ks.sort_unstable();
+            }
+        }
+        let code = if matches!(param, Some(ParamSpec::Simple(_))) {
+            code_pool[code_start as usize..code_end as usize].to_vec()
+        } else {
+            Vec::new()
+        };
+        Some((
+            Chunk {
+                id,
+                source_id: self.source_id,
+                code,
+                spans: Vec::new(),
+                constants,
+                key_spans,
+                num_regs,
+                num_upvalues,
+                num_ic_slots,
+                param,
+                param_strict,
+                name,
+                span,
+            },
+            (code_start, code_end),
+        ))
+    }
+}
+
+/// Deserialize a `CompiledProgram` directly into VM-wide `code_pool` and `span_pool`
+/// (zero per-chunk `code`/`spans` Vec allocations for ~95% of chunks!).
+pub fn decode_program_into(
+    bytes: &[u8],
+    base_chunk_id: ChunkId,
+    source_id: u32,
+    interner: &Interner,
+    code_pool: &mut Vec<Op>,
+    span_pool: &mut Vec<Span>,
+) -> Option<FlatCompiledChunks> {
+    if bytes.len() < 20 || &bytes[0..4] != MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != VERSION {
+        return None;
+    }
+    let root_rel = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let num_chunks = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    let num_strings = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+
+    let mut pos = 20usize;
+    let mut strings = Vec::with_capacity(num_strings);
+    for _ in 0..num_strings {
+        let len = u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        pos += 4;
+        let s_bytes = bytes.get(pos..pos + len)?;
+        pos += len;
+        let s = std::str::from_utf8(s_bytes).ok()?;
+        strings.push(interner.intern(s));
+    }
+
+    let saved_code_len = code_pool.len();
+    let saved_span_len = span_pool.len();
+    let mut dec = Decoder {
+        bytes,
+        pos,
+        strings,
+        base_chunk_id,
+        source_id,
+        prev_span_start: 0,
+    };
+    let mut chunks = Vec::with_capacity(num_chunks);
+    let mut code_ranges = Vec::with_capacity(num_chunks);
+    for _ in 0..num_chunks {
+        let Some((ch, range)) = dec.decode_chunk_into_pools(code_pool, span_pool) else {
+            code_pool.truncate(saved_code_len);
+            span_pool.truncate(saved_span_len);
+            return None;
+        };
+        chunks.push(ch);
+        code_ranges.push(range);
+    }
+    if dec.pos != bytes.len() {
+        code_pool.truncate(saved_code_len);
+        span_pool.truncate(saved_span_len);
+        return None;
+    }
+    Some(FlatCompiledChunks {
+        chunks,
+        code_ranges,
+        root_chunk: base_chunk_id + root_rel,
+    })
 }
 
 /// Deserialize a `CompiledProgram`, relocating chunk IDs to `base_chunk_id` and
@@ -1226,5 +1412,54 @@ mod tests {
             saw_table,
             "expected Constant::FormalTable in compiled chunk"
         );
+    }
+
+    #[test]
+    fn flat_compile_encode_and_decode_into_match_exact_bytes() {
+        let src = r#"
+            let
+              f = x: x + 1;
+              g = { a, b ? f a, ... }@args: a + b;
+              s = { x = 10; };
+              t = { inherit (s) x; };
+            in g { a = t.x; }
+        "#;
+        let ast = parse(src).unwrap();
+        let int1 = Interner::new();
+        let globals = crate::default_globals(&int1);
+        let prog = crate::compile_with_globals(&ast, src, &int1, 0, 10, &globals, &[]).unwrap();
+        let blob1 = encode_program(&prog, 10, &int1);
+
+        let mut scratch = crate::CompilerScratch::new();
+        let mut code_pool = Vec::new();
+        let mut span_pool = Vec::new();
+        let flat = crate::compile_flat_into(
+            &ast,
+            src,
+            &int1,
+            0,
+            10,
+            &globals,
+            &[],
+            &mut scratch,
+            &mut code_pool,
+            &mut span_pool,
+        )
+        .unwrap();
+        let blob2 = encode_flat_program(&flat, &code_pool, &span_pool, 10, &int1);
+        assert_eq!(
+            blob1, blob2,
+            "flat codec output must be byte-for-byte identical"
+        );
+
+        let int2 = Interner::new();
+        let mut dec_code = Vec::new();
+        let mut dec_spans = Vec::new();
+        let decoded = decode_program_into(&blob2, 50, 7, &int2, &mut dec_code, &mut dec_spans)
+            .expect("flat decode must succeed");
+        assert_eq!(decoded.chunks.len(), prog.chunks.len());
+        assert_eq!(decoded.root_chunk, 50 + (prog.root_chunk - 10));
+        assert_eq!(dec_code.len(), code_pool.len());
+        assert_eq!(dec_spans.len(), span_pool.len());
     }
 }

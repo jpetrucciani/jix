@@ -313,7 +313,8 @@ jix watch --interval-ms 150 eval -E 'import ./expr.nix'
 
 `jix lsp` runs a JSON-RPC 2.0 Nix Language Server over `stdio` powered by `jix-syntax` and `jix-ir`:
 
-- **Real-time parse, compile & `jix lint` diagnostics** with exact spans and **one-click `textDocument/codeAction` quick-fixes** (`redundant-rec`, `unused-let-binding`, `empty-let`, `unused-lambda-param`)
+- **Real-time parse, compile, `jix lint` & call-argument diagnostics** with exact spans and **one-click `textDocument/codeAction` quick-fixes** (`redundant-rec`, `unused-let-binding`, `empty-let`, `unused-lambda-param`, plus live missing required args & fuzzy misspelled-arg fixes for local lambdas and `hex`/flake callees!)
+- **IDE refactoring & inlay hints**: `textDocument/references` (shadowing-aware), `textDocument/rename` (with safe `inherit` expansion), `textDocument/inlayHint` (`let` type hints), and a 15s TTL `jixd` cache with `$/cancelRequest` support
 - **120+ Builtin hover & completion docs**: Nix type signatures, concise descriptions, and examples for `builtins.<name>` and top-level builtins (`import`, `map`, `derivation`, `fetchTarball`, etc.)
 - **Live NixOS & Home-Manager option autocomplete, hover & declaration jumps**: queries `nixosConfigurations.<host>.options` & `homeConfigurations` via warm `jixd` across dotted paths, nested attrsets, `lib.mkIf`/`lib.mkMerge`, and `home-manager.users.<user>`
 - **Flake DSL & `jpetrucciani/hex` spell support**: detects top-level `{ hex, pkgs, lib, config, ... }:` params, resolves `hex` automatically via `packages.<sys>.deps.hex` or `inputs.hex.packages.<sys>.deps.hex`, chases local `let`/`inherit` aliases (`let g = hex.k8s.gateway-api; in g.http.<Tab>`), completes call-site `{ ... }` function arguments via `builtins.functionArgs`, and jumps to definitions via `unsafeGetAttrPos`
@@ -431,18 +432,29 @@ jix log /nix/store/...-foo.drv --raw
 # Sub-15ms fuzzy package search (persistent locked-flake index + local /nix/store badges)
 jix search ripgrep --flake nixpkgs --limit 10
 
-# Smart GC disk-space analyzer & safe pruning
+# Smart GC disk-space analyzer, interactive ncdu-style TUI, & safe pruning
 jix gc --analyze
+jix gc --tui
+jix size --tui nixpkgs#hello
 jix store roots --json
 jix gc --keep-generations 5 --older-than 14d --dry-run
+
+# Direct S3 / Cloudflare R2 / MinIO & Cachix binary cache push
+jix push .#default --to s3://my-nix-cache --endpoint https://account.r2.cloudflarestorage.com --compression zstd
+jix push .#default --to cachix://my-cache --dry-run
 
 # Open exact source file & line in $EDITOR
 jix edit nixpkgs#hello
 jix edit --print .#default
 
-# Remote NixOS deployment & unified pre-flight plan
+# Remote NixOS / macOS nix-darwin deployment & unified pre-flight plan
 jix rebuild switch --flake .#server --target-host root@server
+jix rebuild switch --flake .#macbook --darwin
 jix rebuild switch --flake .#voyager --plan
+
+# NixOS / Home-Manager module (auto-starts warm jixd + direnv + jix-lsp)
+# In flake.nix: inputs.jix.nixosModules.default  or  inputs.jix.homeManagerModules.default
+# programs.jix = { enable = true; overrideDirenv = true; daemon.enable = true; };
 
 # Interactive stack-frame debugger on evaluation errors
 jix eval --debugger .#brokenAttr

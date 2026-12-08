@@ -72,7 +72,7 @@ impl<'a> ParWorker<'a> {
             ThunkClaim::Cycle | ThunkClaim::Blackholed | ThunkClaim::Contended => return None,
         };
 
-        if !self.frozen.thunk_with_stack(tid).is_empty() {
+        if self.frozen.thunk_has_with_stack(tid) {
             self.frozen.reset_thunk_on_error(tid);
             return None;
         }
@@ -216,7 +216,7 @@ impl<'a> ParWorker<'a> {
                         ParUpvalues::Closure(cid) => {
                             self.frozen.closure_upvalues(cid)[idx as usize]
                         }
-                        ParUpvalues::Thunk(tid) => self.frozen.thunk_upvalues(tid)[idx as usize],
+                        ParUpvalues::Thunk(tid) => self.frozen.thunk_upvalue(tid, idx as usize),
                     };
                     self.reg_stack[base + dst as usize] = v;
                 }

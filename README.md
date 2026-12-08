@@ -44,7 +44,7 @@ nix run github:jpetrucciani/jix -- --help
 nix profile install github:jpetrucciani/jix
 ```
 
-Or add it as a flake input (`inputs.jix.url = "github:jpetrucciani/jix";`) and use `jix.packages.${system}.default` or `jix.overlays.default`.
+Or add it as a flake input (`inputs.jix.url = "github:jpetrucciani/jix";`) and use `jix.packages.${system}.default`, `jix.overlays.default`, **`jix.nixosModules.default`**, or **`jix.homeManagerModules.default`** (which install `jix` + `jix-lsp`, hook `use jix` into `direnv`, and optionally run an always-warm `jixd` user service via systemd / launchd!).
 
 ### From [`jpetrucciani/nix`](https://github.com/jpetrucciani/nix)
 
@@ -226,7 +226,7 @@ jix eval-jobs -j 8 .#packages.x86_64-linux
 ### 8. Interactive `jix repl` & Integrated `jix lsp` (with Live Evaluated Hover!)
 
 - **`jix repl` & `jix eval --debugger`**: Persistent warm VM REPL with **Tab completion** (commands, file paths, builtins, keywords, local bindings, and live dotted attrsets like `pkgs.lib.<Tab>`), persistent history, `x = expr` bindings, `:l <nixpkgs>`, `:lf .`, `:b`, and `:diff a | b`; plus **`jix eval --debugger`** to drop straight into an interactive frame-inspector (`:bt`, `:up`, `:down`, `:locals`, `:p <expr>`) on any runtime error or infinite recursion (zero overhead when off).
-- **`jix lsp` (also installed as `jix-lsp`)**: Built-in JSON-RPC 2.0 Nix Language Server over stdio powered by `jix-syntax`, `jix-ir`, and warm `jixd` — providing real-time parse, compile, and **`jix lint` diagnostics with one-click `codeAction` quick-fixes**, **120+ Nix builtin docs**, **live NixOS & Home-Manager option autocomplete/hover**, **flake DSL & `jpetrucciani/hex` spell support** (auto-resolving `{ hex, ... }:` via flake inputs + `.jix-lsp.toml` overrides, chasing local `let` aliases, completing call-site `{ ... }` function args via `builtins.functionArgs`, and jumping to definitions via `unsafeGetAttrPos`), flake input go-to-definition (`flake.nix` ↔ `flake.lock`), document formatting, workspace symbols, and **live evaluated hover**. Nix packages bundle a `jix-lsp` symlink for zero-wrapper VS Code (`"nix.serverPath": "jix-lsp"`) and Zed integration — see [docs/FEATURES.md](docs/FEATURES.md).
+- **`jix lsp` (also installed as `jix-lsp`)**: Built-in JSON-RPC 2.0 Nix Language Server over stdio powered by `jix-syntax`, `jix-ir`, and warm `jixd` (with a 15s TTL cache & `$/cancelRequest`) — providing real-time parse, compile, **`jix lint`**, and **missing/unexpected/misspelled call-argument diagnostics with one-click `codeAction` quick-fixes**, **120+ Nix builtin docs**, **live NixOS & Home-Manager option autocomplete/hover**, **flake DSL & `jpetrucciani/hex` spell support** (auto-resolving `{ hex, ... }:` via flake inputs + `.jix-lsp.toml` overrides, chasing local `let` aliases, completing call-site `{ ... }` function args via `builtins.functionArgs`, and jumping to definitions via `unsafeGetAttrPos`), **`references`, `rename` (with safe `inherit` expansion), `inlayHint`**, flake input go-to-definition (`flake.nix` ↔ `flake.lock`), document formatting, workspace symbols, and **live evaluated hover**. Nix packages bundle a `jix-lsp` symlink for zero-wrapper VS Code (`"nix.serverPath": "jix-lsp"`) and Zed integration — see [docs/FEATURES.md](docs/FEATURES.md).
 
 ---
 
@@ -272,13 +272,13 @@ Built-in rules: `unused-let-binding`, `unused-lambda-param`, `redundant-rec`, `u
 ### 12. Daily-Driver NixOS & Store Superpowers (`rebuild`, `diff-closures`, `gc`, `search`, `log`, `edit`, Live `nom` TUI)
 
 - **Multi-target `jix build .#a .#b .#c`**: Evaluates all targets in a single shared VM, deduplicates `.drv` uploads, builds in parallel inside one unified live `nom` TUI (with smooth 125ms ticking spinner during silent LTO/link phases), and writes `result`, `result-1`, `result-2`... symlinks.
-- **`jix rebuild [switch|boot|test|build|dry-build] --flake .#<host> [--target-host user@host] [--plan]`**: Full local or remote NixOS rebuild workflow with 100% bit-for-bit `toplevel` hash parity, unified pre-flight `--plan` (`cache-status` + `diff-closures`), live `nom` TUI build, automatic failure log extraction, parallel `ssh-ng://` remote closure push, post-build `diff-closures`, and `switch-to-configuration`.
+- **`jix rebuild [switch|boot|test|build|dry-build] --flake .#<host> [--target-host user@host] [--darwin] [--plan]`**: Full local or remote NixOS & macOS `nix-darwin` rebuild workflow with 100% bit-for-bit `toplevel` hash parity, unified pre-flight `--plan` (`cache-status` + `diff-closures`), live `nom` TUI build, automatic failure log extraction, parallel `ssh-ng://` remote closure push, post-build `diff-closures`, and `switch-to-configuration` / `darwin-rebuild`.
 - **`jix diff-closures [old] <new>`**: `nvd`/`dix`-style closure package version diff (`[A]`/`[R]`/`[U]`/`[D]`/`[C]` + unpacked size delta) walked natively via `nix-daemon`.
 - **`jix log <target>` + Automatic Failure Diagnosis**: Reads local `/nix/var/log/nix/drvs/` logs (plain/`.bz2`/`.gz`, `nix log` fallback) with `--tail N`, and automatically prints the failing Nix phase + highlighted root error lines when a build fails.
 - **`jix search <query>`**: Sub-15ms fuzzy package search backed by a persistent locked-flake index with instant `/nix/store` presence indicators.
-- **`jix gc --analyze` & `jix store roots`**: Ranks every GC root (including `.direnv/jix-gcroots/` & system profiles) by total & **unique reclaimable GB**, flags broken/stale roots, and supports safe `--keep-generations N` / `--older-than Nd` / `--dry-run` pruning.
+- **`jix gc --analyze` / `jix gc --tui` & `jix size --tui`**: Ranks every GC root (including `.direnv/jix-gcroots/` & system profiles) by total & **unique reclaimable GB**, flags broken/stale roots, supports safe `--keep-generations N` / `--older-than Nd` / `--dry-run` pruning, and includes an interactive `ncdu`-style TUI for both GC roots and closure bloat!
 - **`jix edit <installable>`**: Jumps straight to a package or flake attribute's exact file & line in `$EDITOR` via `meta.position` / `unsafeGetAttrPos` (`--print` for scripting).
-- **`jix flake update --why-changed`** & **`jix push <target> --to ssh-ng://user@host`**: See exact root-cause rebuild diffs on lock updates, and push missing closures over native `ssh-ng://`.
+- **`jix flake update --why-changed`** & **`jix push <target> --to <ssh-ng://|s3://|cachix://>`**: See exact root-cause rebuild diffs on lock updates, and push missing closures over native `ssh-ng://`, S3/R2/MinIO (`--endpoint`, SigV4, zstd/xz), or `cachix://`.
 
 ---
 

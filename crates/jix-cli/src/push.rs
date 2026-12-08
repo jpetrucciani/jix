@@ -1,31 +1,260 @@
 //! Parallel binary cache / remote Nix store push (`jix push`).
 //!
-//! Collects a derivation's output (or full transitive closure via `collect_drv_closure`),
-//! checks `is_valid_path` on the destination store (`ssh-ng://...`, `unix://...`, etc.),
-//! and streams missing local `/nix/store/...` paths as framed NARs via `add_path_to_store`
-//! using bounded parallel workers.
+//! Supports four destination families:
+//! - Local / remote Nix daemon (`ssh-ng://...`, `unix://...`, `daemon`) via framed `wopAddToStore`
+//! - S3-compatible object stores (`s3://<bucket>[/<prefix>]`, including AWS S3, Cloudflare R2,
+//!   and MinIO via `--endpoint <URL>`) using pure-Rust NAR serialization, `zstd`/`xz`/uncompressed
+//!   compression, `.narinfo` generation, AWS SigV4 signing (`sha2`), and `curl` HEAD/PUT
+//! - Cachix binary caches (`cachix://<cache-name>`) via the Cachix HTTP API + `CACHIX_AUTH_TOKEN`
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
-use std::time::Instant;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use jix_vm::{JixConfig, NixDaemonClient, Vm, collect_drv_closure, load_drv};
+use clap::ValueEnum;
+use jix_vm::{JixConfig, NixDaemonClient, PathInfo, Vm, collect_drv_closure, load_drv};
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 
-/// Push a derivation's outputs (and optionally its full closure) to `to_store`.
-pub fn run_push(
-    vm: &Vm,
-    root_drv: &str,
-    to_store: &str,
-    include_deps: bool,
-) -> Result<String, String> {
-    let targets = collect_push_targets(vm, root_drv, include_deps)?;
+const NIX_B32_CHARS: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+
+/// Compression algorithm for binary cache NAR uploads (`s3://` and `cachix://`).
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PushCompression {
+    #[default]
+    Zstd,
+    Xz,
+    None,
+}
+
+impl PushCompression {
+    pub fn as_narinfo_str(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Xz => "xz",
+            Self::None => "none",
+        }
+    }
+
+    pub fn file_ext(self) -> &'static str {
+        match self {
+            Self::Zstd => "nar.zst",
+            Self::Xz => "nar.xz",
+            Self::None => "nar",
+        }
+    }
+}
+
+/// Options controlling `jix push` across Nix daemon, S3, and Cachix targets.
+#[derive(Clone, Debug)]
+pub struct PushOptions {
+    pub to: String,
+    pub include_deps: bool,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub compression: PushCompression,
+    pub secret_key_file: Option<PathBuf>,
+    pub dry_run: bool,
+}
+
+impl PushOptions {
+    pub fn for_daemon(to: String, include_deps: bool) -> Self {
+        Self {
+            to,
+            include_deps,
+            endpoint: None,
+            region: None,
+            compression: PushCompression::Zstd,
+            secret_key_file: None,
+            dry_run: false,
+        }
+    }
+}
+
+/// Parsed `s3://<bucket>[/<prefix>]` binary cache destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3Target {
+    pub bucket: String,
+    pub prefix: String,
+    pub region: String,
+    pub endpoint: Option<String>,
+}
+
+impl S3Target {
+    /// Join a cache-relative object key (`<hash>.narinfo`, `nar/<hash>.nar.zst`) with optional prefix.
+    pub fn object_key(&self, rel: &str) -> String {
+        let rel = rel.trim_start_matches('/');
+        if self.prefix.is_empty() {
+            rel.to_owned()
+        } else {
+            format!("{}/{rel}", self.prefix)
+        }
+    }
+
+    /// Build `(full_url, host_header, canonical_uri)` for an S3 object key.
+    ///
+    /// Uses path-style addressing when a custom `--endpoint` is configured (Cloudflare R2, MinIO,
+    /// custom S3 gateways) and virtual-hosted style for standard AWS S3.
+    pub fn object_url_parts(&self, key: &str) -> Result<(String, String, String), String> {
+        let encoded_key = aws_uri_encode_path(key);
+        if let Some(ref ep) = self.endpoint {
+            let trimmed = ep.trim().trim_end_matches('/');
+            let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+                format!("invalid --endpoint URL '{ep}' (expected http:// or https://)")
+            })?;
+            let (host, base_path) = match rest.split_once('/') {
+                Some((h, p)) => (h.to_owned(), p.trim_matches('/').to_owned()),
+                None => (rest.to_owned(), String::new()),
+            };
+            if host.is_empty() {
+                return Err(format!("missing host in --endpoint URL '{ep}'"));
+            }
+            let enc_bucket = aws_uri_encode_segment(&self.bucket);
+            let canonical_uri = if base_path.is_empty() {
+                format!("/{enc_bucket}/{encoded_key}")
+            } else {
+                format!(
+                    "/{}/{enc_bucket}/{encoded_key}",
+                    aws_uri_encode_path(&base_path)
+                )
+            };
+            let url = format!("{scheme}://{host}{canonical_uri}");
+            Ok((url, host, canonical_uri))
+        } else {
+            let host = format!("{}.s3.{}.amazonaws.com", self.bucket, self.region);
+            let canonical_uri = format!("/{encoded_key}");
+            let url = format!("https://{host}{canonical_uri}");
+            Ok((url, host, canonical_uri))
+        }
+    }
+}
+
+/// Parsed `cachix://<cache-name>` binary cache destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachixTarget {
+    pub cache_name: String,
+    pub api_base: String,
+}
+
+/// Resolved push destination family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushTarget {
+    NixDaemon(String),
+    S3(S3Target),
+    Cachix(CachixTarget),
+}
+
+/// Parse an `s3://<bucket>[/<prefix>][?region=...&endpoint=...]` URI.
+pub fn parse_s3_uri(
+    raw: &str,
+    cli_endpoint: Option<&str>,
+    cli_region: Option<&str>,
+) -> Result<S3Target, String> {
+    let rest = raw
+        .trim()
+        .strip_prefix("s3://")
+        .ok_or_else(|| format!("not an s3:// URI: '{raw}'"))?;
+    let (path_part, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+    let path_part = path_part.trim_start_matches('/');
+    let (bucket, prefix) = match path_part.split_once('/') {
+        Some((b, p)) => (b.trim(), p.trim_matches('/')),
+        None => (path_part.trim(), ""),
+    };
+    if bucket.is_empty() || bucket.chars().any(char::is_whitespace) {
+        return Err(format!("invalid S3 bucket name in '{raw}'"));
+    }
+
+    let mut query_region: Option<String> = None;
+    let mut query_endpoint: Option<String> = None;
+    for kv in query_part.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = kv.split_once('=') {
+            match k {
+                "region" if !v.is_empty() => query_region = Some(v.to_owned()),
+                "endpoint" if !v.is_empty() => query_endpoint = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+    }
+
+    let endpoint = cli_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(query_endpoint);
+
+    let region = cli_region
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(query_region)
+        .or_else(|| {
+            std::env::var("AWS_REGION")
+                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "us-east-1".to_owned());
+
+    Ok(S3Target {
+        bucket: bucket.to_owned(),
+        prefix: prefix.to_owned(),
+        region,
+        endpoint,
+    })
+}
+
+/// Parse a `cachix://<cache-name>` URI.
+pub fn parse_cachix_uri(raw: &str) -> Result<CachixTarget, String> {
+    let rest = raw
+        .trim()
+        .strip_prefix("cachix://")
+        .ok_or_else(|| format!("not a cachix:// URI: '{raw}'"))?;
+    let name = rest.trim_matches('/');
+    if name.is_empty()
+        || name.contains('/')
+        || name.chars().any(char::is_whitespace)
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "invalid Cachix cache name in '{raw}' (expected 'cachix://<cache-name>')"
+        ));
+    }
+    Ok(CachixTarget {
+        cache_name: name.to_owned(),
+        api_base: "https://cachix.org".to_owned(),
+    })
+}
+
+/// Classify a `--to` URI into `S3`, `Cachix`, or `NixDaemon`.
+pub fn parse_push_target(opts: &PushOptions) -> Result<PushTarget, String> {
+    let trimmed = opts.to.trim();
+    if trimmed.starts_with("s3://") {
+        Ok(PushTarget::S3(parse_s3_uri(
+            trimmed,
+            opts.endpoint.as_deref(),
+            opts.region.as_deref(),
+        )?))
+    } else if trimmed.starts_with("cachix://") {
+        Ok(PushTarget::Cachix(parse_cachix_uri(trimmed)?))
+    } else {
+        Ok(PushTarget::NixDaemon(trimmed.to_owned()))
+    }
+}
+
+/// Push a derivation's outputs (and optionally its full closure) using `opts`.
+pub fn run_push(vm: &Vm, root_drv: &str, opts: &PushOptions) -> Result<String, String> {
+    let targets = collect_push_targets(vm, root_drv, opts.include_deps)?;
     if targets.is_empty() {
         return Err(format!("derivation '{root_drv}' has no output store paths"));
     }
     let paths: Vec<String> = targets.into_iter().map(|(p, _)| p).collect();
-    push_store_paths(&paths, to_store, &vm.config)
+    push_store_paths_with_options(&paths, opts, &vm.config)
 }
 
 /// Push the runtime closure of a realized output path (`out_path`) to `to_store`, falling back
@@ -59,9 +288,60 @@ pub fn push_store_paths(
     to_store: &str,
     cfg: &JixConfig,
 ) -> Result<String, String> {
-    let t0 = Instant::now();
+    let opts = PushOptions::for_daemon(to_store.to_owned(), true);
+    push_store_paths_with_options(paths, &opts, cfg)
+}
+
+/// Dispatch store path pushing to Nix daemon, S3 binary cache, or Cachix.
+pub fn push_store_paths_with_options(
+    paths: &[String],
+    opts: &PushOptions,
+    cfg: &JixConfig,
+) -> Result<String, String> {
     if paths.is_empty() {
         return Err("no store paths to push".to_owned());
+    }
+    match parse_push_target(opts)? {
+        PushTarget::NixDaemon(to_store) => push_via_daemon(paths, &to_store, opts.dry_run, cfg),
+        PushTarget::S3(s3) => push_via_s3(paths, &s3, opts, cfg),
+        PushTarget::Cachix(cachix) => push_via_cachix(paths, &cachix, opts, cfg),
+    }
+}
+
+fn push_via_daemon(
+    paths: &[String],
+    to_store: &str,
+    dry_run: bool,
+    cfg: &JixConfig,
+) -> Result<String, String> {
+    let t0 = Instant::now();
+
+    if dry_run {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::with_capacity(paths.len());
+        let mut skipped_unbuilt = 0usize;
+        for p in paths {
+            if seen.insert(p.as_str()) {
+                if Path::new(p).exists() {
+                    unique.push(p.clone());
+                } else {
+                    skipped_unbuilt += 1;
+                }
+            }
+        }
+        let mut out = String::new();
+        let _ = writeln!(out, "jix push --dry-run -> {to_store}");
+        let _ = writeln!(out, "  would_upload:    {} path(s)", unique.len());
+        if skipped_unbuilt > 0 {
+            let _ = writeln!(out, "  skipped_unbuilt: {skipped_unbuilt}");
+        }
+        for p in unique.iter().take(20) {
+            let _ = writeln!(out, "    - {p}");
+        }
+        if unique.len() > 20 {
+            let _ = writeln!(out, "    ... and {} more", unique.len() - 20);
+        }
+        return Ok(out);
     }
 
     // 1. Single-connection remote validity check for the whole candidate set
@@ -105,8 +385,6 @@ pub fn push_store_paths(
         uploaded = 1;
     } else if missing_local.len() > 1 {
         drop(remote);
-        // Bound concurrent connections to 4 so SSH / daemon isn't overwhelmed while still
-        // parallelizing NAR serialization and network streaming.
         let num_workers = missing_local.len().min(4);
         let chunk_size = missing_local.len().div_ceil(num_workers);
         let chunks: Vec<&[String]> = missing_local.chunks(chunk_size).collect();
@@ -150,6 +428,1216 @@ pub fn push_store_paths(
     Ok(out)
 }
 
+// ============================================================================
+// Pure-Rust NAR serialization, compression & `.narinfo` generation
+// ============================================================================
+
+fn write_nar_bytes<W: Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
+    w.write_all(&(bytes.len() as u64).to_le_bytes())?;
+    w.write_all(bytes)?;
+    let pad = (8 - (bytes.len() % 8)) % 8;
+    if pad > 0 {
+        let zeros = [0u8; 8];
+        w.write_all(&zeros[..pad])?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn write_nar_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
+    write_nar_bytes(w, s.as_bytes())
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    (meta.permissions().mode() & 0o111) != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn dump_nar_node<W: Write>(w: &mut W, path: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let ft = meta.file_type();
+
+    write_nar_str(w, "(")?;
+    write_nar_str(w, "type")?;
+
+    if ft.is_symlink() {
+        write_nar_str(w, "symlink")?;
+        write_nar_str(w, "target")?;
+        let target = std::fs::read_link(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            write_nar_bytes(w, target.as_os_str().as_bytes())?;
+        }
+        #[cfg(not(unix))]
+        {
+            write_nar_str(w, &target.to_string_lossy())?;
+        }
+    } else if ft.is_file() {
+        write_nar_str(w, "regular")?;
+        if is_executable(&meta) {
+            write_nar_str(w, "executable")?;
+            write_nar_str(w, "")?;
+        }
+        write_nar_str(w, "contents")?;
+        let data = std::fs::read(path)?;
+        write_nar_bytes(w, &data)?;
+    } else if ft.is_dir() {
+        write_nar_str(w, "directory")?;
+        let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let fname = entry.file_name();
+            #[cfg(unix)]
+            let name_bytes = {
+                use std::os::unix::ffi::OsStrExt;
+                fname.as_bytes().to_vec()
+            };
+            #[cfg(not(unix))]
+            let name_bytes = fname.to_string_lossy().into_owned().into_bytes();
+            entries.push((name_bytes, entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name_bytes, child_path) in entries {
+            write_nar_str(w, "entry")?;
+            write_nar_str(w, "(")?;
+            write_nar_str(w, "name")?;
+            write_nar_bytes(w, &name_bytes)?;
+            write_nar_str(w, "node")?;
+            dump_nar_node(w, &child_path)?;
+            write_nar_str(w, ")")?;
+        }
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported file type in NAR dump: '{}'", path.display()),
+        ));
+    }
+
+    write_nar_str(w, ")")?;
+    Ok(())
+}
+
+/// Serialize a filesystem path to canonical Nix Archive (NAR) bytes in pure safe Rust.
+pub fn serialize_nar(path: &Path) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(4096);
+    write_nar_str(&mut buf, "nix-archive-1")?;
+    dump_nar_node(&mut buf, path)?;
+    Ok(buf)
+}
+
+/// Encode raw hash bytes in Nix's reversed-order base32 alphabet (`0-9a-df-np-sv-z`).
+pub fn encode_nix_base32(bytes: &[u8]) -> String {
+    let len = (bytes.len() * 8).div_ceil(5);
+    let mut out = String::with_capacity(len);
+    for n in (0..len).rev() {
+        let b = n * 5;
+        let i = b / 8;
+        let j = b % 8;
+        let mut c = (bytes[i] >> j) as usize;
+        if i + 1 < bytes.len() && j > 3 {
+            c |= (bytes[i + 1] as usize) << (8 - j);
+        }
+        out.push(NIX_B32_CHARS[c & 0x1f] as char);
+    }
+    out
+}
+
+pub fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    let digest = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    bytes_to_hex(&sha256_bytes(data))
+}
+
+/// Compress NAR bytes via `zstd` or `xz` CLI, falling back gracefully to uncompressed `none`
+/// if the external compressor binary is unavailable.
+pub fn compress_nar_bytes(
+    nar_bytes: &[u8],
+    requested: PushCompression,
+) -> Result<(Vec<u8>, PushCompression), String> {
+    let (prog, args): (&str, &[&str]) = match requested {
+        PushCompression::None => return Ok((nar_bytes.to_vec(), PushCompression::None)),
+        PushCompression::Zstd => ("zstd", &["-c", "-q", "-T0"]),
+        PushCompression::Xz => ("xz", &["-c", "-q"]),
+    };
+
+    let mut child = match Command::new(prog)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            eprintln!(
+                "warning: '{prog}' not found on PATH; falling back to uncompressed NAR upload"
+            );
+            return Ok((nar_bytes.to_vec(), PushCompression::None));
+        }
+        Err(e) => return Err(format!("failed spawning '{prog}': {e}")),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(nar_bytes)
+            .map_err(|e| format!("failed writing NAR to '{prog}': {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for '{prog}': {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("'{prog}' compression failed: {}", stderr.trim()));
+    }
+    Ok((output.stdout, requested))
+}
+
+/// Metadata required to render a Nix binary cache `.narinfo` document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NarInfo {
+    pub store_path: String,
+    pub url: String,
+    pub compression: PushCompression,
+    pub file_hash_nix32: String,
+    pub file_size: u64,
+    pub nar_hash_nix32: String,
+    pub nar_size: u64,
+    /// Full `/nix/store/<hash>-<name>` reference paths.
+    pub references: Vec<String>,
+    /// Optional deriver path (`/nix/store/<hash>-<name>.drv` or basename).
+    pub deriver: Option<String>,
+    /// Optional Nix Ed25519 signature (`<key-name>:<base64-sig>`).
+    pub sig: Option<String>,
+}
+
+/// Compute the canonical Nix narinfo signing fingerprint:
+/// `1;<store_path>;sha256:<nar_hash_nix32>;<nar_size>;<comma-separated sorted full ref paths>`.
+#[allow(dead_code)]
+pub fn narinfo_fingerprint(info: &NarInfo) -> String {
+    let sorted_refs: BTreeSet<&str> = info.references.iter().map(String::as_str).collect();
+    let refs_joined: Vec<&str> = sorted_refs.into_iter().collect();
+    format!(
+        "1;{};sha256:{};{};{}",
+        info.store_path,
+        info.nar_hash_nix32,
+        info.nar_size,
+        refs_joined.join(",")
+    )
+}
+
+/// Format a `.narinfo` document compliant with Nix binary caches (`cache.nixos.org`, S3, R2, MinIO).
+pub fn format_narinfo(info: &NarInfo) -> String {
+    let mut ref_basenames: BTreeSet<&str> = BTreeSet::new();
+    for r in &info.references {
+        let base = r.strip_prefix("/nix/store/").unwrap_or(r.as_str());
+        if !base.is_empty() {
+            ref_basenames.insert(base);
+        }
+    }
+    let refs_line: Vec<&str> = ref_basenames.into_iter().collect();
+
+    let mut out = String::new();
+    let _ = writeln!(out, "StorePath: {}", info.store_path);
+    let _ = writeln!(out, "URL: {}", info.url);
+    let _ = writeln!(out, "Compression: {}", info.compression.as_narinfo_str());
+    let _ = writeln!(out, "FileHash: sha256:{}", info.file_hash_nix32);
+    let _ = writeln!(out, "FileSize: {}", info.file_size);
+    let _ = writeln!(out, "NarHash: sha256:{}", info.nar_hash_nix32);
+    let _ = writeln!(out, "NarSize: {}", info.nar_size);
+    if refs_line.is_empty() {
+        let _ = writeln!(out, "References: ");
+    } else {
+        let _ = writeln!(out, "References: {}", refs_line.join(" "));
+    }
+    if let Some(ref drv) = info.deriver
+        && !drv.is_empty()
+    {
+        let base = drv.strip_prefix("/nix/store/").unwrap_or(drv.as_str());
+        let _ = writeln!(out, "Deriver: {base}");
+    }
+    if let Some(ref sig) = info.sig
+        && !sig.is_empty()
+    {
+        let _ = writeln!(out, "Sig: {sig}");
+    }
+    out
+}
+
+/// Validate a Nix secret key file (`<key-name>:<base64-secret>`) and extract `<key-name>`.
+pub fn parse_nix_secret_key_name(contents: &str) -> Result<String, String> {
+    let trimmed = contents.trim();
+    let (name, secret) = trimmed.split_once(':').ok_or_else(|| {
+        "invalid Nix secret key format (expected '<key-name>:<base64-secret>')".to_owned()
+    })?;
+    if name.trim().is_empty() || secret.trim().is_empty() {
+        return Err(
+            "invalid Nix secret key format (both key name and base64 secret must be non-empty)"
+                .to_owned(),
+        );
+    }
+    Ok(name.trim().to_owned())
+}
+
+/// Sign a local store path using `nix store sign --key-file <path>` and read back the
+/// matching `<key-name>:<sig>` signature from `nix path-info --json`.
+fn sign_store_path_with_key_file(
+    store_path: &str,
+    key_file: &Path,
+    expected_key_name: &str,
+) -> Result<String, String> {
+    let sign_out = Command::new("nix")
+        .args(["store", "sign", "--key-file"])
+        .arg(key_file)
+        .arg(store_path)
+        .output()
+        .map_err(|e| format!("failed to execute `nix store sign`: {e}"))?;
+    if !sign_out.status.success() {
+        let err = String::from_utf8_lossy(&sign_out.stderr);
+        return Err(format!(
+            "`nix store sign` failed for '{store_path}': {}",
+            err.trim()
+        ));
+    }
+
+    let info_out = Command::new("nix")
+        .args(["path-info", "--json", store_path])
+        .output()
+        .map_err(|e| format!("failed to query signatures via `nix path-info --json`: {e}"))?;
+    if !info_out.status.success() {
+        let err = String::from_utf8_lossy(&info_out.stderr);
+        return Err(format!(
+            "`nix path-info --json` failed for '{store_path}': {}",
+            err.trim()
+        ));
+    }
+
+    let parsed: serde_json::Value = serde_json::from_slice(&info_out.stdout)
+        .map_err(|e| format!("failed parsing `nix path-info --json`: {e}"))?;
+    let sigs_val = if let Some(obj) = parsed.as_object() {
+        obj.get(store_path)
+            .and_then(|v| v.get("signatures"))
+            .or_else(|| obj.values().next().and_then(|v| v.get("signatures")))
+    } else if let Some(arr) = parsed.as_array() {
+        arr.first().and_then(|v| v.get("signatures"))
+    } else {
+        None
+    };
+
+    let prefix = format!("{expected_key_name}:");
+    if let Some(arr) = sigs_val.and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && s.starts_with(&prefix)
+            {
+                return Ok(s.to_owned());
+            }
+        }
+    }
+    Err(format!(
+        "signature for key '{expected_key_name}' not found after signing '{store_path}'"
+    ))
+}
+
+struct PreparedArtifact {
+    store_hash: String,
+    nar_info: NarInfo,
+    compressed_nar: Vec<u8>,
+}
+
+fn prepare_store_artifact(
+    store_path: &str,
+    path_info: Option<&PathInfo>,
+    compression: PushCompression,
+    secret_key: Option<(&Path, &str)>,
+) -> Result<PreparedArtifact, String> {
+    let store_hash = extract_store_hash(store_path)
+        .ok_or_else(|| format!("invalid /nix/store path '{store_path}'"))?
+        .to_owned();
+
+    let nar_bytes = serialize_nar(Path::new(store_path))
+        .map_err(|e| format!("failed serializing NAR for '{store_path}': {e}"))?;
+    let nar_size = nar_bytes.len() as u64;
+    let nar_hash_nix32 = encode_nix_base32(&sha256_bytes(&nar_bytes));
+
+    let (compressed_nar, actual_comp) = compress_nar_bytes(&nar_bytes, compression)?;
+    let file_size = compressed_nar.len() as u64;
+    let file_hash_nix32 = encode_nix_base32(&sha256_bytes(&compressed_nar));
+    let url = format!("nar/{file_hash_nix32}.{}", actual_comp.file_ext());
+
+    let references = path_info
+        .map(|pi| pi.references.clone())
+        .unwrap_or_default();
+    let deriver = path_info
+        .map(|pi| pi.deriver.clone())
+        .filter(|d| !d.is_empty());
+
+    let sig = if let Some((key_file, key_name)) = secret_key {
+        Some(sign_store_path_with_key_file(
+            store_path, key_file, key_name,
+        )?)
+    } else {
+        None
+    };
+
+    let nar_info = NarInfo {
+        store_path: store_path.to_owned(),
+        url,
+        compression: actual_comp,
+        file_hash_nix32,
+        file_size,
+        nar_hash_nix32,
+        nar_size,
+        references,
+        deriver,
+        sig,
+    };
+
+    Ok(PreparedArtifact {
+        store_hash,
+        nar_info,
+        compressed_nar,
+    })
+}
+
+// ============================================================================
+// AWS Signature Version 4 (HMAC-SHA256 using `sha2`)
+// ============================================================================
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 built directly on `sha2::Sha256`.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = sha256_bytes(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let outer_digest = outer.finalize();
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_digest);
+    out
+}
+
+/// URI-encode a single path segment per AWS SigV4 rules (unreserved: `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).
+pub fn aws_uri_encode_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// URI-encode an S3 key path, preserving `/` separators.
+pub fn aws_uri_encode_path(path: &str) -> String {
+    path.split('/')
+        .map(aws_uri_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Convert UNIX epoch seconds into `(amz_date "YYYYMMDDTHHMMSSZ", date_stamp "YYYYMMDD")` in UTC.
+pub fn format_amz_date_utc(unix_secs: u64) -> (String, String) {
+    let secs_of_day = unix_secs % 86_400;
+    let days = (unix_secs / 86_400) as i64;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar, UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    let date_stamp = format!("{year:04}{month:02}{day:02}");
+    let amz_date = format!("{date_stamp}T{hour:02}{minute:02}{second:02}Z");
+    (amz_date, date_stamp)
+}
+
+#[derive(Clone, Debug)]
+pub struct AwsCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+impl AwsCredentials {
+    pub fn from_env() -> Result<Self, String> {
+        let access_key_id = std::env::var("AWS_ACCESS_KEY_ID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "AWS_ACCESS_KEY_ID environment variable is required to push to s3://".to_owned()
+            })?;
+        let secret_access_key = std::env::var("AWS_SECRET_ACCESS_KEY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "AWS_SECRET_ACCESS_KEY environment variable is required to push to s3://".to_owned()
+            })?;
+        let session_token = std::env::var("AWS_SESSION_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Ok(Self {
+            access_key_id,
+            secret_access_key,
+            session_token,
+        })
+    }
+}
+
+/// Signed AWS SigV4 request headers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SigV4Headers {
+    pub authorization: String,
+    pub amz_date: String,
+    pub payload_sha256: String,
+    pub signature_hex: String,
+    pub canonical_request: String,
+    pub string_to_sign: String,
+}
+
+/// Sign an AWS S3 HTTP request using Signature Version 4 (`AWS4-HMAC-SHA256`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_aws_sigv4(
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    region: &str,
+    service: &str,
+    creds: &AwsCredentials,
+    amz_date: &str,
+    payload_sha256_hex: &str,
+) -> SigV4Headers {
+    let date_stamp = amz_date.get(..8).unwrap_or(amz_date);
+
+    let mut header_pairs: Vec<(&str, String)> = vec![
+        ("host", host.trim().to_owned()),
+        ("x-amz-content-sha256", payload_sha256_hex.to_owned()),
+        ("x-amz-date", amz_date.to_owned()),
+    ];
+    if let Some(ref tok) = creds.session_token {
+        header_pairs.push(("x-amz-security-token", tok.clone()));
+    }
+    header_pairs.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut canonical_headers = String::new();
+    let mut signed_header_names = Vec::with_capacity(header_pairs.len());
+    for (k, v) in &header_pairs {
+        let _ = writeln!(canonical_headers, "{k}:{v}");
+        signed_header_names.push(*k);
+    }
+    let signed_headers = signed_header_names.join(";");
+
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256_hex}"
+    );
+    let canonical_req_hash = sha256_hex(canonical_request.as_bytes());
+    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_req_hash}");
+
+    let mut k_secret = Vec::with_capacity(4 + creds.secret_access_key.len());
+    k_secret.extend_from_slice(b"AWS4");
+    k_secret.extend_from_slice(creds.secret_access_key.as_bytes());
+
+    let k_date = hmac_sha256(&k_secret, date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature_hex = bytes_to_hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature_hex}",
+        creds.access_key_id
+    );
+
+    SigV4Headers {
+        authorization,
+        amz_date: amz_date.to_owned(),
+        payload_sha256: payload_sha256_hex.to_owned(),
+        signature_hex,
+        canonical_request,
+        string_to_sign,
+    }
+}
+
+fn current_amz_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_amz_date_utc(secs).0
+}
+
+fn s3_head_exists(s3: &S3Target, creds: &AwsCredentials, rel_key: &str) -> Result<bool, String> {
+    let key = s3.object_key(rel_key);
+    let (url, host, canonical_uri) = s3.object_url_parts(&key)?;
+    let empty_sha = sha256_hex(&[]);
+    let amz_date = current_amz_date();
+    let sig = sign_aws_sigv4(
+        "HEAD",
+        &host,
+        &canonical_uri,
+        "",
+        &s3.region,
+        "s3",
+        creds,
+        &amz_date,
+        &empty_sha,
+    );
+
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-I", "-o", "/dev/null", "-w", "%{http_code}"])
+        .args(["-H", &format!("Host: {host}")])
+        .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
+        .args([
+            "-H",
+            &format!("x-amz-content-sha256: {}", sig.payload_sha256),
+        ])
+        .args(["-H", &format!("Authorization: {}", sig.authorization)]);
+    if let Some(ref tok) = creds.session_token {
+        cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
+    }
+    cmd.arg(&url);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed running `curl` for S3 HEAD '{url}': {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("S3 HEAD '{url}' failed: {}", stderr.trim()));
+    }
+    let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    match code.as_str() {
+        "200" => Ok(true),
+        "404" => Ok(false),
+        other => Err(format!("S3 HEAD '{url}' returned unexpected HTTP {other}")),
+    }
+}
+
+fn s3_put_object(
+    s3: &S3Target,
+    creds: &AwsCredentials,
+    rel_key: &str,
+    body: &[u8],
+    content_type: &str,
+) -> Result<(), String> {
+    let key = s3.object_key(rel_key);
+    let (url, host, canonical_uri) = s3.object_url_parts(&key)?;
+    let payload_sha = sha256_hex(body);
+    let amz_date = current_amz_date();
+    let sig = sign_aws_sigv4(
+        "PUT",
+        &host,
+        &canonical_uri,
+        "",
+        &s3.region,
+        "s3",
+        creds,
+        &amz_date,
+        &payload_sha,
+    );
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "-X",
+        "PUT",
+        "--data-binary",
+        "@-",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code}",
+    ])
+    .args(["-H", &format!("Host: {host}")])
+    .args(["-H", &format!("Content-Type: {content_type}")])
+    .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
+    .args([
+        "-H",
+        &format!("x-amz-content-sha256: {}", sig.payload_sha256),
+    ])
+    .args(["-H", &format!("Authorization: {}", sig.authorization)]);
+    if let Some(ref tok) = creds.session_token {
+        cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
+    }
+    cmd.arg(&url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed spawning `curl` for S3 PUT '{url}': {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(body)
+            .map_err(|e| format!("failed streaming body to `curl` for '{url}': {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for `curl` on '{url}': {e}"))?;
+    let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.status.success() || !code.starts_with('2') {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "S3 PUT '{url}' failed (HTTP {code}): {}",
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn query_local_path_infos(paths: &[String], cfg: &JixConfig) -> HashMap<String, PathInfo> {
+    let mut map = HashMap::new();
+    let Ok(mut daemon) = NixDaemonClient::connect_configured(None, cfg) else {
+        return map;
+    };
+    for p in paths {
+        if let Ok(Some(info)) = daemon.query_path_info(p) {
+            map.insert(p.clone(), info);
+        }
+    }
+    map
+}
+
+fn dedup_local_and_unbuilt(paths: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut local = Vec::new();
+    let mut unbuilt = Vec::new();
+    for p in paths {
+        if !seen.insert(p.as_str()) {
+            continue;
+        }
+        if Path::new(p).exists() {
+            local.push(p.clone());
+        } else {
+            unbuilt.push(p.clone());
+        }
+    }
+    (local, unbuilt)
+}
+
+fn push_via_s3(
+    paths: &[String],
+    s3: &S3Target,
+    opts: &PushOptions,
+    cfg: &JixConfig,
+) -> Result<String, String> {
+    let t0 = Instant::now();
+    let (local_paths, skipped_unbuilt) = dedup_local_and_unbuilt(paths);
+
+    // Validate secret key file early if provided
+    let secret_key_name = if let Some(ref key_file) = opts.secret_key_file {
+        let contents = std::fs::read_to_string(key_file).map_err(|e| {
+            format!(
+                "failed reading --secret-key-file '{}': {e}",
+                key_file.display()
+            )
+        })?;
+        Some(parse_nix_secret_key_name(&contents)?)
+    } else {
+        None
+    };
+
+    if opts.dry_run {
+        let mut out = String::new();
+        let endpoint_desc = s3.endpoint.as_deref().unwrap_or("AWS S3");
+        let _ = writeln!(out, "jix push --dry-run -> {}", opts.to);
+        let _ = writeln!(
+            out,
+            "  bucket:          {} (region: {}, endpoint: {})",
+            s3.bucket, s3.region, endpoint_desc
+        );
+        if !s3.prefix.is_empty() {
+            let _ = writeln!(out, "  prefix:          {}", s3.prefix);
+        }
+        let _ = writeln!(
+            out,
+            "  compression:     {}",
+            opts.compression.as_narinfo_str()
+        );
+        let _ = writeln!(
+            out,
+            "  signing_key:     {}",
+            secret_key_name.as_deref().unwrap_or("none")
+        );
+        let _ = writeln!(out, "  would_upload:    {} path(s)", local_paths.len());
+        if !skipped_unbuilt.is_empty() {
+            let _ = writeln!(out, "  skipped_unbuilt: {}", skipped_unbuilt.len());
+        }
+        for p in local_paths.iter().take(20) {
+            let hash = extract_store_hash(p).unwrap_or("unknown");
+            let narinfo_key = s3.object_key(&format!("{hash}.narinfo"));
+            let _ = writeln!(out, "    - {p} -> {narinfo_key}");
+        }
+        if local_paths.len() > 20 {
+            let _ = writeln!(out, "    ... and {} more", local_paths.len() - 20);
+        }
+        return Ok(out);
+    }
+
+    let creds = AwsCredentials::from_env()?;
+    let path_infos = query_local_path_infos(&local_paths, cfg);
+
+    // Ensure `nix-cache-info` exists on the bucket/prefix
+    if !s3_head_exists(s3, &creds, "nix-cache-info").unwrap_or(true) {
+        let cache_info = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n";
+        s3_put_object(s3, &creds, "nix-cache-info", cache_info, "text/plain")?;
+    }
+
+    // Parallel HEAD checks + NAR/narinfo uploads (bounded to 4 workers)
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(local_paths.len().clamp(1, 4))
+        .build()
+        .map_err(|e| format!("failed creating S3 upload worker pool: {e}"))?;
+
+    let secret_key_ref = opts
+        .secret_key_file
+        .as_deref()
+        .zip(secret_key_name.as_deref());
+
+    let results: Vec<Result<bool, String>> = pool.install(|| {
+        local_paths
+            .par_iter()
+            .map(|store_path| {
+                let hash = extract_store_hash(store_path)
+                    .ok_or_else(|| format!("invalid store path '{store_path}'"))?;
+                let narinfo_rel = format!("{hash}.narinfo");
+                if s3_head_exists(s3, &creds, &narinfo_rel)? {
+                    return Ok(false); // already present
+                }
+                let artifact = prepare_store_artifact(
+                    store_path,
+                    path_infos.get(store_path),
+                    opts.compression,
+                    secret_key_ref,
+                )?;
+                // Upload NAR payload first, then `.narinfo` so cache remains consistent
+                s3_put_object(
+                    s3,
+                    &creds,
+                    &artifact.nar_info.url,
+                    &artifact.compressed_nar,
+                    "application/x-nix-nar",
+                )?;
+                let narinfo_body = format_narinfo(&artifact.nar_info);
+                s3_put_object(
+                    s3,
+                    &creds,
+                    &narinfo_rel,
+                    narinfo_body.as_bytes(),
+                    "text/x-nix-narinfo",
+                )?;
+                Ok(true) // uploaded
+            })
+            .collect()
+    });
+
+    let mut already_present = 0usize;
+    let mut uploaded = 0usize;
+    for res in results {
+        if res? {
+            uploaded += 1;
+        } else {
+            already_present += 1;
+        }
+    }
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut out = String::new();
+    let _ = writeln!(out, "jix push -> {}", opts.to);
+    let _ = writeln!(out, "  already_present: {already_present}");
+    let _ = writeln!(out, "  uploaded:        {uploaded}");
+    let _ = writeln!(
+        out,
+        "  compression:     {}",
+        opts.compression.as_narinfo_str()
+    );
+    if !skipped_unbuilt.is_empty() {
+        let _ = writeln!(
+            out,
+            "  skipped_unbuilt: {} (build locally first before pushing)",
+            skipped_unbuilt.len()
+        );
+    }
+    let _ = writeln!(out, "  elapsed:         {elapsed_ms:.1}ms");
+    Ok(out)
+}
+
+// ============================================================================
+// Cachix Binary Cache HTTP API Push (`cachix://<cache-name>`)
+// ============================================================================
+
+fn cachix_query_missing_hashes(
+    cachix: &CachixTarget,
+    token: &str,
+    hashes: &[String],
+) -> Result<HashSet<String>, String> {
+    let url = format!(
+        "{}/api/v1/cache/{}/narinfo",
+        cachix.api_base, cachix.cache_name
+    );
+    let body = serde_json::to_string(hashes)
+        .map_err(|e| format!("failed serializing Cachix query body: {e}"))?;
+
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            &format!("Authorization: Bearer {token}"),
+            "--data-binary",
+            "@-",
+            "-w",
+            "\n%{http_code}",
+            &url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed spawning `curl` for Cachix query: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(body.as_bytes())
+            .map_err(|e| format!("failed writing Cachix query payload: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for Cachix query: {e}"))?;
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let (resp_body, code) = stdout_str
+        .rsplit_once('\n')
+        .unwrap_or(("", stdout_str.trim()));
+    if !out.status.success() || !code.starts_with('2') {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "Cachix existence check failed (HTTP {code}): {} {}",
+            resp_body.trim(),
+            stderr.trim()
+        ));
+    }
+
+    // Cachix `/api/v1/cache/<name>/narinfo` returns the JSON array of missing store hashes.
+    let missing: Vec<String> = serde_json::from_str(resp_body.trim())
+        .map_err(|e| format!("failed parsing Cachix narinfo response: {e}"))?;
+    Ok(missing.into_iter().collect())
+}
+
+fn cachix_upload_artifact(
+    cachix: &CachixTarget,
+    token: &str,
+    artifact: &PreparedArtifact,
+) -> Result<(), String> {
+    // 1. Upload compressed NAR stream to Cachix
+    let nar_url = format!(
+        "{}/api/v1/cache/{}/nar?compression={}",
+        cachix.api_base,
+        cachix.cache_name,
+        artifact.nar_info.compression.as_narinfo_str()
+    );
+    let mut nar_child = Command::new("curl")
+        .args([
+            "-sS",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/octet-stream",
+            "-H",
+            &format!("Authorization: Bearer {token}"),
+            "--data-binary",
+            "@-",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            &nar_url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed spawning `curl` for Cachix NAR upload: {e}"))?;
+
+    if let Some(mut stdin) = nar_child.stdin.take() {
+        stdin
+            .write_all(&artifact.compressed_nar)
+            .map_err(|e| format!("failed writing NAR to Cachix upload: {e}"))?;
+    }
+    let nar_out = nar_child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for Cachix NAR upload: {e}"))?;
+    let nar_code = String::from_utf8_lossy(&nar_out.stdout).trim().to_owned();
+    if !nar_out.status.success() || !nar_code.starts_with('2') {
+        let stderr = String::from_utf8_lossy(&nar_out.stderr);
+        return Err(format!(
+            "Cachix NAR upload failed for '{}' (HTTP {nar_code}): {}",
+            artifact.nar_info.store_path,
+            stderr.trim()
+        ));
+    }
+
+    // 2. Register `.narinfo` metadata with Cachix
+    let suffix = store_path_name(&artifact.nar_info.store_path);
+    let refs: Vec<&str> = artifact
+        .nar_info
+        .references
+        .iter()
+        .map(|r| r.strip_prefix("/nix/store/").unwrap_or(r.as_str()))
+        .collect();
+    let payload = serde_json::json!({
+        "cStoreHash": artifact.store_hash,
+        "cStoreSuffix": suffix,
+        "cNarHash": format!("sha256:{}", artifact.nar_info.nar_hash_nix32),
+        "cNarSize": artifact.nar_info.nar_size,
+        "cFileHash": format!("sha256:{}", artifact.nar_info.file_hash_nix32),
+        "cFileSize": artifact.nar_info.file_size,
+        "cReferences": refs,
+        "cDeriver": artifact.nar_info.deriver.as_deref().map(|d| d.strip_prefix("/nix/store/").unwrap_or(d)).unwrap_or(""),
+        "cSig": artifact.nar_info.sig.as_deref().unwrap_or(""),
+    });
+    let payload_str = serde_json::to_string(&payload)
+        .map_err(|e| format!("failed serializing Cachix narinfo JSON: {e}"))?;
+
+    let info_url = format!(
+        "{}/api/v1/cache/{}/{}.narinfo",
+        cachix.api_base, cachix.cache_name, artifact.store_hash
+    );
+    let mut info_child = Command::new("curl")
+        .args([
+            "-sS",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            &format!("Authorization: Bearer {token}"),
+            "--data-binary",
+            "@-",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            &info_url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed spawning `curl` for Cachix narinfo upload: {e}"))?;
+
+    if let Some(mut stdin) = info_child.stdin.take() {
+        stdin
+            .write_all(payload_str.as_bytes())
+            .map_err(|e| format!("failed writing Cachix narinfo payload: {e}"))?;
+    }
+    let info_out = info_child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for Cachix narinfo upload: {e}"))?;
+    let info_code = String::from_utf8_lossy(&info_out.stdout).trim().to_owned();
+    if !info_out.status.success() || !info_code.starts_with('2') {
+        let stderr = String::from_utf8_lossy(&info_out.stderr);
+        return Err(format!(
+            "Cachix narinfo upload failed for '{}' (HTTP {info_code}): {}",
+            artifact.nar_info.store_path,
+            stderr.trim()
+        ));
+    }
+
+    Ok(())
+}
+
+fn push_via_cachix(
+    paths: &[String],
+    cachix: &CachixTarget,
+    opts: &PushOptions,
+    cfg: &JixConfig,
+) -> Result<String, String> {
+    let t0 = Instant::now();
+    let (local_paths, skipped_unbuilt) = dedup_local_and_unbuilt(paths);
+
+    let secret_key_name = if let Some(ref key_file) = opts.secret_key_file {
+        let contents = std::fs::read_to_string(key_file).map_err(|e| {
+            format!(
+                "failed reading --secret-key-file '{}': {e}",
+                key_file.display()
+            )
+        })?;
+        Some(parse_nix_secret_key_name(&contents)?)
+    } else {
+        None
+    };
+
+    let token = std::env::var("CACHIX_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if opts.dry_run {
+        let mut out = String::new();
+        let _ = writeln!(out, "jix push --dry-run -> cachix://{}", cachix.cache_name);
+        let _ = writeln!(
+            out,
+            "  auth_token:      {}",
+            if token.is_some() {
+                "CACHIX_AUTH_TOKEN set"
+            } else {
+                "CACHIX_AUTH_TOKEN not set (required for non-dry-run push)"
+            }
+        );
+        let _ = writeln!(
+            out,
+            "  compression:     {}",
+            opts.compression.as_narinfo_str()
+        );
+        let _ = writeln!(out, "  would_upload:    {} path(s)", local_paths.len());
+        if !skipped_unbuilt.is_empty() {
+            let _ = writeln!(out, "  skipped_unbuilt: {}", skipped_unbuilt.len());
+        }
+        for p in local_paths.iter().take(20) {
+            let _ = writeln!(out, "    - {p}");
+        }
+        if local_paths.len() > 20 {
+            let _ = writeln!(out, "    ... and {} more", local_paths.len() - 20);
+        }
+        return Ok(out);
+    }
+
+    let token = token.ok_or_else(|| {
+        format!(
+            "CACHIX_AUTH_TOKEN environment variable is required to push to 'cachix://{}' \
+             (create an auth token at https://app.cachix.org/personal-auth-tokens)",
+            cachix.cache_name
+        )
+    })?;
+
+    let mut hash_to_path: Vec<(String, String)> = Vec::with_capacity(local_paths.len());
+    for p in &local_paths {
+        let hash = extract_store_hash(p)
+            .ok_or_else(|| format!("invalid /nix/store path '{p}'"))?
+            .to_owned();
+        hash_to_path.push((hash, p.clone()));
+    }
+    let all_hashes: Vec<String> = hash_to_path.iter().map(|(h, _)| h.clone()).collect();
+    let missing_hashes = cachix_query_missing_hashes(cachix, &token, &all_hashes)?;
+
+    let to_upload: Vec<String> = hash_to_path
+        .into_iter()
+        .filter(|(h, _)| missing_hashes.contains(h))
+        .map(|(_, p)| p)
+        .collect();
+    let already_present = local_paths.len().saturating_sub(to_upload.len());
+
+    let path_infos = query_local_path_infos(&to_upload, cfg);
+    let secret_key_ref = opts
+        .secret_key_file
+        .as_deref()
+        .zip(secret_key_name.as_deref());
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(to_upload.len().clamp(1, 4))
+        .build()
+        .map_err(|e| format!("failed creating Cachix upload worker pool: {e}"))?;
+
+    let results: Vec<Result<(), String>> = pool.install(|| {
+        to_upload
+            .par_iter()
+            .map(|store_path| {
+                let artifact = prepare_store_artifact(
+                    store_path,
+                    path_infos.get(store_path),
+                    opts.compression,
+                    secret_key_ref,
+                )?;
+                cachix_upload_artifact(cachix, &token, &artifact)
+            })
+            .collect()
+    });
+    for res in results {
+        res?;
+    }
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut out = String::new();
+    let _ = writeln!(out, "jix push -> cachix://{}", cachix.cache_name);
+    let _ = writeln!(out, "  already_present: {already_present}");
+    let _ = writeln!(out, "  uploaded:        {}", to_upload.len());
+    let _ = writeln!(
+        out,
+        "  compression:     {}",
+        opts.compression.as_narinfo_str()
+    );
+    if !skipped_unbuilt.is_empty() {
+        let _ = writeln!(
+            out,
+            "  skipped_unbuilt: {} (build locally first before pushing)",
+            skipped_unbuilt.len()
+        );
+    }
+    let _ = writeln!(out, "  elapsed:         {elapsed_ms:.1}ms");
+    Ok(out)
+}
+
 /// Gather deduplicated `(out_path, label)` pairs to push (in dependency-first order when
 /// `include_deps` is true).
 fn collect_push_targets(
@@ -157,7 +1645,6 @@ fn collect_push_targets(
     root_drv: &str,
     include_deps: bool,
 ) -> Result<Vec<(String, String)>, String> {
-    // Validate root derivation exists / parses cleanly
     let parsed = load_drv(vm, root_drv)?;
 
     let mut seen = HashSet::new();
@@ -195,6 +1682,16 @@ fn store_path_name(store_path: &str) -> &str {
         &base[33..]
     } else {
         base
+    }
+}
+
+/// Extract the 32-character Nix store hash from `/nix/store/<32-char-hash>-<name>`.
+pub fn extract_store_hash(store_path: &str) -> Option<&str> {
+    let rest = store_path.strip_prefix("/nix/store/")?;
+    if rest.len() > 33 && rest.as_bytes()[32] == b'-' {
+        Some(&rest[..32])
+    } else {
+        None
     }
 }
 
@@ -258,5 +1755,239 @@ mod tests {
             with_deps[1].0,
             "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app-1.0"
         );
+    }
+
+    #[test]
+    fn s3_uri_parsing_and_url_construction() {
+        let t1 = parse_s3_uri("s3://my-nix-cache", None, Some("eu-west-1")).unwrap();
+        assert_eq!(t1.bucket, "my-nix-cache");
+        assert_eq!(t1.prefix, "");
+        assert_eq!(t1.region, "eu-west-1");
+        assert_eq!(t1.endpoint, None);
+        let (url, host, uri) = t1.object_url_parts("abc.narinfo").unwrap();
+        assert_eq!(
+            url,
+            "https://my-nix-cache.s3.eu-west-1.amazonaws.com/abc.narinfo"
+        );
+        assert_eq!(host, "my-nix-cache.s3.eu-west-1.amazonaws.com");
+        assert_eq!(uri, "/abc.narinfo");
+
+        // Cloudflare R2 / MinIO custom endpoint with prefix
+        let t2 = parse_s3_uri(
+            "s3://r2-bucket/nix/prod/",
+            Some("https://acct123.r2.cloudflarestorage.com/"),
+            Some("auto"),
+        )
+        .unwrap();
+        assert_eq!(t2.bucket, "r2-bucket");
+        assert_eq!(t2.prefix, "nix/prod");
+        assert_eq!(t2.region, "auto");
+        let key = t2.object_key("nar/xyz.nar.zst");
+        assert_eq!(key, "nix/prod/nar/xyz.nar.zst");
+        let (url2, host2, uri2) = t2.object_url_parts(&key).unwrap();
+        assert_eq!(
+            url2,
+            "https://acct123.r2.cloudflarestorage.com/r2-bucket/nix/prod/nar/xyz.nar.zst"
+        );
+        assert_eq!(host2, "acct123.r2.cloudflarestorage.com");
+        assert_eq!(uri2, "/r2-bucket/nix/prod/nar/xyz.nar.zst");
+
+        // Query parameters supported when CLI flags omitted
+        let t3 = parse_s3_uri(
+            "s3://local-bucket/cache?region=us-west-2&endpoint=http://127.0.0.1:9000",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(t3.region, "us-west-2");
+        assert_eq!(t3.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+
+        assert!(parse_s3_uri("s3://", None, None).is_err());
+        assert!(parse_s3_uri("https://example.com", None, None).is_err());
+    }
+
+    #[test]
+    fn cachix_uri_parsing() {
+        let c = parse_cachix_uri("cachix://my-team-cache").unwrap();
+        assert_eq!(c.cache_name, "my-team-cache");
+        assert_eq!(c.api_base, "https://cachix.org");
+
+        let c2 = parse_cachix_uri("cachix://jix_ci/").unwrap();
+        assert_eq!(c2.cache_name, "jix_ci");
+
+        assert!(parse_cachix_uri("cachix://").is_err());
+        assert!(parse_cachix_uri("cachix://bad/nested").is_err());
+        assert!(parse_cachix_uri("cachix://bad space").is_err());
+        assert!(parse_cachix_uri("s3://bucket").is_err());
+    }
+
+    #[test]
+    fn rfc4231_hmac_sha256_and_aws_sigv4_official_vector() {
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            bytes_to_hex(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // AWS S3 Signature Version 4 official documentation example:
+        // GET /test.txt on examplebucket.s3.amazonaws.com, us-east-1, 20130524T000000Z
+        let creds = AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+            session_token: None,
+        };
+        let empty_sha = sha256_hex(&[]);
+        assert_eq!(
+            empty_sha,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        // AWS S3 Signature Version 4 official documentation Example 3 (GET Bucket Lifecycle):
+        // GET /?lifecycle= on examplebucket.s3.amazonaws.com, us-east-1, 20130524T000000Z
+        let lifecycle = sign_aws_sigv4(
+            "GET",
+            "examplebucket.s3.amazonaws.com",
+            "/",
+            "lifecycle=",
+            "us-east-1",
+            "s3",
+            &creds,
+            "20130524T000000Z",
+            &empty_sha,
+        );
+        assert_eq!(
+            lifecycle.signature_hex,
+            "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+        );
+        assert_eq!(
+            lifecycle.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+        );
+
+        // Standard 3-header object GET without Range header
+        let signed = sign_aws_sigv4(
+            "GET",
+            "examplebucket.s3.amazonaws.com",
+            "/test.txt",
+            "",
+            "us-east-1",
+            "s3",
+            &creds,
+            "20130524T000000Z",
+            &empty_sha,
+        );
+        assert_eq!(
+            signed.canonical_request,
+            "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20130524T000000Z\n\nhost;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            signed.signature_hex,
+            "df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+        );
+
+        // Verify UTC timestamp formatting (2013-05-24T00:00:00Z = 1369353600)
+        assert_eq!(
+            format_amz_date_utc(1_369_353_600),
+            ("20130524T000000Z".to_owned(), "20130524".to_owned())
+        );
+    }
+
+    #[test]
+    fn narinfo_formatting_and_fingerprint() {
+        let info = NarInfo {
+            store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-2.12.1".to_owned(),
+            url: "nar/1abc2def.nar.zst".to_owned(),
+            compression: PushCompression::Zstd,
+            file_hash_nix32: "1abc2def".to_owned(),
+            file_size: 4096,
+            nar_hash_nix32: "0xyz9876".to_owned(),
+            nar_size: 16384,
+            references: vec![
+                "/nix/store/cccccccccccccccccccccccccccccccc-glibc-2.40".to_owned(),
+                "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gcc-lib-14".to_owned(),
+            ],
+            deriver: Some(
+                "/nix/store/dddddddddddddddddddddddddddddddd-hello-2.12.1.drv".to_owned(),
+            ),
+            sig: Some("mycache.example.org-1:AAAA==".to_owned()),
+        };
+
+        let rendered = format_narinfo(&info);
+        let expected = "\
+StorePath: /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-2.12.1
+URL: nar/1abc2def.nar.zst
+Compression: zstd
+FileHash: sha256:1abc2def
+FileSize: 4096
+NarHash: sha256:0xyz9876
+NarSize: 16384
+References: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gcc-lib-14 cccccccccccccccccccccccccccccccc-glibc-2.40
+Deriver: dddddddddddddddddddddddddddddddd-hello-2.12.1.drv
+Sig: mycache.example.org-1:AAAA==
+";
+        assert_eq!(rendered, expected);
+
+        assert_eq!(
+            narinfo_fingerprint(&info),
+            "1;/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-2.12.1;sha256:0xyz9876;16384;/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gcc-lib-14,/nix/store/cccccccccccccccccccccccccccccccc-glibc-2.40"
+        );
+
+        assert_eq!(
+            parse_nix_secret_key_name("cache.local-1:c2VjcmV0").unwrap(),
+            "cache.local-1"
+        );
+        assert!(parse_nix_secret_key_name("no-colon").is_err());
+    }
+
+    #[test]
+    fn serialize_nar_regular_file_and_dry_run_outputs() {
+        let tmp = std::env::temp_dir().join(format!("jix-push-nar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("hello.txt");
+        std::fs::write(&file, b"hello nix\n").unwrap();
+
+        let nar = serialize_nar(&file).unwrap();
+        // Starts with nix-archive-1 framed string (13 bytes, padded to 16)
+        assert_eq!(&nar[..8], &(13u64.to_le_bytes()));
+        assert_eq!(&nar[8..21], b"nix-archive-1");
+        assert!(nar.len().is_multiple_of(8));
+
+        // Verify dry-run works cleanly for S3 and Cachix without network or credentials
+        let cfg = JixConfig::default();
+        let s3_opts = PushOptions {
+            to: "s3://my-bucket/cache".to_owned(),
+            include_deps: true,
+            endpoint: Some("https://r2.example.com".to_owned()),
+            region: Some("auto".to_owned()),
+            compression: PushCompression::Zstd,
+            secret_key_file: None,
+            dry_run: true,
+        };
+        let s3_dry =
+            push_store_paths_with_options(&[file.to_string_lossy().into_owned()], &s3_opts, &cfg)
+                .unwrap();
+        assert!(s3_dry.contains("jix push --dry-run -> s3://my-bucket/cache"));
+        assert!(s3_dry.contains("https://r2.example.com"));
+
+        let cachix_opts = PushOptions {
+            to: "cachix://my-cache".to_owned(),
+            include_deps: true,
+            endpoint: None,
+            region: None,
+            compression: PushCompression::Zstd,
+            secret_key_file: None,
+            dry_run: true,
+        };
+        let cachix_dry = push_store_paths_with_options(
+            &[file.to_string_lossy().into_owned()],
+            &cachix_opts,
+            &cfg,
+        )
+        .unwrap();
+        assert!(cachix_dry.contains("jix push --dry-run -> cachix://my-cache"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -25,6 +25,7 @@ mod push;
 mod rebuild;
 mod repl;
 mod search;
+mod tui_explore;
 mod watch;
 
 use std::collections::BTreeMap;
@@ -315,7 +316,7 @@ enum Commands {
         include: Vec<String>,
     },
 
-    /// Rebuild and optionally activate a NixOS system configuration (`switch`, `boot`, `test`, `build`, `dry-build`)
+    /// Rebuild and optionally activate a NixOS or macOS `nix-darwin` system configuration (`switch`, `boot`, `test`, `build`, `dry-build`)
     Rebuild {
         /// Rebuild action (`switch`, `boot`, `test`, `build`, `dry-build`)
         #[arg(value_enum, default_value_t = rebuild::RebuildAction::Build)]
@@ -328,6 +329,10 @@ enum Commands {
         /// Deploy remotely to `<user@host>` (diffs & pushes closure via `ssh-ng://`, activates via `ssh`)
         #[arg(long, value_name = "USER@HOST")]
         target_host: Option<String>,
+
+        /// Target macOS `nix-darwin` (`darwinConfigurations.<host>.system`, auto-detected on macOS)
+        #[arg(long)]
+        darwin: bool,
 
         /// Print unified pre-flight summary (`cache-status` + `diff-closures`) without building or activating
         #[arg(long)]
@@ -459,10 +464,10 @@ enum Commands {
         include: Vec<String>,
     },
 
-    /// Pre-build closure size & bloat breakdown (local store + remote narinfo sizes)
+    /// Pre-build closure size & bloat breakdown (local store + remote narinfo sizes, or `--tui`)
     #[command(visible_alias = "bloat")]
     Size {
-        /// Flake installable, `.nix` file, or `/nix/store/*.drv`
+        /// Flake installable, `.nix` file, `/nix/store/*.drv`, or realized `/nix/store/...` path
         target: Option<String>,
 
         /// Inline Nix expression returning a derivation
@@ -472,6 +477,10 @@ enum Commands {
         /// Number of largest outputs to display
         #[arg(long, default_value_t = 20)]
         top: usize,
+
+        /// Launch interactive `ncdu`-style closure explorer TUI (falls back to table if non-TTY)
+        #[arg(long)]
+        tui: bool,
 
         /// Output machine-readable JSON
         #[arg(long)]
@@ -496,7 +505,7 @@ enum Commands {
         deny_warnings: bool,
     },
 
-    /// Parallel binary cache / remote store pusher (`ssh-ng://...`, `unix:///...`)
+    /// Parallel binary cache / remote store pusher (`ssh-ng://...`, `unix:///...`, `s3://...`, `cachix://...`)
     #[command(visible_alias = "copy")]
     Push {
         /// Flake installable, `.nix` file, or `/nix/store/*.drv`
@@ -506,9 +515,29 @@ enum Commands {
         #[arg(short = 'E', long)]
         expr: Option<String>,
 
-        /// Destination store URI (e.g. `ssh-ng://user@host`)
+        /// Destination URI (`ssh-ng://user@host`, `unix:///...`, `s3://<bucket>[/<prefix>]`, `cachix://<name>`)
         #[arg(long)]
         to: String,
+
+        /// Custom S3-compatible endpoint URL (e.g. Cloudflare R2, MinIO)
+        #[arg(long, value_name = "URL")]
+        endpoint: Option<String>,
+
+        /// AWS S3 region (defaults to `AWS_REGION` or `us-east-1`)
+        #[arg(long, value_name = "REGION")]
+        region: Option<String>,
+
+        /// NAR compression algorithm for `s3://` and `cachix://` uploads (`zstd`, `xz`, `none`)
+        #[arg(long, value_enum, default_value_t = push::PushCompression::Zstd)]
+        compression: push::PushCompression,
+
+        /// Optional Nix Ed25519 signing secret key file for `.narinfo` `Sig:` lines
+        #[arg(long, value_name = "PATH")]
+        secret_key_file: Option<PathBuf>,
+
+        /// Preview store paths that would be pushed without uploading
+        #[arg(long)]
+        dry_run: bool,
 
         /// Push only the root output without transitive dependencies
         #[arg(long)]
@@ -573,6 +602,10 @@ enum Commands {
         /// Read-only ranked disk-space analysis (total closure & unique reclaimable bytes per root)
         #[arg(long)]
         analyze: bool,
+
+        /// Launch interactive `ncdu`-style GC root explorer TUI (falls back to table if non-TTY)
+        #[arg(long)]
+        tui: bool,
 
         /// Keep only the newest `N` generations per profile (never deletes the active generation)
         #[arg(long, value_name = "N")]
@@ -1985,6 +2018,7 @@ fn main() -> ExitCode {
             action,
             flake,
             target_host,
+            darwin,
             plan,
             diff,
             cache_status,
@@ -2003,6 +2037,7 @@ fn main() -> ExitCode {
                 action,
                 flake,
                 target_host,
+                darwin,
                 plan,
                 diff,
                 cache_status,
@@ -2215,15 +2250,16 @@ fn main() -> ExitCode {
             target,
             expr,
             top,
+            tui,
             json,
             include,
         } => {
             let mut vm = Vm::new();
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
             apply_includes(&mut vm, include);
-            let drv_path = if let Some(ref t) = target
+            let drv_or_store_path = if let Some(ref t) = target
                 && t.starts_with("/nix/store/")
-                && t.ends_with(".drv")
+                && (t.ends_with(".drv") || (tui && !json))
             {
                 t.clone()
             } else {
@@ -2244,15 +2280,33 @@ fn main() -> ExitCode {
                     }
                 }
             };
-            match bloat::run_closure_size(&vm, &drv_path, top, store_override, json) {
-                Ok(out) => {
-                    print!("{out}");
-                    std::mem::forget(vm);
-                    ExitCode::SUCCESS
+            if tui && !json {
+                match bloat::run_closure_size_tui(&vm, &drv_or_store_path, top, store_override) {
+                    Ok(Some(fallback_out)) => {
+                        print!("{fallback_out}");
+                        std::mem::forget(vm);
+                        ExitCode::SUCCESS
+                    }
+                    Ok(None) => {
+                        std::mem::forget(vm);
+                        ExitCode::SUCCESS
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        ExitCode::FAILURE
+                    }
                 }
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    ExitCode::FAILURE
+            } else {
+                match bloat::run_closure_size(&vm, &drv_or_store_path, top, store_override, json) {
+                    Ok(out) => {
+                        print!("{out}");
+                        std::mem::forget(vm);
+                        ExitCode::SUCCESS
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        ExitCode::FAILURE
+                    }
                 }
             }
         }
@@ -2267,6 +2321,11 @@ fn main() -> ExitCode {
             target,
             expr,
             to,
+            endpoint,
+            region,
+            compression,
+            secret_key_file,
+            dry_run,
             no_deps,
             include,
         } => {
@@ -2296,7 +2355,16 @@ fn main() -> ExitCode {
                     }
                 }
             };
-            match push::run_push(&vm, &drv_path, &to, !no_deps) {
+            let push_opts = push::PushOptions {
+                to,
+                include_deps: !no_deps,
+                endpoint,
+                region,
+                compression,
+                secret_key_file,
+                dry_run,
+            };
+            match push::run_push(&vm, &drv_path, &push_opts) {
                 Ok(summary) => {
                     println!("{summary}");
                     std::mem::forget(vm);
@@ -2356,6 +2424,7 @@ fn main() -> ExitCode {
 
         Commands::Gc {
             analyze,
+            tui,
             keep_generations,
             older_than,
             dry_run,
@@ -2366,6 +2435,7 @@ fn main() -> ExitCode {
             older_than,
             dry_run,
             json,
+            tui,
             store_override: store_override.map(str::to_owned),
         }),
 
@@ -2755,12 +2825,14 @@ mod tests {
         match cli.command {
             Commands::Gc {
                 analyze,
+                tui,
                 keep_generations,
                 older_than,
                 dry_run,
                 json,
             } => {
                 assert!(analyze);
+                assert!(!tui);
                 assert_eq!(keep_generations, Some(5));
                 assert_eq!(older_than.as_deref(), Some("30d"));
                 assert!(dry_run);
@@ -2814,6 +2886,124 @@ mod tests {
         match cli.command {
             Commands::Eval { debugger, .. } => assert!(debugger),
             _ => panic!("expected Eval"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_tui_s3_cachix_and_darwin_flags() {
+        // `jix gc --tui --dry-run`
+        let cli = Cli::try_parse_from(["jix", "gc", "--tui", "--dry-run"]).unwrap();
+        match cli.command {
+            Commands::Gc { tui, dry_run, .. } => {
+                assert!(tui);
+                assert!(dry_run);
+            }
+            _ => panic!("expected Gc"),
+        }
+
+        // `jix size --tui` and `jix bloat --tui` alias
+        let cli = Cli::try_parse_from(["jix", "size", "--tui", ".#default"]).unwrap();
+        match cli.command {
+            Commands::Size { target, tui, .. } => {
+                assert_eq!(target.as_deref(), Some(".#default"));
+                assert!(tui);
+            }
+            _ => panic!("expected Size"),
+        }
+        let cli = Cli::try_parse_from(["jix", "bloat", "--tui", ".#default"]).unwrap();
+        match cli.command {
+            Commands::Size { target, tui, .. } => {
+                assert_eq!(target.as_deref(), Some(".#default"));
+                assert!(tui);
+            }
+            _ => panic!("expected Size via bloat alias"),
+        }
+
+        // `jix push --to s3://... --endpoint ... --region ... --compression ... --secret-key-file ... --dry-run`
+        let cli = Cli::try_parse_from([
+            "jix",
+            "push",
+            "--to",
+            "s3://my-cache/prefix",
+            "--endpoint",
+            "https://acct.r2.cloudflarestorage.com",
+            "--region",
+            "auto",
+            "--compression",
+            "xz",
+            "--secret-key-file",
+            "/etc/nix/signing.key",
+            "--dry-run",
+            ".#default",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Push {
+                target,
+                to,
+                endpoint,
+                region,
+                compression,
+                secret_key_file,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(target.as_deref(), Some(".#default"));
+                assert_eq!(to, "s3://my-cache/prefix");
+                assert_eq!(
+                    endpoint.as_deref(),
+                    Some("https://acct.r2.cloudflarestorage.com")
+                );
+                assert_eq!(region.as_deref(), Some("auto"));
+                assert_eq!(compression, push::PushCompression::Xz);
+                assert_eq!(
+                    secret_key_file.as_deref(),
+                    Some(Path::new("/etc/nix/signing.key"))
+                );
+                assert!(dry_run);
+            }
+            _ => panic!("expected Push"),
+        }
+
+        // `jix push --to cachix://...`
+        let cli =
+            Cli::try_parse_from(["jix", "push", "--to", "cachix://my-team", "--dry-run"]).unwrap();
+        match cli.command {
+            Commands::Push {
+                to,
+                compression,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(to, "cachix://my-team");
+                assert_eq!(compression, push::PushCompression::Zstd);
+                assert!(dry_run);
+            }
+            _ => panic!("expected Push"),
+        }
+
+        // `jix rebuild switch --darwin --flake .#macbook`
+        let cli = Cli::try_parse_from([
+            "jix",
+            "rebuild",
+            "switch",
+            "--darwin",
+            "--flake",
+            ".#macbook",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Rebuild {
+                action,
+                flake,
+                darwin,
+                ..
+            } => {
+                assert_eq!(action, rebuild::RebuildAction::Switch);
+                assert_eq!(flake, ".#macbook");
+                assert!(darwin);
+            }
+            _ => panic!("expected Rebuild"),
         }
     }
 }

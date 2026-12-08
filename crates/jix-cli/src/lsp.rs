@@ -1,23 +1,28 @@
 //! Integrated Nix Language Server (`jix lsp`, JSON-RPC 2.0 over stdio).
 //!
 //! Powered directly by `jix-syntax`, `jix-ir`, `jix lint`, and warm `jixd`:
-//! - Real-time parse, compile, and `jix lint` diagnostics (`publishDiagnostics`)
-//! - Quick-fix code actions (`textDocument/codeAction`) for `jix lint` findings
+//! - Real-time parse, compile, `jix lint`, and live call-argument diagnostics (`publishDiagnostics`)
+//! - Quick-fix code actions (`textDocument/codeAction`) for `jix lint` findings and misspelled call arguments
 //! - Completions for 120+ Nix builtins, globals, keywords, local bindings, live flake/`hex`/`pkgs`/`lib` attrsets, call-site function arguments (`builtins.functionArgs`), and NixOS/Home-Manager options
 //! - Rich hover documentation for builtins, local bindings, live `jixd` values/signatures, and NixOS/Home-Manager options
 //! - Document symbols outline (`let` & attrset bindings)
 //! - Workspace-wide symbol search (`workspace/symbol`) across `.nix` files
 //! - Go-to-definition for local bindings, relative `.nix` imports, flake inputs (`flake.nix` <-> `flake.lock`), and live flake/`hex`/`pkgs` attributes (`builtins.unsafeGetAttrPos` / `meta.position`)
+//! - Lexical references (`textDocument/references`), safe rename (`textDocument/prepareRename` & `textDocument/rename`), and type inlay hints (`textDocument/inlayHint`)
+//! - In-memory TTL cache for `jixd` queries with automatic invalidation on `flake.nix` / `flake.lock` / `.jix-lsp.toml` save
 //! - Document formatting (`textDocument/formatting`) via `nixfmt`/`nixpkgs-fmt`/`alejandra` or safe built-in formatter
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use jix_arena::Interner;
 use jix_ir::{GLOBAL_NAMES, compile};
-use jix_syntax::{Ast, AttrSegment, Binding, Expr, ExprId, Param, Span, StringPart, parse};
+use jix_syntax::{
+    Ast, AttrSegment, BinaryOp, Binding, Expr, ExprId, Param, Span, StringPart, UnaryOp, parse,
+};
 use serde_json::{Value as Json, json};
 
 const NIX_KEYWORDS: &[&str] = &[
@@ -27,6 +32,11 @@ const NIX_KEYWORDS: &[&str] = &[
 const MAX_WORKSPACE_FILES: usize = 500;
 const MAX_WORKSPACE_SYMBOLS: usize = 500;
 const MAX_WORKSPACE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const JIXD_CACHE_TTL: Duration = Duration::from_secs(15);
+const JIXD_MAX_CACHE_ENTRIES: usize = 512;
+const JIXD_MAX_TIMEOUT_MS: u64 = 2000;
+const JIXD_DIAG_TIMEOUT_MS: u64 = 800;
+const JIXD_INLAY_TIMEOUT_MS: u64 = 500;
 
 #[derive(Clone, Copy, Debug)]
 struct BuiltinDoc {
@@ -1027,6 +1037,88 @@ fn format_builtin_markdown(doc: &BuiltinDoc, qualified: bool) -> String {
     )
 }
 
+/// In-memory TTL cache for `jixd` evaluation results so repeated hover, completion,
+/// inlay-hint, and call-argument diagnostic queries respond in sub-millisecond time.
+#[derive(Debug)]
+struct JixdEvalCache {
+    ttl: Duration,
+    entries: HashMap<String, (Instant, Option<String>)>,
+}
+
+impl JixdEvalCache {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn with_default_ttl() -> Self {
+        Self::new(JIXD_CACHE_TTL)
+    }
+
+    fn get_at(&mut self, key: &str, now: Instant) -> Option<Option<String>> {
+        if let Some((ts, val)) = self.entries.get(key) {
+            if now.saturating_duration_since(*ts) < self.ttl {
+                return Some(val.clone());
+            }
+            self.entries.remove(key);
+        }
+        None
+    }
+
+    fn insert_at(&mut self, key: String, val: Option<String>, now: Instant) {
+        if self.entries.len() >= JIXD_MAX_CACHE_ENTRIES && !self.entries.contains_key(&key) {
+            let ttl = self.ttl;
+            self.entries
+                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < ttl);
+            if self.entries.len() >= JIXD_MAX_CACHE_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(key, (now, val));
+    }
+
+    fn get_or_eval_at<F>(&mut self, key: &str, now: Instant, eval_fn: F) -> Option<String>
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        if let Some(hit) = self.get_at(key, now) {
+            return hit;
+        }
+        let val = eval_fn();
+        self.insert_at(key.to_owned(), val.clone(), now);
+        val
+    }
+
+    #[cfg(unix)]
+    fn get_or_eval<F>(&mut self, key: &str, eval_fn: F) -> Option<String>
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        self.get_or_eval_at(key, Instant::now(), eval_fn)
+    }
+
+    fn invalidate_all(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn should_invalidate_cache_for_uri(uri: &str) -> bool {
+    let fname = uri_to_path(uri)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| uri.rsplit('/').next().map(str::to_owned));
+    matches!(
+        fname.as_deref(),
+        Some("flake.nix" | "flake.lock" | ".jix-lsp.toml")
+    )
+}
+
 pub fn run_lsp() -> ExitCode {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1038,6 +1130,7 @@ pub fn run_lsp() -> ExitCode {
 fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
     let mut docs: HashMap<String, String> = HashMap::new();
     let mut workspace_roots: Vec<PathBuf> = Vec::new();
+    let mut jixd_cache = JixdEvalCache::with_default_ttl();
     let mut shutdown_requested = false;
 
     while let Some(msg) = read_rpc_message(reader) {
@@ -1056,9 +1149,18 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                             "version": env!("CARGO_PKG_VERSION")
                         },
                         "capabilities": {
-                            "textDocumentSync": 1,
+                            "textDocumentSync": {
+                                "openClose": true,
+                                "change": 1,
+                                "save": true
+                            },
                             "hoverProvider": true,
                             "definitionProvider": true,
+                            "referencesProvider": true,
+                            "renameProvider": {
+                                "prepareProvider": true
+                            },
+                            "inlayHintProvider": true,
                             "documentSymbolProvider": true,
                             "documentFormattingProvider": true,
                             "workspaceSymbolProvider": true,
@@ -1071,7 +1173,7 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                 });
                 let _ = write_rpc_message(writer, &resp);
             }
-            "initialized" => {}
+            "initialized" | "$/cancelRequest" | "$/setTrace" => {}
             "workspace/didChangeWorkspaceFolders" => {
                 if let Some(removed) = msg
                     .pointer("/params/event/removed")
@@ -1093,6 +1195,18 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                             workspace_roots.push(p);
                         }
                     }
+                }
+                jixd_cache.invalidate_all();
+            }
+            "workspace/didChangeWatchedFiles" => {
+                if let Some(changes) = msg.pointer("/params/changes").and_then(Json::as_array)
+                    && changes.iter().any(|c| {
+                        c.get("uri")
+                            .and_then(Json::as_str)
+                            .is_some_and(should_invalidate_cache_for_uri)
+                    })
+                {
+                    jixd_cache.invalidate_all();
                 }
             }
             "shutdown" => {
@@ -1119,7 +1233,13 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                     )
                 {
                     docs.insert(uri.to_owned(), text.to_owned());
-                    publish_diagnostics(writer, uri, text);
+                    publish_diagnostics_for_doc(
+                        writer,
+                        &mut jixd_cache,
+                        uri,
+                        &workspace_roots,
+                        text,
+                    );
                 }
             }
             "textDocument/didChange" => {
@@ -1133,7 +1253,33 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                     && let Some(text) = last.get("text").and_then(Json::as_str)
                 {
                     docs.insert(uri.to_owned(), text.to_owned());
-                    publish_diagnostics(writer, uri, text);
+                    publish_diagnostics_for_doc(
+                        writer,
+                        &mut jixd_cache,
+                        uri,
+                        &workspace_roots,
+                        text,
+                    );
+                }
+            }
+            "textDocument/didSave" => {
+                if let Some(uri) = msg
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Json::as_str)
+                {
+                    if should_invalidate_cache_for_uri(uri) {
+                        jixd_cache.invalidate_all();
+                    }
+                    if let Some(text) = msg.pointer("/params/text").and_then(Json::as_str) {
+                        docs.insert(uri.to_owned(), text.to_owned());
+                        publish_diagnostics_for_doc(
+                            writer,
+                            &mut jixd_cache,
+                            uri,
+                            &workspace_roots,
+                            text,
+                        );
+                    }
                 }
             }
             "textDocument/didClose" => {
@@ -1209,7 +1355,8 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/position/character")
                         .and_then(Json::as_u64)
                         .map(|n| n as usize);
-                    let items = build_completions_for_doc(
+                    let items = build_completions_for_doc_cached(
+                        &mut jixd_cache,
                         uri,
                         &workspace_roots,
                         docs.get(uri).map(String::as_str),
@@ -1238,7 +1385,16 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .unwrap_or(0) as usize;
                     let hover = docs
                         .get(uri)
-                        .and_then(|t| compute_hover_with_roots(uri, &workspace_roots, t, line, col))
+                        .and_then(|t| {
+                            compute_hover_with_cache(
+                                &mut jixd_cache,
+                                uri,
+                                &workspace_roots,
+                                t,
+                                line,
+                                col,
+                            )
+                        })
                         .unwrap_or(Json::Null);
                     let _ = write_rpc_message(
                         writer,
@@ -1263,12 +1419,153 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                     let loc = docs
                         .get(uri)
                         .and_then(|t| {
-                            compute_definition_with_roots(uri, &workspace_roots, t, line, col)
+                            compute_definition_with_cache(
+                                &mut jixd_cache,
+                                uri,
+                                &workspace_roots,
+                                t,
+                                line,
+                                col,
+                            )
                         })
                         .unwrap_or(Json::Null);
                     let _ = write_rpc_message(
                         writer,
                         &json!({ "jsonrpc": "2.0", "id": req_id, "result": loc }),
+                    );
+                }
+            }
+            "textDocument/references" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let line = msg
+                        .pointer("/params/position/line")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let col = msg
+                        .pointer("/params/position/character")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let include_declaration = msg
+                        .pointer("/params/context/includeDeclaration")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(true);
+                    let refs = docs
+                        .get(uri)
+                        .map(|t| compute_references(uri, t, line, col, include_declaration))
+                        .unwrap_or_default();
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": refs }),
+                    );
+                }
+            }
+            "textDocument/prepareRename" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let line = msg
+                        .pointer("/params/position/line")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let col = msg
+                        .pointer("/params/position/character")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let prep = docs
+                        .get(uri)
+                        .and_then(|t| compute_prepare_rename(t, line, col))
+                        .unwrap_or(Json::Null);
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": prep }),
+                    );
+                }
+            }
+            "textDocument/rename" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let line = msg
+                        .pointer("/params/position/line")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let col = msg
+                        .pointer("/params/position/character")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let new_name = msg
+                        .pointer("/params/newName")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let resp = match docs
+                        .get(uri)
+                        .map(|t| compute_rename(uri, t, line, col, new_name))
+                    {
+                        Some(Ok(Some(edit))) => {
+                            json!({ "jsonrpc": "2.0", "id": req_id, "result": edit })
+                        }
+                        Some(Ok(None)) | None => {
+                            json!({ "jsonrpc": "2.0", "id": req_id, "result": Json::Null })
+                        }
+                        Some(Err(err_msg)) => {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": { "code": -32602, "message": err_msg }
+                            })
+                        }
+                    };
+                    let _ = write_rpc_message(writer, &resp);
+                }
+            }
+            "textDocument/inlayHint" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let start_line = msg
+                        .pointer("/params/range/start/line")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let start_col = msg
+                        .pointer("/params/range/start/character")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let end_line = msg
+                        .pointer("/params/range/end/line")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(start_line as u64) as usize;
+                    let end_col = msg
+                        .pointer("/params/range/end/character")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(start_col as u64) as usize;
+                    let hints = docs
+                        .get(uri)
+                        .map(|t| {
+                            let s_off = line_col_to_offset(t, start_line, start_col);
+                            let e_off = line_col_to_offset(t, end_line, end_col);
+                            compute_inlay_hints_for_doc(
+                                &mut jixd_cache,
+                                uri,
+                                &workspace_roots,
+                                t,
+                                s_off,
+                                e_off,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": hints }),
                     );
                 }
             }
@@ -1299,7 +1596,14 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .map(|t| {
                             let s_off = line_col_to_offset(t, start_line, start_col);
                             let e_off = line_col_to_offset(t, end_line, end_col);
-                            compute_code_actions(uri, t, s_off, e_off)
+                            compute_code_actions_for_doc(
+                                &mut jixd_cache,
+                                uri,
+                                &workspace_roots,
+                                t,
+                                s_off,
+                                e_off,
+                            )
                         })
                         .unwrap_or_default();
                     let _ = write_rpc_message(
@@ -1421,7 +1725,18 @@ fn write_rpc_message(writer: &mut impl Write, val: &Json) -> io::Result<()> {
     writer.flush()
 }
 
+#[cfg(test)]
 fn collect_diagnostics(text: &str) -> Vec<Json> {
+    let mut cache = JixdEvalCache::with_default_ttl();
+    collect_diagnostics_for_doc(&mut cache, "", &[], text)
+}
+
+fn collect_diagnostics_for_doc(
+    cache: &mut JixdEvalCache,
+    uri: &str,
+    workspace_roots: &[PathBuf],
+    text: &str,
+) -> Vec<Json> {
     let mut diags = Vec::new();
     match parse(text) {
         Err(err) => {
@@ -1435,13 +1750,24 @@ fn collect_diagnostics(text: &str) -> Vec<Json> {
             for finding in crate::lint::lint_source(text) {
                 diags.push(make_lint_diag(text, &finding));
             }
+            for finding in
+                collect_call_arg_findings_for_doc(cache, uri, workspace_roots, text, &ast)
+            {
+                diags.push(make_call_arg_diag(text, &finding));
+            }
         }
     }
     diags
 }
 
-fn publish_diagnostics(writer: &mut impl Write, uri: &str, text: &str) {
-    let diags = collect_diagnostics(text);
+fn publish_diagnostics_for_doc(
+    writer: &mut impl Write,
+    cache: &mut JixdEvalCache,
+    uri: &str,
+    workspace_roots: &[PathBuf],
+    text: &str,
+) {
+    let diags = collect_diagnostics_for_doc(cache, uri, workspace_roots, text);
     let notif = json!({
         "jsonrpc": "2.0",
         "method": "textDocument/publishDiagnostics",
@@ -1479,6 +1805,21 @@ fn make_lint_diag(text: &str, finding: &crate::lint::LintFinding) -> Json {
         "severity": severity,
         "code": finding.rule,
         "source": "jix-lint",
+        "message": finding.message
+    })
+}
+
+fn make_call_arg_diag(text: &str, finding: &CallArgFinding) -> Json {
+    let (sl, sc) = offset_to_line_col(text, finding.span.start as usize);
+    let (el, ec) = offset_to_line_col(text, finding.span.end as usize);
+    json!({
+        "range": {
+            "start": { "line": sl, "character": sc },
+            "end": { "line": el, "character": ec }
+        },
+        "severity": finding.severity,
+        "code": finding.code,
+        "source": "jix-lsp",
         "message": finding.message
     })
 }
@@ -1574,10 +1915,53 @@ fn find_redundant_rec_delete_span(text: &str, expr_span: Span) -> Option<(usize,
     Some((s, s + rel))
 }
 
+#[cfg(test)]
 fn compute_code_actions(uri: &str, text: &str, req_start: usize, req_end: usize) -> Vec<Json> {
+    let mut cache = JixdEvalCache::with_default_ttl();
+    compute_code_actions_for_doc(&mut cache, uri, &[], text, req_start, req_end)
+}
+
+fn compute_code_actions_for_doc(
+    cache: &mut JixdEvalCache,
+    uri: &str,
+    workspace_roots: &[PathBuf],
+    text: &str,
+    req_start: usize,
+    req_end: usize,
+) -> Vec<Json> {
     let Ok(ast) = parse(text) else {
         return Vec::new();
     };
+    let call_findings = collect_call_arg_findings_for_doc(cache, uri, workspace_roots, text, &ast);
+    compute_code_actions_with_call_findings(uri, text, &ast, req_start, req_end, &call_findings)
+}
+
+#[cfg(test)]
+fn compute_code_actions_with_resolver<F>(
+    uri: &str,
+    text: &str,
+    req_start: usize,
+    req_end: usize,
+    external_resolver: &mut F,
+) -> Vec<Json>
+where
+    F: FnMut(&[String]) -> Option<CalleeFormals>,
+{
+    let Ok(ast) = parse(text) else {
+        return Vec::new();
+    };
+    let call_findings = collect_call_arg_findings_with_resolver(&ast, text, external_resolver);
+    compute_code_actions_with_call_findings(uri, text, &ast, req_start, req_end, &call_findings)
+}
+
+fn compute_code_actions_with_call_findings(
+    uri: &str,
+    text: &str,
+    ast: &Ast,
+    req_start: usize,
+    req_end: usize,
+    call_findings: &[CallArgFinding],
+) -> Vec<Json> {
     let findings = crate::lint::lint_source(text);
     let mut actions = Vec::new();
 
@@ -1764,6 +2148,27 @@ fn compute_code_actions(uri: &str, text: &str, req_start: usize, req_end: usize)
                 ));
             }
             _ => {}
+        }
+    }
+
+    for cf in call_findings {
+        let f_start = cf.span.start as usize;
+        let f_end = cf.span.end as usize;
+        if f_end < req_start || f_start > req_end {
+            continue;
+        }
+        if let Some((ref bad_key, ref suggested_key)) = cf.suggestion {
+            let diag = make_call_arg_diag(text, cf);
+            let replacement = nix_format_attr_segment(suggested_key);
+            actions.push(make_quickfix_action(
+                uri,
+                text,
+                format!("Replace `{bad_key}` with `{suggested_key}`"),
+                &diag,
+                (f_start, f_end),
+                &replacement,
+                true,
+            ));
         }
     }
 
@@ -4101,7 +4506,20 @@ fn build_completions_at(text: Option<&str>, line: Option<usize>, col: Option<usi
     build_completions_for_doc("", &[], text, line, col)
 }
 
+#[cfg(test)]
 fn build_completions_for_doc(
+    uri: &str,
+    workspace_roots: &[PathBuf],
+    text: Option<&str>,
+    line: Option<usize>,
+    col: Option<usize>,
+) -> Vec<Json> {
+    let mut cache = JixdEvalCache::with_default_ttl();
+    build_completions_for_doc_cached(&mut cache, uri, workspace_roots, text, line, col)
+}
+
+fn build_completions_for_doc_cached(
+    cache: &mut JixdEvalCache,
     uri: &str,
     workspace_roots: &[PathBuf],
     text: Option<&str>,
@@ -4143,7 +4561,7 @@ fn build_completions_for_doc(
             {
                 let target_expr = nix_select_path(&root_expr, &resolved[1..]);
                 let query = build_attr_completions_expr(&target_expr, &dot_ctx.typed_prefix);
-                if let Some(val) = try_jixd_eval_json(uri, &query, 1500) {
+                if let Some(val) = try_jixd_eval_json_cached(cache, uri, &query, 1500) {
                     let display = dot_ctx.base_segments.join(".");
                     let live_items = format_attr_completion_items(&val, &display);
                     if !live_items.is_empty() {
@@ -4184,7 +4602,8 @@ fn build_completions_for_doc(
             {
                 let callee_expr = nix_select_path(&root_expr, &resolved[1..]);
                 let query = build_function_args_expr(&callee_expr);
-                if let Some(Json::Object(map)) = try_jixd_eval_json(uri, &query, 1500) {
+                if let Some(Json::Object(map)) = try_jixd_eval_json_cached(cache, uri, &query, 1500)
+                {
                     let mut args_list: Vec<(String, bool)> = map
                         .into_iter()
                         .map(|(k, v)| (k, v.as_bool().unwrap_or(false)))
@@ -4219,7 +4638,7 @@ fn build_completions_for_doc(
                 &opt_ctx.parent_segments,
                 &opt_ctx.typed_prefix,
             );
-            if let Some(val) = try_jixd_eval_json(uri, &query, 2000) {
+            if let Some(val) = try_jixd_eval_json_cached(cache, uri, &query, 2000) {
                 let items = format_option_completion_items(&val, &opt_ctx.parent_segments);
                 if !items.is_empty() {
                     return items;
@@ -4400,13 +4819,15 @@ fn try_jixd_eval_on_socket(
     timeout_ms: u64,
 ) -> Option<String> {
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
 
     use crate::eval_daemon::{DaemonRequest, DaemonResponse};
 
     if !sock.exists() {
         return None;
     }
+
+    // Bound socket read/write timeout so a slow cold flake can never hang typing.
+    let bounded_timeout = Duration::from_millis(timeout_ms.clamp(50, JIXD_MAX_TIMEOUT_MS));
 
     let send_quick = |req: &DaemonRequest, timeout: Duration| -> Option<DaemonResponse> {
         let mut stream = UnixStream::connect(sock).ok()?;
@@ -4444,7 +4865,7 @@ fn try_jixd_eval_on_socket(
         override_inputs: Vec::new(),
     };
 
-    match send_quick(&req, Duration::from_millis(timeout_ms)) {
+    match send_quick(&req, bounded_timeout) {
         Some(DaemonResponse::EvalResult {
             ok: true, stdout, ..
         }) => {
@@ -4460,28 +4881,71 @@ fn try_jixd_eval_on_socket(
 }
 
 #[cfg(unix)]
-fn try_jixd_eval_json(uri: &str, expr: &str, timeout_ms: u64) -> Option<Json> {
+fn jixd_cache_key(cwd: &str, json_mode: bool, raw_mode: bool, expr: &str) -> String {
+    format!(
+        "{cwd}\0{}\0{}\0{expr}",
+        u8::from(json_mode),
+        u8::from(raw_mode)
+    )
+}
+
+#[cfg(unix)]
+fn try_jixd_eval_json_cached(
+    cache: &mut JixdEvalCache,
+    uri: &str,
+    expr: &str,
+    timeout_ms: u64,
+) -> Option<Json> {
     let sock = crate::eval_daemon::default_socket_path();
-    let out = try_jixd_eval_on_socket(&sock, uri_to_cwd(uri), expr, true, false, timeout_ms)?;
+    if !sock.exists() {
+        return None;
+    }
+    let cwd = uri_to_cwd(uri);
+    let key = jixd_cache_key(&cwd, true, false, expr);
+    let out = cache.get_or_eval(&key, || {
+        try_jixd_eval_on_socket(&sock, cwd.clone(), expr, true, false, timeout_ms)
+    })?;
     serde_json::from_str(&out).ok()
 }
 
 #[cfg(not(unix))]
-fn try_jixd_eval_json(_uri: &str, _expr: &str, _timeout_ms: u64) -> Option<Json> {
+fn try_jixd_eval_json_cached(
+    _cache: &mut JixdEvalCache,
+    _uri: &str,
+    _expr: &str,
+    _timeout_ms: u64,
+) -> Option<Json> {
     None
 }
 
 #[cfg(unix)]
-fn try_jixd_eval_preview(uri: &str, value_expr: &str) -> Option<String> {
+fn try_jixd_eval_preview_cached(
+    cache: &mut JixdEvalCache,
+    uri: &str,
+    value_expr: &str,
+    timeout_ms: u64,
+) -> Option<String> {
     let sock = crate::eval_daemon::default_socket_path();
+    if !sock.exists() {
+        return None;
+    }
     let expr = build_live_preview_expr(value_expr);
-    let out = try_jixd_eval_on_socket(&sock, uri_to_cwd(uri), &expr, false, true, 1000)?;
+    let cwd = uri_to_cwd(uri);
+    let key = jixd_cache_key(&cwd, false, true, &expr);
+    let out = cache.get_or_eval(&key, || {
+        try_jixd_eval_on_socket(&sock, cwd.clone(), &expr, false, true, timeout_ms)
+    })?;
     let preview: String = out.chars().take(240).collect();
     Some(preview)
 }
 
 #[cfg(not(unix))]
-fn try_jixd_eval_preview(_uri: &str, _value_expr: &str) -> Option<String> {
+fn try_jixd_eval_preview_cached(
+    _cache: &mut JixdEvalCache,
+    _uri: &str,
+    _value_expr: &str,
+    _timeout_ms: u64,
+) -> Option<String> {
     None
 }
 
@@ -4489,10 +4953,12 @@ fn try_jixd_eval_preview(_uri: &str, _value_expr: &str) -> Option<String> {
 
 #[cfg(test)]
 fn compute_hover(uri: &str, text: &str, line: usize, col: usize) -> Option<Json> {
-    compute_hover_with_roots(uri, &[], text, line, col)
+    let mut cache = JixdEvalCache::with_default_ttl();
+    compute_hover_with_cache(&mut cache, uri, &[], text, line, col)
 }
 
-fn compute_hover_with_roots(
+fn compute_hover_with_cache(
+    cache: &mut JixdEvalCache,
     uri: &str,
     workspace_roots: &[PathBuf],
     text: &str,
@@ -4542,7 +5008,7 @@ fn compute_hover_with_roots(
             )
         {
             let target_expr = nix_select_path(&root_expr, &resolved[1..]);
-            if let Some(preview) = try_jixd_eval_preview(uri, &target_expr) {
+            if let Some(preview) = try_jixd_eval_preview_cached(cache, uri, &target_expr, 1000) {
                 let resolved_str = resolved.join(".");
                 let header = if resolved_str != expr_chain {
                     format!("**`{expr_chain}`** *(→ `{resolved_str}`)*")
@@ -4567,7 +5033,7 @@ fn compute_hover_with_roots(
         let opts_root =
             build_options_root_expr(fref, &lsp_config, file_path.as_deref(), prefer_home);
         let query = build_option_hover_expr(&opts_root, &opt_segs);
-        if let Some(val) = try_jixd_eval_json(uri, &query, 1500)
+        if let Some(val) = try_jixd_eval_json_cached(cache, uri, &query, 1500)
             && let Some(md) = format_option_hover_markdown(&opt_segs, &val)
         {
             return Some(json!({
@@ -4615,7 +5081,7 @@ fn compute_hover_with_roots(
                     md.push_str(&format!("\n\n```nix\n{{ {} }}: ...\n```", sig.join(", ")));
                 }
                 if let Some(rhs_expr) = find_binding_rhs_expr(&ast, text, &name)
-                    && let Some(preview) = try_jixd_eval_preview(uri, &rhs_expr)
+                    && let Some(preview) = try_jixd_eval_preview_cached(cache, uri, &rhs_expr, 1000)
                 {
                     md.push_str(&format!("\n\n**Live (`jixd`):** {preview}"));
                 }
@@ -4993,10 +5459,12 @@ fn compute_flake_input_definition(
 
 #[cfg(test)]
 fn compute_definition(uri: &str, text: &str, line: usize, col: usize) -> Option<Json> {
-    compute_definition_with_roots(uri, &[], text, line, col)
+    let mut cache = JixdEvalCache::with_default_ttl();
+    compute_definition_with_cache(&mut cache, uri, &[], text, line, col)
 }
 
-fn compute_definition_with_roots(
+fn compute_definition_with_cache(
+    cache: &mut JixdEvalCache,
     uri: &str,
     workspace_roots: &[PathBuf],
     text: &str,
@@ -5082,7 +5550,7 @@ fn compute_definition_with_roots(
         {
             let parent_segs = &resolved[1..resolved.len() - 1];
             let query = build_attr_pos_expr(&root_expr, parent_segs, attr_name);
-            if let Some(pos_json) = try_jixd_eval_json(uri, &query, 1500)
+            if let Some(pos_json) = try_jixd_eval_json_cached(cache, uri, &query, 1500)
                 && let Some(loc) = parse_jixd_position_json(&pos_json)
             {
                 return Some(loc);
@@ -5098,7 +5566,7 @@ fn compute_definition_with_roots(
         let opts_root =
             build_options_root_expr(fref, &lsp_config, file_path.as_deref(), prefer_home);
         let query = build_option_decl_expr(&opts_root, &opt_segs);
-        if let Some(pos_json) = try_jixd_eval_json(uri, &query, 1500)
+        if let Some(pos_json) = try_jixd_eval_json_cached(cache, uri, &query, 1500)
             && let Some(loc) = parse_jixd_position_json(&pos_json)
         {
             return Some(loc);
@@ -5139,6 +5607,1418 @@ fn path_token_at(text: &str, offset: usize) -> Option<&str> {
         end += 1;
     }
     text.get(start..end)
+}
+
+// --- Lexical Scope & Symbol Reference Analyzer ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalBindingKind {
+    LetAttr,
+    LetInherit {
+        binding_span: Span,
+        binding_idx: usize,
+        from_expr: Option<ExprId>,
+    },
+    LambdaIdent,
+    LambdaFormal,
+    LambdaBind,
+    RecAttr,
+    RecInherit {
+        binding_span: Span,
+        binding_idx: usize,
+        from_expr: Option<ExprId>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct LocalSymbol {
+    name: String,
+    kind: LocalBindingKind,
+    rhs_expr: Option<ExprId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OccurrenceKind {
+    Decl,
+    IdentRef,
+    /// Unqualified `inherit x;` referencing a symbol from an enclosing scope.
+    InheritSelfRef {
+        binding_span: Span,
+        binding_idx: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SymbolOccurrence {
+    symbol_id: usize,
+    span: Span,
+    kind: OccurrenceKind,
+}
+
+#[derive(Default)]
+struct ScopeAnalysis {
+    symbols: Vec<LocalSymbol>,
+    occurrences: Vec<SymbolOccurrence>,
+    /// Maps each resolved `Expr::Ident` span to its lexical `symbol_id`.
+    ident_resolutions: HashMap<Span, usize>,
+}
+
+impl ScopeAnalysis {
+    fn alloc_symbol(
+        &mut self,
+        name: String,
+        kind: LocalBindingKind,
+        decl_span: Span,
+        rhs_expr: Option<ExprId>,
+    ) -> usize {
+        let id = self.symbols.len();
+        self.symbols.push(LocalSymbol {
+            name,
+            kind,
+            rhs_expr,
+        });
+        self.occurrences.push(SymbolOccurrence {
+            symbol_id: id,
+            span: decl_span,
+            kind: OccurrenceKind::Decl,
+        });
+        id
+    }
+
+    fn find_occurrence_at(&self, offset: usize) -> Option<SymbolOccurrence> {
+        let off = offset as u32;
+        // Prefer interior hits (`start <= off < end`) and declarations on ties (e.g. `let inherit x;`).
+        let mut best: Option<SymbolOccurrence> = None;
+        for &occ in &self.occurrences {
+            let interior = off >= occ.span.start && off < occ.span.end;
+            let boundary = off == occ.span.end && !occ.span.is_empty();
+            if !interior && !boundary {
+                continue;
+            }
+            match best {
+                None => best = Some(occ),
+                Some(prev) => {
+                    let prev_interior = off >= prev.span.start && off < prev.span.end;
+                    let occ_is_decl = occ.kind == OccurrenceKind::Decl;
+                    let prev_is_decl = prev.kind == OccurrenceKind::Decl;
+                    if (interior && !prev_interior)
+                        || (interior == prev_interior && occ_is_decl && !prev_is_decl)
+                    {
+                        best = Some(occ);
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+fn lookup_scope(scopes: &[HashMap<String, usize>], name: &str) -> Option<usize> {
+    for frame in scopes.iter().rev() {
+        if let Some(&id) = frame.get(name) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn analyze_scopes(ast: &Ast, src: &str) -> ScopeAnalysis {
+    let mut analysis = ScopeAnalysis::default();
+    let mut scopes: Vec<HashMap<String, usize>> = Vec::new();
+    visit_scope_expr(ast, src, ast.root, &mut scopes, &mut analysis);
+    analysis
+}
+
+fn visit_scope_attr_segments(
+    ast: &Ast,
+    src: &str,
+    path: jix_syntax::Range,
+    scopes: &mut Vec<HashMap<String, usize>>,
+    analysis: &mut ScopeAnalysis,
+) {
+    for seg in ast.attr_segments(path) {
+        match *seg {
+            AttrSegment::Ident(_) => {}
+            AttrSegment::String { parts, .. } => {
+                for p in ast.string_parts(parts) {
+                    if let StringPart::Interp(e) = *p {
+                        visit_scope_expr(ast, src, e, scopes, analysis);
+                    }
+                }
+            }
+            AttrSegment::Dynamic { expr, .. } => {
+                visit_scope_expr(ast, src, expr, scopes, analysis);
+            }
+        }
+    }
+}
+
+fn visit_scope_recursive_bindings(
+    ast: &Ast,
+    src: &str,
+    bindings: jix_syntax::Range,
+    is_let: bool,
+    scopes: &mut Vec<HashMap<String, usize>>,
+    analysis: &mut ScopeAnalysis,
+) -> HashMap<String, usize> {
+    let mut frame: HashMap<String, usize> = HashMap::new();
+    let bslice = ast.bindings(bindings);
+
+    // Phase 1: Register all bindings introduced by this `let` / `rec` scope and record
+    // any unqualified `inherit x;` references against the *enclosing* scope (before pushing `frame`).
+    for (local_idx, b) in bslice.iter().enumerate() {
+        let binding_idx = bindings.start as usize + local_idx;
+        match *b {
+            Binding::Attr { path, value, .. } => {
+                let segs = ast.attr_segments(path);
+                if let Some(AttrSegment::Ident(sp)) = segs.first() {
+                    let name = sp.slice(src).to_owned();
+                    let rhs = if segs.len() == 1 { Some(value) } else { None };
+                    if let Some(&existing_id) = frame.get(&name) {
+                        analysis.occurrences.push(SymbolOccurrence {
+                            symbol_id: existing_id,
+                            span: *sp,
+                            kind: OccurrenceKind::Decl,
+                        });
+                    } else {
+                        let kind = if is_let {
+                            LocalBindingKind::LetAttr
+                        } else {
+                            LocalBindingKind::RecAttr
+                        };
+                        let id = analysis.alloc_symbol(name.clone(), kind, *sp, rhs);
+                        frame.insert(name, id);
+                    }
+                }
+            }
+            Binding::Inherit {
+                from,
+                attrs,
+                span: bspan,
+            } => {
+                for seg in ast.attr_segments(attrs) {
+                    if let AttrSegment::Ident(sp) = *seg {
+                        let name = sp.slice(src).to_owned();
+                        if from.is_none()
+                            && let Some(outer_id) = lookup_scope(scopes, &name)
+                        {
+                            analysis.occurrences.push(SymbolOccurrence {
+                                symbol_id: outer_id,
+                                span: sp,
+                                kind: OccurrenceKind::InheritSelfRef {
+                                    binding_span: bspan,
+                                    binding_idx,
+                                },
+                            });
+                        }
+                        if let Some(&existing_id) = frame.get(&name) {
+                            analysis.occurrences.push(SymbolOccurrence {
+                                symbol_id: existing_id,
+                                span: sp,
+                                kind: OccurrenceKind::Decl,
+                            });
+                        } else {
+                            let kind = if is_let {
+                                LocalBindingKind::LetInherit {
+                                    binding_span: bspan,
+                                    binding_idx,
+                                    from_expr: from,
+                                }
+                            } else {
+                                LocalBindingKind::RecInherit {
+                                    binding_span: bspan,
+                                    binding_idx,
+                                    from_expr: from,
+                                }
+                            };
+                            let id = analysis.alloc_symbol(name.clone(), kind, sp, None);
+                            frame.insert(name, id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 2: Visit binding expressions in the new recursive scope.
+    scopes.push(frame.clone());
+    for b in bslice {
+        match *b {
+            Binding::Attr { path, value, .. } => {
+                visit_scope_attr_segments(ast, src, path, scopes, analysis);
+                visit_scope_expr(ast, src, value, scopes, analysis);
+            }
+            Binding::Inherit { from, attrs, .. } => {
+                if let Some(from_expr) = from {
+                    visit_scope_expr(ast, src, from_expr, scopes, analysis);
+                }
+                visit_scope_attr_segments(ast, src, attrs, scopes, analysis);
+            }
+        }
+    }
+
+    frame
+}
+
+fn visit_scope_expr(
+    ast: &Ast,
+    src: &str,
+    id: ExprId,
+    scopes: &mut Vec<HashMap<String, usize>>,
+    analysis: &mut ScopeAnalysis,
+) {
+    match ast.expr(id) {
+        Expr::Int(_) | Expr::Float(_) | Expr::SearchPath(_) | Expr::Uri(_) => {}
+        Expr::Ident(sp) => {
+            let name = sp.slice(src);
+            if let Some(sym_id) = lookup_scope(scopes, name) {
+                analysis.ident_resolutions.insert(sp, sym_id);
+                analysis.occurrences.push(SymbolOccurrence {
+                    symbol_id: sym_id,
+                    span: sp,
+                    kind: OccurrenceKind::IdentRef,
+                });
+            }
+        }
+        Expr::String(parts) | Expr::Path { parts, .. } => {
+            for part in ast.string_parts(parts) {
+                if let StringPart::Interp(e) = *part {
+                    visit_scope_expr(ast, src, e, scopes, analysis);
+                }
+            }
+        }
+        Expr::List(items) => {
+            for &e in ast.expr_list(items) {
+                visit_scope_expr(ast, src, e, scopes, analysis);
+            }
+        }
+        Expr::Unary { operand, .. } => visit_scope_expr(ast, src, operand, scopes, analysis),
+        Expr::Binary { lhs, rhs, .. } => {
+            visit_scope_expr(ast, src, lhs, scopes, analysis);
+            visit_scope_expr(ast, src, rhs, scopes, analysis);
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            visit_scope_expr(ast, src, cond, scopes, analysis);
+            visit_scope_expr(ast, src, then_branch, scopes, analysis);
+            visit_scope_expr(ast, src, else_branch, scopes, analysis);
+        }
+        Expr::Assert { cond, body } => {
+            visit_scope_expr(ast, src, cond, scopes, analysis);
+            visit_scope_expr(ast, src, body, scopes, analysis);
+        }
+        Expr::With { env, body } => {
+            visit_scope_expr(ast, src, env, scopes, analysis);
+            visit_scope_expr(ast, src, body, scopes, analysis);
+        }
+        Expr::Select {
+            target,
+            path,
+            default,
+        } => {
+            visit_scope_expr(ast, src, target, scopes, analysis);
+            visit_scope_attr_segments(ast, src, path, scopes, analysis);
+            if let Some(d) = default {
+                visit_scope_expr(ast, src, d, scopes, analysis);
+            }
+        }
+        Expr::HasAttr { target, path } => {
+            visit_scope_expr(ast, src, target, scopes, analysis);
+            visit_scope_attr_segments(ast, src, path, scopes, analysis);
+        }
+        Expr::Apply { func, arg } => {
+            visit_scope_expr(ast, src, func, scopes, analysis);
+            visit_scope_expr(ast, src, arg, scopes, analysis);
+        }
+        Expr::Lambda { param, body } => {
+            let mut frame: HashMap<String, usize> = HashMap::new();
+            match param {
+                Param::Ident(sp) => {
+                    let name = sp.slice(src).to_owned();
+                    let sym_id = analysis.alloc_symbol(
+                        name.clone(),
+                        LocalBindingKind::LambdaIdent,
+                        sp,
+                        None,
+                    );
+                    frame.insert(name, sym_id);
+                }
+                Param::Pattern { bind, formals, .. } => {
+                    for fp in ast.formal_params(formals) {
+                        let name = fp.name.slice(src).to_owned();
+                        let sym_id = analysis.alloc_symbol(
+                            name.clone(),
+                            LocalBindingKind::LambdaFormal,
+                            fp.name,
+                            None,
+                        );
+                        frame.insert(name, sym_id);
+                    }
+                    if let Some(b_sp) = bind {
+                        let name = b_sp.slice(src).to_owned();
+                        let sym_id = analysis.alloc_symbol(
+                            name.clone(),
+                            LocalBindingKind::LambdaBind,
+                            b_sp,
+                            None,
+                        );
+                        frame.insert(name, sym_id);
+                    }
+                }
+            }
+            scopes.push(frame);
+            if let Param::Pattern { formals, .. } = param {
+                for fp in ast.formal_params(formals) {
+                    if let Some(def) = fp.default {
+                        visit_scope_expr(ast, src, def, scopes, analysis);
+                    }
+                }
+            }
+            visit_scope_expr(ast, src, body, scopes, analysis);
+            scopes.pop();
+        }
+        Expr::LetIn { bindings, body } => {
+            let _ = visit_scope_recursive_bindings(ast, src, bindings, true, scopes, analysis);
+            visit_scope_expr(ast, src, body, scopes, analysis);
+            scopes.pop();
+        }
+        Expr::AttrSet {
+            is_rec,
+            is_legacy_let,
+            bindings,
+        } => {
+            if is_rec || is_legacy_let {
+                let _ = visit_scope_recursive_bindings(ast, src, bindings, false, scopes, analysis);
+                scopes.pop();
+            } else {
+                for (local_idx, b) in ast.bindings(bindings).iter().enumerate() {
+                    let binding_idx = bindings.start as usize + local_idx;
+                    match *b {
+                        Binding::Attr { path, value, .. } => {
+                            visit_scope_attr_segments(ast, src, path, scopes, analysis);
+                            visit_scope_expr(ast, src, value, scopes, analysis);
+                        }
+                        Binding::Inherit {
+                            from,
+                            attrs,
+                            span: bspan,
+                        } => {
+                            if let Some(from_expr) = from {
+                                visit_scope_expr(ast, src, from_expr, scopes, analysis);
+                            } else {
+                                for seg in ast.attr_segments(attrs) {
+                                    if let AttrSegment::Ident(sp) = *seg {
+                                        let name = sp.slice(src);
+                                        if let Some(sym_id) = lookup_scope(scopes, name) {
+                                            analysis.occurrences.push(SymbolOccurrence {
+                                                symbol_id: sym_id,
+                                                span: sp,
+                                                kind: OccurrenceKind::InheritSelfRef {
+                                                    binding_span: bspan,
+                                                    binding_idx,
+                                                },
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            visit_scope_attr_segments(ast, src, attrs, scopes, analysis);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Live Missing / Unexpected / Misspelled Argument Diagnostics ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CalleeFormals {
+    /// `(formal_name, has_default)`
+    formals: Vec<(String, bool)>,
+    /// `Some(true)` = accepts `...`, `Some(false)` = closed `{ a, b }:`, `None` = external (`builtins.functionArgs`)
+    ellipsis: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CallArgFinding {
+    code: &'static str,
+    severity: u8,
+    span: Span,
+    message: String,
+    suggestion: Option<(String, String)>,
+}
+
+/// Optimal string alignment (Damerau-Levenshtein) edit distance supporting single-character
+/// insertions, deletions, substitutions, and adjacent transpositions (e.g. `naem` <-> `name` = 1).
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in dp.iter_mut().enumerate().take(n + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate().take(m + 1) {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[n][m]
+}
+
+fn find_best_fuzzy_formal(
+    key: &str,
+    formals: &[(String, bool)],
+    provided_set: &HashSet<&str>,
+    require_unprovided: bool,
+) -> Option<String> {
+    let key_len = key.chars().count();
+    let max_dist = if key_len <= 2 { 1 } else { 2 };
+    let mut best: Option<(usize, bool, bool, &str)> = None;
+
+    for (cand, has_default) in formals {
+        let cand_already_provided = provided_set.contains(cand.as_str());
+        if require_unprovided && cand_already_provided {
+            continue;
+        }
+        let cand_len = cand.chars().count();
+        // Avoid noisy suggestions for single-char keys against unrelated single-char formals.
+        if key_len == 1 && cand_len == 1 {
+            continue;
+        }
+        let dist = damerau_levenshtein(key, cand);
+        if dist == 0 || dist > max_dist || dist >= key_len.max(cand_len) {
+            continue;
+        }
+        let rank = (dist, cand_already_provided, *has_default, cand.as_str());
+        if best.is_none_or(|b| rank < b) {
+            best = Some(rank);
+        }
+    }
+
+    best.map(|(_, _, _, s)| s.to_owned())
+}
+
+fn extract_pattern_lambda_formals(ast: &Ast, src: &str, expr_id: ExprId) -> Option<CalleeFormals> {
+    if let Expr::Lambda {
+        param: Param::Pattern {
+            formals, ellipsis, ..
+        },
+        ..
+    } = ast.expr(expr_id)
+    {
+        let list = ast
+            .formal_params(formals)
+            .iter()
+            .map(|fp| (fp.name.slice(src).to_owned(), fp.default.is_some()))
+            .collect();
+        return Some(CalleeFormals {
+            formals: list,
+            ellipsis: Some(ellipsis),
+        });
+    }
+    None
+}
+
+fn lookup_static_attr_in_expr(
+    ast: &Ast,
+    src: &str,
+    mut expr_id: ExprId,
+    segments: &[String],
+) -> Option<ExprId> {
+    for seg_name in segments {
+        match ast.expr(expr_id) {
+            Expr::AttrSet { bindings, .. } => {
+                let mut matched = None;
+                for b in ast.bindings(bindings) {
+                    if let Binding::Attr { path, value, .. } = *b {
+                        let psegs = ast.attr_segments(path);
+                        if psegs.len() == 1
+                            && attr_segment_static_name(ast, psegs[0], src).as_deref()
+                                == Some(seg_name.as_str())
+                        {
+                            matched = Some(value);
+                            break;
+                        }
+                    }
+                }
+                expr_id = matched?;
+            }
+            _ => return None,
+        }
+    }
+    Some(expr_id)
+}
+
+/// Statically resolve pattern-lambda formals + `ellipsis` for local callees (inline lambdas,
+/// local `let`/`rec` bindings, local aliases, or local attrset member functions).
+fn resolve_local_callee_formals(
+    ast: &Ast,
+    src: &str,
+    scopes: &ScopeAnalysis,
+    func_id: ExprId,
+) -> Option<CalleeFormals> {
+    if let Some(cf) = extract_pattern_lambda_formals(ast, src, func_id) {
+        return Some(cf);
+    }
+
+    // Chase local `Ident` or static `Select` into local `let`/`rec` bindings.
+    let mut cur_id = func_id;
+    let mut pending_selects: Vec<String> = Vec::new();
+    let mut visited_syms: HashSet<usize> = HashSet::new();
+
+    for _ in 0..16 {
+        match ast.expr(cur_id) {
+            Expr::Ident(sp) => {
+                let &sym_id = scopes.ident_resolutions.get(&sp)?;
+                if !visited_syms.insert(sym_id) {
+                    return None;
+                }
+                let rhs = scopes.symbols[sym_id].rhs_expr?;
+                if pending_selects.is_empty() {
+                    if let Some(cf) = extract_pattern_lambda_formals(ast, src, rhs) {
+                        return Some(cf);
+                    }
+                    cur_id = rhs;
+                } else {
+                    pending_selects.reverse();
+                    let target = lookup_static_attr_in_expr(ast, src, rhs, &pending_selects)?;
+                    pending_selects.clear();
+                    if let Some(cf) = extract_pattern_lambda_formals(ast, src, target) {
+                        return Some(cf);
+                    }
+                    cur_id = target;
+                }
+            }
+            Expr::Select {
+                target,
+                path,
+                default: None,
+            } => {
+                let segs = ast.attr_segments(path);
+                let mut names = Vec::with_capacity(segs.len());
+                for &seg in segs {
+                    names.push(attr_segment_static_name(ast, seg, src)?);
+                }
+                for n in names.into_iter().rev() {
+                    pending_selects.push(n);
+                }
+                cur_id = target;
+            }
+            Expr::LetIn { body, .. } | Expr::With { body, .. } | Expr::Assert { body, .. }
+                if pending_selects.is_empty() =>
+            {
+                if let Some(cf) = extract_pattern_lambda_formals(ast, src, body) {
+                    return Some(cf);
+                }
+                cur_id = body;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn check_call_attrset_args(
+    ast: &Ast,
+    src: &str,
+    func_id: ExprId,
+    arg_id: ExprId,
+    callee_display: &str,
+    callee_formals: &CalleeFormals,
+    out: &mut Vec<CallArgFinding>,
+) {
+    if callee_formals.formals.is_empty() {
+        return;
+    }
+    let Expr::AttrSet {
+        is_legacy_let: false,
+        bindings,
+        ..
+    } = ast.expr(arg_id)
+    else {
+        return;
+    };
+
+    let mut provided_keys: Vec<(String, Span)> = Vec::new();
+    let mut has_dynamic_keys = false;
+
+    for b in ast.bindings(bindings) {
+        match *b {
+            Binding::Attr { path, .. } => {
+                let segs = ast.attr_segments(path);
+                if let Some(&first) = segs.first() {
+                    if let Some(name) = attr_segment_static_name(ast, first, src) {
+                        provided_keys.push((name, first.span()));
+                    } else {
+                        has_dynamic_keys = true;
+                    }
+                }
+            }
+            Binding::Inherit { attrs, .. } => {
+                for &seg in ast.attr_segments(attrs) {
+                    if let Some(name) = attr_segment_static_name(ast, seg, src) {
+                        provided_keys.push((name, seg.span()));
+                    } else {
+                        has_dynamic_keys = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let provided_set: HashSet<&str> = provided_keys.iter().map(|(k, _)| k.as_str()).collect();
+    let formal_set: HashSet<&str> = callee_formals
+        .formals
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
+
+    // 1. Flag missing required arguments (skip when call uses dynamic keys).
+    if !has_dynamic_keys {
+        let func_span = ast.span(func_id);
+        let arg_span = ast.span(arg_id);
+        let missing_span = if matches!(ast.expr(func_id), Expr::Ident(_) | Expr::Select { .. }) {
+            func_span
+        } else {
+            Span::new(arg_span.start, (arg_span.start + 1).min(arg_span.end))
+        };
+
+        for (formal_name, has_default) in &callee_formals.formals {
+            if !has_default && !provided_set.contains(formal_name.as_str()) {
+                out.push(CallArgFinding {
+                    code: "missing-required-arg",
+                    severity: 1,
+                    span: missing_span,
+                    message: format!(
+                        "missing required argument `{formal_name}` in call to `{callee_display}`"
+                    ),
+                    suggestion: None,
+                });
+            }
+        }
+    }
+
+    // 2. Flag unexpected arguments (closed local lambdas) or suspicious misspelled keys (open / external).
+    let mut seen_key_spans: HashSet<(u32, u32)> = HashSet::new();
+    for (key, key_span) in &provided_keys {
+        if formal_set.contains(key.as_str()) {
+            continue;
+        }
+        if !seen_key_spans.insert((key_span.start, key_span.end)) {
+            continue;
+        }
+        match callee_formals.ellipsis {
+            Some(false) => {
+                let fuzzy =
+                    find_best_fuzzy_formal(key, &callee_formals.formals, &provided_set, false);
+                let message = if let Some(ref m) = fuzzy {
+                    format!(
+                        "unexpected argument `{key}` for `{callee_display}` — did you mean `{m}`?"
+                    )
+                } else {
+                    format!("unexpected argument `{key}` for `{callee_display}`")
+                };
+                out.push(CallArgFinding {
+                    code: "unexpected-arg",
+                    severity: 1,
+                    span: *key_span,
+                    message,
+                    suggestion: fuzzy.map(|m| (key.clone(), m)),
+                });
+            }
+            Some(true) | None => {
+                if let Some(m) =
+                    find_best_fuzzy_formal(key, &callee_formals.formals, &provided_set, true)
+                {
+                    out.push(CallArgFinding {
+                        code: "misspelled-arg",
+                        severity: 2,
+                        span: *key_span,
+                        message: format!(
+                            "unknown argument `{key}` for `{callee_display}` — did you mean `{m}`?"
+                        ),
+                        suggestion: Some((key.clone(), m)),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn collect_call_arg_findings_with_resolver<F>(
+    ast: &Ast,
+    src: &str,
+    external_resolver: &mut F,
+) -> Vec<CallArgFinding>
+where
+    F: FnMut(&[String]) -> Option<CalleeFormals>,
+{
+    let scopes = analyze_scopes(ast, src);
+    let aliases = extract_local_aliases(src);
+    let mut out = Vec::new();
+
+    for expr in &ast.exprs {
+        let Expr::Apply { func, arg } = *expr else {
+            continue;
+        };
+        if !matches!(
+            ast.expr(arg),
+            Expr::AttrSet {
+                is_legacy_let: false,
+                ..
+            }
+        ) {
+            continue;
+        }
+
+        // 1. Try fast zero-daemon local pattern lambda resolution first.
+        if let Some(local_formals) = resolve_local_callee_formals(ast, src, &scopes, func) {
+            let display = extract_static_select_chain(ast, src, func)
+                .map(|segs| segs.join("."))
+                .unwrap_or_else(|| "<lambda>".to_owned());
+            check_call_attrset_args(ast, src, func, arg, &display, &local_formals, &mut out);
+            continue;
+        }
+
+        // 2. Otherwise resolve external flake / `hex` / `pkgs` / aliased callees via `external_resolver`.
+        if let Some(raw_segs) = extract_static_select_chain(ast, src, func) {
+            if is_module_wrapper_callee(&raw_segs) {
+                continue;
+            }
+            let resolved = resolve_alias_chain(&raw_segs, &aliases);
+            if let Some(ext_formals) = external_resolver(&resolved) {
+                let display = raw_segs.join(".");
+                check_call_attrset_args(ast, src, func, arg, &display, &ext_formals, &mut out);
+            }
+        }
+    }
+
+    out.sort_by_key(|f| (f.span.start, f.span.end, f.code));
+    out
+}
+
+fn parse_function_args_json(val: &Json) -> Option<CalleeFormals> {
+    let map = val.as_object()?;
+    if map.is_empty() {
+        return None;
+    }
+    let mut formals: Vec<(String, bool)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_bool().unwrap_or(false)))
+        .collect();
+    formals.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(CalleeFormals {
+        formals,
+        ellipsis: None,
+    })
+}
+
+fn collect_call_arg_findings_for_doc(
+    cache: &mut JixdEvalCache,
+    uri: &str,
+    workspace_roots: &[PathBuf],
+    text: &str,
+    ast: &Ast,
+) -> Vec<CallArgFinding> {
+    let file_path = uri_to_path(uri);
+    let (lsp_config, config_dir) = load_lsp_config(file_path.as_deref(), workspace_roots);
+    let flake_ref = discover_flake_ref(
+        file_path.as_deref(),
+        workspace_roots,
+        &lsp_config,
+        config_dir.as_deref(),
+    );
+    let top_params = extract_top_level_params(text);
+
+    let mut resolver = |resolved: &[String]| -> Option<CalleeFormals> {
+        let root_param = resolved.first()?;
+        let root_expr = build_param_root_expr(
+            root_param,
+            &top_params,
+            flake_ref.as_deref(),
+            &lsp_config,
+            file_path.as_deref(),
+        )?;
+        let callee_expr = nix_select_path(&root_expr, &resolved[1..]);
+        let query = build_function_args_expr(&callee_expr);
+        let val = try_jixd_eval_json_cached(cache, uri, &query, JIXD_DIAG_TIMEOUT_MS)?;
+        parse_function_args_json(&val)
+    };
+
+    collect_call_arg_findings_with_resolver(ast, text, &mut resolver)
+}
+
+// --- Lexical References (`textDocument/references`) ---
+
+fn compute_references(
+    uri: &str,
+    text: &str,
+    line: usize,
+    col: usize,
+    include_declaration: bool,
+) -> Vec<Json> {
+    let Ok(ast) = parse(text) else {
+        return Vec::new();
+    };
+    let off = line_col_to_offset(text, line, col);
+    let scopes = analyze_scopes(&ast, text);
+    let Some(target_occ) = scopes.find_occurrence_at(off) else {
+        return Vec::new();
+    };
+    let sym_id = target_occ.symbol_id;
+
+    let mut spans: Vec<Span> = scopes
+        .occurrences
+        .iter()
+        .filter(|occ| {
+            occ.symbol_id == sym_id && (include_declaration || occ.kind != OccurrenceKind::Decl)
+        })
+        .map(|occ| occ.span)
+        .collect();
+    spans.sort_by_key(|sp| (sp.start, sp.end));
+    spans.dedup();
+
+    spans
+        .into_iter()
+        .map(|sp| {
+            json!({
+                "uri": uri,
+                "range": span_to_range_json(text, sp.start as usize, sp.end as usize)
+            })
+        })
+        .collect()
+}
+
+// --- Safe Rename (`textDocument/prepareRename` & `textDocument/rename`) ---
+
+fn compute_prepare_rename(text: &str, line: usize, col: usize) -> Option<Json> {
+    let ast = parse(text).ok()?;
+    let off = line_col_to_offset(text, line, col);
+    let scopes = analyze_scopes(&ast, text);
+    let occ = scopes.find_occurrence_at(off)?;
+    let sym = &scopes.symbols[occ.symbol_id];
+    Some(json!({
+        "range": span_to_range_json(text, occ.span.start as usize, occ.span.end as usize),
+        "placeholder": sym.name
+    }))
+}
+
+fn rewrite_inherit_binding(
+    ast: &Ast,
+    src: &str,
+    binding_idx: usize,
+    removed_attr_spans: &HashSet<Span>,
+    expanded_binding: &str,
+) -> String {
+    let Binding::Inherit { from, attrs, .. } = ast.bindings[binding_idx] else {
+        return expanded_binding.to_owned();
+    };
+    let remaining: Vec<&str> = ast
+        .attr_segments(attrs)
+        .iter()
+        .filter(|seg| !removed_attr_spans.contains(&seg.span()))
+        .map(|seg| seg.span().slice(src))
+        .collect();
+    if remaining.is_empty() {
+        return expanded_binding.to_owned();
+    }
+    if let Some(from_id) = from {
+        let from_src = ast.span(from_id).slice(src);
+        format!(
+            "inherit ({from_src}) {}; {expanded_binding}",
+            remaining.join(" ")
+        )
+    } else {
+        format!("inherit {}; {expanded_binding}", remaining.join(" "))
+    }
+}
+
+fn compute_rename(
+    uri: &str,
+    text: &str,
+    line: usize,
+    col: usize,
+    new_name: &str,
+) -> Result<Option<Json>, String> {
+    if !is_bare_nix_attr_ident(new_name) {
+        return Err(format!("invalid Nix identifier `{new_name}`"));
+    }
+    let Ok(ast) = parse(text) else {
+        return Ok(None);
+    };
+    let off = line_col_to_offset(text, line, col);
+    let scopes = analyze_scopes(&ast, text);
+    let Some(target_occ) = scopes.find_occurrence_at(off) else {
+        return Ok(None);
+    };
+    let sym_id = target_occ.symbol_id;
+    let sym = &scopes.symbols[sym_id];
+
+    if sym.name == new_name {
+        return Ok(Some(json!({ "changes": {} })));
+    }
+
+    let mut raw_edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut inherit_self_groups: HashMap<usize, (Span, HashSet<Span>)> = HashMap::new();
+    let mut inherit_decl_handled = false;
+
+    for &occ in &scopes.occurrences {
+        if occ.symbol_id != sym_id {
+            continue;
+        }
+        match occ.kind {
+            OccurrenceKind::IdentRef => {
+                raw_edits.push((
+                    occ.span.start as usize,
+                    occ.span.end as usize,
+                    new_name.to_owned(),
+                ));
+            }
+            OccurrenceKind::InheritSelfRef {
+                binding_span,
+                binding_idx,
+            } => {
+                inherit_self_groups
+                    .entry(binding_idx)
+                    .or_insert_with(|| (binding_span, HashSet::new()))
+                    .1
+                    .insert(occ.span);
+            }
+            OccurrenceKind::Decl => match sym.kind {
+                LocalBindingKind::LetInherit {
+                    binding_span,
+                    binding_idx,
+                    from_expr,
+                }
+                | LocalBindingKind::RecInherit {
+                    binding_span,
+                    binding_idx,
+                    from_expr,
+                } => {
+                    if !inherit_decl_handled {
+                        inherit_decl_handled = true;
+                        let mut removed = HashSet::new();
+                        removed.insert(occ.span);
+                        let expanded = if let Some(from_id) = from_expr {
+                            let from_raw = ast.span(from_id).slice(text);
+                            let from_access = match ast.expr(from_id) {
+                                Expr::Ident(_) | Expr::Select { default: None, .. } => {
+                                    from_raw.to_owned()
+                                }
+                                _ => format!("({from_raw})"),
+                            };
+                            let attr_seg = nix_format_attr_segment(&sym.name);
+                            format!("{new_name} = {from_access}.{attr_seg};")
+                        } else {
+                            format!("{new_name} = {};", sym.name)
+                        };
+                        let replacement =
+                            rewrite_inherit_binding(&ast, text, binding_idx, &removed, &expanded);
+                        raw_edits.push((
+                            binding_span.start as usize,
+                            binding_span.end as usize,
+                            replacement,
+                        ));
+                    }
+                }
+                _ => {
+                    raw_edits.push((
+                        occ.span.start as usize,
+                        occ.span.end as usize,
+                        new_name.to_owned(),
+                    ));
+                }
+            },
+        }
+    }
+
+    for (binding_idx, (binding_span, removed_spans)) in inherit_self_groups {
+        // Keep the exported attribute name identical (`old = newName;`) so attrset semantics stay 100% valid!
+        let attr_key = nix_format_attr_segment(&sym.name);
+        let expanded = format!("{attr_key} = {new_name};");
+        let replacement =
+            rewrite_inherit_binding(&ast, text, binding_idx, &removed_spans, &expanded);
+        raw_edits.push((
+            binding_span.start as usize,
+            binding_span.end as usize,
+            replacement,
+        ));
+    }
+
+    raw_edits.sort_by_key(|(s, e, _)| (*s, *e));
+    raw_edits.dedup();
+
+    let text_edits: Vec<Json> = raw_edits
+        .into_iter()
+        .map(|(s, e, rep)| {
+            json!({
+                "range": span_to_range_json(text, s, e),
+                "newText": rep
+            })
+        })
+        .collect();
+
+    let mut changes = serde_json::Map::new();
+    changes.insert(uri.to_owned(), Json::Array(text_edits));
+    Ok(Some(json!({ "changes": changes })))
+}
+
+// --- Inlay Hints (`textDocument/inlayHint`) ---
+
+fn infer_builtin_apply_type(ast: &Ast, src: &str, func: ExprId) -> Option<&'static str> {
+    let mut cur = func;
+    // Unwrap nested curried applications (`builtins.map f list` -> `builtins.map`).
+    for _ in 0..4 {
+        match ast.expr(cur) {
+            Expr::Apply { func: inner, .. } => cur = inner,
+            _ => break,
+        }
+    }
+    let chain = extract_static_select_chain(ast, src, cur)?;
+    let name = match chain.as_slice() {
+        [single] => single.as_str(),
+        [prefix, member] if prefix == "builtins" => member.as_str(),
+        _ => return None,
+    };
+    match name {
+        "toString"
+        | "concatStringsSep"
+        | "toJSON"
+        | "toXML"
+        | "readFile"
+        | "replaceStrings"
+        | "substring"
+        | "baseNameOf"
+        | "hashString"
+        | "hashFile"
+        | "placeholder"
+        | "unsafeDiscardStringContext"
+        | "unsafeDiscardOutputDependency"
+        | "addDrvOutputDependencies"
+        | "flakeRefToString" => Some("String"),
+        "length" | "stringLength" | "floor" | "ceil" | "compareVersions" | "bitAnd" | "bitOr"
+        | "bitXor" => Some("Int"),
+        "isNull" | "isBool" | "isInt" | "isFloat" | "isString" | "isPath" | "isList"
+        | "isAttrs" | "isFunction" | "hasAttr" | "elem" | "all" | "any" | "pathExists"
+        | "hasContext" | "lessThan" => Some("Bool"),
+        "attrNames" | "attrValues" | "map" | "concatMap" | "filter" | "concatLists" | "genList"
+        | "sort" | "catAttrs" | "tail" | "splitVersion" | "genericClosure" => Some("List"),
+        "mapAttrs" | "listToAttrs" | "removeAttrs" | "intersectAttrs" | "functionArgs"
+        | "readDir" | "groupBy" | "zipAttrsWith" | "partition" | "tryEval" | "parseDrvName"
+        | "getContext" | "parseFlakeRef" => Some("AttrSet"),
+        _ => None,
+    }
+}
+
+fn format_lambda_type_hint(
+    ast: &Ast,
+    src: &str,
+    param: Param,
+    body: ExprId,
+    local_types: &HashMap<String, String>,
+    depth: usize,
+) -> String {
+    let ret = infer_expr_type_hint(ast, src, body, local_types, depth + 1)
+        .unwrap_or_else(|| "...".to_owned());
+    match param {
+        Param::Ident(sp) => format!("{} -> {ret}", sp.slice(src)),
+        Param::Pattern {
+            formals, ellipsis, ..
+        } => {
+            let fps = ast.formal_params(formals);
+            let mut parts: Vec<String> = Vec::new();
+            for fp in fps.iter().take(4) {
+                let pname = fp.name.slice(src);
+                if fp.default.is_some() {
+                    parts.push(format!("{pname}?"));
+                } else {
+                    parts.push(pname.to_owned());
+                }
+            }
+            if ellipsis || fps.len() > 4 {
+                parts.push("...".to_owned());
+            }
+            format!("{{ {} }} -> {ret}", parts.join(", "))
+        }
+    }
+}
+
+fn infer_expr_type_hint(
+    ast: &Ast,
+    src: &str,
+    expr_id: ExprId,
+    local_types: &HashMap<String, String>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match ast.expr(expr_id) {
+        Expr::Int(_) => Some("Int".to_owned()),
+        Expr::Float(_) => Some("Float".to_owned()),
+        Expr::String(_) | Expr::Uri(_) => Some("String".to_owned()),
+        Expr::Path { .. } | Expr::SearchPath(_) => Some("Path".to_owned()),
+        Expr::List(_) => Some("List".to_owned()),
+        Expr::AttrSet { .. } => Some("AttrSet".to_owned()),
+        Expr::Ident(sp) => match sp.slice(src) {
+            "true" | "false" => Some("Bool".to_owned()),
+            "null" => Some("Null".to_owned()),
+            other => local_types.get(other).cloned(),
+        },
+        Expr::Lambda { param, body } => Some(format_lambda_type_hint(
+            ast,
+            src,
+            param,
+            body,
+            local_types,
+            depth,
+        )),
+        Expr::HasAttr { .. } => Some("Bool".to_owned()),
+        Expr::Unary { op, operand } => match op {
+            UnaryOp::Not => Some("Bool".to_owned()),
+            UnaryOp::Neg => {
+                match infer_expr_type_hint(ast, src, operand, local_types, depth + 1).as_deref() {
+                    Some("Float") => Some("Float".to_owned()),
+                    _ => Some("Int".to_owned()),
+                }
+            }
+        },
+        Expr::Binary { op, lhs, rhs } => match op {
+            BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::And
+            | BinaryOp::Or
+            | BinaryOp::Impl => Some("Bool".to_owned()),
+            BinaryOp::Concat => Some("List".to_owned()),
+            BinaryOp::Update => Some("AttrSet".to_owned()),
+            BinaryOp::Add => {
+                let lt = infer_expr_type_hint(ast, src, lhs, local_types, depth + 1);
+                let rt = infer_expr_type_hint(ast, src, rhs, local_types, depth + 1);
+                match (lt.as_deref(), rt.as_deref()) {
+                    (Some("String"), _) | (_, Some("String")) => Some("String".to_owned()),
+                    (Some("Path"), _) | (_, Some("Path")) => Some("Path".to_owned()),
+                    (Some("Float"), _) | (_, Some("Float")) => Some("Float".to_owned()),
+                    (Some("Int"), _) | (_, Some("Int")) => Some("Int".to_owned()),
+                    _ => None,
+                }
+            }
+            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                let lt = infer_expr_type_hint(ast, src, lhs, local_types, depth + 1);
+                let rt = infer_expr_type_hint(ast, src, rhs, local_types, depth + 1);
+                match (lt.as_deref(), rt.as_deref()) {
+                    (Some("Float"), _) | (_, Some("Float")) => Some("Float".to_owned()),
+                    (Some("Int"), _) | (_, Some("Int")) => Some("Int".to_owned()),
+                    _ => None,
+                }
+            }
+        },
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let t = infer_expr_type_hint(ast, src, then_branch, local_types, depth + 1);
+            let e = infer_expr_type_hint(ast, src, else_branch, local_types, depth + 1);
+            match (t, e) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                _ => None,
+            }
+        }
+        Expr::LetIn { body, .. } | Expr::With { body, .. } | Expr::Assert { body, .. } => {
+            infer_expr_type_hint(ast, src, body, local_types, depth + 1)
+        }
+        Expr::Apply { func, .. } => infer_builtin_apply_type(ast, src, func).map(str::to_owned),
+        Expr::Select { .. } => None,
+    }
+}
+
+fn summarize_live_preview_for_inlay(preview: &str) -> Option<String> {
+    let trimmed = preview.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("derivation ") {
+        return Some("Derivation".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("attrset ") {
+        return Some(format!("AttrSet {rest}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("list ") {
+        return Some(format!("List {rest}"));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("function ({ ")
+        .or_else(|| trimmed.strip_prefix("functor ({ "))
+        && let Some((sig, _)) = rest.split_once(" })")
+    {
+        let parts: Vec<String> = sig
+            .split(", ")
+            .take(4)
+            .map(|p| {
+                if let Some(name) = p.strip_suffix(" ? ...") {
+                    format!("{name}?")
+                } else {
+                    p.to_owned()
+                }
+            })
+            .collect();
+        let more = sig.split(", ").count() > 4;
+        let suffix = if more { ", ..." } else { "" };
+        return Some(format!("{{ {}{suffix} }} -> ...", parts.join(", ")));
+    }
+    if trimmed == "function" {
+        return Some("Function".to_owned());
+    }
+    if trimmed.starts_with("int:") {
+        return Some("Int".to_owned());
+    }
+    if trimmed.starts_with("float:") {
+        return Some("Float".to_owned());
+    }
+    if trimmed.starts_with("bool:") {
+        return Some("Bool".to_owned());
+    }
+    if trimmed.starts_with("string:") {
+        return Some("String".to_owned());
+    }
+    if trimmed.starts_with("path:") {
+        return Some("Path".to_owned());
+    }
+    if trimmed.starts_with("null:") {
+        return Some("Null".to_owned());
+    }
+    None
+}
+
+fn compute_inlay_hints_with_preview_fn<F>(
+    text: &str,
+    req_start: usize,
+    req_end: usize,
+    preview_fn: &mut F,
+) -> Vec<Json>
+where
+    F: FnMut(&[String]) -> Option<String>,
+{
+    let Ok(ast) = parse(text) else {
+        return Vec::new();
+    };
+    let aliases = extract_local_aliases(text);
+    let mut hints = Vec::new();
+    let mut local_types: HashMap<String, String> = HashMap::new();
+
+    for expr in &ast.exprs {
+        let Expr::LetIn { bindings, .. } = *expr else {
+            continue;
+        };
+        for b in ast.bindings(bindings) {
+            let Binding::Attr { path, value, .. } = *b else {
+                continue;
+            };
+            let segs = ast.attr_segments(path);
+            if segs.len() != 1 {
+                continue;
+            }
+            let AttrSegment::Ident(sp) = segs[0] else {
+                continue;
+            };
+            let name = sp.slice(text).to_owned();
+            let inferred = infer_expr_type_hint(&ast, text, value, &local_types, 0).or_else(|| {
+                let chain = extract_static_select_chain(&ast, text, value)?;
+                let resolved = resolve_alias_chain(&chain, &aliases);
+                let live = preview_fn(&resolved)?;
+                summarize_live_preview_for_inlay(&live)
+            });
+
+            if let Some(ty) = inferred {
+                local_types.insert(name, ty.clone());
+                let pos_off = sp.end as usize;
+                if pos_off >= req_start && pos_off <= req_end {
+                    let (line, character) = offset_to_line_col(text, pos_off);
+                    hints.push(json!({
+                        "position": { "line": line, "character": character },
+                        "label": format!(": {ty}"),
+                        "kind": 1,
+                        "paddingLeft": false,
+                        "paddingRight": false
+                    }));
+                }
+            }
+        }
+    }
+
+    hints.sort_by_key(|h| {
+        (
+            h.pointer("/position/line")
+                .and_then(Json::as_u64)
+                .unwrap_or(0),
+            h.pointer("/position/character")
+                .and_then(Json::as_u64)
+                .unwrap_or(0),
+        )
+    });
+    hints
+}
+
+fn compute_inlay_hints_for_doc(
+    cache: &mut JixdEvalCache,
+    uri: &str,
+    workspace_roots: &[PathBuf],
+    text: &str,
+    req_start: usize,
+    req_end: usize,
+) -> Vec<Json> {
+    let file_path = uri_to_path(uri);
+    let (lsp_config, config_dir) = load_lsp_config(file_path.as_deref(), workspace_roots);
+    let flake_ref = discover_flake_ref(
+        file_path.as_deref(),
+        workspace_roots,
+        &lsp_config,
+        config_dir.as_deref(),
+    );
+    let top_params = extract_top_level_params(text);
+
+    let mut preview_fn = |resolved: &[String]| -> Option<String> {
+        let root_param = resolved.first()?;
+        let root_expr = build_param_root_expr(
+            root_param,
+            &top_params,
+            flake_ref.as_deref(),
+            &lsp_config,
+            file_path.as_deref(),
+        )?;
+        let target_expr = nix_select_path(&root_expr, &resolved[1..]);
+        try_jixd_eval_preview_cached(cache, uri, &target_expr, JIXD_INLAY_TIMEOUT_MS)
+    };
+
+    compute_inlay_hints_with_preview_fn(text, req_start, req_end, &mut preview_fn)
 }
 
 #[cfg(test)]
@@ -6376,5 +8256,822 @@ in
         );
         let fixed = apply_single_code_action_edit(src, file_uri, &actions[0]);
         assert_eq!(fixed, "{ x = 1; }");
+    }
+
+    fn apply_workspace_edits(src: &str, uri: &str, workspace_edit: &Json) -> String {
+        let escaped_uri = uri.replace('/', "~1");
+        let edits = workspace_edit
+            .pointer(&format!("/changes/{escaped_uri}"))
+            .and_then(Json::as_array)
+            .expect("missing workspace edit changes array");
+        let mut resolved: Vec<(usize, usize, &str)> = edits
+            .iter()
+            .map(|e| {
+                let sl = e
+                    .pointer("/range/start/line")
+                    .and_then(Json::as_u64)
+                    .unwrap() as usize;
+                let sc = e
+                    .pointer("/range/start/character")
+                    .and_then(Json::as_u64)
+                    .unwrap() as usize;
+                let el = e.pointer("/range/end/line").and_then(Json::as_u64).unwrap() as usize;
+                let ec = e
+                    .pointer("/range/end/character")
+                    .and_then(Json::as_u64)
+                    .unwrap() as usize;
+                let new_text = e.get("newText").and_then(Json::as_str).unwrap();
+                (
+                    line_col_to_offset(src, sl, sc),
+                    line_col_to_offset(src, el, ec),
+                    new_text,
+                )
+            })
+            .collect();
+        // Apply from back to front so earlier byte offsets stay valid.
+        resolved.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut out = src.to_owned();
+        for (start, end, rep) in resolved {
+            out.replace_range(start..end, rep);
+        }
+        out
+    }
+
+    #[test]
+    fn call_arg_diagnostics_local_pattern_lambdas_and_fuzzy_quickfix() {
+        let uri = "file:///tmp/local-call.nix";
+
+        // 1. Closed local pattern lambda: missing required `name`, misspelled `prot`, unexpected `bogus`
+        let src = r#"let
+  route = { name, port ? 80 }: { inherit name port; };
+in
+(route {
+  prot = 8080;
+  bogus = true;
+})
+"#;
+        let diags = collect_diagnostics(src);
+        let lsp_diags: Vec<&Json> = diags
+            .iter()
+            .filter(|d| d.get("source").and_then(Json::as_str) == Some("jix-lsp"))
+            .collect();
+        assert_eq!(lsp_diags.len(), 3, "got diags: {lsp_diags:#?}");
+
+        assert!(
+            lsp_diags.iter().any(|d| {
+                d.get("code").and_then(Json::as_str) == Some("missing-required-arg")
+                    && d.get("severity").and_then(Json::as_u64) == Some(1)
+                    && d.get("message")
+                        .and_then(Json::as_str)
+                        .is_some_and(|m| m.contains("`name`"))
+            }),
+            "missing required `name` diag not found: {lsp_diags:#?}"
+        );
+        assert!(
+            lsp_diags.iter().any(|d| {
+                d.get("code").and_then(Json::as_str) == Some("unexpected-arg")
+                    && d.get("message")
+                        .and_then(Json::as_str)
+                        .is_some_and(|m| m.contains("`prot`") && m.contains("did you mean `port`"))
+            }),
+            "fuzzy suggestion for `prot` -> `port` not found: {lsp_diags:#?}"
+        );
+        assert!(
+            lsp_diags.iter().any(|d| {
+                d.get("code").and_then(Json::as_str) == Some("unexpected-arg")
+                    && d.get("message")
+                        .and_then(Json::as_str)
+                        .is_some_and(|m| m.contains("`bogus`") && !m.contains("did you mean"))
+            }),
+            "unexpected `bogus` diag not found: {lsp_diags:#?}"
+        );
+
+        // Quick-fix replaces `prot` -> `port` cleanly.
+        let actions = compute_code_actions(uri, src, 0, src.len());
+        let fix = actions
+            .iter()
+            .find(|a| {
+                a.get("title")
+                    .and_then(Json::as_str)
+                    .is_some_and(|t| t.contains("Replace `prot` with `port`"))
+            })
+            .expect("missing fuzzy quick-fix for `prot`");
+        let fixed = apply_single_code_action_edit(src, uri, fix);
+        assert!(fixed.contains("port = 8080;"), "got:\n{fixed}");
+        assert!(!fixed.contains("prot = 8080;"), "got:\n{fixed}");
+
+        // 2. Open local pattern lambda (`...`): allows unrelated extra keys, flags missing required & typos.
+        let open_src = r#"let
+  svc = { name, replicas ? 1, ... }: { inherit name replicas; };
+in
+svc {
+  replcias = 3;
+  customTag = "prod";
+}
+"#;
+        let open_diags: Vec<Json> = collect_diagnostics(open_src)
+            .into_iter()
+            .filter(|d| d.get("source").and_then(Json::as_str) == Some("jix-lsp"))
+            .collect();
+        assert_eq!(open_diags.len(), 2, "got open diags: {open_diags:#?}");
+        assert!(open_diags.iter().any(|d| {
+            d.get("code").and_then(Json::as_str) == Some("missing-required-arg")
+                && d.get("message")
+                    .and_then(Json::as_str)
+                    .is_some_and(|m| m.contains("`name`"))
+        }));
+        assert!(open_diags.iter().any(|d| {
+            d.get("code").and_then(Json::as_str) == Some("misspelled-arg")
+                && d.get("severity").and_then(Json::as_u64) == Some(2)
+                && d.get("message")
+                    .and_then(Json::as_str)
+                    .is_some_and(|m| m.contains("`replcias`") && m.contains("`replicas`"))
+        }));
+
+        // 3. Calls using `//` or dynamic keys do NOT emit false missing-required-arg errors.
+        let merge_src = r#"let
+  route = { name, port ? 80 }: { inherit name port; };
+  defaults = { name = "api"; };
+  k = "name";
+in
+[
+  (route ({ port = 8080; } // defaults))
+  (route { ${k} = "api"; port = 8080; })
+]
+"#;
+        let merge_diags: Vec<Json> = collect_diagnostics(merge_src)
+            .into_iter()
+            .filter(|d| d.get("source").and_then(Json::as_str) == Some("jix-lsp"))
+            .collect();
+        assert!(
+            merge_diags.is_empty(),
+            "expected no call-arg diagnostics for `//` or dynamic keys, got: {merge_diags:#?}"
+        );
+
+        // 4. Respects lexical shadowing of local lambdas.
+        let shadowed_src = r#"let
+  build = { outerReq }: outerReq;
+in
+let
+  build = { innerReq }: innerReq;
+in
+build { innerReq = 1; }
+"#;
+        let shadowed_diags: Vec<Json> = collect_diagnostics(shadowed_src)
+            .into_iter()
+            .filter(|d| d.get("source").and_then(Json::as_str) == Some("jix-lsp"))
+            .collect();
+        assert!(
+            shadowed_diags.is_empty(),
+            "shadowed local lambda should resolve to inner binding, got: {shadowed_diags:#?}"
+        );
+    }
+
+    #[test]
+    fn call_arg_diagnostics_hex_aliased_calls_with_evaluated_function_args_and_quickfix() {
+        let uri = "file:///tmp/hex-spell.nix";
+        let spell = r#"{ hex, ... }:
+let
+  g = hex.k8s.gateway-api;
+in
+hex [
+  (g.http.build {
+    namspace = "prod";
+    extraAnnotations = { a = "1"; };
+  })
+]
+"#;
+        // Evaluate real `builtins.functionArgs` via `jix_vm` to mirror live `jixd`.
+        let mut vm = jix_vm::Vm::new();
+        let query = build_function_args_expr(
+            "{ name, namespace ? \"default\", port ? 8080, ... }: { inherit name namespace port; }",
+        );
+        let val = vm.eval_str(&query).expect("functionArgs eval failed");
+        let fargs_json: Json = serde_json::from_str(&vm.format_json(val).unwrap()).unwrap();
+        let hex_build_formals = parse_function_args_json(&fargs_json).unwrap();
+
+        let ast = parse(spell).unwrap();
+        let mut resolver = |resolved: &[String]| -> Option<CalleeFormals> {
+            if resolved == ["hex", "k8s", "gateway-api", "http", "build"] {
+                Some(hex_build_formals.clone())
+            } else {
+                None
+            }
+        };
+
+        let findings = collect_call_arg_findings_with_resolver(&ast, spell, &mut resolver);
+        assert_eq!(findings.len(), 2, "got findings: {findings:#?}");
+        assert!(findings.iter().any(|f| {
+            f.code == "missing-required-arg"
+                && f.severity == 1
+                && f.message.contains("`name`")
+                && f.message.contains("`g.http.build`")
+        }));
+        assert!(findings.iter().any(|f| {
+            f.code == "misspelled-arg"
+                && f.severity == 2
+                && f.message.contains("`namspace`")
+                && f.message.contains("did you mean `namespace`")
+                && f.suggestion == Some(("namspace".to_owned(), "namespace".to_owned()))
+        }));
+
+        // Verify diagnostic JSON has `source: "jix-lsp"` and quick-fix replaces `namspace` -> `namespace`.
+        let diag_json = make_call_arg_diag(spell, &findings[0]);
+        assert_eq!(
+            diag_json.get("source").and_then(Json::as_str),
+            Some("jix-lsp")
+        );
+
+        let actions = compute_code_actions_with_resolver(uri, spell, 0, spell.len(), &mut resolver);
+        let fix = actions
+            .iter()
+            .find(|a| {
+                a.get("title")
+                    .and_then(Json::as_str)
+                    .is_some_and(|t| t.contains("Replace `namspace` with `namespace`"))
+            })
+            .expect("expected quick-fix for `namspace` -> `namespace`");
+        let fixed = apply_single_code_action_edit(spell, uri, fix);
+        assert!(fixed.contains("namespace = \"prod\";"), "got:\n{fixed}");
+    }
+
+    #[test]
+    fn jixd_ttl_cache_hit_expiration_invalidation_and_cancel_request() {
+        let mut cache = JixdEvalCache::new(Duration::from_secs(15));
+        let t0 = Instant::now();
+        let mut eval_count = 0usize;
+
+        // 1. Cache miss populates entry.
+        let r1 = cache.get_or_eval_at("k1", t0, || {
+            eval_count += 1;
+            Some("{\"a\":false}".to_owned())
+        });
+        assert_eq!(r1.as_deref(), Some("{\"a\":false}"));
+        assert_eq!(eval_count, 1);
+
+        // 2. Repeated lookup within TTL hits cache without re-evaluating.
+        let r2 = cache.get_or_eval_at("k1", t0 + Duration::from_secs(10), || {
+            eval_count += 1;
+            Some("should-not-run".to_owned())
+        });
+        assert_eq!(r2.as_deref(), Some("{\"a\":false}"));
+        assert_eq!(eval_count, 1);
+
+        // 3. Negative cache (`None`) also avoids repeated failed evals within TTL.
+        let r_none1 = cache.get_or_eval_at("missing", t0, || {
+            eval_count += 1;
+            None
+        });
+        assert_eq!(r_none1, None);
+        assert_eq!(eval_count, 2);
+        let r_none2 = cache.get_or_eval_at("missing", t0 + Duration::from_secs(5), || {
+            eval_count += 1;
+            Some("should-not-run".to_owned())
+        });
+        assert_eq!(r_none2, None);
+        assert_eq!(eval_count, 2);
+
+        // 4. After TTL elapses, entry expires and re-evaluates.
+        let r3 = cache.get_or_eval_at("k1", t0 + Duration::from_secs(16), || {
+            eval_count += 1;
+            Some("{\"a\":true}".to_owned())
+        });
+        assert_eq!(r3.as_deref(), Some("{\"a\":true}"));
+        assert_eq!(eval_count, 3);
+
+        // 5. Explicit invalidation clears all cached entries.
+        assert!(cache.len() >= 1);
+        cache.invalidate_all();
+        assert_eq!(cache.len(), 0);
+
+        // 6. URI invalidation rules match flake.nix, flake.lock, and .jix-lsp.toml only.
+        assert!(should_invalidate_cache_for_uri("file:///repo/flake.nix"));
+        assert!(should_invalidate_cache_for_uri("file:///repo/flake.lock"));
+        assert!(should_invalidate_cache_for_uri(
+            "file:///repo/.jix-lsp.toml"
+        ));
+        assert!(!should_invalidate_cache_for_uri("file:///repo/default.nix"));
+        assert!(!should_invalidate_cache_for_uri(
+            "file:///repo/modules/app.nix"
+        ));
+
+        // 7. `$/cancelRequest` notification is handled cleanly with no error responses.
+        let frame = |v: Json| -> Vec<u8> {
+            let s = serde_json::to_string(&v).unwrap();
+            format!("Content-Length: {}\r\n\r\n{}", s.len(), s).into_bytes()
+        };
+        let mut input = Vec::new();
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": 99 }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": { "textDocument": { "uri": "file:///repo/flake.nix" } }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "shutdown"
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "exit"
+        })));
+
+        let mut reader = io::Cursor::new(input);
+        let mut output = Vec::new();
+        assert_eq!(run_lsp_io(&mut reader, &mut output), ExitCode::SUCCESS);
+
+        let mut out_reader = io::Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(msg) = read_rpc_message(&mut out_reader) {
+            messages.push(msg);
+        }
+        assert!(
+            messages.iter().all(|m| m.get("error").is_none()),
+            "expected no JSON-RPC errors on $/cancelRequest or didSave: {messages:#?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.get("id").and_then(Json::as_i64) == Some(2)),
+            "expected clean shutdown response after $/cancelRequest"
+        );
+    }
+
+    #[test]
+    fn references_respects_lexical_shadowing_across_let_lambda_and_rec() {
+        let uri = "file:///tmp/refs.nix";
+        let src = r#"let
+  x = 1;
+  y = x + 1;
+  f = x: x + y;
+  z = let x = 10; in x + y;
+  s = { x = x; fromObj = obj.x; };
+  r = rec {
+    base = 2;
+    doubled = base * 2;
+  };
+in
+x + (f 2) + z + s.x + r.doubled
+"#;
+        // 1. References on outer `x = 1;` (line 1, col 2)
+        let refs_with_decl = compute_references(uri, src, 1, 2, true);
+        let lines_with_decl: Vec<u64> = refs_with_decl
+            .iter()
+            .filter_map(|r| r.pointer("/range/start/line").and_then(Json::as_u64))
+            .collect();
+        // Should find: line 1 (`x = 1`), line 2 (`y = x + 1`), line 5 (`x = x` RHS), line 11 (`x + ...`).
+        // Must NOT include line 3 (shadowed lambda `x`), line 4 (shadowed inner `let x`), or `obj.x` / `s.x`!
+        assert_eq!(
+            lines_with_decl,
+            vec![1, 2, 5, 11],
+            "outer `x` refs wrong: {refs_with_decl:#?}"
+        );
+
+        // `includeDeclaration: false` omits line 1.
+        let refs_no_decl = compute_references(uri, src, 1, 2, false);
+        let lines_no_decl: Vec<u64> = refs_no_decl
+            .iter()
+            .filter_map(|r| r.pointer("/range/start/line").and_then(Json::as_u64))
+            .collect();
+        assert_eq!(lines_no_decl, vec![2, 5, 11]);
+
+        // 2. References on shadowed lambda parameter `x` (line 3, col 6)
+        let lam_refs = compute_references(uri, src, 3, 6, true);
+        let lam_cols: Vec<(u64, u64)> = lam_refs
+            .iter()
+            .map(|r| {
+                (
+                    r.pointer("/range/start/line")
+                        .and_then(Json::as_u64)
+                        .unwrap(),
+                    r.pointer("/range/start/character")
+                        .and_then(Json::as_u64)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            lam_cols,
+            vec![(3, 6), (3, 9)],
+            "lambda `x` refs: {lam_refs:#?}"
+        );
+
+        // 3. References on `rec` attribute `base` (line 7, col 5)
+        let rec_refs = compute_references(uri, src, 7, 5, true);
+        let rec_lines: Vec<u64> = rec_refs
+            .iter()
+            .filter_map(|r| r.pointer("/range/start/line").and_then(Json::as_u64))
+            .collect();
+        assert_eq!(rec_lines, vec![7, 8], "rec `base` refs: {rec_refs:#?}");
+    }
+
+    #[test]
+    fn prepare_rename_and_rename_handles_let_lambda_rec_and_inherit_safely() {
+        let uri = "file:///tmp/rename.nix";
+        let mut vm = jix_vm::Vm::new();
+        let mut eval_json = |code: &str| -> String {
+            let v = vm.eval_str(code).unwrap();
+            vm.format_json(v).unwrap()
+        };
+
+        // 1. `prepareRename` succeeds on local binding, returns None on keywords/builtins.
+        let basic = "let x = 1; in builtins.add x 2";
+        let prep = compute_prepare_rename(basic, 0, 4).unwrap();
+        assert_eq!(prep.get("placeholder").and_then(Json::as_str), Some("x"));
+        assert!(compute_prepare_rename(basic, 0, 0).is_none()); // `let` keyword
+        assert!(compute_prepare_rename(basic, 0, 15).is_none()); // `builtins`
+
+        // Reject invalid Nix identifier names.
+        assert!(compute_rename(uri, basic, 0, 4, "123invalid").is_err());
+        assert!(compute_rename(uri, basic, 0, 4, "let").is_err());
+        assert!(compute_rename(uri, basic, 0, 4, "").is_err());
+
+        // 2. Rename `let` binding respecting lexical shadowing.
+        let shadowed = "let x = 10; f = x: x + 1; in x + (f 5)";
+        let edit = compute_rename(uri, shadowed, 0, 4, "total")
+            .unwrap()
+            .unwrap();
+        let renamed = apply_workspace_edits(shadowed, uri, &edit);
+        assert_eq!(renamed, "let total = 10; f = x: x + 1; in total + (f 5)");
+        assert_eq!(eval_json(shadowed), eval_json(&renamed));
+
+        // 3. Rename pattern lambda formal parameter.
+        let lam = "({ host, port ? 80 }: \"${host}:${toString port}\") { host = \"a\"; }";
+        let lam_edit = compute_rename(uri, lam, 0, 4, "hostname").unwrap().unwrap();
+        let lam_renamed = apply_workspace_edits(lam, uri, &lam_edit);
+        assert_eq!(
+            lam_renamed,
+            "({ hostname, port ? 80 }: \"${hostname}:${toString port}\") { host = \"a\"; }"
+        );
+
+        // 4. Rename `rec` attrset key.
+        let rec_src = "rec { base = 10; doubled = base * 2; }";
+        let rec_edit = compute_rename(uri, rec_src, 0, 7, "initial")
+            .unwrap()
+            .unwrap();
+        let rec_renamed = apply_workspace_edits(rec_src, uri, &rec_edit);
+        assert_eq!(rec_renamed, "rec { initial = 10; doubled = initial * 2; }");
+        assert_eq!(eval_json(&format!("({rec_renamed}).doubled")), "20");
+
+        // 5. Rename across `{ inherit x; }` expands cleanly to `{ x = newName; }` preserving Nix semantics!
+        let inh_single = "let x = 42; in { inherit x; }";
+        let inh_edit = compute_rename(uri, inh_single, 0, 4, "answer")
+            .unwrap()
+            .unwrap();
+        let inh_renamed = apply_workspace_edits(inh_single, uri, &inh_edit);
+        assert_eq!(inh_renamed, "let answer = 42; in { x = answer; }");
+        assert_eq!(eval_json(inh_single), eval_json(&inh_renamed));
+
+        // 6. Rename across `{ inherit x y; }` preserves `inherit y;` and expands `x = first;`!
+        let inh_multi = "let x = 1; y = 2; in { inherit x y; }";
+        let inh_m_edit = compute_rename(uri, inh_multi, 0, 4, "first")
+            .unwrap()
+            .unwrap();
+        let inh_m_renamed = apply_workspace_edits(inh_multi, uri, &inh_m_edit);
+        assert_eq!(
+            inh_m_renamed,
+            "let first = 1; y = 2; in { inherit y; x = first; }"
+        );
+        assert_eq!(eval_json(inh_multi), eval_json(&inh_m_renamed));
+
+        // 7. Rename `let inherit (pkgs) hello git; in hello + git` expands `hello` -> `greeting = pkgs.hello;`!
+        let inh_from = "let pkgs = { hello = \"hi\"; git = \"!\"; }; in let inherit (pkgs) hello git; in hello + git";
+        let hello_off = inh_from.find("hello git").unwrap() + 1;
+        let inh_f_edit = compute_rename(uri, inh_from, 0, hello_off, "greeting")
+            .unwrap()
+            .unwrap();
+        let inh_f_renamed = apply_workspace_edits(inh_from, uri, &inh_f_edit);
+        assert_eq!(
+            inh_f_renamed,
+            "let pkgs = { hello = \"hi\"; git = \"!\"; }; in let inherit (pkgs) git; greeting = pkgs.hello; in greeting + git"
+        );
+        assert_eq!(eval_json(inh_from), eval_json(&inh_f_renamed));
+
+        // 8. Rename outer param vs inner `let inherit x;` both stay 100% semantically valid!
+        let inh_let = "(x: let inherit x; in x + 1) 5";
+        let outer_edit = compute_rename(uri, inh_let, 0, 1, "val").unwrap().unwrap();
+        let outer_renamed = apply_workspace_edits(inh_let, uri, &outer_edit);
+        assert_eq!(outer_renamed, "(val: let x = val; in x + 1) 5");
+        assert_eq!(eval_json(&outer_renamed), "6");
+
+        let inner_body_off = inh_let.rfind("x + 1").unwrap();
+        let inner_edit = compute_rename(uri, inh_let, 0, inner_body_off, "localX")
+            .unwrap()
+            .unwrap();
+        let inner_renamed = apply_workspace_edits(inh_let, uri, &inner_edit);
+        assert_eq!(inner_renamed, "(x: let localX = x; in localX + 1) 5");
+        assert_eq!(eval_json(&inner_renamed), "6");
+    }
+
+    #[test]
+    fn inlay_hints_for_let_bindings_static_and_cached_live_preview() {
+        let src = r#"{ hex, ... }:
+let
+  count = 42;
+  greeting = "hello";
+  srcPath = ./flake.nix;
+  enabled = true;
+  items = [ 1 2 3 ];
+  cfg = { a = 1; };
+  mkRoute = { name, port ? 80, ... }: { inherit name port; };
+  adder = { a, b ? 1 }: a + b;
+  g = hex.k8s.gateway-api;
+  build = g.http.build;
+in
+{ inherit count greeting srcPath enabled items cfg mkRoute adder g build; }
+"#;
+        let mut mock_preview = |resolved: &[String]| -> Option<String> {
+            match resolved {
+                [a, b, c] if a == "hex" && b == "k8s" && c == "gateway-api" => {
+                    Some("attrset (12 attrs)".to_owned())
+                }
+                [a, b, c, d, e]
+                    if a == "hex"
+                        && b == "k8s"
+                        && c == "gateway-api"
+                        && d == "http"
+                        && e == "build" =>
+                {
+                    Some("function ({ name, port ? ... })".to_owned())
+                }
+                _ => None,
+            }
+        };
+
+        let hints = compute_inlay_hints_with_preview_fn(src, 0, src.len(), &mut mock_preview);
+        let by_line: HashMap<u64, String> = hints
+            .iter()
+            .map(|h| {
+                (
+                    h.pointer("/position/line").and_then(Json::as_u64).unwrap(),
+                    h.get("label").and_then(Json::as_str).unwrap().to_owned(),
+                )
+            })
+            .collect();
+
+        assert_eq!(by_line.get(&2).map(String::as_str), Some(": Int"));
+        assert_eq!(by_line.get(&3).map(String::as_str), Some(": String"));
+        assert_eq!(by_line.get(&4).map(String::as_str), Some(": Path"));
+        assert_eq!(by_line.get(&5).map(String::as_str), Some(": Bool"));
+        assert_eq!(by_line.get(&6).map(String::as_str), Some(": List"));
+        assert_eq!(by_line.get(&7).map(String::as_str), Some(": AttrSet"));
+        assert_eq!(
+            by_line.get(&8).map(String::as_str),
+            Some(": { name, port?, ... } -> AttrSet")
+        );
+        assert_eq!(
+            by_line.get(&9).map(String::as_str),
+            Some(": { a, b? } -> ...")
+        );
+        assert_eq!(
+            by_line.get(&10).map(String::as_str),
+            Some(": AttrSet (12 attrs)")
+        );
+        assert_eq!(
+            by_line.get(&11).map(String::as_str),
+            Some(": { name, port? } -> ...")
+        );
+
+        // Verify range filtering restricts hints to requested lines (lines 2..=4 only).
+        let r_start = line_col_to_offset(src, 2, 0);
+        let r_end = line_col_to_offset(src, 4, 30);
+        let sub_hints = compute_inlay_hints_with_preview_fn(src, r_start, r_end, &mut mock_preview);
+        assert_eq!(sub_hints.len(), 3, "got sub_hints: {sub_hints:#?}");
+    }
+
+    #[test]
+    fn json_rpc_loop_end_to_end_ide_superpowers() {
+        let uri = "file:///tmp/jix-lsp-superpowers.nix";
+        let src = r#"let
+  count = 42;
+  route = { name, port ? 80 }: { inherit name port; };
+in
+{
+  inherit count;
+  r = route { prot = 8080; };
+}
+"#;
+        let frame = |v: Json| -> Vec<u8> {
+            let s = serde_json::to_string(&v).unwrap();
+            format!("Content-Length: {}\r\n\r\n{}", s.len(), s).into_bytes()
+        };
+
+        let mut input = Vec::new();
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "nix",
+                    "version": 1,
+                    "text": src
+                }
+            }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": 777 }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/references",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 3 },
+                "context": { "includeDeclaration": true }
+            }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/prepareRename",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 3 }
+            }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 3 },
+                "newName": "total"
+            }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/inlayHint",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 7, "character": 0 }
+                }
+            }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 6, "character": 0 },
+                    "end": { "line": 6, "character": 28 }
+                },
+                "context": { "diagnostics": [] }
+            }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "shutdown"
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "exit"
+        })));
+
+        let mut reader = io::Cursor::new(input);
+        let mut output = Vec::new();
+        assert_eq!(run_lsp_io(&mut reader, &mut output), ExitCode::SUCCESS);
+
+        let mut out_reader = io::Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(msg) = read_rpc_message(&mut out_reader) {
+            messages.push(msg);
+        }
+
+        // Capabilities check
+        let init_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(1))
+            .unwrap();
+        assert_eq!(
+            init_resp
+                .pointer("/result/capabilities/referencesProvider")
+                .and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            init_resp
+                .pointer("/result/capabilities/renameProvider/prepareProvider")
+                .and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            init_resp
+                .pointer("/result/capabilities/inlayHintProvider")
+                .and_then(Json::as_bool),
+            Some(true)
+        );
+
+        // Published diagnostics include `jix-lsp` call-arg diagnostics!
+        let diag_notif = messages
+            .iter()
+            .find(|m| {
+                m.get("method").and_then(Json::as_str) == Some("textDocument/publishDiagnostics")
+            })
+            .unwrap();
+        let diags = diag_notif
+            .pointer("/params/diagnostics")
+            .and_then(Json::as_array)
+            .unwrap();
+        assert!(diags.iter().any(|d| {
+            d.get("source").and_then(Json::as_str) == Some("jix-lsp")
+                && d.get("code").and_then(Json::as_str) == Some("missing-required-arg")
+        }));
+        assert!(diags.iter().any(|d| {
+            d.get("source").and_then(Json::as_str) == Some("jix-lsp")
+                && d.get("code").and_then(Json::as_str) == Some("unexpected-arg")
+        }));
+
+        // References response
+        let refs_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(2))
+            .unwrap();
+        assert_eq!(
+            refs_resp
+                .pointer("/result")
+                .and_then(Json::as_array)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // PrepareRename response
+        let prep_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(3))
+            .unwrap();
+        assert_eq!(
+            prep_resp
+                .pointer("/result/placeholder")
+                .and_then(Json::as_str),
+            Some("count")
+        );
+
+        // Rename response expands `inherit count;` -> `count = total;`!
+        let ren_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(4))
+            .unwrap();
+        let renamed = apply_workspace_edits(src, uri, ren_resp.get("result").unwrap());
+        assert!(renamed.contains("total = 42;"), "got:\n{renamed}");
+        assert!(renamed.contains("count = total;"), "got:\n{renamed}");
+
+        // InlayHint response
+        let inlay_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(5))
+            .unwrap();
+        let inlay_labels: Vec<&str> = inlay_resp
+            .pointer("/result")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|h| h.get("label").and_then(Json::as_str))
+            .collect();
+        assert!(inlay_labels.contains(&": Int"), "got: {inlay_labels:?}");
+        assert!(
+            inlay_labels.contains(&": { name, port? } -> AttrSet"),
+            "got: {inlay_labels:?}"
+        );
+
+        // CodeAction quick-fix for misspelled `prot` -> `port`
+        let ca_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(6))
+            .unwrap();
+        let ca_actions = ca_resp.pointer("/result").and_then(Json::as_array).unwrap();
+        assert!(ca_actions.iter().any(|a| {
+            a.get("title")
+                .and_then(Json::as_str)
+                .is_some_and(|t| t.contains("Replace `prot` with `port`"))
+        }));
     }
 }

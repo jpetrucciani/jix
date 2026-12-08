@@ -17,7 +17,7 @@ use clap::ValueEnum;
 use jix_cache::EvalCache;
 use jix_vm::{
     Installable, JixConfig, NixDaemonClient, Vm, build_derivation_with_store, diff_derivations,
-    eval_installable,
+    eval_flake, eval_installable, split_attr_path,
 };
 
 use crate::cache_status::{self, CacheStatusReport};
@@ -128,11 +128,27 @@ pub fn parse_target_host(raw: &str) -> Result<RemoteTarget, String> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemKind {
+    NixOs,
+    Darwin,
+}
+
+impl SystemKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NixOs => "NixOS",
+            Self::Darwin => "nix-darwin",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RebuildOptions {
     pub action: RebuildAction,
     pub flake: String,
     pub target_host: Option<String>,
+    pub darwin: bool,
     pub plan: bool,
     pub diff: bool,
     pub cache_status: bool,
@@ -152,7 +168,7 @@ pub struct RebuildOptions {
 }
 
 /// Detect the current machine hostname (`HOSTNAME` env var -> `/etc/hostname` ->
-/// `/proc/sys/kernel/hostname` -> `"localhost"`).
+/// `/proc/sys/kernel/hostname` -> `scutil --get LocalHostName` / `hostname -s` -> `"localhost"`).
 pub fn detect_hostname() -> String {
     if let Ok(h) = std::env::var("HOSTNAME") {
         let t = h.trim();
@@ -167,7 +183,81 @@ pub fn detect_hostname() -> String {
             return line.to_owned();
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("scutil")
+            .args(["--get", "LocalHostName"])
+            .output()
+            && out.status.success()
+        {
+            let h = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !h.is_empty() {
+                return h;
+            }
+        }
+    }
+    if let Ok(out) = Command::new("hostname").arg("-s").output()
+        && out.status.success()
+    {
+        let h = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !h.is_empty() {
+            return h;
+        }
+    }
     "localhost".to_owned()
+}
+
+/// Determine whether a rebuild targets `NixOS` (`nixosConfigurations`) or macOS `nix-darwin`
+/// (`darwinConfigurations`).
+pub fn detect_system_kind(
+    explicit_darwin: bool,
+    flake_spec: &str,
+    is_macos_host: bool,
+    has_nixos_cfg: bool,
+    has_darwin_cfg: bool,
+) -> SystemKind {
+    if explicit_darwin {
+        return SystemKind::Darwin;
+    }
+    let raw_attr = flake_spec
+        .trim()
+        .split_once('#')
+        .map(|(_, a)| a.trim())
+        .unwrap_or("");
+    if raw_attr.starts_with("darwinConfigurations.") {
+        return SystemKind::Darwin;
+    }
+    if raw_attr.starts_with("nixosConfigurations.") {
+        return SystemKind::NixOs;
+    }
+    if is_macos_host {
+        return SystemKind::Darwin;
+    }
+    if has_darwin_cfg && !has_nixos_cfg {
+        return SystemKind::Darwin;
+    }
+    SystemKind::NixOs
+}
+
+/// Extract `(flake_ref, target_host_name)` for probing `nixosConfigurations` / `darwinConfigurations`.
+fn extract_flake_ref_and_host(flake_spec: &str, default_host: &str) -> (String, String, bool) {
+    let trimmed = flake_spec.trim();
+    let (raw_ref, raw_attr) = match trimmed.split_once('#') {
+        Some((r, a)) => (r.trim(), a.trim()),
+        None => (trimmed, ""),
+    };
+    let flake_ref = if raw_ref.is_empty() {
+        ".".to_owned()
+    } else {
+        raw_ref.to_owned()
+    };
+    if raw_attr.is_empty() {
+        (flake_ref, default_host.to_owned(), true)
+    } else if !raw_attr.contains('.') {
+        (flake_ref, raw_attr.to_owned(), true)
+    } else {
+        (flake_ref, default_host.to_owned(), false)
+    }
 }
 
 /// Resolve `--flake <ref>` into a flake `Installable` pointing to a NixOS `toplevel` derivation.
@@ -179,17 +269,7 @@ pub fn detect_hostname() -> String {
 /// - `".#nixosConfigurations.box.config.system.build.toplevel"` -> used verbatim
 /// - `".#packages.x86_64-linux.mySystem"` -> explicit full attr path used verbatim
 pub fn resolve_nixos_installable(flake_spec: &str, default_host: &str) -> Installable {
-    let trimmed = flake_spec.trim();
-    let (raw_ref, raw_attr) = match trimmed.split_once('#') {
-        Some((r, a)) => (r.trim(), a.trim()),
-        None => (trimmed, ""),
-    };
-    let flake_ref = if raw_ref.is_empty() {
-        ".".to_owned()
-    } else {
-        raw_ref.to_owned()
-    };
-
+    let (flake_ref, raw_attr) = split_flake_spec(flake_spec);
     let attr_path = if raw_attr.is_empty() {
         format!("nixosConfigurations.{default_host}.config.system.build.toplevel")
     } else if raw_attr.starts_with("nixosConfigurations.") {
@@ -203,10 +283,58 @@ pub fn resolve_nixos_installable(flake_spec: &str, default_host: &str) -> Instal
     } else {
         format!("nixosConfigurations.{raw_attr}.config.system.build.toplevel")
     };
-
     Installable {
         flake_ref,
         attr_path: Some(attr_path),
+    }
+}
+
+/// Resolve `--flake <ref>` into a flake `Installable` pointing to a macOS `nix-darwin`
+/// `darwinConfigurations.<host>.system` derivation.
+pub fn resolve_darwin_installable(flake_spec: &str, default_host: &str) -> Installable {
+    let (flake_ref, raw_attr) = split_flake_spec(flake_spec);
+    let attr_path = if raw_attr.is_empty() {
+        format!("darwinConfigurations.{default_host}.system")
+    } else if raw_attr.starts_with("darwinConfigurations.") {
+        if raw_attr.ends_with(".system") || raw_attr.contains(".config.") {
+            raw_attr.to_owned()
+        } else {
+            format!("{raw_attr}.system")
+        }
+    } else if raw_attr.contains('.') {
+        raw_attr.to_owned()
+    } else {
+        format!("darwinConfigurations.{raw_attr}.system")
+    };
+    Installable {
+        flake_ref,
+        attr_path: Some(attr_path),
+    }
+}
+
+fn split_flake_spec(flake_spec: &str) -> (String, &str) {
+    let trimmed = flake_spec.trim();
+    let (raw_ref, raw_attr) = match trimmed.split_once('#') {
+        Some((r, a)) => (r.trim(), a.trim()),
+        None => (trimmed, ""),
+    };
+    let flake_ref = if raw_ref.is_empty() {
+        ".".to_owned()
+    } else {
+        raw_ref.to_owned()
+    };
+    (flake_ref, raw_attr)
+}
+
+/// Resolve `--flake <ref>` into a flake `Installable` for either `NixOS` or `nix-darwin`.
+pub fn resolve_system_installable(
+    flake_spec: &str,
+    default_host: &str,
+    kind: SystemKind,
+) -> Installable {
+    match kind {
+        SystemKind::NixOs => resolve_nixos_installable(flake_spec, default_host),
+        SystemKind::Darwin => resolve_darwin_installable(flake_spec, default_host),
     }
 }
 
@@ -253,7 +381,22 @@ pub fn should_use_sudo(
     }
 }
 
-/// Construct the sequence of local commands required to activate `toplevel` for `action`.
+fn profile_set_command(system_path: &str, use_sudo: bool) -> (String, Vec<String>) {
+    let mut args = vec![
+        "-p".to_owned(),
+        "/nix/var/nix/profiles/system".to_owned(),
+        "--set".to_owned(),
+        system_path.to_owned(),
+    ];
+    if use_sudo {
+        args.insert(0, "nix-env".to_owned());
+        ("sudo".to_owned(), args)
+    } else {
+        ("nix-env".to_owned(), args)
+    }
+}
+
+/// Construct the sequence of local commands required to activate a NixOS `toplevel` for `action`.
 pub fn build_activation_commands(
     toplevel: &str,
     action: RebuildAction,
@@ -264,18 +407,7 @@ pub fn build_activation_commands(
     }
     let mut cmds = Vec::new();
     if action.updates_profile() {
-        let mut args = vec![
-            "-p".to_owned(),
-            "/nix/var/nix/profiles/system".to_owned(),
-            "--set".to_owned(),
-            toplevel.to_owned(),
-        ];
-        if use_sudo {
-            args.insert(0, "nix-env".to_owned());
-            cmds.push(("sudo".to_owned(), args));
-        } else {
-            cmds.push(("nix-env".to_owned(), args));
-        }
+        cmds.push(profile_set_command(toplevel, use_sudo));
     }
     let switch_bin = format!("{toplevel}/bin/switch-to-configuration");
     if use_sudo {
@@ -289,7 +421,71 @@ pub fn build_activation_commands(
     cmds
 }
 
-/// Construct the sequence of remote SSH commands required to activate `toplevel` on `target`.
+/// Construct the sequence of local commands required to activate a macOS `nix-darwin` `system`
+/// store path for `action`.
+pub fn build_darwin_activation_commands(
+    system_path: &str,
+    action: RebuildAction,
+    use_sudo: bool,
+) -> Vec<(String, Vec<String>)> {
+    if !action.activates_system() {
+        return Vec::new();
+    }
+    let mut cmds = Vec::new();
+    if action.updates_profile() {
+        cmds.push(profile_set_command(system_path, use_sudo));
+    }
+    // `boot` on macOS sets the system profile without immediately running `activate`;
+    // `switch` and `test` invoke `<system>/activate` (plus legacy `<system>/activate-user`
+    // if present on older nix-darwin builds).
+    if matches!(action, RebuildAction::Switch | RebuildAction::Test) {
+        let activate_user = format!("{system_path}/activate-user");
+        if Path::new(&activate_user).exists() {
+            cmds.push((activate_user, Vec::new()));
+        }
+        let activate_bin = format!("{system_path}/activate");
+        if use_sudo {
+            cmds.push(("sudo".to_owned(), vec![activate_bin]));
+        } else {
+            cmds.push((activate_bin, Vec::new()));
+        }
+    }
+    cmds
+}
+
+/// Construct the sequence of local commands required to activate `system_path` for either
+/// `NixOS` (`switch-to-configuration`) or macOS `nix-darwin` (`<system>/activate`).
+pub fn build_system_activation_commands(
+    system_path: &str,
+    action: RebuildAction,
+    use_sudo: bool,
+    kind: SystemKind,
+) -> Vec<(String, Vec<String>)> {
+    match kind {
+        SystemKind::NixOs => build_activation_commands(system_path, action, use_sudo),
+        SystemKind::Darwin => build_darwin_activation_commands(system_path, action, use_sudo),
+    }
+}
+
+fn make_remote_ssh_cmd(
+    target: &RemoteTarget,
+    use_sudo: bool,
+    remote_argv: Vec<String>,
+) -> (String, Vec<String>) {
+    let mut args = Vec::with_capacity(remote_argv.len() + 4);
+    if let Some(p) = target.port {
+        args.push("-p".to_owned());
+        args.push(p.to_string());
+    }
+    args.push(target.ssh_dest.clone());
+    if use_sudo {
+        args.push("sudo".to_owned());
+    }
+    args.extend(remote_argv);
+    ("ssh".to_owned(), args)
+}
+
+/// Construct the sequence of remote SSH commands required to activate a NixOS `toplevel` on `target`.
 pub fn build_remote_activation_commands(
     target: &RemoteTarget,
     toplevel: &str,
@@ -299,35 +495,72 @@ pub fn build_remote_activation_commands(
     if !action.activates_system() {
         return Vec::new();
     }
-    let make_ssh_cmd = |remote_argv: Vec<String>| -> (String, Vec<String>) {
-        let mut args = Vec::with_capacity(remote_argv.len() + 4);
-        if let Some(p) = target.port {
-            args.push("-p".to_owned());
-            args.push(p.to_string());
-        }
-        args.push(target.ssh_dest.clone());
-        if use_sudo {
-            args.push("sudo".to_owned());
-        }
-        args.extend(remote_argv);
-        ("ssh".to_owned(), args)
-    };
-
     let mut cmds = Vec::new();
     if action.updates_profile() {
-        cmds.push(make_ssh_cmd(vec![
-            "nix-env".to_owned(),
-            "-p".to_owned(),
-            "/nix/var/nix/profiles/system".to_owned(),
-            "--set".to_owned(),
-            toplevel.to_owned(),
-        ]));
+        cmds.push(make_remote_ssh_cmd(
+            target,
+            use_sudo,
+            vec![
+                "nix-env".to_owned(),
+                "-p".to_owned(),
+                "/nix/var/nix/profiles/system".to_owned(),
+                "--set".to_owned(),
+                toplevel.to_owned(),
+            ],
+        ));
     }
-    cmds.push(make_ssh_cmd(vec![
-        format!("{toplevel}/bin/switch-to-configuration"),
-        action.as_str().to_owned(),
-    ]));
+    cmds.push(make_remote_ssh_cmd(
+        target,
+        use_sudo,
+        vec![
+            format!("{toplevel}/bin/switch-to-configuration"),
+            action.as_str().to_owned(),
+        ],
+    ));
     cmds
+}
+
+/// Construct the sequence of remote SSH commands required to activate `system_path` on `target`
+/// for either `NixOS` or `nix-darwin`.
+pub fn build_remote_system_activation_commands(
+    target: &RemoteTarget,
+    system_path: &str,
+    action: RebuildAction,
+    use_sudo: bool,
+    kind: SystemKind,
+) -> Vec<(String, Vec<String>)> {
+    match kind {
+        SystemKind::NixOs => {
+            build_remote_activation_commands(target, system_path, action, use_sudo)
+        }
+        SystemKind::Darwin => {
+            if !action.activates_system() {
+                return Vec::new();
+            }
+            let mut cmds = Vec::new();
+            if action.updates_profile() {
+                cmds.push(make_remote_ssh_cmd(
+                    target,
+                    use_sudo,
+                    vec![
+                        "nix-env".to_owned(),
+                        "-p".to_owned(),
+                        "/nix/var/nix/profiles/system".to_owned(),
+                        "--set".to_owned(),
+                        system_path.to_owned(),
+                    ],
+                ));
+            }
+            if matches!(action, RebuildAction::Switch | RebuildAction::Test) {
+                cmds.push(make_remote_ssh_cmd(
+                    target,
+                    use_sudo,
+                    vec![format!("{system_path}/activate")],
+                ));
+            }
+            cmds
+        }
+    }
 }
 
 pub fn format_command(prog: &str, args: &[String]) -> String {
@@ -591,6 +824,70 @@ fn compute_system_closure_diff(
     Err("new toplevel is not yet realized in /nix/store".to_owned())
 }
 
+/// Check whether `outputs` (a flake's top-level outputs attrset) defines
+/// `nixosConfigurations.<host>` and/or `darwinConfigurations.<host>`.
+fn probe_flake_system_configs(vm: &mut Vm, outputs: jix_value::Value, host: &str) -> (bool, bool) {
+    let Ok(forced) = vm.force(outputs) else {
+        return (false, false);
+    };
+    let Some(aid) = forced.as_attrset() else {
+        return (false, false);
+    };
+
+    let mut check_group = |group: &str| -> bool {
+        let gsym = vm.interner.intern(group);
+        let Some(gv) = vm.heap.attrset_get(aid, gsym) else {
+            return false;
+        };
+        let Ok(gforced) = vm.force(gv) else {
+            return false;
+        };
+        let Some(gaid) = gforced.as_attrset() else {
+            return false;
+        };
+        let hsym = vm.interner.intern(host);
+        vm.heap.attrset_get(gaid, hsym).is_some()
+    };
+
+    (
+        check_group("nixosConfigurations"),
+        check_group("darwinConfigurations"),
+    )
+}
+
+/// Walk a dotted attribute path on an already-evaluated flake outputs `Value`.
+fn select_attr_path_from_value(
+    vm: &mut Vm,
+    root: jix_value::Value,
+    attr_path: &str,
+) -> Result<jix_value::Value, jix_vm::EvalError> {
+    let span = jix_syntax::Span::default();
+    let mut cur = vm.force(root)?;
+    for seg in split_attr_path(attr_path) {
+        let Some(aid) = cur.as_attrset() else {
+            return Err(jix_vm::EvalError::runtime(
+                jix_vm::RuntimeErrorKind::TypeError,
+                format!(
+                    "cannot select attribute '{seg}' from non-attrset while resolving '{attr_path}'"
+                ),
+                0,
+                span,
+            ));
+        };
+        let sym = vm.interner.intern(&seg);
+        let next = vm.heap.attrset_get(aid, sym).ok_or_else(|| {
+            jix_vm::EvalError::runtime(
+                jix_vm::RuntimeErrorKind::MissingAttribute,
+                format!("attribute '{seg}' missing while resolving '{attr_path}'"),
+                0,
+                span,
+            )
+        })?;
+        cur = vm.force(next)?;
+    }
+    Ok(cur)
+}
+
 pub fn run_rebuild<ApplyOv, ApplyInc, ExtractDrv>(
     opts: RebuildOptions,
     cache_db_path: &Path,
@@ -630,23 +927,6 @@ where
         detect_hostname()
     };
 
-    let inst = resolve_nixos_installable(&opts.flake, &default_host);
-    let attr_display = inst.attr_path.as_deref().unwrap_or("");
-    let full_target = format!("{}#{attr_display}", inst.flake_ref);
-
-    if let Some(ref rt) = remote {
-        eprintln!(
-            "jix rebuild {} -> {}: evaluating {full_target}...",
-            opts.action.as_str(),
-            rt.ssh_dest
-        );
-    } else {
-        eprintln!(
-            "jix rebuild {}: evaluating {full_target}...",
-            opts.action.as_str()
-        );
-    }
-
     let cfg = JixConfig::load();
     let _ = opts.daemon;
     let is_plan_or_dry = opts.plan || opts.action == RebuildAction::DryBuild || opts.dry_run;
@@ -674,11 +954,70 @@ where
     }
     apply_includes(&mut vm, opts.include.clone());
 
-    let val = match eval_installable(&mut vm, &inst, false) {
-        Ok(v) => v,
-        Err(e) => {
-            diagnostics::render_error_opts(&vm, &e, opts.show_trace);
-            return ExitCode::FAILURE;
+    let is_macos_host = cfg!(target_os = "macos") && remote.is_none();
+    let (flake_ref, probe_host, can_auto_probe) =
+        extract_flake_ref_and_host(&opts.flake, &default_host);
+
+    // Determine target system kind (NixOS vs macOS nix-darwin). When not forced by `--darwin`,
+    // explicit attr prefix, or macOS host OS, probe flake outputs once so a flake defining only
+    // `darwinConfigurations.<host>` works out of the box even without `--darwin`.
+    let mut probed_outputs: Option<jix_value::Value> = None;
+    let (has_nixos_cfg, has_darwin_cfg) = if !opts.darwin && !is_macos_host && can_auto_probe {
+        match eval_flake(&mut vm, &flake_ref, jix_syntax::Span::default(), 0) {
+            Ok(outputs_val) => {
+                let flags = probe_flake_system_configs(&mut vm, outputs_val, &probe_host);
+                probed_outputs = Some(outputs_val);
+                flags
+            }
+            Err(_) => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+
+    let system_kind = detect_system_kind(
+        opts.darwin,
+        &opts.flake,
+        is_macos_host,
+        has_nixos_cfg,
+        has_darwin_cfg,
+    );
+    let inst = resolve_system_installable(&opts.flake, &default_host, system_kind);
+    let attr_display = inst.attr_path.as_deref().unwrap_or("");
+    let full_target = format!("{}#{attr_display}", inst.flake_ref);
+
+    if let Some(ref rt) = remote {
+        eprintln!(
+            "jix rebuild {} ({}) -> {}: evaluating {full_target}...",
+            opts.action.as_str(),
+            system_kind.label(),
+            rt.ssh_dest
+        );
+    } else {
+        eprintln!(
+            "jix rebuild {} ({}): evaluating {full_target}...",
+            opts.action.as_str(),
+            system_kind.label(),
+        );
+    }
+
+    let val = if let Some(outputs_val) = probed_outputs
+        && let Some(ref attr_path) = inst.attr_path
+    {
+        match select_attr_path_from_value(&mut vm, outputs_val, attr_path) {
+            Ok(v) => v,
+            Err(e) => {
+                diagnostics::render_error_opts(&vm, &e, opts.show_trace);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match eval_installable(&mut vm, &inst, false) {
+            Ok(v) => v,
+            Err(e) => {
+                diagnostics::render_error_opts(&vm, &e, opts.show_trace);
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -729,9 +1068,15 @@ where
         .ok();
         let planned_cmds = if opts.action.activates_system() && !opts.no_activate {
             if let Some(ref rt) = remote {
-                build_remote_activation_commands(rt, &out_path, opts.action, use_sudo)
+                build_remote_system_activation_commands(
+                    rt,
+                    &out_path,
+                    opts.action,
+                    use_sudo,
+                    system_kind,
+                )
             } else {
-                build_activation_commands(&out_path, opts.action, use_sudo)
+                build_system_activation_commands(&out_path, opts.action, use_sudo, system_kind)
             }
         } else {
             Vec::new()
@@ -866,9 +1211,15 @@ where
     }
 
     let cmds = if let Some(ref rt) = remote {
-        build_remote_activation_commands(rt, &outcome.output_path, opts.action, use_sudo)
+        build_remote_system_activation_commands(
+            rt,
+            &outcome.output_path,
+            opts.action,
+            use_sudo,
+            system_kind,
+        )
     } else {
-        build_activation_commands(&outcome.output_path, opts.action, use_sudo)
+        build_system_activation_commands(&outcome.output_path, opts.action, use_sudo, system_kind)
     };
     std::mem::forget(vm);
 
@@ -1137,6 +1488,126 @@ mod tests {
         assert_eq!(
             parse_effective_uid_from_proc_status(user_status),
             Some(1000)
+        );
+    }
+
+    #[test]
+    fn darwin_target_resolution_and_auto_detection() {
+        // Explicit --darwin always selects Darwin
+        assert_eq!(
+            detect_system_kind(true, ".", false, true, false),
+            SystemKind::Darwin
+        );
+        // Explicit `darwinConfigurations.` prefix selects Darwin even without --darwin
+        assert_eq!(
+            detect_system_kind(false, ".#darwinConfigurations.macbook", false, true, true),
+            SystemKind::Darwin
+        );
+        // Explicit `nixosConfigurations.` prefix selects NixOS even on macOS
+        assert_eq!(
+            detect_system_kind(false, ".#nixosConfigurations.box", true, true, true),
+            SystemKind::NixOs
+        );
+        // macOS host auto-selects Darwin when flake has no explicit prefix
+        assert_eq!(
+            detect_system_kind(false, ".#macbook", true, false, false),
+            SystemKind::Darwin
+        );
+        // On Linux, auto-detects Darwin if `darwinConfigurations.<host>` exists and `nixosConfigurations.<host>` does not
+        assert_eq!(
+            detect_system_kind(false, ".#macbook", false, false, true),
+            SystemKind::Darwin
+        );
+        assert_eq!(
+            detect_system_kind(false, ".#voyager", false, true, true),
+            SystemKind::NixOs
+        );
+
+        // Darwin installable resolution forms
+        assert_eq!(
+            resolve_darwin_installable(".", "macbook"),
+            Installable {
+                flake_ref: ".".to_owned(),
+                attr_path: Some("darwinConfigurations.macbook.system".to_owned()),
+            }
+        );
+        assert_eq!(
+            resolve_darwin_installable(".#studio", "macbook"),
+            Installable {
+                flake_ref: ".".to_owned(),
+                attr_path: Some("darwinConfigurations.studio.system".to_owned()),
+            }
+        );
+        assert_eq!(
+            resolve_darwin_installable("/etc/nix-darwin#darwinConfigurations.studio", "macbook"),
+            Installable {
+                flake_ref: "/etc/nix-darwin".to_owned(),
+                attr_path: Some("darwinConfigurations.studio.system".to_owned()),
+            }
+        );
+        assert_eq!(
+            resolve_darwin_installable(".#darwinConfigurations.studio.system", "macbook"),
+            Installable {
+                flake_ref: ".".to_owned(),
+                attr_path: Some("darwinConfigurations.studio.system".to_owned()),
+            }
+        );
+        assert_eq!(
+            resolve_darwin_installable(".#packages.aarch64-darwin.myDarwin", "macbook"),
+            Installable {
+                flake_ref: ".".to_owned(),
+                attr_path: Some("packages.aarch64-darwin.myDarwin".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn darwin_activation_commands_local_and_remote() {
+        let sys = "/nix/store/aaa-darwin-system-25.05";
+
+        let sw = build_darwin_activation_commands(sys, RebuildAction::Switch, true);
+        assert_eq!(sw.len(), 2);
+        assert_eq!(
+            format_command(&sw[0].0, &sw[0].1),
+            "sudo nix-env -p /nix/var/nix/profiles/system --set /nix/store/aaa-darwin-system-25.05"
+        );
+        assert_eq!(
+            format_command(&sw[1].0, &sw[1].1),
+            "sudo /nix/store/aaa-darwin-system-25.05/activate"
+        );
+
+        let tst = build_darwin_activation_commands(sys, RebuildAction::Test, false);
+        assert_eq!(tst.len(), 1);
+        assert_eq!(
+            format_command(&tst[0].0, &tst[0].1),
+            "/nix/store/aaa-darwin-system-25.05/activate"
+        );
+
+        let boot = build_darwin_activation_commands(sys, RebuildAction::Boot, true);
+        assert_eq!(boot.len(), 1);
+        assert_eq!(
+            format_command(&boot[0].0, &boot[0].1),
+            "sudo nix-env -p /nix/var/nix/profiles/system --set /nix/store/aaa-darwin-system-25.05"
+        );
+
+        assert!(build_darwin_activation_commands(sys, RebuildAction::Build, true).is_empty());
+
+        let rt = parse_target_host("jacobi@macbook.local").unwrap();
+        let rem = build_remote_system_activation_commands(
+            &rt,
+            sys,
+            RebuildAction::Switch,
+            true,
+            SystemKind::Darwin,
+        );
+        assert_eq!(rem.len(), 2);
+        assert_eq!(
+            format_command(&rem[0].0, &rem[0].1),
+            "ssh jacobi@macbook.local sudo nix-env -p /nix/var/nix/profiles/system --set /nix/store/aaa-darwin-system-25.05"
+        );
+        assert_eq!(
+            format_command(&rem[1].0, &rem[1].1),
+            "ssh jacobi@macbook.local sudo /nix/store/aaa-darwin-system-25.05/activate"
         );
     }
 }

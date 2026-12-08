@@ -46,6 +46,22 @@
           mainProgram = "jix";
         };
       };
+
+      nixosModule =
+        { pkgs, lib, ... }:
+        {
+          key = "jix-nixos-module";
+          imports = [ ./nix/nixos-module.nix ];
+          programs.jix.package = lib.mkDefault (mkJix pkgs);
+        };
+
+      hmModule =
+        { pkgs, lib, ... }:
+        {
+          key = "jix-hm-module";
+          imports = [ ./nix/hm-module.nix ];
+          programs.jix.package = lib.mkDefault (mkJix pkgs);
+        };
     in
     flake-utils.lib.eachDefaultSystem
       (system:
@@ -73,6 +89,16 @@
         }) // {
       overlays.default = _final: prev: {
         jix = mkJix prev;
+      };
+
+      nixosModules = {
+        jix = nixosModule;
+        default = nixosModule;
+      };
+
+      homeManagerModules = {
+        jix = hmModule;
+        default = hmModule;
       };
     };
 }

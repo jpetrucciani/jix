@@ -102,7 +102,12 @@ impl JixConfig {
             "builders" => self.builders = Some(v.to_owned()),
             "default-nixpkgs" => self.default_nixpkgs = Some(PathBuf::from(v)),
             "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
-            "enable-cache" => self.enable_cache = matches!(v, "true" | "1" | "yes"),
+            "enable-cache" | "cache" | "l2-cache" => {
+                self.enable_cache = matches!(v, "true" | "1" | "yes");
+            }
+            "l15-cache" | "bytecode-cache" => {
+                self.enable_l15_cache = matches!(v, "true" | "1" | "yes");
+            }
             "extra-substituters" => {
                 self.extra_substituters
                     .extend(v.split_whitespace().map(str::to_owned));
@@ -254,9 +259,17 @@ mod tests {
             "#,
         );
         assert!(cfg.enable_cache);
+        assert!(cfg.enable_l15_cache);
         assert_eq!(
             cfg.default_nixpkgs,
             Some(PathBuf::from("/etc/nixpkgs-path"))
         );
+
+        cfg.parse_jix_conf_str("l15-cache = false\n");
+        assert!(!cfg.enable_l15_cache);
+        cfg.apply_option("l15-cache", "true");
+        assert!(cfg.enable_l15_cache);
+        cfg.apply_option("l15-cache", "false");
+        assert!(!cfg.enable_l15_cache);
     }
 }
