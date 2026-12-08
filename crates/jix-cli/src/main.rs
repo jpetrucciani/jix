@@ -478,9 +478,9 @@ enum Commands {
         json: bool,
     },
 
-    /// Locate which local `/nix/store` or nixpkgs package provides a binary in `<10 ms`
+    /// Locate which local `/nix/store`, custom flake (`jpkgs`), or `nix-index-database` package provides a binary in `<1 ms`
     Which {
-        /// Command/binary name to locate (e.g. `rg`, `jq`, `dig`)
+        /// Command/binary name to locate (e.g. `rg`, `jq`, `hex`)
         cmd: String,
 
         /// Output machine-readable JSON
@@ -490,21 +490,49 @@ enum Commands {
         /// Force rescanning `/nix/store/*/bin/` cache
         #[arg(long)]
         refresh: bool,
+
+        /// Refresh the compiled `nix-index-database` + flake binary index before searching
+        #[arg(short = 'u', long)]
+        update: bool,
     },
 
-    /// Instant comma runner: run any binary from local `/nix/store` or build & run `nixpkgs#<pkg>`
+    /// Native comma runner (also installed as `,`): run any binary from `/nix/store`, `nix-index-database`, or your flake
     #[command(name = ",", visible_alias = "comma")]
     Comma {
-        /// Command/binary name to run (e.g. `jq`, `rg`, `cowsay`)
-        cmd: String,
+        /// Fetch & compile `nix-index-database` + configured `comma-flake` packages into `comma-index.redb`
+        #[arg(short = 'u', long)]
+        update: bool,
 
-        /// Flake reference to build from when not present in `/nix/store` (defaults to `nixpkgs`)
-        #[arg(long, default_value = "nixpkgs")]
-        flake: String,
+        /// Open interactive package chooser and remember the selection for `<cmd>`
+        #[arg(short = 'c', long)]
+        choose: bool,
+
+        /// Run `<cmd>` from an explicit package attribute (e.g. `-p ripgrep rg`)
+        #[arg(short = 'p', long)]
+        package: Option<String>,
+
+        /// Run `<cmd>` inside a minimal cleared environment
+        #[arg(short = 'e', long = "empty")]
+        empty_env: bool,
+
+        /// Skip zero-eval direct `wopEnsurePath` substitution and evaluate from `--flake`
+        #[arg(long)]
+        pinned: bool,
+
+        /// Disable direct `wopEnsurePath` substitution fast path
+        #[arg(long)]
+        no_substitute: bool,
+
+        /// Flake reference to track for custom packages & builds (defaults to `jix.conf` `comma-flake`, i.e. `github:jpetrucciani/nix`)
+        #[arg(long)]
+        flake: Option<String>,
 
         /// Add a Nix search path entry (`prefix=path` or `path`)
         #[arg(short = 'I')]
         include: Vec<String>,
+
+        /// Command/binary name to run (optional when passing `--update`)
+        cmd: Option<String>,
 
         /// Arguments passed directly through to the command
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1403,15 +1431,38 @@ fn run_dev_shell(
 }
 
 fn main() -> ExitCode {
-    // BusyBox-style `jix-lsp` dispatch so editors expecting a single binary path
-    // (such as VS Code's `jnoortheen.nix-ide` `"nix.serverPath": "jix-lsp"`) work directly.
+    // BusyBox-style `argv[0]` dispatch for bundled symlinks:
+    // - `jix-lsp` -> Nix Language Server over stdio (zero-wrapper VS Code / Zed integration)
+    // - `,` / `jix-comma` -> Native ultra-fast comma runner (`nix-index-database` + `comma-flake`)
     if let Some(arg0) = std::env::args_os().next()
-        && Path::new(&arg0)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s == "jix-lsp" || s == "jix-lsp.exe")
+        && let Some(prog) = Path::new(&arg0).file_name().and_then(|s| s.to_str())
     {
-        return lsp::run_lsp();
+        if prog == "jix-lsp" || prog == "jix-lsp.exe" {
+            return lsp::run_lsp();
+        }
+        if prog == "," || prog == "jix-comma" || prog == "jix-comma.exe" {
+            let raw: Vec<String> = std::env::args().skip(1).collect();
+            let opts = match which_cmd::parse_comma_argv(&raw) {
+                Ok(o) => o,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let cfg = JixConfig::load();
+            return which_cmd::run_comma_opts(
+                opts,
+                &cache_db_path(&cfg),
+                None,
+                &[],
+                &[],
+                &[],
+                false,
+                apply_cli_overrides_pairs,
+                apply_includes,
+                extract_drv_paths,
+            );
+        }
     }
 
     let cli = Cli::parse();
@@ -1727,9 +1778,33 @@ fn main() -> ExitCode {
                             println!("{}", outcome.output_path);
                         }
                     }
+                    let cached_count = outcomes.iter().filter(|o| o.was_already_valid).count();
+                    let realized_count = outcomes.len().saturating_sub(cached_count);
+                    if outcomes.len() > 1 {
+                        let link_hint = if no_link {
+                            String::new()
+                        } else {
+                            format!(
+                                " → {}..{}-{}",
+                                out_link.display(),
+                                out_link.display(),
+                                outcomes.len() - 1
+                            )
+                        };
+                        if realized_count == 0 {
+                            eprintln!(
+                                "✓ all {} targets already in /nix/store{link_hint}",
+                                outcomes.len()
+                            );
+                        } else if cached_count > 0 {
+                            eprintln!(
+                                "✓ {} targets ready ({realized_count} realized, {cached_count} already in /nix/store){link_hint}",
+                                outcomes.len()
+                            );
+                        }
+                    }
                     if stats {
                         print_eval_stats(&vm, t0);
-                        let cached_count = outcomes.iter().filter(|o| o.was_already_valid).count();
                         let drvs_uploaded: usize = outcomes.iter().map(|o| o.drvs_uploaded).sum();
                         let srcs_uploaded: usize = outcomes.iter().map(|o| o.srcs_uploaded).sum();
                         let outs: Vec<&str> =
@@ -2399,19 +2474,57 @@ fn main() -> ExitCode {
             ),
         },
 
-        Commands::Which { cmd, json, refresh } => which_cmd::run_which(&cmd, json, refresh),
+        Commands::Which {
+            cmd,
+            json,
+            refresh,
+            update,
+        } => {
+            if update {
+                let cfg = JixConfig::load();
+                let flake = cfg.comma_flake.clone();
+                if let Err(e) = which_cmd::update_comma_db(
+                    &cfg,
+                    &flake,
+                    &cache_db_path(&cfg),
+                    store_override,
+                    &to_pairs(&cli_options),
+                    &to_pairs(&cli_override_inputs),
+                ) {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            which_cmd::run_which(&cmd, json, refresh)
+        }
 
         Commands::Comma {
-            cmd,
+            update,
+            choose,
+            package,
+            empty_env,
+            pinned,
+            no_substitute,
             flake,
             include,
+            cmd,
             args,
         } => {
             let cfg = JixConfig::load();
-            which_cmd::run_comma(
-                &cmd,
-                &args,
-                &flake,
+            let opts = which_cmd::CommaOptions {
+                cmd,
+                args,
+                flake,
+                package,
+                choose,
+                update,
+                empty_env,
+                pinned,
+                no_substitute,
+                help: false,
+            };
+            which_cmd::run_comma_opts(
+                opts,
                 &cache_db_path(&cfg),
                 store_override,
                 &to_pairs(&cli_options),
@@ -3524,30 +3637,49 @@ mod tests {
         }
 
         // `jix which rg --json`
-        let cli = Cli::try_parse_from(["jix", "which", "rg", "--json", "--refresh"]).unwrap();
+        let cli = Cli::try_parse_from(["jix", "which", "rg", "--json", "--refresh", "-u"]).unwrap();
         match cli.command {
-            Commands::Which { cmd, json, refresh } => {
+            Commands::Which {
+                cmd,
+                json,
+                refresh,
+                update,
+            } => {
                 assert_eq!(cmd, "rg");
                 assert!(json);
                 assert!(refresh);
+                assert!(update);
             }
             _ => panic!("expected Which"),
         }
 
-        // `jix , jq -r .version flake.lock` and `jix comma cowsay hi`
+        // `jix , jq -r .version flake.lock` and `jix comma -c --pinned cowsay hi`
         let cli = Cli::try_parse_from(["jix", ",", "jq", "-r", ".version", "flake.lock"]).unwrap();
         match cli.command {
             Commands::Comma { cmd, args, .. } => {
-                assert_eq!(cmd, "jq");
+                assert_eq!(cmd.as_deref(), Some("jq"));
                 assert_eq!(args, vec!["-r", ".version", "flake.lock"]);
             }
             _ => panic!("expected Comma via `,`"),
         }
-        let cli = Cli::try_parse_from(["jix", "comma", "cowsay", "hello"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "jix", "comma", "-c", "--pinned", "--flake", "jpkgs", "cowsay", "hello",
+        ])
+        .unwrap();
         match cli.command {
-            Commands::Comma { cmd, args, .. } => {
-                assert_eq!(cmd, "cowsay");
+            Commands::Comma {
+                cmd,
+                args,
+                choose,
+                pinned,
+                flake,
+                ..
+            } => {
+                assert_eq!(cmd.as_deref(), Some("cowsay"));
                 assert_eq!(args, vec!["hello"]);
+                assert!(choose);
+                assert!(pinned);
+                assert_eq!(flake.as_deref(), Some("jpkgs"));
             }
             _ => panic!("expected Comma via `comma`"),
         }

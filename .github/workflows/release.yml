@@ -282,6 +282,7 @@ jobs:
           cp "${BIN}" "${STAGE}/bin/jix"
           chmod +x "${STAGE}/bin/jix"
           ln -s jix "${STAGE}/bin/jix-lsp"
+          ln -s jix "${STAGE}/bin/jix-comma"
 
           "${STAGE}/bin/jix" --version
           "${STAGE}/bin/jix" direnv-rc > "${STAGE}/share/jix-direnv/direnvrc"

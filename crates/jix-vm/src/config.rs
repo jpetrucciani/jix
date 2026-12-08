@@ -4,6 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Default flake tracked by `jix ,` / `,` and `jix which` (includes custom packages & overlays
+/// alongside upstream `nixpkgs`; override with `comma-flake = ...` in `jix.conf` or `JIX_COMMA_FLAKE`).
+pub const DEFAULT_COMMA_FLAKE: &str = "github:jpetrucciani/nix";
+
 /// Unified runtime configuration loaded from `nix.conf` + `jix.conf` + environment variables.
 #[derive(Clone, Debug)]
 pub struct JixConfig {
@@ -26,6 +30,9 @@ pub struct JixConfig {
     pub use_daemon: bool,
     pub cache_dir: Option<PathBuf>,
     pub default_nixpkgs: Option<PathBuf>,
+    pub comma_flake: String,
+    pub comma_index_url: Option<String>,
+    pub comma_auto_update_days: u64,
 }
 
 impl Default for JixConfig {
@@ -47,6 +54,9 @@ impl Default for JixConfig {
             use_daemon: false,
             cache_dir: None,
             default_nixpkgs: None,
+            comma_flake: DEFAULT_COMMA_FLAKE.to_owned(),
+            comma_index_url: None,
+            comma_auto_update_days: 7,
         }
     }
 }
@@ -90,6 +100,16 @@ impl JixConfig {
         {
             cfg.cache_dir = Some(PathBuf::from(cdir.trim()));
         }
+        if let Ok(cf) = std::env::var("JIX_COMMA_FLAKE")
+            && !cf.trim().is_empty()
+        {
+            cfg.comma_flake = cf.trim().to_owned();
+        }
+        if let Ok(ci) = std::env::var("JIX_COMMA_INDEX_URL")
+            && !ci.trim().is_empty()
+        {
+            cfg.comma_index_url = Some(ci.trim().to_owned());
+        }
 
         cfg
     }
@@ -101,6 +121,13 @@ impl JixConfig {
             "cores" => self.cores = v.parse().ok(),
             "builders" => self.builders = Some(v.to_owned()),
             "default-nixpkgs" => self.default_nixpkgs = Some(PathBuf::from(v)),
+            "comma-flake" => self.comma_flake = v.to_owned(),
+            "comma-index-url" => self.comma_index_url = Some(v.to_owned()),
+            "comma-auto-update-days" => {
+                if let Ok(d) = v.parse::<u64>() {
+                    self.comma_auto_update_days = d;
+                }
+            }
             "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
             "enable-cache" | "cache" | "l2-cache" => {
                 self.enable_cache = matches!(v, "true" | "1" | "yes");
@@ -216,6 +243,13 @@ impl JixConfig {
                 "daemon" | "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
                 "cache-dir" => self.cache_dir = Some(PathBuf::from(v)),
                 "default-nixpkgs" => self.default_nixpkgs = Some(PathBuf::from(v)),
+                "comma-flake" => self.comma_flake = v.to_owned(),
+                "comma-index-url" => self.comma_index_url = Some(v.to_owned()),
+                "comma-auto-update-days" => {
+                    if let Ok(d) = v.parse::<u64>() {
+                        self.comma_auto_update_days = d;
+                    }
+                }
                 "store" => self.store = Some(v.to_owned()),
                 _ => {}
             }

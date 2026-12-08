@@ -23,6 +23,17 @@ let
 
   jixBin = lib.getExe' cfg.package "jix";
 
+  commaPkg = pkgs.runCommandLocal "jix-comma" { } ''
+    mkdir -p $out/bin
+    ln -s ${jixBin} $out/bin/,
+  '';
+
+  effectiveSettings =
+    cfg.settings
+    // lib.optionalAttrs (cfg.comma.flake != null) {
+      comma-flake = cfg.comma.flake;
+    };
+
   daemonArgs = [
     jixBin
     "daemon"
@@ -65,6 +76,20 @@ in
         providing `use jix` (and optional `JIX_OVERRIDE_DIRENV=1` wrapping)
         without conflicting with user `programs.direnv` settings.
       '';
+    };
+
+    comma = {
+      enable = lib.mkEnableOption "installing jix's native `,` command symlink (`bin/, -> jix`)";
+
+      flake = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "github:jpetrucciani/nix";
+        description = ''
+          Optional flake reference written as `comma-flake` in `/etc/nix/jix.conf`
+          for indexing custom packages and building missing binaries via `,` / `jix ,`.
+        '';
+      };
     };
 
     daemon = {
@@ -113,15 +138,15 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = [ cfg.package ];
+    environment.systemPackages = [ cfg.package ] ++ lib.optional cfg.comma.enable commaPkg;
 
     environment.sessionVariables = lib.mkIf cfg.overrideDirenv {
       JIX_OVERRIDE_DIRENV = "1";
     };
 
     environment.etc = {
-      "nix/jix.conf" = lib.mkIf (cfg.settings != { }) {
-        text = renderJixConf cfg.settings;
+      "nix/jix.conf" = lib.mkIf (effectiveSettings != { }) {
+        text = renderJixConf effectiveSettings;
       };
 
       "direnv/lib/jix.sh" = lib.mkIf cfg.direnvIntegration {

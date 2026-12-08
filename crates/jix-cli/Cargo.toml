@@ -24,6 +24,7 @@ jix-value = { path = "../jix-value" }
 jix-vm = { path = "../jix-vm" }
 mimalloc.workspace = true
 rayon.workspace = true
+redb.workspace = true
 rustyline.workspace = true
 serde.workspace = true
 serde_json.workspace = true

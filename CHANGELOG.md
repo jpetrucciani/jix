@@ -4,6 +4,26 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-08
+
+### Added
+
+- **Native `,` / `jix-comma` Powered by `nix-index-database` & Custom Flakes** (`crates/jix-cli/src/which_cmd.rs`, `crates/jix-vm/src/daemon.rs`, `crates/jix-vm/src/config.rs`):
+  - Pure-Rust `NIXI` v1 `frcode` parser downloading `index-<system>-small` (~1.8 MB) from `nix-community/nix-index-database` plus indexing `packages.<system>` from `comma-flake` (default `github:jpetrucciani/nix`, overridable via `comma-flake = ...` in `jix.conf`, `JIX_COMMA_FLAKE`, or `--flake`) into a compiled `<cache_dir>/comma-index.redb` B-tree (~56k+ commands, `<1 ms` lookups).
+  - Native `NixDaemonClient::ensure_path` (`wopEnsurePath`, opcode 10) for **zero-eval direct binary-cache substitution** of exact store paths recorded in `nix-index-database` / `comma-flake` (skip with `--pinned`).
+  - Built-in zero-dependency raw-TTY interactive package chooser (`-c`/`--choose`, `#![forbid(unsafe_code)]`) with sticky remembered choices per command in `comma_choices_v1`.
+  - BusyBox `argv[0]` dispatch for `jix-comma` / `,` with full `comma` CLI parity (`-u`/`--update`, `-c`/`--choose`, `-p`/`--package`, `-e`/`--empty`, `--flake`, `--pinned`, `--no-substitute`), plus `jix which -u <cmd>` and local meta-env store filtering (`home-manager-path`, `system-path`, `profile`).
+- **Collision-Free Packaging & Opt-In `,` Module Option** (`flake.nix`, `.github/workflows/release.yml`, `nix/nixos-module.nix`, `nix/hm-module.nix`):
+  - Bundled `$out/bin/jix-comma -> jix` alongside `jix-lsp` (zero collision with upstream `comma`).
+  - Added opt-in `programs.jix.comma.enable` (default `false`, installs `bin/, -> jix`) and `programs.jix.comma.flake` to both NixOS and Home-Manager modules.
+
+### Fixed
+
+- **`jix-lsp` Sub-Syntax Highlighting in `'' ... ''` Indented Strings** (`crates/jix-cli/src/lsp.rs`):
+  - Stopped emitting `"string"` semantic tokens over the literal body of Nix `'' ... ''` indented strings so Zed (`tree-sitter-nix` `injections.scm`) and VS Code TextMate sub-language injections (bash, yaml, python, json, etc.) are never clobbered, while continuing to highlight Nix expressions inside `${ ... }` interpolations.
+- **Multi-Target `jix build` Summary** (`crates/jix-cli/src/main.rs`):
+  - Prints a clear multi-target summary line showing both realized and already-cached store targets (e.g. `✓ 9 targets ready (1 realized, 8 already in /nix/store) → result..result-8`).
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

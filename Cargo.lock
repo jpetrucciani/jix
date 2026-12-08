@@ -570,7 +570,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jix-arena"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bumpalo",
  "lasso",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "jix-cache"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "redb",
  "serde",
@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "jix-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ariadne",
  "clap",
@@ -603,6 +603,7 @@ dependencies = [
  "mimalloc",
  "nix",
  "rayon",
+ "redb",
  "rustyline",
  "serde",
  "serde_json",
@@ -611,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "jix-ir"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "jix-arena",
  "jix-syntax",
@@ -620,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "jix-jit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -635,14 +636,14 @@ dependencies = [
 
 [[package]]
 name = "jix-syntax"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "jix-value"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "jix-arena",
  "parking_lot",
@@ -650,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "jix-vm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "jix-arena",
  "jix-cache",

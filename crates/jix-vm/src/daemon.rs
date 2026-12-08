@@ -26,6 +26,7 @@ const WOP_IS_VALID_PATH: u64 = 1;
 const WOP_ADD_TO_STORE: u64 = 7;
 const WOP_ADD_TEXT_TO_STORE: u64 = 8;
 const WOP_BUILD_PATHS: u64 = 9;
+const WOP_ENSURE_PATH: u64 = 10;
 const WOP_ADD_INDIRECT_ROOT: u64 = 12;
 const WOP_SET_OPTIONS: u64 = 19;
 const WOP_COLLECT_GARBAGE: u64 = 20;
@@ -533,6 +534,17 @@ impl NixDaemonClient {
         self.w_u64(WOP_BUILD_PATHS)?;
         self.w_strings(derived_paths)?;
         self.w_u64(0)?; // bmNormal
+        self.flush()?;
+        self.process_stderr(verbose)?;
+        let _res = self.r_u64()?;
+        Ok(())
+    }
+
+    /// Ensure a plain `/nix/store/<hash>-<name>` path is valid locally by substituting it
+    /// directly from configured binary caches (`wopEnsurePath (10)` — zero Nix evaluation!).
+    pub fn ensure_path(&mut self, store_path: &str, verbose: bool) -> Result<(), String> {
+        self.w_u64(WOP_ENSURE_PATH)?;
+        self.w_str(store_path)?;
         self.flush()?;
         self.process_stderr(verbose)?;
         let _res = self.r_u64()?;
@@ -1830,5 +1842,59 @@ mod tests {
 
         // Stream stays perfectly aligned for subsequent RPCs
         assert!(!client.is_valid_path(p1).unwrap());
+    }
+
+    #[test]
+    fn mock_stdio_daemon_ensure_path_wire_framing() {
+        use std::sync::{Arc, Mutex};
+
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let target = "/nix/store/0vvpq4547vfdln9nqsxvk8fmhvjl72np-jq-1.8.2-bin";
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&WORKER_MAGIC_2.to_le_bytes());
+        reply.extend_from_slice(&0x0123u64.to_le_bytes());
+        push_wire_str(&mut reply, "2.24.0");
+        reply.extend_from_slice(&1u64.to_le_bytes());
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+
+        // wopEnsurePath reply: STDERR_LAST + u64(1)
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+        reply.extend_from_slice(&1u64.to_le_bytes());
+
+        // Follow-up wopIsValidPath(true)
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+        reply.extend_from_slice(&1u64.to_le_bytes());
+
+        let sent = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut client = NixDaemonClient::from_streams(
+            Box::new(Cursor::new(reply)),
+            Box::new(SharedBuf(Arc::clone(&sent))),
+            None,
+        )
+        .unwrap();
+        let hs_len = sent.lock().unwrap().len();
+
+        client.ensure_path(target, false).unwrap();
+
+        let sent_bytes = sent.lock().unwrap();
+        let req_bytes = &sent_bytes[hs_len..];
+        let opcode = u64::from_le_bytes(req_bytes[..8].try_into().unwrap());
+        assert_eq!(opcode, WOP_ENSURE_PATH);
+        let str_len = u64::from_le_bytes(req_bytes[8..16].try_into().unwrap()) as usize;
+        assert_eq!(str_len, target.len());
+        assert_eq!(&req_bytes[16..16 + str_len], target.as_bytes());
+        drop(sent_bytes);
+
+        assert!(client.is_valid_path(target).unwrap());
     }
 }

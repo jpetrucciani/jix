@@ -8615,14 +8615,29 @@ impl<'a> SemanticTokenCollector<'a> {
             })
             .collect();
 
+        let bytes = self.src.as_bytes();
+        let full_start = full_span.start as usize;
+        let full_end = (full_span.end as usize).min(bytes.len());
+
+        // Never paint `ST_STRING` semantic tokens over the literal body of Nix `'' ... ''`
+        // indented strings: editors (Zed tree-sitter `injections.scm`, Neovim, VS Code TextMate)
+        // inject bash/python/yaml/json/etc. sub-syntax highlighting inside `'' ... ''`, and LSP
+        // semantic tokens take higher priority and would clobber those injections!
+        // Still traverse every `${ ... }` interpolation so embedded Nix expressions get full
+        // semantic highlighting.
+        let is_indented = bytes.get(full_start..full_start + 2) == Some(b"''");
+        if is_indented {
+            for e in interps {
+                self.visit_expr(e, with_depth);
+            }
+            return;
+        }
+
         if interps.is_empty() {
             self.push_span(full_span, ST_STRING, 0);
             return;
         }
 
-        let bytes = self.src.as_bytes();
-        let full_start = full_span.start as usize;
-        let full_end = (full_span.end as usize).min(bytes.len());
         let mut cursor = full_start;
 
         for e in interps {
@@ -11461,7 +11476,7 @@ in
 with pkgs; {
   title = "hello-${customParam}";
   multi = ''
-    line1
+    echo "running ${pkgs.git}/bin/git"
     line2
   '';
   out = fnHelper [ count ] ++ [ hello ];
@@ -11547,13 +11562,21 @@ with pkgs; {
         assert_eq!(find_tok(7, "title"), ("property", SM_DECLARATION));
         assert_eq!(find_tok(7, "customParam"), ("parameter", 0));
 
-        // Multiline string emits valid single-line `string` tokens across lines 8..=11
+        // Indented `'' ... ''` strings must NOT emit `string` semantic tokens over their literal
+        // body (so editor tree-sitter / TextMate sub-syntax injections for bash/yaml/python shine
+        // through), while `${ ... }` Nix interpolations inside `'' ... ''` still get full tokens!
         assert!(
+            !decoded
+                .iter()
+                .any(|(l, _, _, tt, _, _)| (8..=11).contains(l) && *tt == "string"),
+            "indented string body should not be painted with semantic `string` tokens: {:?}",
             decoded
                 .iter()
-                .any(|(l, _, _, tt, _, _)| *l == 9 && *tt == "string"),
-            "expected multiline string segment on line 9"
+                .filter(|(l, ..)| (8..=11).contains(l))
+                .collect::<Vec<_>>()
         );
+        assert_eq!(find_tok(9, "pkgs"), ("namespace", 0));
+        assert_eq!(find_tok(9, "git"), ("property", 0));
 
         // `fnHelper` ref -> `function`, `count` ref -> `variable`, `++` -> `operator`, `with`-bound `hello` -> `macro`!
         assert_eq!(find_tok(12, "out"), ("property", SM_DECLARATION));

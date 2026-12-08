@@ -27,6 +27,7 @@
 
         postInstall = ''
           ln -s jix $out/bin/jix-lsp
+          ln -s jix $out/bin/jix-comma
 
           mkdir -p $out/share/jix-direnv
           $out/bin/jix direnv-rc > $out/share/jix-direnv/direnvrc

@@ -1,32 +1,46 @@
-//! Instant binary locator (`jix which <cmd>`) and comma runner (`jix , <cmd> [args...]`).
+//! Instant binary locator (`jix which <cmd>`) and native `,` runner (`$out/bin/,` / `jix , <cmd> [args...]`).
 //!
-//! - Builds & caches a fast local binary-to-store-path index from `/nix/store/*/bin/`
-//!   (keyed by `/nix/store` directory mtime for `<10 ms` warm lookups).
-//! - Optionally queries `~/.cache/nix-index/files` (via `nix-locate` or direct text index parsing)
-//!   when installed.
-//! - Falls back to cached `crate::search` nixpkgs package indices plus a built-in map of common
-//!   CLI binaries whose command name differs from their nixpkgs attribute (e.g. `rg` -> `ripgrep`).
-//! - `jix , <cmd> [args...]` (alias `jix comma`) runs `<cmd>` immediately from `/nix/store` if
-//!   already present, or evaluates & builds `nixpkgs#<pkg>` via `nix-daemon` and executes it!
+//! Powered by a 4-tier fast path and a compiled `redb` binary index (`comma-index.redb`):
+//! 1. **Tier 0 — Local `/nix/store/*/bin/` cache (`~1–2 ms`)**: mtime-keyed parallel store scan;
+//!    executes already-installed binaries immediately with zero eval and zero daemon RPC.
+//! 2. **Tier 1 — Zero-Eval Direct Substitute (`wopEnsurePath`)**: downloads & compiles
+//!    `nix-index-database` (`index-<system>-small`, ~1.8 MB zstd `NIXI` `frcode`) + custom packages
+//!    from `comma-flake` (default `github:jpetrucciani/nix`) into a `<1 ms` O(log n) `redb` B-tree
+//!    storing exact `/nix/store/<hash>-<name>` paths, then substitutes directly via `nix-daemon`
+//!    without evaluating `nixpkgs`!
+//! 3. **Tier 2 — Warm `jix` Eval + Native `nix-daemon` Build**: evaluates `<flake>#<attr>`
+//!    (falling back to `nixpkgs#<attr>`) via L1.5-cached `Vm` and builds with the live `nom` TUI.
+//! 4. **Tier 3 — Built-in Interactive Picker + Sticky Choices**: zero-dependency raw TTY chooser
+//!    (reusing `nix::sys::termios`, `#![forbid(unsafe_code)]`) when multiple packages provide `<cmd>`,
+//!    remembering your choice per command in `redb` (override anytime with `, -c <cmd>`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
-use std::time::{Instant, UNIX_EPOCH};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use jix_cache::EvalCache;
-use jix_vm::{Installable, JixConfig, Vm, build_derivation_with_store, eval_installable};
+use jix_vm::{
+    Installable, JixConfig, NixDaemonClient, Vm, build_derivation_with_store,
+    detect_current_system, eval_installable,
+};
 use rayon::prelude::*;
-use serde::Serialize;
+use redb::{Database, TableDefinition};
+use serde::{Deserialize, Serialize};
 
 use crate::closure_diff::{compare_versions, parse_store_path_name};
 use crate::diagnostics;
-use crate::search;
 
 const BIN_INDEX_MAGIC: &str = "# jix-bin-index v1";
 const DEFAULT_STORE_DIR: &str = "/nix/store";
+const NIXI_MAGIC: &[u8; 4] = b"NIXI";
+const NIXI_VERSION: u64 = 1;
+
+const COMMA_BINS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("comma_bins_v1");
+const COMMA_CHOICES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("comma_choices_v1");
+const COMMA_META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("comma_meta_v1");
 
 /// Common commands whose binary name differs from their primary `nixpkgs` attribute name.
 const KNOWN_BIN_PACKAGES: &[(&str, &str)] = &[
@@ -65,11 +79,13 @@ const KNOWN_BIN_PACKAGES: &[(&str, &str)] = &[
     ("yq", "yq-go"),
 ];
 
-/// Where a `jix which` hit originated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// Where a `jix which` / `,` candidate originated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WhichSource {
     LocalStore,
+    FlakeOverlay,
+    NixIndexDb,
     NixIndex,
     SearchIndex,
     KnownMapping,
@@ -79,6 +95,8 @@ impl WhichSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::LocalStore => "local /nix/store",
+            Self::FlakeOverlay => "jpkgs",
+            Self::NixIndexDb => "nix-index-db",
             Self::NixIndex => "nix-index",
             Self::SearchIndex => "nixpkgs index",
             Self::KnownMapping => "nixpkgs",
@@ -86,7 +104,26 @@ impl WhichSource {
     }
 }
 
-/// One package/binary candidate returned by `jix which <cmd>`.
+/// One compiled candidate stored in `comma-index.redb` (`comma_bins_v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommaEntry {
+    pub attr: String,
+    #[serde(default = "default_out")]
+    pub output: String,
+    #[serde(default)]
+    pub toplevel: bool,
+    #[serde(default)]
+    pub store_path: String,
+    /// Non-empty for custom packages indexed from `comma-flake` (e.g. `github:jpetrucciani/nix`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flake_ref: String,
+}
+
+fn default_out() -> String {
+    "out".to_owned()
+}
+
+/// One package/binary candidate returned by `jix which <cmd>` or `, <cmd>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WhichHit {
     pub command: String,
@@ -97,6 +134,10 @@ pub struct WhichHit {
     pub in_store: bool,
     pub binary_path: Option<String>,
     pub store_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flake_ref: Option<String>,
 }
 
 /// One indexed binary row from `/nix/store/*/bin/`.
@@ -106,6 +147,103 @@ pub struct StoreBinEntry {
     pub pname: String,
     pub version: String,
     pub store_path: String,
+}
+
+/// Options parsed for `jix ,` / `,` (BusyBox `argv[0]` dispatch or CLI subcommand).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommaOptions {
+    pub cmd: Option<String>,
+    pub args: Vec<String>,
+    pub flake: Option<String>,
+    pub package: Option<String>,
+    pub choose: bool,
+    pub update: bool,
+    pub empty_env: bool,
+    pub pinned: bool,
+    pub no_substitute: bool,
+    pub help: bool,
+}
+
+/// Parse raw `comma` argv (everything after `argv[0]`, stopping flag parsing at the first
+/// positional `<cmd>` so flags after `<cmd>` like `, jq -r .foo` pass straight through to `<cmd>`).
+pub fn parse_comma_argv(raw_args: &[String]) -> Result<CommaOptions, String> {
+    let mut opts = CommaOptions::default();
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let a = raw_args[i].as_str();
+        if opts.cmd.is_some() {
+            opts.args.push(raw_args[i].clone());
+            i += 1;
+            continue;
+        }
+        match a {
+            "--" => {
+                if i + 1 < raw_args.len() {
+                    opts.cmd = Some(raw_args[i + 1].clone());
+                    opts.args.extend(raw_args[i + 2..].iter().cloned());
+                }
+                break;
+            }
+            "-h" | "--help" => {
+                opts.help = true;
+                return Ok(opts);
+            }
+            "-u" | "--update" => opts.update = true,
+            "-c" | "--choose" => opts.choose = true,
+            "-e" | "--empty" => opts.empty_env = true,
+            "--pinned" => opts.pinned = true,
+            "--no-substitute" => opts.no_substitute = true,
+            "-p" | "--package" => {
+                let Some(val) = raw_args.get(i + 1) else {
+                    return Err(format!(
+                        "option '{a}' requires a package attribute argument"
+                    ));
+                };
+                opts.package = Some(val.clone());
+                i += 1;
+            }
+            "--flake" => {
+                let Some(val) = raw_args.get(i + 1) else {
+                    return Err("option '--flake' requires a flake reference argument".to_owned());
+                };
+                opts.flake = Some(val.clone());
+                i += 1;
+            }
+            s if s.starts_with("--package=") => {
+                opts.package = Some(s["--package=".len()..].to_owned());
+            }
+            s if s.starts_with("--flake=") => {
+                opts.flake = Some(s["--flake=".len()..].to_owned());
+            }
+            s if s.starts_with('-') => {
+                return Err(format!(
+                    "unknown comma option '{s}' (use `-- {s}` to pass it to a command, or `--help`)"
+                ));
+            }
+            _ => {
+                opts.cmd = Some(raw_args[i].clone());
+            }
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+pub fn comma_help_text() -> &'static str {
+    "jix , (native comma) — run any binary without installing it\n\
+\n\
+Usage: , [OPTIONS] <CMD> [ARGS...]\n\
+       jix , [OPTIONS] <CMD> [ARGS...]\n\
+\n\
+Options:\n\
+  -u, --update           Fetch & compile nix-index-database + configured flake packages\n\
+  -c, --choose           Open interactive chooser and remember selection for <CMD>\n\
+  -p, --package <ATTR>   Run <CMD> from an explicit package attribute (e.g. `-p ripgrep rg`)\n\
+  -e, --empty            Run <CMD> in a minimal cleared environment\n\
+      --flake <REF>      Flake to track for custom packages & builds (default: jix.conf `comma-flake`)\n\
+      --pinned           Skip zero-eval direct substitution and evaluate from <flake>\n\
+      --no-substitute    Disable direct `wopEnsurePath` fast path\n\
+  -h, --help             Print this help message\n"
 }
 
 /// Look up a well-known nixpkgs attribute name for a CLI binary name.
@@ -125,6 +263,13 @@ fn store_mtime_tag(store_dir: &Path) -> String {
         .unwrap_or_else(|| "0.0".to_owned())
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn cache_root_dir(cfg: &JixConfig) -> PathBuf {
     if let Some(ref d) = cfg.cache_dir {
         d.clone()
@@ -135,6 +280,14 @@ fn cache_root_dir(cfg: &JixConfig) -> PathBuf {
             .unwrap_or_else(|| PathBuf::from(".cache/jix"))
     }
 }
+
+pub fn comma_db_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("comma-index.redb")
+}
+
+// ============================================================================
+// Tier 0: Fast mtime-cached local `/nix/store/*/bin/` scanner
+// ============================================================================
 
 /// Scan `<store_dir>/*/bin/*` in parallel and return all discovered executable entries.
 pub fn scan_store_bins(store_dir: &Path) -> Vec<StoreBinEntry> {
@@ -158,41 +311,45 @@ pub fn scan_store_bins(store_dir: &Path) -> Vec<StoreBinEntry> {
             let Ok(brd) = std::fs::read_dir(&bin_dir) else {
                 return Vec::new();
             };
-            let store_path = store_entry.to_string_lossy().into_owned();
-            let (pname, version) = parse_store_path_name(&store_path);
+            let sp = store_entry.to_string_lossy().into_owned();
+            let (pname, version) = parse_store_path_name(&sp);
+            if matches!(
+                pname.as_str(),
+                "home-manager-path" | "system-path" | "profile" | "user-environment"
+            ) || pname.starts_with("nixos-system-")
+            {
+                return Vec::new();
+            }
             let mut local = Vec::new();
-            for be in brd.flatten() {
-                let fname = be.file_name();
-                let Some(bname) = fname.to_str() else {
-                    continue;
-                };
+            for ent in brd.flatten() {
+                let bname = ent.file_name().to_string_lossy().into_owned();
                 if bname.is_empty() || bname.starts_with('.') {
                     continue;
                 }
                 local.push(StoreBinEntry {
-                    bin_name: bname.to_owned(),
+                    bin_name: bname,
                     pname: pname.clone(),
                     version: version.clone(),
-                    store_path: store_path.clone(),
+                    store_path: sp.clone(),
                 });
             }
             local
         })
         .collect();
 
-    bins.sort_unstable_by(|a, b| {
+    bins.sort_by(|a, b| {
         a.bin_name
             .cmp(&b.bin_name)
-            .then_with(|| b.version.cmp(&a.version))
+            .then_with(|| compare_versions(&b.version, &a.version))
+            .then_with(|| a.pname.cmp(&b.pname))
             .then_with(|| a.store_path.cmp(&b.store_path))
     });
     bins
 }
 
-/// Serialize store binary entries to our compact TSV cache format.
-pub fn serialize_bin_index(mtime_tag: &str, entries: &[StoreBinEntry]) -> String {
-    let mut out = String::with_capacity(entries.len() * 64 + 64);
-    let _ = writeln!(out, "{BIN_INDEX_MAGIC} mtime={mtime_tag}");
+fn serialize_bin_index(mtime_tag: &str, entries: &[StoreBinEntry]) -> String {
+    let mut out = String::with_capacity(entries.len() * 80 + 64);
+    let _ = writeln!(out, "{BIN_INDEX_MAGIC} | mtime={mtime_tag}");
     for e in entries {
         let _ = writeln!(
             out,
@@ -203,217 +360,751 @@ pub fn serialize_bin_index(mtime_tag: &str, entries: &[StoreBinEntry]) -> String
     out
 }
 
+fn parse_bin_index(content: &str, expected_mtime: Option<&str>) -> Option<Vec<StoreBinEntry>> {
+    let mut lines = content.lines();
+    let header = lines.next()?;
+    if !header.starts_with(BIN_INDEX_MAGIC) {
+        return None;
+    }
+    if let Some(exp) = expected_mtime {
+        let tag = header.split("mtime=").nth(1)?.trim();
+        if tag != exp {
+            return None;
+        }
+    }
+    let mut entries = Vec::new();
+    for line in lines {
+        let mut parts = line.splitn(4, '\t');
+        let (Some(bin_name), Some(pname), Some(version), Some(store_path)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        entries.push(StoreBinEntry {
+            bin_name: bin_name.to_owned(),
+            pname: pname.to_owned(),
+            version: version.to_owned(),
+            store_path: store_path.to_owned(),
+        });
+    }
+    Some(entries)
+}
+
 /// Load the cached `/nix/store/*/bin/` TSV index (rebuilding in parallel if missing, stale, or
-/// `refresh` is requested).
-pub fn load_or_build_bin_index(store_dir: &Path, cache_dir: &Path, refresh: bool) -> String {
+/// `--refresh` was requested).
+pub fn load_or_build_bin_index(
+    store_dir: &Path,
+    cache_dir: &Path,
+    refresh: bool,
+) -> Vec<StoreBinEntry> {
+    let idx_path = cache_dir.join("which-bins-v1.tsv");
     let mtime_tag = store_mtime_tag(store_dir);
-    let expected_header = format!("{BIN_INDEX_MAGIC} mtime={mtime_tag}");
-    let index_path = cache_dir.join("which").join("store-bins.tsv");
 
     if !refresh
-        && let Ok(content) = std::fs::read_to_string(&index_path)
-        && content.lines().next() == Some(expected_header.as_str())
+        && let Ok(content) = std::fs::read_to_string(&idx_path)
+        && let Some(entries) = parse_bin_index(&content, Some(&mtime_tag))
     {
-        return content;
+        return entries;
     }
 
     let entries = scan_store_bins(store_dir);
     let serialized = serialize_bin_index(&mtime_tag, &entries);
-
-    if let Some(parent) = index_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if std::fs::create_dir_all(cache_dir).is_ok() {
+        let tmp = idx_path.with_extension("tsv.tmp");
+        if std::fs::write(&tmp, serialized).is_ok() {
+            let _ = std::fs::rename(&tmp, &idx_path);
+        }
     }
-    let tmp = index_path.with_extension(format!("tsv.tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, &serialized).is_ok() {
-        let _ = std::fs::rename(&tmp, &index_path);
-    }
-    serialized
+    entries
 }
 
-/// Zero-allocation exact lookup for `cmd` inside the serialized store binary TSV index.
-pub fn lookup_in_bin_index(content: &str, cmd: &str) -> Vec<WhichHit> {
+/// Binary-search all local `/nix/store/*/bin/<cmd>` entries matching `cmd` exactly.
+pub fn lookup_in_bin_index(entries: &[StoreBinEntry], cmd: &str) -> Vec<WhichHit> {
+    let start = entries.partition_point(|e| e.bin_name.as_str() < cmd);
     let mut hits = Vec::new();
-    let prefix = format!("{cmd}\t");
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix(&prefix) {
-            let mut parts = rest.splitn(3, '\t');
-            let pname = parts.next().unwrap_or("");
-            let version = parts.next().unwrap_or("");
-            let store_path = parts.next().unwrap_or("");
-            if store_path.is_empty() {
-                continue;
-            }
-            let bin_path = format!("{store_path}/bin/{cmd}");
-            hits.push(WhichHit {
-                command: cmd.to_owned(),
-                package: if pname.is_empty() {
-                    cmd.to_owned()
-                } else {
-                    pname.to_owned()
-                },
-                version: version.to_owned(),
-                description: String::new(),
-                source: WhichSource::LocalStore,
-                in_store: true,
-                binary_path: Some(bin_path),
-                store_path: Some(store_path.to_owned()),
-            });
+    for e in entries.get(start..).unwrap_or(&[]) {
+        if e.bin_name != cmd {
+            break;
         }
-    }
-    // Prefer newest version first, then shorter package name (e.g. `ripgrep` over `ripgrep-all`).
-    hits.sort_by(|a, b| {
-        a.package
-            .len()
-            .cmp(&b.package.len())
-            .then_with(|| compare_versions(&b.version, &a.version))
-            .then_with(|| a.store_path.cmp(&b.store_path))
-    });
-    hits
-}
-
-/// Locate `~/.cache/nix-index/files` (respecting `XDG_CACHE_HOME`).
-pub fn default_nix_index_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        let p = PathBuf::from(xdg).join("nix-index/files");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(home).join(".cache/nix-index/files");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-/// Parse lines from `nix-locate --top-level --whole-name --at-root /bin/<cmd>` or a plain
-/// text nix-index listing (`<attr>.<out> <size> <type> /bin/<cmd>`).
-pub fn parse_nix_locate_output(output: &str, cmd: &str) -> Vec<WhichHit> {
-    let mut hits = Vec::new();
-    let mut seen = HashSet::new();
-    let wanted_path = format!("/bin/{cmd}");
-
-    for raw_line in output.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split_whitespace();
-        let Some(raw_attr) = fields.next() else {
-            continue;
-        };
-        let path_field = fields.last().unwrap_or("");
-        if !path_field.is_empty()
-            && path_field != wanted_path
-            && !path_field.ends_with(&wanted_path)
-        {
-            continue;
-        }
-        // Strip trailing `.out` / `.bin` output suffix from nix-locate attr names
-        let pkg = raw_attr
-            .strip_suffix(".out")
-            .or_else(|| raw_attr.strip_suffix(".bin"))
-            .unwrap_or(raw_attr);
-        if pkg.is_empty() || !seen.insert(pkg.to_owned()) {
+        let bin_path = format!("{}/bin/{}", e.store_path, e.bin_name);
+        if !Path::new(&bin_path).exists() {
             continue;
         }
         hits.push(WhichHit {
             command: cmd.to_owned(),
-            package: pkg.to_owned(),
+            package: e.pname.clone(),
+            version: e.version.clone(),
+            description: String::new(),
+            source: WhichSource::LocalStore,
+            in_store: true,
+            binary_path: Some(bin_path),
+            store_path: Some(e.store_path.clone()),
+            output: None,
+            flake_ref: None,
+        });
+    }
+    hits
+}
+
+// ============================================================================
+// Pure-Rust `nix-index-database` (`NIXI` v1 `frcode`) parser & `redb` compiler
+// ============================================================================
+
+#[derive(Deserialize)]
+struct NixiOrigin {
+    attr: String,
+    #[serde(default = "default_out")]
+    output: String,
+    #[serde(default)]
+    toplevel: bool,
+}
+
+#[derive(Deserialize)]
+struct NixiPkg {
+    store_dir: String,
+    hash: String,
+    name: String,
+    origin: NixiOrigin,
+}
+
+/// Parse a decompressed `nix-index` `NIXI` v1 `frcode` payload into a map of
+/// `bin_name -> Vec<CommaEntry>` (covering all `/bin/<name>` executables and symlinks).
+pub fn parse_nixi_payload(
+    data: &[u8],
+) -> Result<(BTreeMap<String, Vec<CommaEntry>>, usize), String> {
+    let n = data.len();
+    let mut i = 0usize;
+    let mut prev: Vec<u8> = Vec::new();
+    let mut entry: Vec<u8> = Vec::new();
+    let mut count_len: isize = 0;
+    let mut cur_bins: Vec<String> = Vec::new();
+    let mut pkgs_seen = 0usize;
+    let mut bins_map: BTreeMap<String, Vec<CommaEntry>> = BTreeMap::new();
+
+    while i < n {
+        let Some(rel_nul) = data[i..].iter().position(|&b| b == 0) else {
+            return Err(format!("malformed NIXI record at offset {i}: missing NUL"));
+        };
+        let nul = i + rel_nul;
+        let meta = &data[i..nul];
+        let mut pos = nul + 1;
+        if pos >= n {
+            return Err(format!(
+                "malformed NIXI record at offset {i}: truncated delta"
+            ));
+        }
+        let delta_b = data[pos];
+        pos += 1;
+        let delta: isize = if delta_b == 0x80 {
+            if pos + 2 > n {
+                return Err(format!(
+                    "malformed NIXI record at offset {i}: truncated 16-bit delta"
+                ));
+            }
+            let d = i16::from_be_bytes([data[pos], data[pos + 1]]) as isize;
+            pos += 2;
+            d
+        } else {
+            (delta_b as i8) as isize
+        };
+
+        let Some(rel_nl) = data[pos..].iter().position(|&b| b == b'\n') else {
+            return Err(format!(
+                "malformed NIXI record at offset {pos}: missing newline"
+            ));
+        };
+        let nl = pos + rel_nl;
+        let suffix = &data[pos..nl];
+        i = nl + 1;
+
+        count_len += delta;
+        if count_len < 0 || (count_len as usize) > prev.len() {
+            return Err(format!(
+                "corrupted frcode prefix length {count_len} (prev={}) at offset {i}",
+                prev.len()
+            ));
+        }
+        let keep = count_len as usize;
+        entry.clear();
+        entry.extend_from_slice(&prev[..keep]);
+        entry.extend_from_slice(suffix);
+        std::mem::swap(&mut prev, &mut entry);
+        let cur = &prev;
+
+        if meta == b"p" {
+            pkgs_seen += 1;
+            if !cur_bins.is_empty() {
+                if let Ok(pkg) = serde_json::from_slice::<NixiPkg>(cur) {
+                    let store_path = format!("{}/{}-{}", pkg.store_dir, pkg.hash, pkg.name);
+                    for bin in cur_bins.drain(..) {
+                        bins_map.entry(bin).or_default().push(CommaEntry {
+                            attr: pkg.origin.attr.clone(),
+                            output: pkg.origin.output.clone(),
+                            toplevel: pkg.origin.toplevel,
+                            store_path: store_path.clone(),
+                            flake_ref: String::new(),
+                        });
+                    }
+                } else {
+                    cur_bins.clear();
+                }
+            }
+        } else if let Some(&kind) = meta.last()
+            && matches!(kind, b'x' | b's')
+            && cur.starts_with(b"/bin/")
+        {
+            let rest = &cur[5..];
+            if !rest.is_empty() && !rest.starts_with(b".") && !rest.contains(&b'/') {
+                cur_bins.push(String::from_utf8_lossy(rest).into_owned());
+            }
+        }
+    }
+
+    Ok((bins_map, pkgs_seen))
+}
+
+/// Decompress a `NIXI` v1 zstd file (`index-<system>-small` or `~/.cache/nix-index/files`)
+/// via `zstd -dc` and parse all `/bin/` entries.
+pub fn parse_nixi_file(path: &Path) -> Result<(BTreeMap<String, Vec<CommaEntry>>, usize), String> {
+    let raw = std::fs::read(path)
+        .map_err(|e| format!("failed to read NIXI index '{}': {e}", path.display()))?;
+    if raw.len() < 12 || &raw[..4] != NIXI_MAGIC {
+        return Err(format!(
+            "'{}' is not a valid NIXI database (missing NIXI magic header)",
+            path.display()
+        ));
+    }
+    let ver = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+    if ver != NIXI_VERSION {
+        return Err(format!(
+            "unsupported NIXI database version {ver} (expected {NIXI_VERSION})"
+        ));
+    }
+
+    let zstd_payload = &raw[12..];
+    let mut child = Command::new("zstd")
+        .args(["-dc", "--no-progress"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to invoke `zstd -dc` to decompress NIXI index: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        // Write on a scoped thread so large pipes never deadlock against stdout reads.
+        std::thread::scope(|s| {
+            let writer = s.spawn(move || stdin.write_all(zstd_payload));
+            let output = child.wait_with_output();
+            let write_res = writer.join();
+            match (write_res, output) {
+                (_, Ok(out)) if out.status.success() => parse_nixi_payload(&out.stdout),
+                (_, Ok(out)) => Err(format!(
+                    "`zstd -dc` failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+                (_, Err(e)) => Err(format!("`zstd -dc` failed: {e}")),
+            }
+        })
+    } else {
+        Err("failed to open stdin pipe for `zstd -dc`".to_owned())
+    }
+}
+
+/// Deterministically rank and deduplicate candidates for a single command `bin_name`:
+/// custom flake/overlay packages first → toplevel → exact attr match → top-level (no dots) → shorter attr.
+pub fn rank_comma_entries(bin_name: &str, entries: &mut Vec<CommaEntry>) {
+    entries.sort_by(|a, b| {
+        let a_overlay = !a.flake_ref.is_empty();
+        let b_overlay = !b.flake_ref.is_empty();
+        let a_exact = a.attr == bin_name;
+        let b_exact = b.attr == bin_name;
+        let a_leaf_exact = a.attr.rsplit('.').next() == Some(bin_name);
+        let b_leaf_exact = b.attr.rsplit('.').next() == Some(bin_name);
+        let a_flat = !a.attr.contains('.');
+        let b_flat = !b.attr.contains('.');
+        let a_bin_out = a.output == "bin" || a.output == "out";
+        let b_bin_out = b.output == "bin" || b.output == "out";
+
+        b_overlay
+            .cmp(&a_overlay)
+            .then_with(|| b.toplevel.cmp(&a.toplevel))
+            .then_with(|| b_exact.cmp(&a_exact))
+            .then_with(|| b_flat.cmp(&a_flat))
+            .then_with(|| b_leaf_exact.cmp(&a_leaf_exact))
+            .then_with(|| b_bin_out.cmp(&a_bin_out))
+            .then_with(|| a.attr.len().cmp(&b.attr.len()))
+            .then_with(|| a.attr.cmp(&b.attr))
+    });
+
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    entries.retain(|e| seen.insert((e.attr.clone(), e.flake_ref.clone())));
+}
+
+/// Write compiled `bin_name -> Vec<CommaEntry>` into `<cache_dir>/comma-index.redb` atomically
+/// (preserving any existing user sticky choices in `comma_choices_v1`).
+pub fn write_comma_db(
+    db_path: &Path,
+    bins_map: &mut BTreeMap<String, Vec<CommaEntry>>,
+    system: &str,
+    flake_ref: &str,
+    nix_index_pkgs: usize,
+    flake_pkgs: usize,
+) -> Result<(), String> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create cache dir '{}': {e}", parent.display()))?;
+    }
+    let db = Database::create(db_path)
+        .map_err(|e| format!("failed to open '{}': {e}", db_path.display()))?;
+    let write_txn = db
+        .begin_write()
+        .map_err(|e| format!("failed to begin redb write txn: {e}"))?;
+    {
+        // Clear stale bin rows while preserving `comma_choices_v1`!
+        let _ = write_txn.delete_table(COMMA_BINS_TABLE);
+        let mut bins_tbl = write_txn
+            .open_table(COMMA_BINS_TABLE)
+            .map_err(|e| format!("failed to open comma_bins_v1: {e}"))?;
+        for (bin_name, entries) in bins_map.iter_mut() {
+            rank_comma_entries(bin_name, entries);
+            if let Ok(json) = serde_json::to_string(entries) {
+                let _ = bins_tbl.insert(bin_name.as_str(), json.as_str());
+            }
+        }
+        // Ensure choices table exists
+        let _ = write_txn.open_table(COMMA_CHOICES_TABLE);
+
+        let mut meta_tbl = write_txn
+            .open_table(COMMA_META_TABLE)
+            .map_err(|e| format!("failed to open comma_meta_v1: {e}"))?;
+        let now = now_unix_secs().to_string();
+        let nix_s = nix_index_pkgs.to_string();
+        let flk_s = flake_pkgs.to_string();
+        let cnt_s = bins_map.len().to_string();
+        let _ = meta_tbl.insert("system", system);
+        let _ = meta_tbl.insert("flake_ref", flake_ref);
+        let _ = meta_tbl.insert("updated_unix", now.as_str());
+        let _ = meta_tbl.insert("nix_index_pkgs", nix_s.as_str());
+        let _ = meta_tbl.insert("flake_pkgs", flk_s.as_str());
+        let _ = meta_tbl.insert("unique_bins", cnt_s.as_str());
+    }
+    write_txn
+        .commit()
+        .map_err(|e| format!("failed to commit comma-index.redb: {e}"))?;
+    Ok(())
+}
+
+/// Sub-millisecond O(log n) lookup in `comma-index.redb`.
+pub fn lookup_comma_db(db_path: &Path, cmd: &str) -> Vec<CommaEntry> {
+    let Ok(db) = Database::open(db_path) else {
+        return Vec::new();
+    };
+    let Ok(rtxn) = db.begin_read() else {
+        return Vec::new();
+    };
+    let Ok(tbl) = rtxn.open_table(COMMA_BINS_TABLE) else {
+        return Vec::new();
+    };
+    let Ok(Some(val)) = tbl.get(cmd) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<CommaEntry>>(val.value()).unwrap_or_default()
+}
+
+/// Read remembered sticky package choice for `cmd` (if the user picked one previously).
+pub fn load_sticky_choice(db_path: &Path, cmd: &str) -> Option<String> {
+    let db = Database::open(db_path).ok()?;
+    let rtxn = db.begin_read().ok()?;
+    let tbl = rtxn.open_table(COMMA_CHOICES_TABLE).ok()?;
+    tbl.get(cmd).ok()?.map(|v| v.value().to_owned())
+}
+
+/// Save a sticky package choice for `cmd` in `comma-index.redb`.
+pub fn save_sticky_choice(db_path: &Path, cmd: &str, chosen_attr: &str) -> Result<(), String> {
+    if let Some(parent) = db_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let db = Database::create(db_path)
+        .map_err(|e| format!("failed to open '{}': {e}", db_path.display()))?;
+    let wtxn = db
+        .begin_write()
+        .map_err(|e| format!("failed to begin write txn: {e}"))?;
+    {
+        let mut tbl = wtxn
+            .open_table(COMMA_CHOICES_TABLE)
+            .map_err(|e| format!("failed to open comma_choices_v1: {e}"))?;
+        tbl.insert(cmd, chosen_attr)
+            .map_err(|e| format!("failed to store sticky choice: {e}"))?;
+    }
+    wtxn.commit()
+        .map_err(|e| format!("failed to commit sticky choice: {e}"))?;
+    Ok(())
+}
+
+/// Return how old `comma-index.redb` is in seconds (or `None` if missing / unreadable).
+pub fn comma_db_age_secs(db_path: &Path) -> Option<u64> {
+    let db = Database::open(db_path).ok()?;
+    let rtxn = db.begin_read().ok()?;
+    let tbl = rtxn.open_table(COMMA_META_TABLE).ok()?;
+    let updated: u64 = tbl.get("updated_unix").ok()??.value().parse().ok()?;
+    Some(now_unix_secs().saturating_sub(updated))
+}
+
+/// Default `nix-index-database` small index download URL for `system`
+/// (e.g. `index-x86_64-linux-small`, `index-aarch64-darwin-small`).
+pub fn default_nix_index_db_url(system: &str) -> String {
+    format!(
+        "https://github.com/nix-community/nix-index-database/releases/latest/download/index-{system}-small"
+    )
+}
+
+/// Index custom packages exported by `flake_ref`'s `packages.<system>` (e.g. `github:jpetrucciani/nix`)
+/// into `bins_map` with their exact `outPath` store paths and `mainProgram` / attr names.
+fn index_custom_flake_packages(
+    flake_ref: &str,
+    system: &str,
+    cache_db_path: &Path,
+    store_override: Option<&str>,
+    cli_options: &[(String, String)],
+    cli_override_inputs: &[(String, String)],
+    bins_map: &mut BTreeMap<String, Vec<CommaEntry>>,
+) -> Result<usize, String> {
+    if flake_ref.is_empty() || flake_ref == "nixpkgs" {
+        return Ok(0);
+    }
+
+    let db = EvalCache::open(cache_db_path).ok();
+    let mut vm = Vm::new();
+    vm.config = JixConfig::load();
+    if let Some(s) = store_override {
+        vm.config.store = Some(s.to_owned());
+    }
+    for (k, v) in cli_options {
+        vm.config.apply_option(k, v);
+    }
+    for (k, v) in cli_override_inputs {
+        vm.flake_input_overrides.insert(k.clone(), v.clone());
+    }
+    if let Some(ref d) = db
+        && vm.config.enable_l15_cache
+    {
+        vm.attach_l15_cache(d);
+    }
+
+    let escaped_flake = flake_ref.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped_sys = system.replace('\\', "\\\\").replace('"', "\\\"");
+    let expr = format!(
+        r#"let
+  f = builtins.getFlake "{escaped_flake}";
+  pkgs = f.packages."{escaped_sys}" or {{}};
+  names = builtins.attrNames pkgs;
+in builtins.toJSON (builtins.filter (x: x != null) (map (n:
+  let r = builtins.tryEval (
+    let p = pkgs.${{n}};
+        mp = if (p ? meta && p.meta ? mainProgram) then p.meta.mainProgram else "";
+        pn = if p ? pname then p.pname else "";
+        op = if p ? outPath then builtins.unsafeDiscardStringContext p.outPath else "";
+    in {{ attr = n; mainProgram = mp; pname = pn; storePath = op; }}
+  );
+  in if r.success then r.value else null
+) names))"#
+    );
+
+    let val = vm.eval_str(&expr).map_err(|e| e.to_string())?;
+    let val = vm.force(val).map_err(|e| e.to_string())?;
+    if let Some(ref d) = db {
+        vm.flush_l15_cache(d);
+    }
+    let Some((sid, _)) = vm.heap.get_string(val) else {
+        return Err("flake package indexer did not return JSON string".to_owned());
+    };
+    let json_str = vm.interner.resolve(sid).to_owned();
+    std::mem::forget(vm);
+
+    #[derive(Deserialize)]
+    struct FlakePkgRow {
+        attr: String,
+        #[serde(rename = "mainProgram")]
+        main_program: String,
+        pname: String,
+        #[serde(rename = "storePath")]
+        store_path: String,
+    }
+
+    let rows: Vec<FlakePkgRow> = serde_json::from_str(&json_str)
+        .map_err(|e| format!("failed to parse flake package JSON: {e}"))?;
+    let count = rows.len();
+    for row in rows {
+        let mut names = Vec::new();
+        if !row.main_program.is_empty() {
+            names.push(row.main_program);
+        }
+        if !names.iter().any(|x| x == &row.attr) {
+            names.push(row.attr.clone());
+        }
+        if !row.pname.is_empty() && !names.iter().any(|x| x == &row.pname) {
+            names.push(row.pname);
+        }
+        for bin in names {
+            bins_map.entry(bin).or_default().push(CommaEntry {
+                attr: row.attr.clone(),
+                output: "out".to_owned(),
+                toplevel: true,
+                store_path: row.store_path.clone(),
+                flake_ref: flake_ref.to_owned(),
+            });
+        }
+    }
+    Ok(count)
+}
+
+/// Download `nix-index-database` (`index-<system>-small`), optionally index custom packages from
+/// `flake_ref` (default `github:jpetrucciani/nix`), and compile both into `comma-index.redb`.
+pub fn update_comma_db(
+    cfg: &JixConfig,
+    flake_ref: &str,
+    cache_db_path: &Path,
+    store_override: Option<&str>,
+    cli_options: &[(String, String)],
+    cli_override_inputs: &[(String, String)],
+) -> Result<(usize, usize, usize), String> {
+    let t0 = Instant::now();
+    let cache_dir = cache_root_dir(cfg);
+    let db_path = comma_db_path(&cache_dir);
+    let system = detect_current_system();
+    let url = cfg
+        .comma_index_url
+        .clone()
+        .unwrap_or_else(|| default_nix_index_db_url(&system));
+
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("failed to create cache dir: {e}"))?;
+    let tmp_nixi = cache_dir.join(format!("nix-index-{system}-small.tmp"));
+
+    eprintln!("jix ,: fetching nix-index-database ({system})...");
+    let dl = Command::new("curl")
+        .args(["-fsSL", "--retry", "2", "-o"])
+        .arg(&tmp_nixi)
+        .arg(&url)
+        .status();
+
+    let (mut bins_map, nix_pkgs) = match dl {
+        Ok(st) if st.success() => {
+            let res = parse_nixi_file(&tmp_nixi);
+            let _ = std::fs::remove_file(&tmp_nixi);
+            res?
+        }
+        _ => {
+            let _ = std::fs::remove_file(&tmp_nixi);
+            // Graceful fallback to existing local `~/.cache/nix-index/files` when offline!
+            if let Some(local_nixi) = find_local_nix_index_file() {
+                eprintln!(
+                    "jix ,: network fetch failed — compiling local '{}'...",
+                    local_nixi.display()
+                );
+                parse_nixi_file(&local_nixi)?
+            } else {
+                return Err(format!(
+                    "failed to download nix-index-database from '{url}' (and no local ~/.cache/nix-index/files found)"
+                ));
+            }
+        }
+    };
+
+    let flake_pkgs = if !flake_ref.is_empty() && flake_ref != "nixpkgs" {
+        eprintln!("jix ,: indexing custom packages from '{flake_ref}'...");
+        match index_custom_flake_packages(
+            flake_ref,
+            &system,
+            cache_db_path,
+            store_override,
+            cli_options,
+            cli_override_inputs,
+            &mut bins_map,
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!(
+                    "jix ,: warning: could not index custom packages from '{flake_ref}': {e}"
+                );
+                0
+            }
+        }
+    } else {
+        0
+    };
+
+    let unique_bins = bins_map.len();
+    write_comma_db(
+        &db_path,
+        &mut bins_map,
+        &system,
+        flake_ref,
+        nix_pkgs,
+        flake_pkgs,
+    )?;
+    eprintln!(
+        "jix ,: compiled {unique_bins} commands ({nix_pkgs} nixpkgs + {flake_pkgs} custom flake pkgs) in {:.2}s",
+        t0.elapsed().as_secs_f64()
+    );
+    Ok((unique_bins, nix_pkgs, flake_pkgs))
+}
+
+fn find_local_nix_index_file() -> Option<PathBuf> {
+    let xdg_cache = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })?;
+    let p = xdg_cache.join("nix-index").join("files");
+    if p.is_file() { Some(p) } else { None }
+}
+
+// ============================================================================
+// Legacy `nix-locate` & `crate::search` index fallbacks
+// ============================================================================
+
+/// Parse `nix-locate --minimal` or full tabular `nix-locate` output into `WhichHit` rows.
+pub fn parse_nix_locate_output(output: &str, cmd: &str) -> Vec<WhichHit> {
+    let mut seen = HashSet::new();
+    let mut hits = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        let Some(&first) = parts.first() else {
+            continue;
+        };
+        // If full tabular output includes a path column, ensure it matches `/bin/<cmd>` exactly.
+        if let Some(&last) = parts.last()
+            && parts.len() > 1
+            && last.starts_with('/')
+            && last != format!("/bin/{cmd}")
+        {
+            continue;
+        }
+        let pkg = first.split('.').next().unwrap_or(first).to_owned();
+        if pkg.is_empty() || !seen.insert(pkg.clone()) {
+            continue;
+        }
+        hits.push(WhichHit {
+            command: cmd.to_owned(),
+            package: pkg,
             version: String::new(),
             description: String::new(),
             source: WhichSource::NixIndex,
             in_store: false,
             binary_path: None,
             store_path: None,
+            output: None,
+            flake_ref: None,
         });
     }
     hits
 }
 
-/// Query `~/.cache/nix-index/files` if installed (using `nix-locate` for binary zstd DBs or direct
-/// plain-text parsing if the file is plain text).
-fn query_nix_index(cmd: &str) -> Vec<WhichHit> {
-    let Some(idx_path) = default_nix_index_path() else {
+fn query_nix_index_cli(cmd: &str) -> Vec<WhichHit> {
+    if find_local_nix_index_file().is_none() {
         return Vec::new();
-    };
-    let target_bin = format!("/bin/{cmd}");
-    if let Ok(out) = Command::new("nix-locate")
-        .args(["--top-level", "--whole-name", "--at-root", &target_bin])
-        .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        return parse_nix_locate_output(&text, cmd);
     }
-    // Fallback: if the file is plain text (e.g. custom/test nix-index), scan directly.
-    if let Ok(bytes) = std::fs::read(&idx_path)
-        && !bytes.starts_with(b"NIXI")
-        && let Ok(text) = std::str::from_utf8(&bytes)
-    {
-        return parse_nix_locate_output(text, cmd);
+    let out = Command::new("nix-locate")
+        .args([
+            "--minimal",
+            "--no-group",
+            "--type=x",
+            "--type=s",
+            "--top-level",
+            "--whole-name",
+            "--at-root",
+            &format!("/bin/{cmd}"),
+        ])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            parse_nix_locate_output(&String::from_utf8_lossy(&o.stdout), cmd)
+        }
+        _ => Vec::new(),
     }
-    Vec::new()
 }
 
-/// Find the most recently modified cached `crate::search` TSV index under `<cache_dir>/search/`.
 fn find_latest_search_index(cache_dir: &Path) -> Option<PathBuf> {
-    let search_dir = cache_dir.join("search");
-    let rd = std::fs::read_dir(&search_dir).ok()?;
+    let rd = std::fs::read_dir(cache_dir).ok()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("tsv") {
-            continue;
-        }
-        let mtime = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .unwrap_or(UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
-            best = Some((mtime, p));
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.starts_with("search-") && name.ends_with(".tsv") {
+            let mtime = ent
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, ent.path()));
+            }
         }
     }
     best.map(|(_, p)| p)
 }
 
-/// Search an existing `crate::search` TSV index buffer for exact/high-confidence matches for `cmd`.
-pub fn lookup_in_search_index(content: &str, cmd: &str, limit: usize) -> Vec<WhichHit> {
-    let query_name = known_package_for_command(cmd).unwrap_or(cmd);
-    let (search_hits, _) = search::search_index_content(content, query_name, limit.max(5));
-    search_hits
-        .into_iter()
-        .filter(|h| {
-            h.attr.eq_ignore_ascii_case(query_name)
-                || h.pname.eq_ignore_ascii_case(query_name)
-                || h.attr.eq_ignore_ascii_case(cmd)
-                || h.pname.eq_ignore_ascii_case(cmd)
-                || h.score >= 500
-        })
-        .take(limit)
-        .map(|h| WhichHit {
-            command: cmd.to_owned(),
-            package: h.attr,
-            version: h.version,
-            description: h.description,
-            source: WhichSource::SearchIndex,
-            in_store: false,
-            binary_path: None,
-            store_path: None,
-        })
-        .collect()
+/// Query a cached `crate::search` TSV index string for packages likely providing `cmd`.
+pub fn lookup_in_search_index(tsv: &str, cmd: &str, limit: usize) -> Vec<WhichHit> {
+    let needle = known_package_for_command(cmd).unwrap_or(cmd);
+    let needle_lower = needle.to_ascii_lowercase();
+    let cmd_lower = cmd.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    for line in tsv.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(4, '\t');
+        let (Some(attr), Some(pname), Some(version), Some(desc)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let a = attr.to_ascii_lowercase();
+        let p = pname.to_ascii_lowercase();
+        if a == cmd_lower
+            || p == cmd_lower
+            || a == needle_lower
+            || p == needle_lower
+            || a.ends_with(&format!(".{cmd_lower}"))
+        {
+            hits.push(WhichHit {
+                command: cmd.to_owned(),
+                package: attr.to_owned(),
+                version: version.to_owned(),
+                description: desc.to_owned(),
+                source: WhichSource::SearchIndex,
+                in_store: false,
+                binary_path: None,
+                store_path: None,
+                output: None,
+                flake_ref: None,
+            });
+            if hits.len() >= limit {
+                break;
+            }
+        }
+    }
+    hits
 }
+
+// ============================================================================
+// Unified Command Resolver (`jix which` + `jix ,`)
+// ============================================================================
 
 /// Resolve all providing packages/binaries for `cmd` across:
 /// 1. Cached local `/nix/store/*/bin/` index
-/// 2. Optional `~/.cache/nix-index/files`
-/// 3. Cached `crate::search` nixpkgs index
-/// 4. Built-in known command -> nixpkgs mapping
+/// 2. Compiled `comma-index.redb` (`nix-index-database` + custom `comma-flake` packages)
+/// 3. Optional `nix-locate` CLI (if `comma-index.redb` is not yet built)
+/// 4. Cached `crate::search` nixpkgs index
+/// 5. Built-in known command -> nixpkgs mapping
 pub fn resolve_command_hits(
     cmd: &str,
     store_dir: &Path,
@@ -431,14 +1122,67 @@ pub fn resolve_command_hits(
         }
     }
 
-    // 2. Optional `~/.cache/nix-index/files`
-    for hit in query_nix_index(cmd) {
-        if seen_pkgs.insert((hit.package.clone(), false)) {
-            results.push(hit);
+    // 2. Compiled sub-millisecond `comma-index.redb` (`nix-index-database` + custom flake pkgs)
+    let db_path = comma_db_path(cache_dir);
+    let db_entries = lookup_comma_db(&db_path, cmd);
+    let used_compiled_db = !db_entries.is_empty();
+    for entry in db_entries {
+        let local_bin = if !entry.store_path.is_empty() {
+            let p = format!("{}/bin/{cmd}", entry.store_path);
+            if Path::new(&p).is_file() {
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let in_store = local_bin.is_some();
+        if !seen_pkgs.insert((entry.attr.clone(), in_store)) {
+            continue;
+        }
+        let (_, version) = if !entry.store_path.is_empty() {
+            parse_store_path_name(&entry.store_path)
+        } else {
+            (String::new(), String::new())
+        };
+        let source = if !entry.flake_ref.is_empty() {
+            WhichSource::FlakeOverlay
+        } else {
+            WhichSource::NixIndexDb
+        };
+        results.push(WhichHit {
+            command: cmd.to_owned(),
+            package: entry.attr,
+            version,
+            description: String::new(),
+            source,
+            in_store,
+            binary_path: local_bin,
+            store_path: if entry.store_path.is_empty() {
+                None
+            } else {
+                Some(entry.store_path)
+            },
+            output: Some(entry.output),
+            flake_ref: if entry.flake_ref.is_empty() {
+                None
+            } else {
+                Some(entry.flake_ref)
+            },
+        });
+    }
+
+    // 3. Legacy `nix-locate` fallback only if `comma-index.redb` had no hit
+    if !used_compiled_db {
+        for hit in query_nix_index_cli(cmd) {
+            if seen_pkgs.insert((hit.package.clone(), false)) {
+                results.push(hit);
+            }
         }
     }
 
-    // 3. Cached `crate::search` package index (fast, zero cold Nix eval!)
+    // 4. Cached `crate::search` package index (fast, zero cold Nix eval!)
     if let Some(search_idx_path) = find_latest_search_index(cache_dir)
         && let Ok(content) = std::fs::read_to_string(&search_idx_path)
     {
@@ -449,7 +1193,7 @@ pub fn resolve_command_hits(
         }
     }
 
-    // 4. Known command-to-nixpkgs attr mapping
+    // 5. Known command-to-nixpkgs attr mapping
     if let Some(mapped) = known_package_for_command(cmd)
         && seen_pkgs.insert((mapped.to_owned(), false))
     {
@@ -462,6 +1206,8 @@ pub fn resolve_command_hits(
             in_store: false,
             binary_path: None,
             store_path: None,
+            output: None,
+            flake_ref: None,
         });
     }
 
@@ -470,12 +1216,12 @@ pub fn resolve_command_hits(
 
 /// Format `jix which <cmd>` hits for terminal display.
 pub fn format_which_hits(cmd: &str, hits: &[WhichHit], elapsed_ms: f64, use_color: bool) -> String {
-    let (bold, green, cyan, dim, yellow, reset) = if use_color {
+    let (bold, green, cyan, magenta, dim, yellow, reset) = if use_color {
         (
-            "\x1b[1m", "\x1b[32m", "\x1b[36m", "\x1b[2m", "\x1b[33m", "\x1b[0m",
+            "\x1b[1m", "\x1b[32m", "\x1b[36m", "\x1b[35m", "\x1b[2m", "\x1b[33m", "\x1b[0m",
         )
     } else {
-        ("", "", "", "", "", "")
+        ("", "", "", "", "", "", "")
     };
 
     let mut out = String::new();
@@ -486,7 +1232,7 @@ pub fn format_which_hits(cmd: &str, hits: &[WhichHit], elapsed_ms: f64, use_colo
         );
         let _ = writeln!(
             out,
-            "{dim}Hint: run `jix , {cmd}` to try building `nixpkgs#{cmd}`, or `jix search {cmd}` to build the package index.{reset}"
+            "{dim}Hint: run `jix , -u` to fetch the nix-index-database + flake bin index, or `jix , {cmd}` to run it.{reset}"
         );
         return out;
     }
@@ -499,6 +1245,8 @@ pub fn format_which_hits(cmd: &str, hits: &[WhichHit], elapsed_ms: f64, use_colo
     for hit in hits {
         let badge = if hit.in_store {
             format!("{green}[local /nix/store]{reset}")
+        } else if hit.source == WhichSource::FlakeOverlay {
+            format!("{magenta}[{}]{reset}", hit.source.label())
         } else {
             format!("{cyan}[{}]{reset}", hit.source.label())
         };
@@ -559,6 +1307,14 @@ pub fn run_which(cmd: &str, json: bool, refresh: bool) -> ExitCode {
 
 /// Select the best candidate nixpkgs attribute name for `jix , <cmd>` when not already in `/nix/store`.
 pub fn pick_remote_package_attr(cmd: &str, hits: &[WhichHit]) -> String {
+    if let Some(hit) = hits.iter().find(|h| {
+        matches!(
+            h.source,
+            WhichSource::FlakeOverlay | WhichSource::NixIndexDb
+        )
+    }) {
+        return hit.package.clone();
+    }
     if let Some(hit) = hits.iter().find(|h| h.source == WhichSource::NixIndex) {
         return hit.package.clone();
     }
@@ -571,15 +1327,163 @@ pub fn pick_remote_package_attr(cmd: &str, hits: &[WhichHit]) -> String {
     cmd.to_owned()
 }
 
-/// Entry point for `jix , <cmd> [args...]` (and alias `jix comma`).
-///
-/// 1. Checks local `/nix/store/*/bin/<cmd>` via the fast index and executes immediately if present.
-/// 2. Otherwise resolves the nixpkgs attribute, evaluates & builds `nixpkgs#<pkg>`, and runs it!
+// ============================================================================
+// Tier 3: Zero-dependency Interactive Raw-TTY Chooser (Unix)
+// ============================================================================
+
+#[cfg(unix)]
+fn pick_candidate_interactive(cmd: &str, candidates: &[WhichHit]) -> Option<usize> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+
+    use nix::sys::termios::{SetArg, SpecialCharacterIndices, cfmakeraw, tcgetattr, tcsetattr};
+
+    if candidates.is_empty() {
+        return None;
+    }
+    let stdin = std::io::stdin();
+    let mut stderr = std::io::stderr();
+    if !stdin.is_terminal() || !stderr.is_terminal() {
+        return Some(0);
+    }
+
+    let orig = tcgetattr(stdin.as_fd()).ok()?;
+    let mut raw = orig.clone();
+    cfmakeraw(&mut raw);
+    raw.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+    raw.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+    if tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &raw).is_err() {
+        return Some(0);
+    }
+
+    let mut filter = String::new();
+    let mut cursor = 0usize;
+    let max_rows = 12usize;
+
+    let result = (|| -> Option<usize> {
+        let mut handle = stdin.lock();
+        let mut buf = [0u8; 4];
+        let _ = write!(stderr, "\x1b[?1049h\x1b[?25l");
+        let _ = stderr.flush();
+
+        loop {
+            let fl = filter.to_ascii_lowercase();
+            let filtered: Vec<usize> = candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| {
+                    fl.is_empty()
+                        || h.package.to_ascii_lowercase().contains(&fl)
+                        || h.version.to_ascii_lowercase().contains(&fl)
+                        || h.source.label().contains(&fl)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if cursor >= filtered.len() {
+                cursor = filtered.len().saturating_sub(1);
+            }
+
+            let _ = write!(stderr, "\x1b[H\x1b[2J");
+            let _ = write!(
+                stderr,
+                "\x1b[1mjix ,\x1b[0m — choose package providing `\x1b[36m{cmd}\x1b[0m`  \x1b[2m(↑/↓ move · type filter · Enter select · Esc cancel)\x1b[0m\r\n"
+            );
+            let _ = write!(stderr, "Filter: {filter}_\r\n\r\n");
+
+            if filtered.is_empty() {
+                let _ = write!(stderr, "  \x1b[33m(no matches)\x1b[0m\r\n");
+            } else {
+                let start = cursor.saturating_sub(max_rows / 2);
+                let end = (start + max_rows).min(filtered.len());
+                for (row_idx, &orig_idx) in filtered[start..end].iter().enumerate() {
+                    let abs_idx = start + row_idx;
+                    let h = &candidates[orig_idx];
+                    let sel = abs_idx == cursor;
+                    let prefix = if sel { "\x1b[7m > " } else { "   " };
+                    let suffix = if sel { " \x1b[0m" } else { "" };
+                    let badge = if h.in_store {
+                        "[in store]"
+                    } else {
+                        h.source.label()
+                    };
+                    let ver = if h.version.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", h.version)
+                    };
+                    let _ = write!(
+                        stderr,
+                        "{prefix}{:<34}{:<14} {badge}{suffix}\r\n",
+                        h.package, ver
+                    );
+                }
+            }
+            let _ = stderr.flush();
+
+            let n = handle.read(&mut buf[..1]).ok()?;
+            if n == 0 {
+                return None;
+            }
+            match buf[0] {
+                b'\r' | b'\n' => return filtered.get(cursor).copied(),
+                3 | 4 => return None,                    // Ctrl-C / Ctrl-D
+                16 => cursor = cursor.saturating_sub(1), // Ctrl-P
+                14 => {
+                    if cursor + 1 < filtered.len() {
+                        cursor += 1;
+                    }
+                }
+                127 | 8 => {
+                    filter.pop();
+                    cursor = 0;
+                }
+                0x1b => {
+                    // Check arrow key escape sequence
+                    let mut tmp = raw.clone();
+                    tmp.control_chars[SpecialCharacterIndices::VMIN as usize] = 0;
+                    tmp.control_chars[SpecialCharacterIndices::VTIME as usize] = 1;
+                    let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &tmp);
+                    let m = handle.read(&mut buf[1..3]).unwrap_or(0);
+                    let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &raw);
+                    if m == 0 {
+                        return None; // Plain Esc
+                    }
+                    if m == 2 && buf[1] == b'[' {
+                        match buf[2] {
+                            b'A' => cursor = cursor.saturating_sub(1),
+                            b'B' if cursor + 1 < filtered.len() => cursor += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                c if c.is_ascii_graphic() || c == b' ' => {
+                    filter.push(c as char);
+                    cursor = 0;
+                }
+                _ => {}
+            }
+        }
+    })();
+
+    let _ = write!(stderr, "\x1b[?25h\x1b[?1049l");
+    let _ = stderr.flush();
+    let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &orig);
+    result
+}
+
+#[cfg(not(unix))]
+fn pick_candidate_interactive(_cmd: &str, candidates: &[WhichHit]) -> Option<usize> {
+    if candidates.is_empty() { None } else { Some(0) }
+}
+
+// ============================================================================
+// 4-Tier Native Comma Runner (`jix ,` / `$out/bin/,`)
+// ============================================================================
+
+/// Full-featured native comma runner (`jix ,` / `$out/bin/,`).
 #[allow(clippy::too_many_arguments)]
-pub fn run_comma<ApplyOv, ApplyInc, ExtractDrv>(
-    cmd_name: &str,
-    args: &[String],
-    flake: &str,
+pub fn run_comma_opts<ApplyOv, ApplyInc, ExtractDrv>(
+    opts: CommaOptions,
     cache_db_path: &Path,
     store_override: Option<&str>,
     cli_options: &[(String, String)],
@@ -591,27 +1495,226 @@ pub fn run_comma<ApplyOv, ApplyInc, ExtractDrv>(
     extract_drv_paths: ExtractDrv,
 ) -> ExitCode
 where
-    ApplyOv: FnOnce(&mut Vm, Option<&str>, &[(String, String)], &[(String, String)]),
-    ApplyInc: FnOnce(&mut Vm, Vec<String>),
-    ExtractDrv:
-        FnOnce(&mut Vm, jix_value::Value) -> Result<(String, String, Option<String>), String>,
+    ApplyOv: Fn(&mut Vm, Option<&str>, &[(String, String)], &[(String, String)]),
+    ApplyInc: Fn(&mut Vm, Vec<String>),
+    ExtractDrv: Fn(&mut Vm, jix_value::Value) -> Result<(String, String, Option<String>), String>,
 {
+    if opts.help {
+        print!("{}", comma_help_text());
+        return ExitCode::SUCCESS;
+    }
+
     let cfg = JixConfig::load();
     let cache_dir = cache_root_dir(&cfg);
+    let db_path = comma_db_path(&cache_dir);
+    let flake = opts.flake.as_deref().unwrap_or(&cfg.comma_flake);
 
-    // 1. Instant local `/nix/store/*/bin/<cmd>` fast path!
-    let hits = resolve_command_hits(cmd_name, Path::new(DEFAULT_STORE_DIR), &cache_dir, false);
-    for hit in hits.iter().filter(|h| h.in_store) {
-        if let Some(ref bp) = hit.binary_path
-            && Path::new(bp).is_file()
-        {
-            return exec_binary(Path::new(bp), args);
+    if opts.update {
+        if let Err(e) = update_comma_db(
+            &cfg,
+            flake,
+            cache_db_path,
+            store_override,
+            cli_options,
+            cli_override_inputs,
+        ) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        if opts.cmd.is_none() {
+            return ExitCode::SUCCESS;
         }
     }
 
-    // 2. Evaluate & build `<flake>#<pkg>` natively via Vm + nix-daemon
+    let Some(cmd_name) = opts.cmd.as_deref() else {
+        eprint!("{}", comma_help_text());
+        return ExitCode::FAILURE;
+    };
+
+    // Auto-bootstrap `comma-index.redb` on first run if missing (and not explicit `-p`)
+    if opts.package.is_none() && !db_path.is_file() {
+        let _ = update_comma_db(
+            &cfg,
+            flake,
+            cache_db_path,
+            store_override,
+            cli_options,
+            cli_override_inputs,
+        );
+    } else if opts.package.is_none()
+        && cfg.comma_auto_update_days > 0
+        && let Some(age) = comma_db_age_secs(&db_path)
+        && age > cfg.comma_auto_update_days.saturating_mul(86_400)
+    {
+        eprintln!(
+            "jix ,: index is {} days old (run `jix , -u` to refresh)",
+            age / 86_400
+        );
+    }
+
+    // Explicit `-p <pkg>` bypasses database lookup
+    if let Some(ref explicit_pkg) = opts.package {
+        return eval_build_and_exec(
+            cmd_name,
+            explicit_pkg,
+            "out",
+            flake,
+            &opts.args,
+            opts.empty_env,
+            cache_db_path,
+            store_override,
+            cli_options,
+            cli_override_inputs,
+            include,
+            show_trace,
+            &apply_overrides,
+            &apply_includes,
+            &extract_drv_paths,
+        );
+    }
+
+    // Gather all candidates across local `/nix/store`, compiled `comma-index.redb`, and fallbacks
+    let hits = resolve_command_hits(cmd_name, Path::new(DEFAULT_STORE_DIR), &cache_dir, false);
+
+    // Tier 0: Instant local `/nix/store/*/bin/<cmd>` fast path (unless user forced `-c` / `--pinned`)
+    if !opts.choose && !opts.pinned {
+        let sticky = load_sticky_choice(&db_path, cmd_name);
+        if let Some(ref wanted) = sticky
+            && let Some(hit) = hits.iter().find(|h| h.in_store && h.package == *wanted)
+            && let Some(ref bp) = hit.binary_path
+            && Path::new(bp).is_file()
+        {
+            return exec_binary(Path::new(bp), &opts.args, opts.empty_env);
+        }
+        if sticky.is_none() {
+            for hit in hits.iter().filter(|h| h.in_store) {
+                if let Some(ref bp) = hit.binary_path
+                    && Path::new(bp).is_file()
+                {
+                    return exec_binary(Path::new(bp), &opts.args, opts.empty_env);
+                }
+            }
+        }
+    }
+
+    // Choose candidate (sticky choice, single match, or interactive TTY picker)
+    let chosen: Option<WhichHit> = if hits.is_empty() {
+        None
+    } else if !opts.choose
+        && let Some(sticky) = load_sticky_choice(&db_path, cmd_name)
+        && let Some(hit) = hits.iter().find(|h| h.package == sticky)
+    {
+        Some(hit.clone())
+    } else if opts.choose || (hits.len() > 1 && !hits[0].in_store && hits[0].package != cmd_name) {
+        if let Some(idx) = pick_candidate_interactive(cmd_name, &hits) {
+            let pick = hits[idx].clone();
+            let _ = save_sticky_choice(&db_path, cmd_name, &pick.package);
+            Some(pick)
+        } else {
+            return ExitCode::FAILURE;
+        }
+    } else {
+        Some(hits[0].clone())
+    };
+
+    if let Some(ref hit) = chosen {
+        // Local store hit (e.g. chosen interactively via `-c`)
+        if !opts.pinned
+            && let Some(ref bp) = hit.binary_path
+            && Path::new(bp).is_file()
+        {
+            return exec_binary(Path::new(bp), &opts.args, opts.empty_env);
+        }
+
+        // Tier 1: Zero-eval direct substitution via `nix-daemon` `wopEnsurePath (10)`!
+        if !opts.pinned
+            && !opts.no_substitute
+            && let Some(ref sp) = hit.store_path
+            && sp.starts_with("/nix/store/")
+        {
+            let bin_path = PathBuf::from(sp).join("bin").join(cmd_name);
+            if bin_path.is_file() {
+                return exec_binary(&bin_path, &opts.args, opts.empty_env);
+            }
+            if let Ok(mut client) = NixDaemonClient::connect_configured(store_override, &cfg) {
+                eprintln!(
+                    "jix ,: substituting '{}' ({}) directly...",
+                    hit.package,
+                    hit.source.label()
+                );
+                if client.ensure_path(sp, true).is_ok() && bin_path.is_file() {
+                    return exec_binary(&bin_path, &opts.args, opts.empty_env);
+                }
+            }
+        }
+
+        // Tier 2: Evaluate & build `<flake>#<pkg>` natively via Vm + nix-daemon
+        let target_flake = hit.flake_ref.as_deref().unwrap_or(flake);
+        let out_name = hit.output.as_deref().unwrap_or("out");
+        return eval_build_and_exec(
+            cmd_name,
+            &hit.package,
+            out_name,
+            target_flake,
+            &opts.args,
+            opts.empty_env,
+            cache_db_path,
+            store_override,
+            cli_options,
+            cli_override_inputs,
+            include,
+            show_trace,
+            &apply_overrides,
+            &apply_includes,
+            &extract_drv_paths,
+        );
+    }
+
+    // Fallback when no index hit exists: try `<flake>#<cmd>` directly
     let pkg_attr = pick_remote_package_attr(cmd_name, &hits);
-    eprintln!("jix ,: '{cmd_name}' not in local /nix/store — building '{flake}#{pkg_attr}'...");
+    eval_build_and_exec(
+        cmd_name,
+        &pkg_attr,
+        "out",
+        flake,
+        &opts.args,
+        opts.empty_env,
+        cache_db_path,
+        store_override,
+        cli_options,
+        cli_override_inputs,
+        include,
+        show_trace,
+        &apply_overrides,
+        &apply_includes,
+        &extract_drv_paths,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_build_and_exec<ApplyOv, ApplyInc, ExtractDrv>(
+    cmd_name: &str,
+    pkg_attr: &str,
+    output_name: &str,
+    flake: &str,
+    args: &[String],
+    empty_env: bool,
+    cache_db_path: &Path,
+    store_override: Option<&str>,
+    cli_options: &[(String, String)],
+    cli_override_inputs: &[(String, String)],
+    include: &[String],
+    show_trace: bool,
+    apply_overrides: &ApplyOv,
+    apply_includes: &ApplyInc,
+    extract_drv_paths: &ExtractDrv,
+) -> ExitCode
+where
+    ApplyOv: Fn(&mut Vm, Option<&str>, &[(String, String)], &[(String, String)]),
+    ApplyInc: Fn(&mut Vm, Vec<String>),
+    ExtractDrv: Fn(&mut Vm, jix_value::Value) -> Result<(String, String, Option<String>), String>,
+{
+    eprintln!("jix ,: building '{flake}#{pkg_attr}'...");
 
     let db = EvalCache::open(cache_db_path).ok();
     let mut vm = Vm::new();
@@ -623,16 +1726,42 @@ where
 
     let inst = Installable {
         flake_ref: flake.to_owned(),
-        attr_path: Some(pkg_attr.clone()),
+        attr_path: Some(pkg_attr.to_owned()),
     };
     let val = match eval_installable(&mut vm, &inst, true) {
         Ok(v) => v,
+        Err(first_err) if flake != "nixpkgs" => {
+            // Fall back cleanly to upstream `nixpkgs#<pkg_attr>` if custom flake didn't expose it
+            let fallback = Installable {
+                flake_ref: "nixpkgs".to_owned(),
+                attr_path: Some(pkg_attr.to_owned()),
+            };
+            match eval_installable(&mut vm, &fallback, true) {
+                Ok(v) => v,
+                Err(_) => {
+                    diagnostics::render_error_opts(&vm, &first_err, show_trace);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         Err(e) => {
             diagnostics::render_error_opts(&vm, &e, show_trace);
             return ExitCode::FAILURE;
         }
     };
-    let (drv_path, out_path, main_prog) = match extract_drv_paths(&mut vm, val) {
+
+    // If the index pointed to a non-default output (like `jq.bin`), select it when present.
+    let target_val = if output_name != "out"
+        && let Ok(forced) = vm.force(val)
+        && let Some(aid) = forced.as_attrset()
+    {
+        let sym = vm.interner.intern(output_name);
+        vm.heap.attrset_get(aid, sym).unwrap_or(forced)
+    } else {
+        val
+    };
+
+    let (drv_path, out_path, main_prog) = match extract_drv_paths(&mut vm, target_val) {
         Ok(t) => t,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -643,14 +1772,20 @@ where
         vm.flush_l15_cache(&d);
     }
 
-    let outcome =
-        match build_derivation_with_store(&vm, &drv_path, "out", &out_path, store_override, true) {
-            Ok(o) => o,
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                return ExitCode::FAILURE;
-            }
-        };
+    let outcome = match build_derivation_with_store(
+        &vm,
+        &drv_path,
+        output_name,
+        &out_path,
+        store_override,
+        true,
+    ) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let bin_dir = PathBuf::from(&outcome.output_path).join("bin");
     let exe = if bin_dir.join(cmd_name).is_file() {
@@ -673,11 +1808,27 @@ where
     };
 
     std::mem::forget(vm);
-    exec_binary(&exe, args)
+    exec_binary(&exe, args, empty_env)
 }
 
-fn exec_binary(exe: &Path, args: &[String]) -> ExitCode {
-    match Command::new(exe).args(args).status() {
+fn exec_binary(exe: &Path, args: &[String], empty_env: bool) -> ExitCode {
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    if empty_env {
+        let home = std::env::var("HOME").ok();
+        let term = std::env::var("TERM").ok();
+        cmd.env_clear();
+        if let Some(h) = home {
+            cmd.env("HOME", h);
+        }
+        if let Some(t) = term {
+            cmd.env("TERM", t);
+        }
+        if let Some(parent) = exe.parent() {
+            cmd.env("PATH", parent);
+        }
+    }
+    match cmd.status() {
         Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
         Err(e) => {
             eprintln!("error: failed to execute '{}': {e}", exe.display());
@@ -767,5 +1918,119 @@ ripgrep\tripgrep\t14.1.1\tFast line-oriented search tool\n";
         assert_eq!(known_package_for_command("rg"), Some("ripgrep"));
         assert_eq!(known_package_for_command("nvim"), Some("neovim"));
         assert_eq!(known_package_for_command("nonexistent-xyz"), None);
+    }
+
+    #[test]
+    fn nixi_frcode_parser_handles_newline_deltas_and_redb_roundtrip() {
+        // Construct a valid frcode payload including:
+        // - executable `/bin/pdfopen` (len 12, count_len = 0 -> delta 0)
+        // - symlink `/bin/pdfclose` sharing `/bin/pdf` (len 8, delta +8)
+        // - another executable `/bin/pdfclose2` sharing `/bin/pdfclose` (delta +5? let's test delta = 0x0a == '\n'!)
+        // Wait: `"/bin/0123456789"` -> `"/bin/0123456789a"` has shared prefix 10 (`0x0a` == `\n`!)
+        let mut payload = Vec::new();
+        // Record 1: `/bin/0123456789` (delta 0)
+        payload.extend_from_slice(b"123x\x00\x00/bin/0123456789\n");
+        // Record 2: `/bin/01234X` sharing 10 bytes (`0x0a` == '\n'!) -> delta = +10 (0x0a)
+        payload.extend_from_slice(b"/nix/store/target s\x00\x0aX\n");
+        // Record 3: hidden wrapper `.wrapped` (must be skipped!) -> delta = -5 (sharing `/bin/`)
+        payload.extend_from_slice(b"10x\x00\xfb.wrapped\n");
+        // Record 4: package JSON -> delta = -5 (reset to 0)
+        payload.extend_from_slice(
+            b"p\x00\xfb{\"store_dir\":\"/nix/store\",\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"name\":\"demo-1.0\",\"origin\":{\"attr\":\"demo\",\"output\":\"bin\",\"toplevel\":true}}\n",
+        );
+
+        let (mut bins, pkgs) = parse_nixi_payload(&payload).unwrap();
+        assert_eq!(pkgs, 1);
+        assert!(bins.contains_key("0123456789"));
+        assert!(bins.contains_key("01234X"));
+        assert!(!bins.contains_key(".wrapped"));
+        assert_eq!(bins["01234X"][0].attr, "demo");
+        assert_eq!(bins["01234X"][0].output, "bin");
+        assert_eq!(
+            bins["01234X"][0].store_path,
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-1.0"
+        );
+
+        // Add a custom overlay candidate for the same bin and verify ranking puts overlay first!
+        bins.get_mut("01234X").unwrap().push(CommaEntry {
+            attr: "demo-custom".to_owned(),
+            output: "out".to_owned(),
+            toplevel: true,
+            store_path: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-demo-custom-2.0".to_owned(),
+            flake_ref: "github:jpetrucciani/nix".to_owned(),
+        });
+
+        let tmp = std::env::temp_dir().join(format!("jix-comma-redb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let db_path = comma_db_path(&tmp);
+        write_comma_db(
+            &db_path,
+            &mut bins,
+            "x86_64-linux",
+            "github:jpetrucciani/nix",
+            1,
+            1,
+        )
+        .unwrap();
+
+        let looked = lookup_comma_db(&db_path, "01234X");
+        assert_eq!(looked.len(), 2);
+        assert_eq!(looked[0].attr, "demo-custom");
+        assert_eq!(looked[0].flake_ref, "github:jpetrucciani/nix");
+        assert_eq!(looked[1].attr, "demo");
+
+        // Sticky choice survives DB lookup & updates
+        assert_eq!(load_sticky_choice(&db_path, "01234X"), None);
+        save_sticky_choice(&db_path, "01234X", "demo").unwrap();
+        assert_eq!(
+            load_sticky_choice(&db_path, "01234X").as_deref(),
+            Some("demo")
+        );
+
+        // Re-writing the bin index preserves sticky choices!
+        write_comma_db(
+            &db_path,
+            &mut bins,
+            "x86_64-linux",
+            "github:jpetrucciani/nix",
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            load_sticky_choice(&db_path, "01234X").as_deref(),
+            Some("demo")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_comma_argv_stops_flags_at_first_command() {
+        let args: Vec<String> = ["-c", "--flake", "jpkgs", "jq", "-u", "-r", ".version"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let opts = parse_comma_argv(&args).unwrap();
+        assert!(opts.choose);
+        assert!(!opts.update, "-u after `jq` must go to `jq`, not comma!");
+        assert_eq!(opts.flake.as_deref(), Some("jpkgs"));
+        assert_eq!(opts.cmd.as_deref(), Some("jq"));
+        assert_eq!(opts.args, vec!["-u", "-r", ".version"]);
+
+        let upd: Vec<String> = ["-u"].into_iter().map(str::to_owned).collect();
+        let opts_u = parse_comma_argv(&upd).unwrap();
+        assert!(opts_u.update);
+        assert!(opts_u.cmd.is_none());
+
+        let pkg: Vec<String> = ["-p", "ripgrep", "--empty", "rg", "--version"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let opts_p = parse_comma_argv(&pkg).unwrap();
+        assert_eq!(opts_p.package.as_deref(), Some("ripgrep"));
+        assert!(opts_p.empty_env);
+        assert_eq!(opts_p.cmd.as_deref(), Some("rg"));
+        assert_eq!(opts_p.args, vec!["--version"]);
     }
 }
