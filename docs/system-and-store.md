@@ -94,6 +94,35 @@ jix deploy --flake . \
   --rollback-on-fail
 ```
 
+## `jix options` (NixOS / `nix-darwin` / Home Manager Option Explorer)
+
+Explore options directly from your flake's evaluated configuration — auto-detecting the local hostname in `nixosConfigurations` / `darwinConfigurations` / `homeConfigurations` (or targeting one explicitly with `-F`) — with fast dotted prefix descent so targeted queries don't force all 20,000+ NixOS options:
+
+```bash
+jix options services.caddy
+jix options services.caddy.enable -F .#voyager --value-only
+jix options programs.git --json
+jix options services.caddy.enable --edit        # jump straight to declaration in $EDITOR
+```
+
+## `jix graph` (Dependency & Module Import Graphs)
+
+Render build-time `.drv` dependency graphs, runtime store closures (`--runtime`), or NixOS/Darwin/Home-Manager module declarations (`--modules`) in Unicode `tree`, `mermaid`, `dot`, or `json`:
+
+```bash
+# Derivation DAG as Unicode tree (depth 3)
+jix graph .#default
+
+# Mermaid flowchart focused on paths leading to openssl
+jix graph .#default --format mermaid --focus openssl
+
+# Runtime store references via nix-daemon
+jix graph --runtime /run/current-system --depth 2
+
+# NixOS module declaration graph focused on ZFS
+jix graph --modules .#nixosConfigurations.voyager --focus zfs
+```
+
 ## `jix diff-closures` & `jix generations`
 
 `nvd`/`dix`-style closure diff walked natively via `nix-daemon`:

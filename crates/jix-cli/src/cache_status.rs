@@ -2,12 +2,9 @@
 //!
 //! Walks the evaluated derivation closure, checks local `/nix/store` validity via
 //! `nix-daemon`, and queries configured binary caches (`cache.nixos.org`, Cachix, S3, etc.)
-//! using batched HTTP/2 multiplexed parallel requests (`curl --parallel --parallel-max 32`)
-//! so checking 700+ closure paths completes in ~1 second instead of spawning 700+ processes.
+//! in parallel over a pooled in-process Rust HTTP/HTTPS client (`jix_vm::http`).
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 use jix_vm::{NixDaemonClient, Vm, collect_drv_closure};
 use serde::Serialize;
@@ -168,78 +165,52 @@ fn extract_store_hash(store_path: &str) -> Option<&str> {
     }
 }
 
-/// Query a batch of `<hash>.narinfo` entries against `substituter` in ONE HTTP/2 multiplexed
-/// `curl --parallel --parallel-max 32` invocation (writing each response to a temp dir to avoid
-/// stdout interleaving).
+/// Query a batch of `<hash>.narinfo` entries against `substituter` in parallel over a pooled
+/// in-process HTTP/HTTPS client (`jix_vm::http`).
 fn query_narinfo_batch(substituter: &str, hashes: &[(usize, &str)]) -> HashMap<usize, (u64, u64)> {
-    let mut hits = HashMap::new();
+    use rayon::prelude::*;
+
     if hashes.is_empty() {
-        return hits;
+        return HashMap::new();
     }
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "jix-narinfo-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    if std::fs::create_dir_all(&tmp_dir).is_err() {
-        return hits;
-    }
-
     let base = substituter.trim_end_matches('/');
-    let mut cfg = String::with_capacity(hashes.len() * 128);
-    for &(idx, hash) in hashes {
-        let out_file = tmp_dir.join(format!("{idx}.narinfo"));
-        cfg.push_str(&format!(
-            "url = \"{base}/{hash}.narinfo\"\noutput = \"{}\"\n",
-            out_file.display()
-        ));
-    }
+    let client = jix_vm::http::agent_with_timeout(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(8),
+    );
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(hashes.len().min(16))
+        .build();
 
-    let child_res = Command::new("curl")
-        .args([
-            "--parallel",
-            "--parallel-max",
-            "32",
-            "--http2",
-            "-sfL",
-            "--max-time",
-            "8",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-
-    if let Ok(mut child) = child_res {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(cfg.as_bytes());
-        }
-        let _ = child.wait();
-    }
-
-    for &(idx, _) in hashes {
-        let out_file = tmp_dir.join(format!("{idx}.narinfo"));
-        if let Ok(body) = std::fs::read_to_string(&out_file)
-            && body.contains("StorePath:")
-        {
-            let mut file_size = 0u64;
-            let mut nar_size = 0u64;
-            for line in body.lines() {
-                if let Some(v) = line.strip_prefix("FileSize:") {
-                    file_size = v.trim().parse().unwrap_or(0);
-                } else if let Some(v) = line.strip_prefix("NarSize:") {
-                    nar_size = v.trim().parse().unwrap_or(0);
+    let run = || {
+        hashes
+            .par_iter()
+            .filter_map(|&(idx, hash)| {
+                let url = format!("{base}/{hash}.narinfo");
+                let resp = jix_vm::http::get_bytes_with_agent(&client, &url, &[], None).ok()?;
+                if !(200..300).contains(&resp.status) {
+                    return None;
                 }
-            }
-            hits.insert(idx, (file_size, nar_size));
-        }
-    }
+                let body = String::from_utf8_lossy(&resp.body);
+                if !body.contains("StorePath:") {
+                    return None;
+                }
+                let mut file_size = 0u64;
+                let mut nar_size = 0u64;
+                for line in body.lines() {
+                    if let Some(v) = line.strip_prefix("FileSize:") {
+                        file_size = v.trim().parse().unwrap_or(0);
+                    } else if let Some(v) = line.strip_prefix("NarSize:") {
+                        nar_size = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                Some((idx, (file_size, nar_size)))
+            })
+            .collect::<HashMap<usize, (u64, u64)>>()
+    };
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    hits
+    match pool {
+        Ok(p) => p.install(run),
+        Err(_) => run(),
+    }
 }

@@ -47,13 +47,32 @@ jix flake archive --to "file:///srv/nix-cache" -j 8 --progress=plain .
 
 If `--to` is omitted, `jix flake archive` ensures the root flake and all locked inputs exist in your local Nix store and prints the archive tree JSON (matching `nix flake archive --json`).
 
-### `jix flake lock` & `jix flake update`
+### `jix flake lock` & `jix flake update` (with `-i` Interactive Picker)
 
 Resolves flake inputs in parallel over GitHub/GitLab/tarball APIs, writes `flake.lock` atomically, prints a commit rev & age diff table, and optionally runs `--why-changed` to show which derivations actually changed before/after the update:
 
 ```bash
 jix flake update
+jix flake update -i                             # interactive TUI checklist with commit summaries
+jix flake update -i --why-changed               # pick inputs in TUI, then diff rebuild impact
 jix flake update nixpkgs --why-changed .#default
+```
+
+In interactive mode (`-i`), `jix` fetches latest revisions, age deltas, and commit summaries in parallel without touching `flake.lock`, pre-selects outdated inputs, and lets you toggle selections (`Space`, `a` all outdated, `n` clear, `Enter` apply, `q`/`Esc` cancel).
+
+### `jix flake diff` (PR Impact Analyzer)
+
+Compare flake outputs across two git refs (e.g., `main` vs current working tree `.`) or two flake references in a single shared VM:
+
+```bash
+# Compare current working tree against main (git ref materialized via git archive)
+jix flake diff main
+
+# Include inline `why-changed` root-cause diffs on changed derivations
+jix flake diff origin/main . --why
+
+# Restrict sections and emit JSON for selective CI sharding
+jix flake diff origin/main . --only packages,nixosConfigurations --json
 ```
 
 ## `jix eval-jobs` (`nix-eval-jobs` Built-In)

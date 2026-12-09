@@ -36,6 +36,7 @@ use serde_json::Value as JsonValue;
 pub struct FlakeUpdateOptions {
     pub inputs: Vec<String>,
     pub dry_run: bool,
+    pub interactive: bool,
     pub native_only: bool,
     pub lock_only: bool,
     pub why_changed: bool,
@@ -150,6 +151,7 @@ pub struct InputDiffRow {
     pub new_last_modified: Option<i64>,
     pub status: InputChangeStatus,
     pub uploaded_to_store: bool,
+    pub summary: Option<String>,
 }
 
 /// Resolved commit metadata returned from a forge API or remote query.
@@ -157,6 +159,7 @@ pub struct InputDiffRow {
 pub struct ResolvedCommit {
     pub rev: String,
     pub last_modified: i64,
+    pub summary: Option<String>,
 }
 
 /// Main entry point for `jix flake update` and `jix flake lock`.
@@ -165,6 +168,41 @@ pub fn run_flake_update_with_opts(flake_dir: &Path, opts: &FlakeUpdateOptions) -
         eprintln!("error: no 'flake.nix' found in '{}'", flake_dir.display());
         return ExitCode::FAILURE;
     }
+
+    // 0. Interactive picker (`jix flake update -i`): fetch upstream revs/summaries first,
+    // let the user select which inputs to bump, then proceed with only those inputs!
+    let owned_opts;
+    let opts = if opts.interactive && !opts.lock_only {
+        match collect_native_preview_rows(flake_dir, opts) {
+            Ok(rows) => match crate::tui_explore::run_flake_update_tui(&rows) {
+                Ok(crate::tui_explore::FlakeUpdateTuiOutcome::FallbackNonTty)
+                | Ok(crate::tui_explore::FlakeUpdateTuiOutcome::Quit) => {
+                    return ExitCode::SUCCESS;
+                }
+                Ok(crate::tui_explore::FlakeUpdateTuiOutcome::Apply(selected)) => {
+                    if selected.is_empty() {
+                        println!("jix flake update: no inputs selected; flake.lock unchanged.");
+                        return ExitCode::SUCCESS;
+                    }
+                    let mut next = opts.clone();
+                    next.interactive = false;
+                    next.inputs = selected;
+                    owned_opts = next;
+                    &owned_opts
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        opts
+    };
 
     let why_changed = opts.why_changed && !opts.dry_run && !opts.lock_only;
     let flake_ref = flake_dir.to_string_lossy().into_owned();
@@ -282,6 +320,7 @@ pub fn run_flake_update(
     let opts = FlakeUpdateOptions {
         inputs: input.into_iter().map(str::to_owned).collect(),
         dry_run: false,
+        interactive: false,
         native_only: false,
         lock_only: false,
         why_changed,
@@ -290,6 +329,115 @@ pub fn run_flake_update(
         cli_options: options.to_vec(),
     };
     run_flake_update_with_opts(flake_dir, &opts)
+}
+
+/// Resolve upstream commit metadata & summaries in parallel for `jix flake update -i`
+/// without downloading tarballs or modifying `flake.lock`.
+fn collect_native_preview_rows(
+    flake_dir: &Path,
+    opts: &FlakeUpdateOptions,
+) -> Result<Vec<InputDiffRow>, String> {
+    let lock_path = flake_dir.join("flake.lock");
+    let flake_nix_src = std::fs::read_to_string(flake_dir.join("flake.nix"))
+        .map_err(|e| format!("cannot read flake.nix: {e}"))?;
+    let declared = parse_flake_nix_inputs(&flake_nix_src);
+    let mut lock = if lock_path.exists() {
+        let s = std::fs::read_to_string(&lock_path)
+            .map_err(|e| format!("cannot read '{}': {e}", lock_path.display()))?;
+        serde_json::from_str::<FlakeLockFile>(&s)
+            .map_err(|e| format!("failed to parse '{}': {e}", lock_path.display()))?
+    } else {
+        FlakeLockFile::default()
+    };
+
+    let root_key = lock.root.clone();
+    lock.nodes.entry(root_key.clone()).or_default();
+    for (name, decl) in &declared {
+        let already_in_root = lock
+            .nodes
+            .get(&root_key)
+            .is_some_and(|r| r.inputs.contains_key(name));
+        if already_in_root || decl.follows.is_some() {
+            continue;
+        }
+        if let Some(ref url) = decl.url
+            && let Ok(orig_ref) = parse_flake_input_url(url)
+            && is_native_resolvable(&orig_ref, None)
+        {
+            let node_name = allocate_unique_node_name(&lock.nodes, name);
+            lock.nodes.insert(
+                node_name.clone(),
+                LockNode {
+                    flake: decl.flake,
+                    inputs: BTreeMap::new(),
+                    locked: None,
+                    original: Some(orig_ref),
+                    extra: BTreeMap::new(),
+                },
+            );
+            if let Some(root_node) = lock.nodes.get_mut(&root_key) {
+                root_node
+                    .inputs
+                    .insert(name.clone(), LockInputRef::NodeName(node_name));
+            }
+        }
+    }
+
+    let work_items: Vec<(String, LockRef, Option<LockRef>)> = lock
+        .nodes
+        .iter()
+        .filter(|(k, node)| {
+            k.as_str() != root_key.as_str()
+                && node.original.as_ref().is_some_and(|o| {
+                    is_native_resolvable(o, node.locked.as_ref())
+                        && (opts.inputs.is_empty() || opts.inputs.iter().any(|req| req == *k))
+                })
+        })
+        .filter_map(|(k, node)| Some((k.clone(), node.original.clone()?, node.locked.clone())))
+        .collect();
+
+    if work_items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut cfg = JixConfig::load();
+    if let Some(ref s) = opts.store_override {
+        cfg.store = Some(s.clone());
+    }
+    for (k, v) in &opts.cli_options {
+        cfg.apply_option(k, v);
+    }
+
+    eprintln!(
+        "jix flake update -i: checking {} input(s) upstream in parallel...",
+        work_items.len()
+    );
+
+    let results: Vec<Result<(String, LockRef, InputDiffRow), String>> = work_items
+        .par_iter()
+        .enumerate()
+        .map(|(idx, (name, orig, old_locked))| {
+            resolve_input_native(
+                idx,
+                name,
+                orig,
+                old_locked.as_ref(),
+                true,
+                opts.store_override.as_deref(),
+                &cfg,
+            )
+        })
+        .collect();
+
+    let mut rows = Vec::with_capacity(results.len());
+    for res in results {
+        match res {
+            Ok((_, _, row)) => rows.push(row),
+            Err(e) => eprintln!("warning: {e}"),
+        }
+    }
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(rows)
 }
 
 fn execute_native_or_fallback(flake_dir: &Path, opts: &FlakeUpdateOptions) -> ExitCode {
@@ -705,6 +853,7 @@ fn resolve_input_native(
                     new_last_modified: Some(commit.last_modified),
                     status: InputChangeStatus::UpToDate,
                     uploaded_to_store: false,
+                    summary: commit.summary,
                 };
                 return Ok((name.to_owned(), kept, row));
             }
@@ -779,6 +928,7 @@ fn resolve_input_native(
                 new_last_modified: Some(commit.last_modified),
                 status,
                 uploaded_to_store: uploaded,
+                summary: commit.summary,
             };
             Ok((name.to_owned(), new_locked, row))
         }
@@ -815,6 +965,7 @@ fn resolve_input_native(
                     new_last_modified: Some(commit.last_modified),
                     status: InputChangeStatus::UpToDate,
                     uploaded_to_store: false,
+                    summary: commit.summary,
                 };
                 return Ok((name.to_owned(), kept, row));
             }
@@ -874,6 +1025,7 @@ fn resolve_input_native(
                 new_last_modified: Some(commit.last_modified),
                 status,
                 uploaded_to_store: uploaded,
+                summary: commit.summary,
             };
             Ok((name.to_owned(), new_locked, row))
         }
@@ -908,6 +1060,7 @@ fn resolve_input_native(
                     new_last_modified: Some(commit.last_modified),
                     status: InputChangeStatus::UpToDate,
                     uploaded_to_store: false,
+                    summary: commit.summary,
                 };
                 return Ok((name.to_owned(), kept, row));
             }
@@ -958,6 +1111,7 @@ fn resolve_input_native(
                 new_last_modified: Some(commit.last_modified),
                 status,
                 uploaded_to_store: uploaded,
+                summary: commit.summary,
             };
             Ok((name.to_owned(), new_locked, row))
         }
@@ -1017,6 +1171,7 @@ fn resolve_input_native(
                 new_last_modified: Some(now),
                 status,
                 uploaded_to_store: uploaded,
+                summary: Some(url.to_owned()),
             };
             Ok((name.to_owned(), new_locked, row))
         }
@@ -1027,35 +1182,23 @@ fn resolve_input_native(
 }
 
 fn curl_get_json(url: &str, auth_header: Option<&str>) -> Result<JsonValue, String> {
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "45",
-        "-H",
-        "User-Agent: jix/0.2",
-        "-H",
-        "Accept: application/json",
-    ]);
-    if let Some(hdr) = auth_header {
-        cmd.arg("-H").arg(hdr);
+    let mut hdrs: Vec<(&str, &str)> = vec![("Accept", "application/json")];
+    if let Some(hdr) = auth_header
+        && let Some(pair) = jix_vm::http::split_header_line(hdr)
+    {
+        hdrs.push(pair);
     }
-    cmd.arg(url);
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run `curl` for '{url}': {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let resp = jix_vm::http::get_bytes(url, &hdrs, Some(std::time::Duration::from_secs(45)))
+        .map_err(|e| format!("HTTP GET '{url}' failed: {e}"))?;
+    if !(200..300).contains(&resp.status) {
+        let body = String::from_utf8_lossy(&resp.body);
         return Err(format!(
-            "HTTP GET '{url}' failed (exit {}): {}",
-            out.status.code().unwrap_or(1),
-            stderr.trim()
+            "HTTP GET '{url}' failed (HTTP {}): {}",
+            resp.status,
+            body.trim()
         ));
     }
-    serde_json::from_slice(&out.stdout)
+    serde_json::from_slice(&resp.body)
         .map_err(|e| format!("invalid JSON response from '{url}': {e}"))
 }
 
@@ -1090,9 +1233,16 @@ pub fn parse_github_commit_json(json: &JsonValue) -> Result<ResolvedCommit, Stri
         .and_then(|v| v.as_str())
         .ok_or_else(|| "GitHub commit response missing commit date".to_owned())?;
     let last_modified = parse_iso8601_utc(date_str)?;
+    let summary = json
+        .pointer("/commit/message")
+        .and_then(|v| v.as_str())
+        .and_then(|m| m.lines().next())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     Ok(ResolvedCommit {
         rev: sha.to_owned(),
         last_modified,
+        summary,
     })
 }
 
@@ -1129,9 +1279,17 @@ pub fn parse_gitlab_commit_json(json: &JsonValue) -> Result<ResolvedCommit, Stri
         .and_then(|v| v.as_str())
         .ok_or_else(|| "GitLab commit response missing 'committed_date'".to_owned())?;
     let last_modified = parse_iso8601_utc(date_str)?;
+    let summary = json
+        .get("title")
+        .or_else(|| json.get("message"))
+        .and_then(|v| v.as_str())
+        .and_then(|m| m.lines().next())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     Ok(ResolvedCommit {
         rev: id.to_owned(),
         last_modified,
+        summary,
     })
 }
 
@@ -1152,6 +1310,7 @@ fn fetch_sourcehut_commit(
         return Ok(ResolvedCommit {
             rev: r.to_ascii_lowercase(),
             last_modified: now,
+            summary: None,
         });
     }
     let repo_url = format!("https://{host}/{owner}/{repo}");
@@ -1181,6 +1340,7 @@ fn fetch_sourcehut_commit(
     Ok(ResolvedCommit {
         rev: rev.to_owned(),
         last_modified: now,
+        summary: None,
     })
 }
 
@@ -1209,31 +1369,20 @@ fn download_hash_and_upload(
         .map_err(|e| format!("failed to create temp dir '{}': {e}", extract_dir.display()))?;
 
     let result = (|| {
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-fsSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "300",
-            "-H",
-            "User-Agent: jix/0.2",
-        ]);
-        if let Some(hdr) = auth_header {
-            cmd.arg("-H").arg(hdr);
+        let mut hdrs: Vec<(&str, &str)> = Vec::new();
+        if let Some(hdr) = auth_header
+            && let Some(pair) = jix_vm::http::split_header_line(hdr)
+        {
+            hdrs.push(pair);
         }
-        cmd.arg("-o").arg(&archive_path).arg(url);
-
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to download '{name}' from '{url}': {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!(
-                "failed to download '{name}' from '{url}': {}",
-                stderr.trim()
-            ));
-        }
+        jix_vm::http::get_to_file_retry(
+            url,
+            &hdrs,
+            &archive_path,
+            Some(std::time::Duration::from_secs(300)),
+            2,
+        )
+        .map_err(|e| format!("failed to download '{name}' from '{url}': {e}"))?;
 
         // Unpack archive (supports .tar.gz, .tar.xz, .tar.bz2, .tar.zst, plain .tar; fallback unzip)
         let tar_out = Command::new("tar")
@@ -2086,6 +2235,7 @@ mod tests {
                 new_last_modified: Some(1_700_172_800),
                 status: InputChangeStatus::Updated,
                 uploaded_to_store: true,
+                summary: Some("merge staging-next".to_owned()),
             },
             InputDiffRow {
                 name: "flake-utils".to_owned(),
@@ -2096,6 +2246,7 @@ mod tests {
                 new_last_modified: Some(1_700_000_000),
                 status: InputChangeStatus::Locked,
                 uploaded_to_store: true,
+                summary: None,
             },
             InputDiffRow {
                 name: "rust-overlay".to_owned(),
@@ -2106,6 +2257,7 @@ mod tests {
                 new_last_modified: Some(1_700_000_000),
                 status: InputChangeStatus::UpToDate,
                 uploaded_to_store: false,
+                summary: None,
             },
         ];
 

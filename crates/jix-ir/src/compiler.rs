@@ -1098,7 +1098,11 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     return Ok(());
                 }
                 VarResolution::Global(g) => {
-                    self.emit(Op::LoadGlobal { dst, name: g }, span);
+                    if id_span.slice(self.src) == "__curPos" {
+                        self.emit(Op::LoadCurPos { dst }, id_span);
+                    } else {
+                        self.emit(Op::LoadGlobal { dst, name: g }, span);
+                    }
                     return Ok(());
                 }
                 VarResolution::With(_) => {

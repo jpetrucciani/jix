@@ -17,7 +17,7 @@ const MAGIC: &[u8; 4] = b"JIXB";
 /// L1.5 cache entries for `/nix/store/` paths are keyed strictly on store path + this
 /// codec version (not `jix` patch versions or local repo edits), so compiled `nixpkgs`
 /// bytecode remains shareable across patch releases and CI runners.
-pub const BYTECODE_CODEC_VERSION: u32 = 5;
+pub const BYTECODE_CODEC_VERSION: u32 = 6;
 const VERSION: u32 = BYTECODE_CODEC_VERSION;
 
 #[inline]
@@ -1771,7 +1771,7 @@ mod tests {
 
         let blob = encode_program(&prog1, 20, &int1);
         assert_eq!(&blob[0..4], MAGIC);
-        assert_eq!(u32::from_le_bytes(blob[4..8].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(blob[4..8].try_into().unwrap()), VERSION);
 
         let int2 = Interner::new();
         let _ = int2.intern("offset_string_to_shift_ids");

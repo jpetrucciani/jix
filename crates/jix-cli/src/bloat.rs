@@ -10,7 +10,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::process::Command;
 
 use jix_vm::{NixDaemonClient, Vm, collect_drv_closure, load_drv};
 use rayon::prelude::*;
@@ -682,14 +681,11 @@ fn walk_path_size(root: &Path) -> u64 {
 fn query_narinfo(substituter: &str, hash: &str) -> Option<(u64, u64)> {
     let base = substituter.trim_end_matches('/');
     let url = format!("{base}/{hash}.narinfo");
-    let out = Command::new("curl")
-        .args(["-sfL", "--max-time", "3", &url])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let resp = jix_vm::http::get_bytes(&url, &[], Some(std::time::Duration::from_secs(3))).ok()?;
+    if !(200..300).contains(&resp.status) {
         return None;
     }
-    parse_narinfo_sizes(&String::from_utf8_lossy(&out.stdout))
+    parse_narinfo_sizes(&String::from_utf8_lossy(&resp.body))
 }
 
 fn parse_narinfo_sizes(body: &str) -> Option<(u64, u64)> {

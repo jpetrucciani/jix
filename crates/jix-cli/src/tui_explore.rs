@@ -1478,6 +1478,295 @@ pub fn run_bloat_tui(graph: BloatGraph) -> Result<bool, String> {
     }
 }
 
+// ============================================================================
+// Interactive Flake Update Input Picker TUI (`jix flake update -i`)
+// ============================================================================
+
+use crate::flake_update::{
+    InputChangeStatus, InputDiffRow, format_age_delta, format_input_diff_table,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlakeUpdateTuiAction {
+    Continue,
+    Quit,
+    Apply(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlakeUpdateTuiOutcome {
+    FallbackNonTty,
+    Quit,
+    Apply(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub struct FlakeUpdateTuiState {
+    pub rows: Vec<InputDiffRow>,
+    pub selected: HashSet<usize>,
+    pub cursor: usize,
+    pub scroll: usize,
+    pub status_message: Option<String>,
+}
+
+impl FlakeUpdateTuiState {
+    pub fn new(rows: Vec<InputDiffRow>) -> Self {
+        let mut selected = HashSet::new();
+        for (idx, r) in rows.iter().enumerate() {
+            if r.status != InputChangeStatus::UpToDate {
+                selected.insert(idx);
+            }
+        }
+        Self {
+            rows,
+            selected,
+            cursor: 0,
+            scroll: 0,
+            status_message: None,
+        }
+    }
+
+    pub fn adjust_scroll(&mut self, visible_rows: usize) {
+        let rows = visible_rows.max(1);
+        if self.cursor < self.scroll {
+            self.scroll = self.cursor;
+        } else if self.cursor >= self.scroll + rows {
+            self.scroll = self.cursor + 1 - rows;
+        }
+    }
+
+    pub fn handle_input(
+        &mut self,
+        key: Key,
+        raw_char: Option<char>,
+        visible_rows: usize,
+    ) -> FlakeUpdateTuiAction {
+        self.status_message = None;
+        let len = self.rows.len();
+        let page = visible_rows.max(1);
+
+        if matches!(raw_char, Some('a' | 'A')) {
+            self.selected.clear();
+            for (idx, r) in self.rows.iter().enumerate() {
+                if r.status != InputChangeStatus::UpToDate {
+                    self.selected.insert(idx);
+                }
+            }
+            self.status_message = Some(format!(
+                "Selected {} outdated input(s).",
+                self.selected.len()
+            ));
+            return FlakeUpdateTuiAction::Continue;
+        }
+
+        match key {
+            Key::Quit => return FlakeUpdateTuiAction::Quit,
+            Key::Down => {
+                if len > 0 && self.cursor + 1 < len {
+                    self.cursor += 1;
+                    self.adjust_scroll(page);
+                }
+            }
+            Key::Up => {
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.adjust_scroll(page);
+                }
+            }
+            Key::Home => {
+                self.cursor = 0;
+                self.adjust_scroll(page);
+            }
+            Key::End => {
+                if len > 0 {
+                    self.cursor = len - 1;
+                    self.adjust_scroll(page);
+                }
+            }
+            Key::PageDown => {
+                if len > 0 {
+                    self.cursor = (self.cursor + page).min(len - 1);
+                    self.adjust_scroll(page);
+                }
+            }
+            Key::PageUp => {
+                self.cursor = self.cursor.saturating_sub(page);
+                self.adjust_scroll(page);
+            }
+            Key::Space => {
+                if self.cursor < len {
+                    if !self.selected.remove(&self.cursor) {
+                        self.selected.insert(self.cursor);
+                    }
+                    if self.cursor + 1 < len {
+                        self.cursor += 1;
+                        self.adjust_scroll(page);
+                    }
+                }
+            }
+            Key::ConfirmNo => {
+                self.selected.clear();
+                self.status_message = Some("Cleared all selections.".to_owned());
+            }
+            Key::Enter => {
+                let mut names: Vec<String> = self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| self.selected.contains(i))
+                    .map(|(_, r)| r.name.clone())
+                    .collect();
+                names.sort();
+                return FlakeUpdateTuiAction::Apply(names);
+            }
+            _ => {}
+        }
+        FlakeUpdateTuiAction::Continue
+    }
+
+    pub fn render(&self, width: usize, height: usize, use_ansi: bool) -> String {
+        let (bold, dim, rev, cyan, green, yellow, reset) = if use_ansi {
+            (
+                "\x1b[1m", "\x1b[2m", "\x1b[7m", "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[0m",
+            )
+        } else {
+            ("", "", "", "", "", "", "")
+        };
+        let w = width.max(72);
+        let visible_rows = height.saturating_sub(6).max(1);
+        let outdated_count = self
+            .rows
+            .iter()
+            .filter(|r| r.status != InputChangeStatus::UpToDate)
+            .count();
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{bold}jix flake update -i{reset}  |  inputs: {} ({yellow}{outdated_count} outdated{reset})  |  selected: {green}{}{reset}",
+            self.rows.len(),
+            self.selected.len(),
+        );
+        let _ = writeln!(
+            out,
+            "{bold}  MK  {:<18}  {:<10}  {:<7}  {:<7}  {:<12}  SUMMARY{reset}",
+            "INPUT", "STATUS", "OLD", "NEW", "DELTA"
+        );
+        let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(128)));
+
+        let summary_width = w.saturating_sub(68).max(16);
+        if self.rows.is_empty() {
+            let _ = writeln!(out, "  (no updatable flake inputs found)");
+        } else {
+            let start = self.scroll.min(self.rows.len().saturating_sub(1));
+            let end = (start + visible_rows).min(self.rows.len());
+            for (pos, row) in self.rows[start..end].iter().enumerate() {
+                let row_idx = start + pos;
+                let is_cur = row_idx == self.cursor;
+                let is_sel = self.selected.contains(&row_idx);
+                let pointer = if is_cur { ">" } else { " " };
+                let mark = if is_sel { "[x]" } else { "[ ]" };
+                let (st_label, st_col) = match row.status {
+                    InputChangeStatus::Updated => ("outdated", yellow),
+                    InputChangeStatus::Locked => ("new", cyan),
+                    InputChangeStatus::UpToDate => ("up-to-date", green),
+                };
+                let old_short = row
+                    .old_rev
+                    .as_deref()
+                    .map(|s| &s[..s.len().min(7)])
+                    .unwrap_or("<none>");
+                let new_short = row
+                    .new_rev
+                    .as_deref()
+                    .map(|s| &s[..s.len().min(7)])
+                    .unwrap_or("<none>");
+                let delta = if row.status == InputChangeStatus::Updated {
+                    format_age_delta(row.old_last_modified, row.new_last_modified)
+                } else {
+                    "-".to_owned()
+                };
+                let summary = truncate_chars(row.summary.as_deref().unwrap_or("-"), summary_width);
+                let name_disp = truncate_chars(&row.name, 18);
+                if is_cur {
+                    let _ = writeln!(
+                        out,
+                        "{rev}{pointer} {mark} {:<18}  {:<10}  {:<7}  {:<7}  {:<12}  {summary}{reset}",
+                        name_disp,
+                        st_label,
+                        old_short,
+                        new_short,
+                        truncate_chars(&delta, 12),
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{pointer} {mark} {:<18}  {st_col}{:<10}{reset}  {dim}{:<7}{reset}  {:<7}  {:<12}  {dim}{summary}{reset}",
+                        name_disp,
+                        st_label,
+                        old_short,
+                        new_short,
+                        truncate_chars(&delta, 12),
+                    );
+                }
+            }
+        }
+
+        let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(128)));
+        if let Some(ref msg) = self.status_message {
+            let _ = writeln!(out, "{yellow}{msg}{reset}");
+        } else {
+            let _ = writeln!(
+                out,
+                "{dim}Selected {} input(s) to bump in flake.lock{reset}",
+                self.selected.len()
+            );
+        }
+        let _ = write!(
+            out,
+            "{dim}Keys: j/k move  Space toggle  a all outdated  n clear  Enter apply updates  q/Esc cancel{reset}"
+        );
+        out
+    }
+}
+
+pub fn run_flake_update_tui(rows: &[InputDiffRow]) -> Result<FlakeUpdateTuiOutcome, String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        print!("{}", format_input_diff_table(rows, true, false));
+        return Ok(FlakeUpdateTuiOutcome::FallbackNonTty);
+    }
+
+    #[cfg(unix)]
+    {
+        let tty = raw_tty::RawTerminal::enter()?;
+        let mut state = FlakeUpdateTuiState::new(rows.to_vec());
+        loop {
+            let (w, h) = detect_term_size();
+            let visible_rows = h.saturating_sub(6).max(1);
+            state.adjust_scroll(visible_rows);
+            let frame = state.render(w, h, true);
+            tty.draw(&frame)
+                .map_err(|e| format!("terminal write error: {e}"))?;
+            let (key, raw_char) = tty
+                .read_event()
+                .map_err(|e| format!("terminal read error: {e}"))?;
+            match state.handle_input(key, raw_char, visible_rows) {
+                FlakeUpdateTuiAction::Continue => {}
+                FlakeUpdateTuiAction::Quit => return Ok(FlakeUpdateTuiOutcome::Quit),
+                FlakeUpdateTuiAction::Apply(names) => {
+                    return Ok(FlakeUpdateTuiOutcome::Apply(names));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        print!("{}", format_input_diff_table(rows, true, false));
+        Ok(FlakeUpdateTuiOutcome::FallbackNonTty)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1877,5 +2166,59 @@ mod tests {
 
         // Quit returns Quit
         assert_eq!(state.handle_key(Key::Quit, 10), BloatTuiAction::Quit);
+    }
+
+    #[test]
+    fn flake_update_tui_preselects_outdated_toggles_and_applies() {
+        let rows = vec![
+            InputDiffRow {
+                name: "nixpkgs".into(),
+                kind: "github".into(),
+                old_rev: Some("1111111aaaa".into()),
+                new_rev: Some("2222222bbbb".into()),
+                old_last_modified: Some(1_700_000_000),
+                new_last_modified: Some(1_700_172_800),
+                status: InputChangeStatus::Updated,
+                uploaded_to_store: false,
+                summary: Some("staging-next merge".into()),
+            },
+            InputDiffRow {
+                name: "flake-utils".into(),
+                kind: "github".into(),
+                old_rev: Some("aaaaaaa1111".into()),
+                new_rev: Some("aaaaaaa1111".into()),
+                old_last_modified: Some(1_700_000_000),
+                new_last_modified: Some(1_700_000_000),
+                status: InputChangeStatus::UpToDate,
+                uploaded_to_store: false,
+                summary: Some("ci: bump".into()),
+            },
+        ];
+
+        let mut state = FlakeUpdateTuiState::new(rows);
+        // Only outdated nixpkgs is pre-selected
+        assert_eq!(state.selected.len(), 1);
+        assert!(state.selected.contains(&0));
+
+        let snap = state.render(100, 18, false);
+        assert!(snap.contains("jix flake update -i"), "{snap}");
+        assert!(snap.contains("staging-next merge"), "{snap}");
+        assert!(snap.contains("outdated"), "{snap}");
+        assert!(snap.contains("up-to-date"), "{snap}");
+
+        // Clear all with `n`, then select all outdated with `a`, then Enter applies `nixpkgs`
+        assert_eq!(
+            state.handle_input(Key::ConfirmNo, Some('n'), 10),
+            FlakeUpdateTuiAction::Continue
+        );
+        assert!(state.selected.is_empty());
+        assert_eq!(
+            state.handle_input(Key::Unknown, Some('a'), 10),
+            FlakeUpdateTuiAction::Continue
+        );
+        assert_eq!(
+            state.handle_input(Key::Enter, None, 10),
+            FlakeUpdateTuiAction::Apply(vec!["nixpkgs".to_owned()])
+        );
     }
 }

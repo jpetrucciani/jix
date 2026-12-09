@@ -826,21 +826,30 @@ mod tests {
     fn dynamic_completion_scripts_include_complete_attr_hook() {
         use clap::CommandFactory;
 
-        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
-            let mut cmd = crate::Cli::command();
-            let script = generate_completion_script(shell, &mut cmd);
-            assert!(
-                script.contains("__complete-attr"),
-                "{shell:?} completion script missing __complete-attr hook"
-            );
-            assert!(
-                script.contains('#'),
-                "{shell:?} completion script missing '#' trigger check"
-            );
-            assert!(
-                script.contains("jix"),
-                "{shell:?} completion script missing 'jix'"
-            );
-        }
+        // Unoptimized debug builds of clap's derived `Cli::command()` + `clap_complete::generate`
+        // exceed Rust's 2 MiB default test-worker stack; run with standard 8 MiB main-thread stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+                    let mut cmd = crate::Cli::command();
+                    let script = generate_completion_script(shell, &mut cmd);
+                    assert!(
+                        script.contains("__complete-attr"),
+                        "{shell:?} completion script missing __complete-attr hook"
+                    );
+                    assert!(
+                        script.contains('#'),
+                        "{shell:?} completion script missing '#' trigger check"
+                    );
+                    assert!(
+                        script.contains("jix"),
+                        "{shell:?} completion script missing 'jix'"
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

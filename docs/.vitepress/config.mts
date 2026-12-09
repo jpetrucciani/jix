@@ -1,15 +1,11 @@
 import { defineConfig } from 'vitepress';
 
-const rawBase = process.env.DOCS_BASE || '/';
-const base = rawBase === '//' ? '/' : rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
-
 export default defineConfig({
   lang: 'en-US',
-  base,
   title: 'jix',
   description: 'Fast Rust Nix evaluator, flake CLI, binary-cache pusher, LSP, and dev-env engine',
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}jix.svg` }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/jix.svg' }],
   ],
   themeConfig: {
     logo: '/jix.svg',

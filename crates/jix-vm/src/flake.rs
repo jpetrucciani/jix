@@ -430,36 +430,24 @@ fn fetch_and_unpack_archive_to_virtual_store(
         let _ = std::fs::remove_dir_all(dir);
     };
 
-    let mut curl = Command::new("curl");
-    curl.args([
-        "-fsSL",
-        "--retry",
-        "3",
-        "--retry-delay",
-        "1",
-        "-H",
-        concat!("User-Agent: jix/", env!("CARGO_PKG_VERSION")),
-    ]);
-    if let Some(hdr) = auth_header {
-        curl.arg("-H").arg(hdr);
+    let mut hdrs: Vec<(&str, &str)> = Vec::new();
+    if let Some(hdr) = auth_header
+        && let Some(pair) = crate::http::split_header_line(hdr)
+    {
+        hdrs.push(pair);
     }
-    curl.arg("-o").arg(&archive_path).arg(url);
 
-    let curl_out = curl.output().map_err(|e| {
-        cleanup(&tmp_dir);
-        EvalError::runtime(
-            RuntimeErrorKind::IoError,
-            format!("failed to invoke `curl` to fetch '{url}': {e}"),
-            source_id,
-            span,
-        )
-    })?;
-    if !curl_out.status.success() {
-        let stderr = String::from_utf8_lossy(&curl_out.stderr);
+    if let Err(err) = crate::http::get_to_file_retry(
+        url,
+        &hdrs,
+        &archive_path,
+        Some(std::time::Duration::from_secs(300)),
+        3,
+    ) {
         cleanup(&tmp_dir);
         return Err(EvalError::runtime(
             RuntimeErrorKind::IoError,
-            format!("failed to download '{url}': {}", stderr.trim()),
+            format!("failed to download '{url}': {err}"),
             source_id,
             span,
         ));
@@ -769,38 +757,21 @@ pub(crate) fn fetch_url_nixless(
     let t0 = std::time::Instant::now();
     let seq = NIXLESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_file = sources_dir.join(format!(".tmp-url-{}-{seq}", std::process::id()));
-    let curl_out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "1",
-            "-H",
-            concat!("User-Agent: jix/", env!("CARGO_PKG_VERSION")),
-        ])
-        .arg("-o")
-        .arg(&tmp_file)
-        .arg(url)
-        .output()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_file);
-            EvalError::runtime(
-                RuntimeErrorKind::IoError,
-                format!("failed to invoke `curl` to fetch '{url}': {e}"),
-                source_id,
-                span,
-            )
-        })?;
+    let dl_res = crate::http::get_to_file_retry(
+        url,
+        &[],
+        &tmp_file,
+        Some(std::time::Duration::from_secs(300)),
+        3,
+    );
     vm.profile.fetch_ns += t0.elapsed().as_nanos() as u64;
     vm.profile.fetch_calls += 1;
 
-    if !curl_out.status.success() {
-        let stderr = String::from_utf8_lossy(&curl_out.stderr);
+    if let Err(err) = dl_res {
         let _ = std::fs::remove_file(&tmp_file);
         return Err(EvalError::runtime(
             RuntimeErrorKind::IoError,
-            format!("failed to download '{url}': {}", stderr.trim()),
+            format!("failed to download '{url}': {err}"),
             source_id,
             span,
         ));

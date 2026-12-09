@@ -18,12 +18,15 @@ mod diff;
 mod edit;
 mod eval_daemon;
 mod flake_archive;
+mod flake_diff;
 mod flake_update;
 mod gc_cmd;
 mod generations;
+mod graph_cmd;
 mod lint;
 mod log_cmd;
 mod lsp;
+mod options_cmd;
 mod push;
 mod rebuild;
 mod repl;
@@ -37,7 +40,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use jix_arena::Interner;
 use jix_cache::EvalCache;
 use jix_ir::compile;
@@ -95,58 +98,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Evaluate a Nix expression, file, or flake installable (e.g. `nixpkgs#hello.name`, `.#attr`)
-    Eval {
-        /// Flake installable (`nixpkgs#hello.name`, `.#attr`) or path to a `.nix` file
-        target: Option<String>,
-
-        /// Evaluate an inline Nix expression
-        #[arg(short = 'E', long)]
-        expr: Option<String>,
-
-        /// Apply a Nix function expression to the evaluated result (e.g. `--apply builtins.attrNames`)
-        #[arg(long, value_name = "EXPR")]
-        apply: Option<String>,
-
-        /// Recursively force lists and attribute sets
-        #[arg(long)]
-        strict: bool,
-
-        /// Print output as JSON (implies `--strict`)
-        #[arg(long)]
-        json: bool,
-
-        /// Print raw string output without quotes
-        #[arg(long)]
-        raw: bool,
-
-        /// Print evaluation timing and heap statistics to stderr
-        #[arg(long)]
-        stats: bool,
-
-        /// Print top slowest files, functions, and derivations profile report to stderr
-        #[arg(long)]
-        profile: bool,
-
-        /// Export flamegraph profile (`.folded` collapsed stacks or `.json` Speedscope format)
-        #[arg(long, value_name = "PATH")]
-        flamegraph: Option<PathBuf>,
-
-        /// Enable persistent lock-free L2 eval cache + L1.5 immutable store bytecode cache
-        #[arg(long)]
-        cache: bool,
-
-        /// Evaluate through the resident warm `jix daemon` (`jixd`, auto-spawns if needed)
-        #[arg(long)]
-        daemon: bool,
-
-        /// Drop into an interactive debugger (`jix-dbg> `) on evaluation errors
-        #[arg(long)]
-        debugger: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    Eval(Box<EvalCliArgs>),
 
     /// Build one or more derivations via local or remote `nix-daemon` (e.g. `jix build .#a .#b`, `jix build --dev`, `jix build -f . buildInputs`)
     Build {
@@ -203,109 +155,16 @@ enum Commands {
     },
 
     /// Build and run a Nix application (e.g. `jix run nixpkgs#hello -- --greeting=hi`)
-    Run {
-        /// Flake installable (`nixpkgs#hello`, `.#default`) or `.nix` file
-        #[arg(default_value = ".")]
-        target: String,
-
-        /// Enable persistent L1.5 cache
-        #[arg(long)]
-        cache: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-
-        /// Arguments passed through to the program
-        #[arg(last = true)]
-        args: Vec<String>,
-    },
+    Run(Box<RunCliArgs>),
 
     /// Start a shell (or execute `-c <cmd>`) with packages added to `PATH`
-    Shell {
-        /// Flake installables (e.g. `nixpkgs#hello nixpkgs#jq`)
-        targets: Vec<String>,
-
-        /// Command to run inside the shell environment
-        #[arg(short = 'c', long, num_args = 1.., allow_hyphen_values = true)]
-        command: Option<Vec<String>>,
-
-        /// Enable persistent L1.5 cache
-        #[arg(long)]
-        cache: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    Shell(Box<ShellCliArgs>),
 
     /// Enter a development shell (supports flakes, `shell.nix`, `default.nix`, and `-p` packages, with ~1 ms `--cache`)
-    Develop {
-        /// Flake installable (`.#dev`) or `.nix` file (auto-detects `shell.nix` / `flake.nix` / `default.nix`)
-        target: Option<String>,
-
-        /// Ad-hoc nixpkgs package(s) to include (drop-in for `nix-shell -p ...`)
-        #[arg(short = 'p', long = "packages", num_args = 1.., action = clap::ArgAction::Append)]
-        packages: Vec<String>,
-
-        /// Command to run inside the devShell
-        #[arg(short = 'c', long, num_args = 1.., allow_hyphen_values = true)]
-        command: Option<Vec<String>>,
-
-        /// Clear existing environment variables before entering the devShell (like `nix develop -i`)
-        #[arg(short = 'i', long = "ignore-environment")]
-        ignore_environment: bool,
-
-        /// Keep specific environment variable(s) when using `--ignore-environment`
-        #[arg(short = 'k', long = "keep", action = clap::ArgAction::Append)]
-        keep: Vec<String>,
-
-        /// Unset specific environment variable(s) inside the devShell
-        #[arg(short = 'u', long = "unset", action = clap::ArgAction::Append)]
-        unset: Vec<String>,
-
-        /// Enable lock-free L2 dev-env cache (~1-2 ms shell entry!)
-        #[arg(long)]
-        cache: bool,
-
-        /// Evaluate cache misses through the resident warm `jix daemon` (`jixd`)
-        #[arg(long)]
-        daemon: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    Develop(Box<DevelopCliArgs>),
 
     /// Print an eval-able bash dev environment script (drop-in for `direnv` / `nix print-dev-env`)
-    PrintDevEnv {
-        /// Flake installable or `.nix` file (auto-detects `shell.nix` / `flake.nix` / `default.nix`)
-        target: Option<String>,
-
-        /// Ad-hoc nixpkgs package(s) to include (drop-in for `use nix -p ...`)
-        #[arg(short = 'p', long = "packages", num_args = 1.., action = clap::ArgAction::Append)]
-        packages: Vec<String>,
-
-        /// Emit upstream-compatible `nix print-dev-env --json` structured output
-        #[arg(long)]
-        json: bool,
-
-        /// Enable lock-free L2 dev-env cache (~1-2 ms on cache hit!)
-        #[arg(long)]
-        cache: bool,
-
-        /// Evaluate cache misses through the resident warm `jix daemon` (`jixd`)
-        #[arg(long)]
-        daemon: bool,
-
-        /// Print cache/eval timing to stderr
-        #[arg(long)]
-        stats: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    PrintDevEnv(Box<PrintDevEnvCliArgs>),
 
     /// Print a ready-to-use `direnv` library (`use jix` and optional drop-in `use nix` / `use flake`)
     DirenvRc,
@@ -332,29 +191,7 @@ enum Commands {
 
     /// Semantic derivation DAG diff: pinpoint why two derivations produce different hashes
     #[command(visible_alias = "why-changed")]
-    DrvDiff {
-        /// First flake installable, `.nix` file, or `/nix/store/*.drv`
-        target_a: Option<String>,
-
-        /// Second flake installable, `.nix` file, or `/nix/store/*.drv`
-        target_b: Option<String>,
-
-        /// First inline Nix expression
-        #[arg(long)]
-        expr_a: Option<String>,
-
-        /// Second inline Nix expression
-        #[arg(long)]
-        expr_b: Option<String>,
-
-        /// Maximum recursive DAG diff depth
-        #[arg(long, default_value_t = 8)]
-        max_depth: usize,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    DrvDiff(Box<DrvDiffCliArgs>),
 
     /// Compare package versions and sizes between two closures (`nvd`/`dix`-style; defaults old to `/run/current-system` if one target is given)
     DiffClosures {
@@ -441,54 +278,7 @@ enum Commands {
     },
 
     /// Deploy multiple NixOS / `nix-darwin` hosts in parallel from one shared VM evaluation
-    Deploy {
-        /// Host names to deploy from `nixosConfigurations` / `darwinConfigurations` (all if omitted)
-        hosts: Vec<String>,
-
-        /// Flake reference containing host configurations (defaults to `.`)
-        #[arg(long, default_value = ".")]
-        flake: String,
-
-        /// Activation action on each remote host (`switch`, `boot`, `test`, `build`, `dry-build`)
-        #[arg(long, value_enum, default_value_t = rebuild::RebuildAction::Switch)]
-        action: rebuild::RebuildAction,
-
-        /// Map flake host name to SSH target (`--host-map web1=admin@10.0.0.10[:2222]`, repeatable)
-        #[arg(long = "host-map", value_name = "NAME=USER@HOST", action = clap::ArgAction::Append)]
-        host_maps: Vec<String>,
-
-        /// Evaluate fleet, show remote closure diff matrix, and preview commands without deploying
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Automatically roll back to each host's previous `/run/current-system` if activation or `--health-cmd` fails
-        #[arg(long)]
-        rollback_on_fail: bool,
-
-        /// Optional remote health-check command run via SSH after activation (triggers rollback on failure)
-        #[arg(long, value_name = "CMD")]
-        health_cmd: Option<String>,
-
-        /// Target macOS `nix-darwin` configurations (`darwinConfigurations.<host>.system`)
-        #[arg(long)]
-        darwin: bool,
-
-        /// Use `sudo` on remote hosts (defaults to true for non-root SSH users)
-        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
-        sudo: Option<bool>,
-
-        /// Do not use `sudo` on remote hosts
-        #[arg(long, conflicts_with = "sudo")]
-        no_sudo: bool,
-
-        /// Enable persistent L1.5 bytecode cache
-        #[arg(long)]
-        cache: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    Deploy(Box<DeployCliArgs>),
 
     /// Browse, diff, and roll back NixOS or Home-Manager generations (`list`, `diff`, `rollback`)
     Generations {
@@ -856,6 +646,12 @@ enum Commands {
         include: Vec<String>,
     },
 
+    /// Explore NixOS / nix-darwin / Home Manager options (type, default, current value, declaration)
+    Options(Box<OptionsCliArgs>),
+
+    /// Render derivation, runtime closure, or NixOS module import dependency graphs (`tree`, `mermaid`, `dot`, `json`)
+    Graph(Box<GraphCliArgs>),
+
     /// Inspect Nix store metadata and GC roots (`jix store roots`)
     Store {
         #[command(subcommand)]
@@ -1181,6 +977,10 @@ enum FlakeCommands {
         #[arg(long)]
         dry_run: bool,
 
+        /// Launch interactive TUI checklist to pick which outdated inputs to bump
+        #[arg(short = 'i', long)]
+        interactive: bool,
+
         /// Force native resolution only (error instead of falling back to `nix flake update`)
         #[arg(long)]
         native: bool,
@@ -1193,6 +993,325 @@ enum FlakeCommands {
         #[arg(long)]
         target_attr: Option<String>,
     },
+
+    /// Compare flake outputs between two git refs or flake refs (PR impact analyzer)
+    Diff {
+        /// Base git ref (e.g. `main`, `HEAD~1`) or flake ref (`path:/tmp/old`)
+        base: String,
+
+        /// Target git ref or flake ref (defaults to current working tree `.`)
+        target: Option<String>,
+
+        /// System to inspect (defaults to current system)
+        #[arg(long)]
+        system: Option<String>,
+
+        /// Comma-separated sections (`packages,checks,devShells,nixosConfigurations,darwinConfigurations`)
+        #[arg(long)]
+        only: Option<String>,
+
+        /// Run semantic `why-changed` diff on changed derivations
+        #[arg(long = "why", visible_alias = "why-changed")]
+        why: bool,
+
+        /// Maximum number of changed derivations to run `--why` on (default: 5)
+        #[arg(long, default_value_t = 5)]
+        max_why: usize,
+
+        /// Output machine-readable JSON (ideal for selective CI sharding)
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+struct EvalCliArgs {
+    /// Flake installable (`nixpkgs#hello.name`, `.#attr`) or path to a `.nix` file
+    target: Option<String>,
+
+    /// Evaluate an inline Nix expression
+    #[arg(short = 'E', long)]
+    expr: Option<String>,
+
+    /// Apply a Nix function expression to the evaluated result (e.g. `--apply builtins.attrNames`)
+    #[arg(long, value_name = "EXPR")]
+    apply: Option<String>,
+
+    /// Recursively force lists and attribute sets
+    #[arg(long)]
+    strict: bool,
+
+    /// Print output as JSON (implies `--strict`)
+    #[arg(long)]
+    json: bool,
+
+    /// Print raw string output without quotes
+    #[arg(long)]
+    raw: bool,
+
+    /// Print evaluation timing and heap statistics to stderr
+    #[arg(long)]
+    stats: bool,
+
+    /// Print top slowest files, functions, and derivations profile report to stderr
+    #[arg(long)]
+    profile: bool,
+
+    /// Export flamegraph profile (`.folded` collapsed stacks or `.json` Speedscope format)
+    #[arg(long, value_name = "PATH")]
+    flamegraph: Option<PathBuf>,
+
+    /// Enable persistent lock-free L2 eval cache + L1.5 immutable store bytecode cache
+    #[arg(long)]
+    cache: bool,
+
+    /// Evaluate through the resident warm `jix daemon` (`jixd`, auto-spawns if needed)
+    #[arg(long)]
+    daemon: bool,
+
+    /// Drop into an interactive debugger (`jix-dbg> `) on evaluation errors
+    #[arg(long)]
+    debugger: bool,
+
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct RunCliArgs {
+    /// Flake installable (`nixpkgs#hello`, `.#default`) or `.nix` file
+    #[arg(default_value = ".")]
+    target: String,
+
+    /// Enable persistent L1.5 cache
+    #[arg(long)]
+    cache: bool,
+
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+
+    /// Arguments passed through to the program
+    #[arg(last = true)]
+    args: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct ShellCliArgs {
+    /// Flake installables (e.g. `nixpkgs#hello nixpkgs#jq`)
+    targets: Vec<String>,
+
+    /// Command to run inside the shell environment
+    #[arg(short = 'c', long, num_args = 1.., allow_hyphen_values = true)]
+    command: Option<Vec<String>>,
+
+    /// Enable persistent L1.5 cache
+    #[arg(long)]
+    cache: bool,
+
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct DevelopCliArgs {
+    /// Flake installable (`.#dev`) or `.nix` file (auto-detects `shell.nix` / `flake.nix` / `default.nix`)
+    target: Option<String>,
+
+    /// Ad-hoc nixpkgs package(s) to include (drop-in for `nix-shell -p ...`)
+    #[arg(short = 'p', long = "packages", num_args = 1.., action = clap::ArgAction::Append)]
+    packages: Vec<String>,
+
+    /// Command to run inside the devShell
+    #[arg(short = 'c', long, num_args = 1.., allow_hyphen_values = true)]
+    command: Option<Vec<String>>,
+
+    /// Clear existing environment variables before entering the devShell (like `nix develop -i`)
+    #[arg(short = 'i', long = "ignore-environment")]
+    ignore_environment: bool,
+
+    /// Keep specific environment variable(s) when using `--ignore-environment`
+    #[arg(short = 'k', long = "keep", action = clap::ArgAction::Append)]
+    keep: Vec<String>,
+
+    /// Unset specific environment variable(s) inside the devShell
+    #[arg(short = 'u', long = "unset", action = clap::ArgAction::Append)]
+    unset: Vec<String>,
+
+    /// Enable lock-free L2 dev-env cache (~1-2 ms shell entry!)
+    #[arg(long)]
+    cache: bool,
+
+    /// Evaluate cache misses through the resident warm `jix daemon` (`jixd`)
+    #[arg(long)]
+    daemon: bool,
+
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct PrintDevEnvCliArgs {
+    /// Flake installable or `.nix` file (auto-detects `shell.nix` / `flake.nix` / `default.nix`)
+    target: Option<String>,
+
+    /// Ad-hoc nixpkgs package(s) to include (drop-in for `use nix -p ...`)
+    #[arg(short = 'p', long = "packages", num_args = 1.., action = clap::ArgAction::Append)]
+    packages: Vec<String>,
+
+    /// Emit upstream-compatible `nix print-dev-env --json` structured output
+    #[arg(long)]
+    json: bool,
+
+    /// Enable lock-free L2 dev-env cache (~1-2 ms on cache hit!)
+    #[arg(long)]
+    cache: bool,
+
+    /// Evaluate cache misses through the resident warm `jix daemon` (`jixd`)
+    #[arg(long)]
+    daemon: bool,
+
+    /// Print cache/eval timing to stderr
+    #[arg(long)]
+    stats: bool,
+
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct DrvDiffCliArgs {
+    /// First flake installable, `.nix` file, or `/nix/store/*.drv`
+    target_a: Option<String>,
+
+    /// Second flake installable, `.nix` file, or `/nix/store/*.drv`
+    target_b: Option<String>,
+
+    /// First inline Nix expression
+    #[arg(long)]
+    expr_a: Option<String>,
+
+    /// Second inline Nix expression
+    #[arg(long)]
+    expr_b: Option<String>,
+
+    /// Maximum recursive DAG diff depth
+    #[arg(long, default_value_t = 8)]
+    max_depth: usize,
+
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct DeployCliArgs {
+    /// Host names to deploy from `nixosConfigurations` / `darwinConfigurations` (all if omitted)
+    hosts: Vec<String>,
+
+    /// Flake reference containing host configurations (defaults to `.`)
+    #[arg(long, default_value = ".")]
+    flake: String,
+
+    /// Activation action on each remote host (`switch`, `boot`, `test`, `build`, `dry-build`)
+    #[arg(long, value_enum, default_value_t = rebuild::RebuildAction::Switch)]
+    action: rebuild::RebuildAction,
+
+    /// Map flake host name to SSH target (`--host-map web1=admin@10.0.0.10[:2222]`, repeatable)
+    #[arg(long = "host-map", value_name = "NAME=USER@HOST", action = clap::ArgAction::Append)]
+    host_maps: Vec<String>,
+
+    /// Evaluate fleet, show remote closure diff matrix, and preview commands without deploying
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Automatically roll back to each host's previous `/run/current-system` if activation or `--health-cmd` fails
+    #[arg(long)]
+    rollback_on_fail: bool,
+
+    /// Optional remote health-check command run via SSH after activation (triggers rollback on failure)
+    #[arg(long, value_name = "CMD")]
+    health_cmd: Option<String>,
+
+    /// Target macOS `nix-darwin` configurations (`darwinConfigurations.<host>.system`)
+    #[arg(long)]
+    darwin: bool,
+
+    /// Use `sudo` on remote hosts (defaults to true for non-root SSH users)
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    sudo: Option<bool>,
+
+    /// Do not use `sudo` on remote hosts
+    #[arg(long, conflicts_with = "sudo")]
+    no_sudo: bool,
+
+    /// Enable persistent L1.5 bytecode cache
+    #[arg(long)]
+    cache: bool,
+
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct OptionsCliArgs {
+    /// Fuzzy or dotted option query (e.g. `services.caddy`, `programs.git`, `boot.loader`)
+    query: Option<String>,
+
+    /// Flake configuration target (auto-detects `.#nixosConfigurations.<host>` or `.#darwinConfigurations.<host>` if omitted)
+    #[arg(short = 'F', long)]
+    flake: Option<String>,
+
+    /// Print only the evaluated current value of the top matching option
+    #[arg(long)]
+    value_only: bool,
+
+    /// Open the top matching option's declaration in `$EDITOR`
+    #[arg(long)]
+    edit: bool,
+
+    /// Maximum number of matching options to display
+    #[arg(long, default_value_t = 25)]
+    limit: usize,
+
+    /// Output machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct GraphCliArgs {
+    /// Flake installable, `.drv` path, store path, or NixOS config (defaults to `.#default`)
+    target: Option<String>,
+
+    /// Graph NixOS/Darwin/Home-Manager module declarations instead of derivation dependencies
+    #[arg(long)]
+    modules: bool,
+
+    /// Walk runtime store references (via `nix-daemon`) instead of build-time `.drv` inputs
+    #[arg(long)]
+    runtime: bool,
+
+    /// Output format: `tree` (default), `mermaid`, `dot`, or `json`
+    #[arg(long, default_value = "tree")]
+    format: String,
+
+    /// Maximum traversal depth (default: 3)
+    #[arg(long, default_value_t = 3)]
+    depth: usize,
+
+    /// Filter graph to paths leading to nodes matching this substring
+    #[arg(long)]
+    focus: Option<String>,
+
+    /// Output machine-readable JSON (shorthand for `--format json`)
+    #[arg(long)]
+    json: bool,
 }
 
 fn cache_db_path(cfg: &JixConfig) -> PathBuf {
@@ -1808,21 +1927,22 @@ fn main() -> ExitCode {
     let cli_override_inputs = cli.override_inputs;
 
     match cli.command {
-        Commands::Eval {
-            target,
-            expr,
-            apply,
-            strict,
-            json,
-            raw,
-            stats,
-            profile,
-            flamegraph,
-            cache,
-            daemon,
-            debugger,
-            include,
-        } => {
+        Commands::Eval(ev) => {
+            let EvalCliArgs {
+                target,
+                expr,
+                apply,
+                strict,
+                json,
+                raw,
+                stats,
+                profile,
+                flamegraph,
+                cache,
+                daemon,
+                debugger,
+                include,
+            } = *ev;
             let t0 = std::time::Instant::now();
             let mut cfg = JixConfig::load();
             for [k, v] in cli_options.as_chunks::<2>().0 {
@@ -2343,12 +2463,13 @@ fn main() -> ExitCode {
             }
         }
 
-        Commands::Run {
-            target,
-            cache,
-            include,
-            args,
-        } => {
+        Commands::Run(r) => {
+            let RunCliArgs {
+                target,
+                cache,
+                include,
+                args,
+            } = *r;
             let cfg = JixConfig::load();
             let db = if cache || cfg.enable_cache {
                 EvalCache::open(&cache_db_path(&cfg)).ok()
@@ -2422,12 +2543,13 @@ fn main() -> ExitCode {
             }
         }
 
-        Commands::Shell {
-            targets,
-            command,
-            cache,
-            include,
-        } => {
+        Commands::Shell(s) => {
+            let ShellCliArgs {
+                targets,
+                command,
+                cache,
+                include,
+            } = *s;
             let cfg = JixConfig::load();
             let db = if cache || cfg.enable_cache {
                 EvalCache::open(&cache_db_path(&cfg)).ok()
@@ -2479,17 +2601,18 @@ fn main() -> ExitCode {
             run_shell_with_bins(&bin_dirs, command)
         }
 
-        Commands::Develop {
-            target,
-            packages,
-            command,
-            ignore_environment,
-            keep,
-            unset,
-            cache,
-            daemon,
-            include,
-        } => {
+        Commands::Develop(d) => {
+            let DevelopCliArgs {
+                target,
+                packages,
+                command,
+                ignore_environment,
+                keep,
+                unset,
+                cache,
+                daemon,
+                include,
+            } = *d;
             let cfg = JixConfig::load();
             let use_cache = cache || cfg.enable_cache;
             let opt_pairs = to_pairs(&cli_options);
@@ -2522,15 +2645,16 @@ fn main() -> ExitCode {
             }
         }
 
-        Commands::PrintDevEnv {
-            target,
-            packages,
-            json,
-            cache,
-            daemon,
-            stats,
-            include,
-        } => {
+        Commands::PrintDevEnv(p) => {
+            let PrintDevEnvCliArgs {
+                target,
+                packages,
+                json,
+                cache,
+                daemon,
+                stats,
+                include,
+            } = *p;
             let t0 = std::time::Instant::now();
             let cfg = JixConfig::load();
             let use_cache = cache || cfg.enable_cache;
@@ -2746,14 +2870,15 @@ fn main() -> ExitCode {
             }
         }
 
-        Commands::DrvDiff {
-            target_a,
-            target_b,
-            expr_a,
-            expr_b,
-            max_depth,
-            include,
-        } => {
+        Commands::DrvDiff(dd) => {
+            let DrvDiffCliArgs {
+                target_a,
+                target_b,
+                expr_a,
+                expr_b,
+                max_depth,
+                include,
+            } = *dd;
             let mut vm = Vm::new();
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
             apply_includes(&mut vm, include);
@@ -2908,20 +3033,21 @@ fn main() -> ExitCode {
             )
         }
 
-        Commands::Deploy {
-            hosts,
-            flake,
-            action,
-            host_maps,
-            dry_run,
-            rollback_on_fail,
-            health_cmd,
-            darwin,
-            sudo,
-            no_sudo,
-            cache,
-            include,
-        } => {
+        Commands::Deploy(dp) => {
+            let DeployCliArgs {
+                hosts,
+                flake,
+                action,
+                host_maps,
+                dry_run,
+                rollback_on_fail,
+                health_cmd,
+                darwin,
+                sudo,
+                no_sudo,
+                cache,
+                include,
+            } = *dp;
             let cfg = JixConfig::load();
             let opts = deploy::DeployOptions {
                 hosts,
@@ -3816,28 +3942,23 @@ fn main() -> ExitCode {
                 },
                 CacheCommands::Import { source, json } => {
                     let bytes = if source.starts_with("http://") || source.starts_with("https://") {
-                        match Command::new("curl")
-                            .args([
-                                "-fsSL",
-                                "--connect-timeout",
-                                "15",
-                                "--max-time",
-                                "120",
-                                &source,
-                            ])
-                            .output()
-                        {
-                            Ok(o) if o.status.success() => o.stdout,
-                            Ok(o) => {
+                        match jix_vm::http::get_bytes(
+                            &source,
+                            &[],
+                            Some(std::time::Duration::from_secs(120)),
+                        ) {
+                            Ok(r) if (200..300).contains(&r.status) => r.body,
+                            Ok(r) => {
                                 eprintln!(
-                                    "error: failed downloading L1.5 cache bundle '{}': {}",
-                                    source,
-                                    String::from_utf8_lossy(&o.stderr).trim()
+                                    "error: failed downloading L1.5 cache bundle '{}': HTTP {}",
+                                    source, r.status
                                 );
                                 return ExitCode::FAILURE;
                             }
                             Err(e) => {
-                                eprintln!("error: failed running curl for '{source}': {e}");
+                                eprintln!(
+                                    "error: failed downloading L1.5 cache bundle '{source}': {e}"
+                                );
                                 return ExitCode::FAILURE;
                             }
                         }
@@ -4016,6 +4137,7 @@ fn main() -> ExitCode {
                     &flake_update::FlakeUpdateOptions {
                         inputs: Vec::new(),
                         dry_run,
+                        interactive: false,
                         native_only: native,
                         lock_only: true,
                         why_changed: false,
@@ -4028,6 +4150,7 @@ fn main() -> ExitCode {
                     inputs,
                     dir,
                     dry_run,
+                    interactive,
                     native,
                     why_changed,
                     target_attr,
@@ -4036,6 +4159,7 @@ fn main() -> ExitCode {
                     &flake_update::FlakeUpdateOptions {
                         inputs,
                         dry_run,
+                        interactive,
                         native_only: native,
                         lock_only: false,
                         why_changed,
@@ -4044,7 +4168,129 @@ fn main() -> ExitCode {
                         cli_options: to_pairs(&cli_options),
                     },
                 ),
+                FlakeCommands::Diff {
+                    base,
+                    target,
+                    system,
+                    only,
+                    why,
+                    max_why,
+                    json,
+                } => {
+                    let mut vm = Vm::new();
+                    apply_cli_overrides(
+                        &mut vm,
+                        store_override,
+                        &cli_options,
+                        &cli_override_inputs,
+                    );
+                    let cache = EvalCache::open(&cache_db_path(&cfg)).ok();
+                    if let Some(ref c) = cache {
+                        vm.attach_l15_cache(c);
+                    }
+                    let code = flake_diff::run_flake_diff(
+                        &mut vm,
+                        &flake_diff::FlakeDiffOptions {
+                            base,
+                            target: target.unwrap_or_else(|| ".".to_owned()),
+                            system,
+                            only,
+                            why,
+                            max_why,
+                            json,
+                        },
+                    );
+                    if let Some(ref c) = cache {
+                        vm.flush_l15_cache(c);
+                    }
+                    std::mem::forget(vm);
+                    code
+                }
             }
+        }
+
+        Commands::Options(args) => {
+            let OptionsCliArgs {
+                query,
+                flake,
+                value_only,
+                edit,
+                limit,
+                json,
+            } = *args;
+            let mut vm = Vm::new();
+            apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
+            let cache = EvalCache::open(&cache_db_path(&vm.config)).ok();
+            if let Some(ref c) = cache {
+                vm.attach_l15_cache(c);
+            }
+            let code = options_cmd::run_options(
+                &mut vm,
+                &options_cmd::OptionsQueryArgs {
+                    query: query.unwrap_or_default(),
+                    flake,
+                    value_only,
+                    edit,
+                    limit,
+                    json,
+                },
+            );
+            if let Some(ref c) = cache {
+                vm.flush_l15_cache(c);
+            }
+            std::mem::forget(vm);
+            code
+        }
+
+        Commands::Graph(args) => {
+            let GraphCliArgs {
+                target,
+                modules,
+                runtime,
+                format,
+                depth,
+                focus,
+                json,
+            } = *args;
+            let parsed_fmt = if json {
+                graph_cmd::GraphFormat::Json
+            } else {
+                match graph_cmd::GraphFormat::parse(&format) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            let mut vm = Vm::new();
+            apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
+            let cache = EvalCache::open(&cache_db_path(&vm.config)).ok();
+            if let Some(ref c) = cache {
+                vm.attach_l15_cache(c);
+            }
+            let default_target = if modules {
+                ".".to_owned()
+            } else {
+                ".#default".to_owned()
+            };
+            let code = graph_cmd::run_graph(
+                &mut vm,
+                &graph_cmd::GraphOptions {
+                    target: target.unwrap_or(default_target),
+                    modules,
+                    runtime,
+                    format: parsed_fmt,
+                    depth,
+                    focus,
+                },
+                store_override,
+            );
+            if let Some(ref c) = cache {
+                vm.flush_l15_cache(c);
+            }
+            std::mem::forget(vm);
+            code
         }
 
         Commands::Diff { path, expr, json } => {
@@ -4126,31 +4372,38 @@ mod tests {
 
     #[test]
     fn cli_debug_assert_and_completions() {
-        Cli::command().debug_assert();
-        for shell in [
-            clap_complete::Shell::Bash,
-            clap_complete::Shell::Zsh,
-            clap_complete::Shell::Fish,
-        ] {
-            let mut buf = Vec::new();
-            let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "jix", &mut buf);
-            let out = String::from_utf8(buf).expect("valid utf-8 completion script");
-            assert!(out.contains("jix"), "completion output missing 'jix'");
-            assert!(out.contains("repl"), "completion output missing 'repl'");
-            assert!(
-                out.contains("completions"),
-                "completion output missing 'completions'"
-            );
-            assert!(
-                out.contains("diff-closures"),
-                "completion output missing 'diff-closures'"
-            );
-            assert!(
-                out.contains("rebuild"),
-                "completion output missing 'rebuild'"
-            );
-        }
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                Cli::command().debug_assert();
+                for shell in [
+                    clap_complete::Shell::Bash,
+                    clap_complete::Shell::Zsh,
+                    clap_complete::Shell::Fish,
+                ] {
+                    let mut buf = Vec::new();
+                    let mut cmd = Cli::command();
+                    clap_complete::generate(shell, &mut cmd, "jix", &mut buf);
+                    let out = String::from_utf8(buf).expect("valid utf-8 completion script");
+                    assert!(out.contains("jix"), "completion output missing 'jix'");
+                    assert!(out.contains("repl"), "completion output missing 'repl'");
+                    assert!(
+                        out.contains("completions"),
+                        "completion output missing 'completions'"
+                    );
+                    assert!(
+                        out.contains("diff-closures"),
+                        "completion output missing 'diff-closures'"
+                    );
+                    assert!(
+                        out.contains("rebuild"),
+                        "completion output missing 'rebuild'"
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
@@ -4394,7 +4647,7 @@ mod tests {
 
         let cli = Cli::try_parse_from(["jix", "eval", "--debugger", "-E", "1 + \"a\""]).unwrap();
         match cli.command {
-            Commands::Eval { debugger, .. } => assert!(debugger),
+            Commands::Eval(ev) => assert!(ev.debugger),
             _ => panic!("expected Eval"),
         }
     }
@@ -4524,15 +4777,10 @@ mod tests {
         .unwrap();
         assert!(e_apply.no_write_lock_file);
         match e_apply.command {
-            Commands::Eval {
-                json,
-                apply,
-                target,
-                ..
-            } => {
-                assert!(json);
-                assert_eq!(apply.as_deref(), Some("builtins.attrNames"));
-                assert_eq!(target.as_deref(), Some(".#packages.x86_64-linux"));
+            Commands::Eval(ev) => {
+                assert!(ev.json);
+                assert_eq!(ev.apply.as_deref(), Some("builtins.attrNames"));
+                assert_eq!(ev.target.as_deref(), Some(".#packages.x86_64-linux"));
             }
             _ => panic!("expected Eval --apply"),
         }
@@ -4670,24 +4918,19 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Commands::Deploy {
-                hosts,
-                flake,
-                host_maps,
-                rollback_on_fail,
-                health_cmd,
-                dry_run,
-                ..
-            } => {
-                assert_eq!(hosts, vec!["web1", "web2"]);
-                assert_eq!(flake, "/etc/fleet");
+            Commands::Deploy(dp) => {
+                assert_eq!(dp.hosts, vec!["web1", "web2"]);
+                assert_eq!(dp.flake, "/etc/fleet");
                 assert_eq!(
-                    host_maps,
+                    dp.host_maps,
                     vec!["web1=ops@10.0.0.1", "web2=ops@10.0.0.2:2222"]
                 );
-                assert!(rollback_on_fail);
-                assert_eq!(health_cmd.as_deref(), Some("systemctl is-system-running"));
-                assert!(dry_run);
+                assert!(dp.rollback_on_fail);
+                assert_eq!(
+                    dp.health_cmd.as_deref(),
+                    Some("systemctl is-system-running")
+                );
+                assert!(dp.dry_run);
             }
             _ => panic!("expected Deploy"),
         }
@@ -4799,9 +5042,9 @@ mod tests {
         .unwrap();
         assert!(cli.impure);
         match cli.command {
-            Commands::PrintDevEnv { packages, json, .. } => {
-                assert_eq!(packages, vec!["jq", "curl"]);
-                assert!(json);
+            Commands::PrintDevEnv(p) => {
+                assert_eq!(p.packages, vec!["jq", "curl"]);
+                assert!(p.json);
             }
             _ => panic!("expected PrintDevEnv"),
         }
@@ -4823,19 +5066,15 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Commands::Develop {
-                packages,
-                ignore_environment,
-                keep,
-                unset,
-                command,
-                ..
-            } => {
-                assert_eq!(packages, vec!["ripgrep"]);
-                assert!(ignore_environment);
-                assert_eq!(keep, vec!["TERM"]);
-                assert_eq!(unset, vec!["PYTHONPATH"]);
-                assert_eq!(command, Some(vec!["rg".to_owned(), "--version".to_owned()]));
+            Commands::Develop(d) => {
+                assert_eq!(d.packages, vec!["ripgrep"]);
+                assert!(d.ignore_environment);
+                assert_eq!(d.keep, vec!["TERM"]);
+                assert_eq!(d.unset, vec!["PYTHONPATH"]);
+                assert_eq!(
+                    d.command,
+                    Some(vec!["rg".to_owned(), "--version".to_owned()])
+                );
             }
             _ => panic!("expected Develop"),
         }
@@ -4982,6 +5221,100 @@ mod tests {
                 assert_eq!(progress, push::PushProgressMode::Plain);
             }
             _ => panic!("expected Flake Archive"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_v028_flake_diff_interactive_update_options_and_graph() {
+        let cli = Cli::try_parse_from([
+            "jix",
+            "flake",
+            "diff",
+            "main",
+            ".",
+            "--only",
+            "packages,nixosConfigurations",
+            "--why",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Flake {
+                action:
+                    FlakeCommands::Diff {
+                        base,
+                        target,
+                        only,
+                        why,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(base, "main");
+                assert_eq!(target.as_deref(), Some("."));
+                assert_eq!(only.as_deref(), Some("packages,nixosConfigurations"));
+                assert!(why);
+                assert!(json);
+            }
+            _ => panic!("expected Flake Diff"),
+        }
+
+        let cli = Cli::try_parse_from(["jix", "flake", "update", "-i", "--why-changed"]).unwrap();
+        match cli.command {
+            Commands::Flake {
+                action:
+                    FlakeCommands::Update {
+                        interactive,
+                        why_changed,
+                        ..
+                    },
+            } => {
+                assert!(interactive);
+                assert!(why_changed);
+            }
+            _ => panic!("expected Flake Update -i"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "jix",
+            "options",
+            "services.caddy",
+            "--flake",
+            ".#voyager",
+            "--value-only",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Options(args) => {
+                assert_eq!(args.query.as_deref(), Some("services.caddy"));
+                assert_eq!(args.flake.as_deref(), Some(".#voyager"));
+                assert!(args.value_only);
+            }
+            _ => panic!("expected Options"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "jix",
+            "graph",
+            ".#nixosConfigurations.voyager",
+            "--modules",
+            "--format",
+            "mermaid",
+            "--focus",
+            "zfs",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Graph(args) => {
+                assert_eq!(
+                    args.target.as_deref(),
+                    Some(".#nixosConfigurations.voyager")
+                );
+                assert!(args.modules);
+                assert_eq!(args.format, "mermaid");
+                assert_eq!(args.focus.as_deref(), Some("zfs"));
+            }
+            _ => panic!("expected Graph"),
         }
     }
 }

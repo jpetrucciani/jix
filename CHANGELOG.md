@@ -4,6 +4,32 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.8] - 2026-12-09
+
+### Added
+
+- **Native In-Process Rust HTTP/HTTPS Client (`ureq` 3 + `rustls` + `ring` + `webpki-roots`)** (`crates/jix-vm/src/http.rs`, `crates/jix-vm/src/flake.rs`, `crates/jix-vm/src/vm.rs`, `crates/jix-cli/src/{push,cache_status,bloat,flake_update,which_cmd,main}.rs`):
+  - Replaced **all** external `curl` subprocess calls across `jix` with a shared in-process pooled Rust HTTP/HTTPS client with embedded Mozilla root certificates (`webpki-roots`) and zero OpenSSL/`cmake` build dependencies (full `x86_64`/`aarch64` static `musl` & macOS compatibility).
+  - `JIX_NO_NIX=1` locked-flake evaluation now works with zero external binaries — even with `PATH=""` inside `FROM scratch` containers.
+  - `jix push` (`s3://`, `cachix://`) now uploads directly from memory with exact `Content-Length`, zero temporary upload files, zero `fork+exec` overhead, and persistent TCP/TLS keep-alive connection pooling across `HEAD` and `PUT` requests.
+- **`jix flake diff <base> [target]` (PR Impact Analyzer)** (`crates/jix-cli/src/flake_diff.rs`):
+  - Compares `packages`, `checks`, `devShells`, `nixosConfigurations`, and `darwinConfigurations` between two git refs (e.g. `main` vs dirty working tree `.`, materialized cleanly via `git archive` + pure-Rust `tar`) or flake refs inside a single shared VM.
+  - Classifies `added`, `removed`, `changed`, and `unchanged` outputs, supports `--why` (`--why-changed`) for inline root-cause `.drv` diffs, `--only`, `--system`, and `--json` for selective CI sharding.
+- **`jix options [query]` (NixOS / `nix-darwin` / Home Manager Option Explorer)** (`crates/jix-cli/src/options_cmd.rs`):
+  - Auto-detects the local host's flake configuration (or takes `-F .#nixosConfigurations.<host>`), uses smart dotted prefix descent into `cfg.options`, and displays type, default, **current evaluated value**, description, and declaration path — with `--value-only`, `--json`, and `--edit` to jump straight to `$EDITOR`.
+- **Interactive Flake Input Picker (`jix flake update -i` / `--interactive`)** (`crates/jix-cli/src/flake_update.rs`, `crates/jix-cli/src/tui_explore.rs`):
+  - Fetches latest upstream revisions, age deltas, and commit summaries in parallel without touching `flake.lock`, then opens an interactive TUI checklist (`Space` toggle, `a` all outdated, `n` clear, `Enter` apply — composable with `--why-changed`).
+- **Dependency & NixOS Module Import Graphs (`jix graph [target]`)** (`crates/jix-cli/src/graph_cmd.rs`):
+  - Renders build-time `.drv` DAGs, runtime store reference closures (`--runtime`), or NixOS/Darwin/Home-Manager module declarations (`--modules`) in Unicode `tree`, `mermaid` (`flowchart LR`), Graphviz `dot`, or `json`, with `--depth` and `--focus <substr>` path filtering.
+- **Upgraded Realistic PGO Training Workload** (`scripts/pgo-train.nix`, `.github/workflows/release.yml`, `flake.nix`):
+  - Consolidated `release.yml` and `flake.nix` onto a shared pure-Nix PGO training suite exercising 6-layer `extend` overlays, 300-module `mkIf`/`mkMerge`/`mkDefault`/`mkForce` evaluation, `genericClosure` DAG traversal, 40-deep `builtins.derivation` hashing + string context propagation, `with`/`tryEval`/`unsafeGetAttrPos`/`__curPos`, and `jix lint`.
+
+### Fixed
+
+- **`inherit (__curPos) file;` Compilation & L1.5 Codec Bump (`v6`)** (`crates/jix-ir/src/compiler.rs`, `crates/jix-ir/src/codec.rs`):
+  - Fixed `compile_lazy` emitting `Op::LoadGlobal("__curPos")` instead of `Op::LoadCurPos` for `inherit (__curPos) ...;`, `{ pos = __curPos; }`, and `[ __curPos ]` (unblocking `jix flake check --no-build` on NixOS ZFS configurations such as `nixos/modules/tasks/filesystems/zfs.nix:716`).
+  - Bumped `BYTECODE_CODEC_VERSION` (`5 → 6`) so previously cached L1.5 bytecode automatically recompiles cleanly.
+
 ## [0.2.7] - 2026-12-09
 
 ### Added

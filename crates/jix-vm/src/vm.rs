@@ -655,12 +655,14 @@ impl Vm {
                     if !marker.exists() {
                         let bytes_opt = if url.starts_with("http://") || url.starts_with("https://")
                         {
-                            std::process::Command::new("curl")
-                                .args(["-fsSL", "--connect-timeout", "10", "--max-time", "60", url])
-                                .output()
-                                .ok()
-                                .filter(|o| o.status.success())
-                                .map(|o| o.stdout)
+                            crate::http::get_bytes(
+                                url,
+                                &[],
+                                Some(std::time::Duration::from_secs(60)),
+                            )
+                            .ok()
+                            .filter(|r| (200..300).contains(&r.status))
+                            .map(|r| r.body)
                         } else {
                             let local = url.strip_prefix("file://").unwrap_or(url.as_str());
                             std::fs::read(local).ok()
@@ -4798,7 +4800,7 @@ impl Vm {
             .ok_or_else(|| self.type_err("an integer", v, span, source_id))
     }
 
-    pub(crate) fn expect_string(
+    pub fn expect_string(
         &mut self,
         val: Value,
         span: Span,
@@ -5622,5 +5624,28 @@ mod tests {
         assert!(vm.pending_drvs.is_empty());
         assert!(vm.pending_store_paths.is_empty());
         assert!(vm.pending_text_files.is_empty());
+    }
+
+    #[test]
+    fn cur_pos_works_in_inherit_from_attr_and_list_positions() {
+        let mut vm = Vm::new();
+        let src = "builtins.toJSON {\n  a = { inherit (__curPos) file line column; };\n  b = __curPos;\n  c = [ __curPos ];\n  d = let inherit (__curPos) file line column; in { inherit file line column; };\n  e = rec { inherit (__curPos) file line column; };\n}\n";
+        let val = vm.eval_str_named("/tmp/zfs-curpos-test.nix", src).unwrap();
+        let (json_id, _) = vm.expect_string(val, Span::default(), 0).unwrap();
+        let json = vm.interner.resolve(json_id);
+        let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed["a"]["file"], "/tmp/zfs-curpos-test.nix");
+        assert_eq!(parsed["a"]["line"], 2);
+        assert_eq!(parsed["a"]["column"], 18);
+        assert_eq!(parsed["b"]["file"], "/tmp/zfs-curpos-test.nix");
+        assert_eq!(parsed["b"]["line"], 3);
+        assert_eq!(parsed["b"]["column"], 7);
+        assert_eq!(parsed["c"][0]["file"], "/tmp/zfs-curpos-test.nix");
+        assert_eq!(parsed["c"][0]["line"], 4);
+        assert_eq!(parsed["c"][0]["column"], 9);
+        assert_eq!(parsed["d"]["file"], "/tmp/zfs-curpos-test.nix");
+        assert_eq!(parsed["d"]["line"], 5);
+        assert_eq!(parsed["e"]["file"], "/tmp/zfs-curpos-test.nix");
+        assert_eq!(parsed["e"]["line"], 6);
     }
 }

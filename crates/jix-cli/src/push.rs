@@ -1926,54 +1926,17 @@ fn current_amz_date() -> String {
     format_amz_date_utc(secs).0
 }
 
-fn is_retryable_http_status(code: &str) -> bool {
-    matches!(code, "408" | "429" | "500" | "502" | "503" | "504")
+fn is_retryable_http_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
-/// RAII temporary file used for `--upload-file` / `--data-binary @<path>` uploads so `curl`
-/// stats the exact length and sends a single native `Content-Length` header without
-/// `Transfer-Encoding: chunked` or stdin pipe `EPIPE` races.
-struct TempUploadFile {
-    path: PathBuf,
-}
-
-impl TempUploadFile {
-    fn write(prefix: &str, bytes: &[u8]) -> Result<Self, String> {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("jix-{prefix}-{}-{seq}.tmp", std::process::id()));
-        std::fs::write(&path, bytes).map_err(|e| {
-            format!(
-                "failed writing temporary upload file '{}': {e}",
-                path.display()
-            )
-        })?;
-        Ok(Self { path })
+fn format_http_error_detail(resp_body: &[u8]) -> String {
+    let body = String::from_utf8_lossy(resp_body);
+    let body = body.trim();
+    if body.is_empty() {
+        return "empty error response".to_owned();
     }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempUploadFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn split_curl_body_and_status(stdout: &str) -> (&str, &str) {
-    match stdout.rsplit_once('\n') {
-        Some((body, code)) => (body.trim(), code.trim()),
-        None => ("", stdout.trim()),
-    }
-}
-
-fn format_curl_error_detail(resp_body: &str, stderr: &str) -> String {
-    let body = resp_body.trim();
-    let err = stderr.trim();
-    let clipped_body = if body.len() > 512 {
+    if body.len() > 512 {
         let mut end = 512;
         while !body.is_char_boundary(end) {
             end -= 1;
@@ -1981,16 +1944,15 @@ fn format_curl_error_detail(resp_body: &str, stderr: &str) -> String {
         format!("{}…", &body[..end])
     } else {
         body.to_owned()
-    };
-    match (clipped_body.is_empty(), err.is_empty()) {
-        (false, false) => format!("{clipped_body} ({err})"),
-        (false, true) => clipped_body,
-        (true, false) => err.to_owned(),
-        (true, true) => "empty error response".to_owned(),
     }
 }
 
-fn s3_head_exists(s3: &S3Target, creds: &AwsCredentials, rel_key: &str) -> Result<bool, String> {
+fn s3_head_exists_with_agent(
+    client: &jix_vm::http::Agent,
+    s3: &S3Target,
+    creds: &AwsCredentials,
+    rel_key: &str,
+) -> Result<bool, String> {
     let key = s3.object_key(rel_key);
     let (url, host, canonical_uri) = s3.object_url_parts(&key)?;
     let empty_sha = sha256_hex(&[]);
@@ -2013,61 +1975,44 @@ fn s3_head_exists(s3: &S3Target, creds: &AwsCredentials, rel_key: &str) -> Resul
             &empty_sha,
         );
 
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-sS",
-            "-I",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "30",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-        ])
-        .args(["-H", &format!("Host: {host}")])
-        .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
-        .args([
-            "-H",
-            &format!("x-amz-content-sha256: {}", sig.payload_sha256),
-        ])
-        .args(["-H", &format!("Authorization: {}", sig.authorization)]);
+        let mut hdrs: Vec<(&str, &str)> = vec![
+            ("Host", host.as_str()),
+            ("x-amz-date", sig.amz_date.as_str()),
+            ("x-amz-content-sha256", sig.payload_sha256.as_str()),
+            ("Authorization", sig.authorization.as_str()),
+        ];
         if let Some(ref tok) = creds.session_token {
-            cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
+            hdrs.push(("x-amz-security-token", tok.as_str()));
         }
-        cmd.arg(&url);
 
-        match cmd.output() {
-            Ok(out) if out.status.success() => {
-                let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                match code.as_str() {
-                    "200" => return Ok(true),
-                    "404" => return Ok(false),
-                    other if is_retryable_http_status(other) => {
-                        last_err = format!("S3 HEAD '{url}' returned transient HTTP {other}");
-                    }
-                    other => {
-                        return Err(format!("S3 HEAD '{url}' returned unexpected HTTP {other}"));
-                    }
-                }
+        match jix_vm::http::head_status_with_agent(
+            client,
+            &url,
+            &hdrs,
+            Some(std::time::Duration::from_secs(30)),
+        ) {
+            Ok(200) => return Ok(true),
+            Ok(404) => return Ok(false),
+            Ok(other) if is_retryable_http_status(other) => {
+                last_err = format!("S3 HEAD '{url}' returned transient HTTP {other}");
             }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                last_err = format!("S3 HEAD '{url}' failed: {}", stderr.trim());
+            Ok(other) => {
+                return Err(format!("S3 HEAD '{url}' returned unexpected HTTP {other}"));
             }
             Err(e) => {
-                return Err(format!("failed running `curl` for S3 HEAD '{url}': {e}"));
+                last_err = format!("S3 HEAD '{url}' failed: {e}");
             }
         }
     }
     Err(last_err)
 }
 
-/// Check existence of up to `rel_keys.len()` objects in a single `curl` invocation using `--next`
-/// so all HEAD requests reuse ONE TCP/TLS/HTTP2 connection instead of spawning a separate process
-/// and TLS handshake per path. Falls back cleanly to per-path `s3_head_exists` with retries if
-/// the batch encounters transient HTTP/network errors.
+fn s3_head_exists(s3: &S3Target, creds: &AwsCredentials, rel_key: &str) -> Result<bool, String> {
+    s3_head_exists_with_agent(jix_vm::http::agent(), s3, creds, rel_key)
+}
+
+/// Check existence of `rel_keys` over a pooled in-process HTTP/HTTPS agent so all HEAD
+/// requests reuse a single keep-alive TCP/TLS connection with automatic retries on transient errors.
 fn s3_head_exists_batch(
     s3: &S3Target,
     creds: &AwsCredentials,
@@ -2076,84 +2021,10 @@ fn s3_head_exists_batch(
     if rel_keys.is_empty() {
         return Ok(Vec::new());
     }
-    if rel_keys.len() == 1 {
-        return Ok(vec![s3_head_exists(s3, creds, &rel_keys[0])?]);
-    }
-
-    let empty_sha = sha256_hex(&[]);
-    let amz_date = current_amz_date();
-    let mut cmd = Command::new("curl");
-
-    for (idx, rel_key) in rel_keys.iter().enumerate() {
-        if idx > 0 {
-            cmd.arg("--next");
-        }
-        let key = s3.object_key(rel_key);
-        let (url, host, canonical_uri) = s3.object_url_parts(&key)?;
-        let sig = sign_aws_sigv4(
-            "HEAD",
-            &host,
-            &canonical_uri,
-            "",
-            &s3.region,
-            "s3",
-            creds,
-            &amz_date,
-            &empty_sha,
-        );
-        cmd.args([
-            "-sS",
-            "-I",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "30",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}\n",
-        ])
-        .args(["-H", &format!("Host: {host}")])
-        .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
-        .args([
-            "-H",
-            &format!("x-amz-content-sha256: {}", sig.payload_sha256),
-        ])
-        .args(["-H", &format!("Authorization: {}", sig.authorization)]);
-        if let Some(ref tok) = creds.session_token {
-            cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
-        }
-        cmd.arg(&url);
-    }
-
-    if let Ok(out) = cmd.output()
-        && out.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let codes: Vec<&str> = stdout.lines().map(str::trim).collect();
-        if codes.len() == rel_keys.len() {
-            let mut parsed = Vec::with_capacity(rel_keys.len());
-            let mut all_decisive = true;
-            for code in codes {
-                match code {
-                    "200" => parsed.push(true),
-                    "404" => parsed.push(false),
-                    _ => {
-                        all_decisive = false;
-                        break;
-                    }
-                }
-            }
-            if all_decisive {
-                return Ok(parsed);
-            }
-        }
-    }
-
-    // Fallback: retry each key individually with full exponential backoff & error diagnostics
+    let client = jix_vm::http::agent();
     let mut results = Vec::with_capacity(rel_keys.len());
     for rel_key in rel_keys {
-        results.push(s3_head_exists(s3, creds, rel_key)?);
+        results.push(s3_head_exists_with_agent(client, s3, creds, rel_key)?);
     }
     Ok(results)
 }
@@ -2168,7 +2039,7 @@ fn s3_put_object(
     let key = s3.object_key(rel_key);
     let (url, host, canonical_uri) = s3.object_url_parts(&key)?;
     let payload_sha = sha256_hex(body);
-    let tmp = TempUploadFile::write("s3-put", body)?;
+    let client = jix_vm::http::agent();
     let mut last_err = String::new();
 
     for attempt in 0..3u32 {
@@ -2188,56 +2059,35 @@ fn s3_put_object(
             &payload_sha,
         );
 
-        let mut cmd = Command::new("curl");
-        // Upload from a regular file via `--upload-file` so `curl` stats the exact file size and
-        // sends a single native `Content-Length` header without `Transfer-Encoding: chunked`
-        // (note: `-T - -H "Content-Length: N"` causes curl to emit BOTH `Transfer-Encoding: chunked`
-        // and `Content-Length`, which Cloudflare R2 / S3 immediately reject with HTTP 400).
-        cmd.args(["-sS", "-X", "PUT", "--upload-file"])
-            .arg(tmp.path())
-            .args([
-                "--connect-timeout",
-                "15",
-                "--speed-time",
-                "60",
-                "--speed-limit",
-                "1024",
-                "-w",
-                "\n%{http_code}",
-            ])
-            .args(["-H", &format!("Host: {host}")])
-            .args(["-H", &format!("Content-Type: {content_type}")])
-            .args(["-H", "Expect:"])
-            .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
-            .args([
-                "-H",
-                &format!("x-amz-content-sha256: {}", sig.payload_sha256),
-            ])
-            .args(["-H", &format!("Authorization: {}", sig.authorization)]);
+        let mut hdrs: Vec<(&str, &str)> = vec![
+            ("Host", host.as_str()),
+            ("Content-Type", content_type),
+            ("x-amz-date", sig.amz_date.as_str()),
+            ("x-amz-content-sha256", sig.payload_sha256.as_str()),
+            ("Authorization", sig.authorization.as_str()),
+        ];
         if let Some(ref tok) = creds.session_token {
-            cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
+            hdrs.push(("x-amz-security-token", tok.as_str()));
         }
-        cmd.arg(&url);
 
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed running `curl` for S3 PUT '{url}': {e}"))?;
-        let stdout_str = String::from_utf8_lossy(&out.stdout);
-        let (resp_body, code) = split_curl_body_and_status(&stdout_str);
-        if out.status.success() && code.starts_with('2') {
-            return Ok(());
+        match jix_vm::http::put_bytes_with_agent(client, &url, &hdrs, body, None) {
+            Ok(resp) if (200..300).contains(&resp.status) => return Ok(()),
+            Ok(resp) => {
+                let detail = format_http_error_detail(&resp.body);
+                let msg = format!("S3 PUT '{url}' failed (HTTP {}): {detail}", resp.status);
+                let is_fatal_4xx =
+                    (400..500).contains(&resp.status) && !is_retryable_http_status(resp.status);
+                if !is_fatal_4xx {
+                    last_err = msg;
+                    continue;
+                }
+                return Err(msg);
+            }
+            Err(e) => {
+                last_err = format!("S3 PUT '{url}' failed: {e}");
+                continue;
+            }
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let detail = format_curl_error_detail(resp_body, &stderr);
-        let msg = format!("S3 PUT '{url}' failed (HTTP {code}): {detail}");
-        let is_fatal_4xx = code.starts_with('4') && !is_retryable_http_status(code);
-        if !is_fatal_4xx
-            && (!out.status.success() || is_retryable_http_status(code) || code.is_empty())
-        {
-            last_err = msg;
-            continue;
-        }
-        return Err(msg);
     }
     Err(last_err)
 }
@@ -2781,51 +2631,28 @@ fn cachix_query_missing_hashes(
     );
     let body = serde_json::to_string(hashes)
         .map_err(|e| format!("failed serializing Cachix query body: {e}"))?;
+    let auth = format!("Bearer {token}");
+    let resp = jix_vm::http::post_bytes(
+        &url,
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", auth.as_str()),
+        ],
+        body.as_bytes(),
+        Some(std::time::Duration::from_secs(60)),
+    )
+    .map_err(|e| format!("Cachix existence check failed: {e}"))?;
 
-    let child = Command::new("curl")
-        .args([
-            "-sS",
-            "-X",
-            "POST",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "60",
-            "-H",
-            "Content-Type: application/json",
-            "-H",
-            &format!("Authorization: Bearer {token}"),
-            "-H",
-            "Expect:",
-            "--data-binary",
-            "@-",
-            "-w",
-            "\n%{http_code}",
-            &url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed spawning `curl` for Cachix query: {e}"))?;
-
-    let (write_res, out) = pipe_stdin_and_wait(child, body.as_bytes())
-        .map_err(|e| format!("failed waiting for Cachix query: {e}"))?;
-    let stdout_str = String::from_utf8_lossy(&out.stdout);
-    let (resp_body, code) = stdout_str
-        .rsplit_once('\n')
-        .unwrap_or(("", stdout_str.trim()));
-    if !out.status.success() || !code.starts_with('2') || write_res.is_err() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    if !(200..300).contains(&resp.status) {
+        let detail = format_http_error_detail(&resp.body);
         return Err(format!(
-            "Cachix existence check failed (HTTP {code}): {} {}",
-            resp_body.trim(),
-            stderr.trim()
+            "Cachix existence check failed (HTTP {}): {detail}",
+            resp.status
         ));
     }
 
     // Cachix `/api/v1/cache/<name>/narinfo` returns the JSON array of missing store hashes.
-    let missing: Vec<String> = serde_json::from_str(resp_body.trim())
+    let missing: Vec<String> = serde_json::from_slice(&resp.body)
         .map_err(|e| format!("failed parsing Cachix narinfo response: {e}"))?;
     Ok(missing.into_iter().collect())
 }
@@ -2835,6 +2662,7 @@ fn cachix_upload_artifact(
     token: &str,
     artifact: &PreparedArtifact,
 ) -> Result<(), String> {
+    let auth = format!("Bearer {token}");
     // 1. Upload compressed NAR stream to Cachix
     let nar_url = format!(
         "{}/api/v1/cache/{}/nar?compression={}",
@@ -2842,41 +2670,27 @@ fn cachix_upload_artifact(
         cachix.cache_name,
         artifact.nar_info.compression.as_narinfo_str()
     );
-    let nar_tmp = TempUploadFile::write("cachix-nar", &artifact.compressed_nar)?;
-    let mut data_arg = std::ffi::OsString::from("@");
-    data_arg.push(nar_tmp.path().as_os_str());
-    let nar_out = Command::new("curl")
-        .args([
-            "-sS",
-            "-X",
-            "POST",
-            "--connect-timeout",
-            "15",
-            "--speed-time",
-            "60",
-            "--speed-limit",
-            "1024",
-            "-H",
-            "Content-Type: application/octet-stream",
-            "-H",
-            &format!("Authorization: Bearer {token}"),
-            "-H",
-            "Expect:",
-            "--data-binary",
-        ])
-        .arg(&data_arg)
-        .args(["-w", "\n%{http_code}", &nar_url])
-        .output()
-        .map_err(|e| format!("failed running `curl` for Cachix NAR upload: {e}"))?;
-
-    let nar_stdout = String::from_utf8_lossy(&nar_out.stdout);
-    let (nar_resp_body, nar_code) = split_curl_body_and_status(&nar_stdout);
-    if !nar_out.status.success() || !nar_code.starts_with('2') {
-        let stderr = String::from_utf8_lossy(&nar_out.stderr);
-        let detail = format_curl_error_detail(nar_resp_body, &stderr);
-        return Err(format!(
-            "Cachix NAR upload failed for '{}' (HTTP {nar_code}): {detail}",
+    let nar_resp = jix_vm::http::post_bytes(
+        &nar_url,
+        &[
+            ("Content-Type", "application/octet-stream"),
+            ("Authorization", auth.as_str()),
+        ],
+        &artifact.compressed_nar,
+        None,
+    )
+    .map_err(|e| {
+        format!(
+            "Cachix NAR upload failed for '{}': {e}",
             artifact.nar_info.store_path
+        )
+    })?;
+
+    if !(200..300).contains(&nar_resp.status) {
+        let detail = format_http_error_detail(&nar_resp.body);
+        return Err(format!(
+            "Cachix NAR upload failed for '{}' (HTTP {}): {detail}",
+            artifact.nar_info.store_path, nar_resp.status
         ));
     }
 
@@ -2906,44 +2720,26 @@ fn cachix_upload_artifact(
         "{}/api/v1/cache/{}/{}.narinfo",
         cachix.api_base, cachix.cache_name, artifact.store_hash
     );
-    let info_child = Command::new("curl")
-        .args([
-            "-sS",
-            "-X",
-            "POST",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "30",
-            "-H",
-            "Content-Type: application/json",
-            "-H",
-            &format!("Authorization: Bearer {token}"),
-            "-H",
-            "Expect:",
-            "--data-binary",
-            "@-",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-            &info_url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed spawning `curl` for Cachix narinfo upload: {e}"))?;
-
-    let (info_write_res, info_out) = pipe_stdin_and_wait(info_child, payload_str.as_bytes())
-        .map_err(|e| format!("failed waiting for Cachix narinfo upload: {e}"))?;
-    let info_code = String::from_utf8_lossy(&info_out.stdout).trim().to_owned();
-    if !info_out.status.success() || !info_code.starts_with('2') || info_write_res.is_err() {
-        let stderr = String::from_utf8_lossy(&info_out.stderr);
+    let info_resp = jix_vm::http::post_bytes(
+        &info_url,
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", auth.as_str()),
+        ],
+        payload_str.as_bytes(),
+        Some(std::time::Duration::from_secs(30)),
+    )
+    .map_err(|e| {
+        format!(
+            "Cachix narinfo upload failed for '{}': {e}",
+            artifact.nar_info.store_path
+        )
+    })?;
+    if !(200..300).contains(&info_resp.status) {
+        let detail = format_http_error_detail(&info_resp.body);
         return Err(format!(
-            "Cachix narinfo upload failed for '{}' (HTTP {info_code}): {}",
-            artifact.nar_info.store_path,
-            stderr.trim()
+            "Cachix narinfo upload failed for '{}' (HTTP {}): {detail}",
+            artifact.nar_info.store_path, info_resp.status
         ));
     }
 

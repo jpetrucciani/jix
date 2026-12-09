@@ -882,19 +882,21 @@ pub fn update_comma_db(
     let tmp_nixi = cache_dir.join(format!("nix-index-{system}-small.tmp"));
 
     eprintln!("jix ,: fetching nix-index-database ({system})...");
-    let dl = Command::new("curl")
-        .args(["-fsSL", "--retry", "2", "-o"])
-        .arg(&tmp_nixi)
-        .arg(&url)
-        .status();
+    let dl = jix_vm::http::get_to_file_retry(
+        &url,
+        &[],
+        &tmp_nixi,
+        Some(std::time::Duration::from_secs(180)),
+        2,
+    );
 
     let (mut bins_map, nix_pkgs) = match dl {
-        Ok(st) if st.success() => {
+        Ok(_) => {
             let res = parse_nixi_file(&tmp_nixi);
             let _ = std::fs::remove_file(&tmp_nixi);
             res?
         }
-        _ => {
+        Err(_) => {
             let _ = std::fs::remove_file(&tmp_nixi);
             // Graceful fallback to existing local `~/.cache/nix-index/files` when offline!
             if let Some(local_nixi) = find_local_nix_index_file() {

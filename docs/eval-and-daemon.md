@@ -119,6 +119,6 @@ JIX_NO_NIX=1 jix eval --raw .#packages.x86_64-linux.default.drvPath
 How it works:
 
 - Unused flake inputs are wrapped in lazy thunks and never fetched.
-- Needed locked inputs are downloaded over HTTPS, unpacked **100% in pure Rust** (`.tar.zst`, `.tar.gz`, `.tar` — no `tar` or `zstd` binaries required), verified against their locked NAR hash, stored atomically in `<cache_dir>/flake-sources/`, and mounted virtually at `/nix/store/<hash>-source`.
+- Needed locked inputs are downloaded over in-process Rust HTTPS (`ureq` + `rustls` + embedded `webpki-roots`), unpacked **100% in pure Rust** (`.tar.zst`, `.tar.gz`, `.tar` — zero external binaries required, works even with `PATH=""`), verified against their locked NAR hash, stored atomically in `<cache_dir>/flake-sources/`, and mounted virtually at `/nix/store/<hash>-source`.
 - Produces bit-for-bit identical `.drvPath` and `outPath` values to upstream Nix.
 - Verified against concurrent runner races and L2 eviction in `tla/FlakeSourceCache.tla`.
