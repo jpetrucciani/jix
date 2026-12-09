@@ -7,6 +7,50 @@ pub fn render_error(vm: &Vm, err: &EvalError) {
     render_error_opts(vm, err, false);
 }
 
+/// Format an `EvalError` into a multi-line string including file:line location, help hint,
+/// and relevant Nix stack frames (used by `devenv`, `jixd`, and derivation extraction so
+/// errors never collapse to a bare one-liner without file/line context).
+pub fn format_eval_error(vm: &Vm, err: &EvalError, show_full_trace: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let (source_id, span) = err.span_and_source();
+    if let Some(file) = vm.sources.get(source_id) {
+        let line = compute_line(&file.text, file.path.as_deref(), span.start as usize);
+        let _ = write!(out, "{err} (at {}:{line})", file.name);
+    } else {
+        let _ = write!(out, "{err}");
+    }
+    if let Some(hint) = err.hint() {
+        let _ = write!(out, "\n  help: {hint}");
+    }
+    if let EvalError::Runtime { ref trace, .. } = *err {
+        let max_frames = if show_full_trace { 40 } else { 8 };
+        let mut shown = 0usize;
+        let mut hidden_internal = 0usize;
+        for frame in trace {
+            if shown >= max_frames {
+                break;
+            }
+            if let Some(f) = vm.sources.get(frame.source_id) {
+                if !show_full_trace && is_internal_lib_path(&f.name) {
+                    hidden_internal += 1;
+                    continue;
+                }
+                let line = compute_line(&f.text, f.path.as_deref(), frame.span.start as usize);
+                let _ = write!(out, "\n  at {}:{line}: {}", f.name, frame.description);
+                shown += 1;
+            }
+        }
+        if hidden_internal > 0 {
+            let _ = write!(
+                out,
+                "\n  ... ({hidden_internal} internal nixpkgs/lib frame(s) hidden; pass --show-trace to expand)"
+            );
+        }
+    }
+    out
+}
+
 pub fn render_error_opts(vm: &Vm, err: &EvalError, show_full_trace: bool) {
     let (source_id, span) = err.span_and_source();
     let Some(file) = vm.sources.get(source_id) else {

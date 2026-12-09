@@ -22,7 +22,7 @@ use jix_vm::{
 
 /// Versioned L2 cache key prefix for rendered dev-env scripts (bump whenever rendering/realization
 /// semantics change so stale entries from older `jix` versions automatically invalidate).
-pub const DEVENV_CACHE_KEY_PREFIX: &str = "jix-env:v2:";
+pub const DEVENV_CACHE_KEY_PREFIX: &str = "jix-env:v3:";
 
 /// Build a complete L2 cache key for a dev-env evaluation that distinguishes CLI overrides,
 /// `-p` packages, `-I` search paths, `--arg`/`--argstr`, `--impure`, and `NIX_PATH`.
@@ -240,22 +240,24 @@ fn collect_drvs_from_value(
         jix_value::Value,
     ) -> Result<(String, String, Option<String>), String>,
     depth: usize,
-) {
+) -> Result<(), String> {
     if depth > 16 {
-        return;
+        return Ok(());
     }
-    let Ok(v) = vm.force(val) else {
-        return;
-    };
+    let v = vm
+        .force(val)
+        .map_err(|e| crate::diagnostics::format_eval_error(vm, &e, false))?;
     if let Some(lid) = v.as_list() {
         let items: Vec<_> = vm.heap.list(lid).to_vec();
         for item in items {
-            collect_drvs_from_value(vm, item, add_to_path, dst, extract_drv_fn, depth + 1);
+            collect_drvs_from_value(vm, item, add_to_path, dst, extract_drv_fn, depth + 1)?;
         }
-        return;
+        return Ok(());
     }
     if let Some(aid) = v.as_attrset() {
-        if let Ok((dp, op, _)) = extract_drv_fn(vm, v) {
+        let drv_sym = vm.interner.intern("drvPath");
+        if vm.heap.attrset_get(aid, drv_sym).is_some() {
+            let (dp, op, _) = extract_drv_fn(vm, v)?;
             let out_name = extract_output_name(vm, aid);
             dst.push(DevInputDrv {
                 drv_path: dp.clone(),
@@ -310,20 +312,27 @@ fn collect_drvs_from_value(
                     }
                 }
             }
-            return;
+            return Ok(());
         }
         // Handle `pkgs.buildEnv` `{ name = ...; path = drv; priority = ...; }` entries
         let path_sym = vm.interner.intern("path");
         if let Some(pv) = vm.heap.attrset_get(aid, path_sym) {
-            collect_drvs_from_value(vm, pv, add_to_path, dst, extract_drv_fn, depth + 1);
+            collect_drvs_from_value(vm, pv, add_to_path, dst, extract_drv_fn, depth + 1)?;
+            return Ok(());
         }
-        return;
+        // Handle `pkgs.buildEnv` `chosenOutputs` `{ paths = [ drv ... ]; priority = ...; }` entries
+        let paths_sym = vm.interner.intern("paths");
+        if let Some(psv) = vm.heap.attrset_get(aid, paths_sym) {
+            collect_drvs_from_value(vm, psv, add_to_path, dst, extract_drv_fn, depth + 1)?;
+        }
+        return Ok(());
     }
     if let Some((_, ctx_id)) = vm.heap.get_string(v)
         && ctx_id != 0
     {
         push_drv_from_context(vm, ctx_id, add_to_path, dst);
     }
+    Ok(())
 }
 
 /// Extract all `/nix/store/<32-char-hash>-<name>` root store paths appearing in a shell string
@@ -551,6 +560,8 @@ pub struct DevEnvResult {
     pub watched_files: Vec<String>,
     #[serde(default)]
     pub path_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub realized_store_paths: Vec<String>,
     pub from_cache: bool,
 }
 
@@ -699,20 +710,27 @@ pub fn compute_dev_env_in_vm(
 
     let val = if !packages.is_empty() {
         let expr = build_packages_shell_expr(packages)?;
-        vm.eval_str(&expr).map_err(|e| e.to_string())?
+        vm.eval_str(&expr)
+            .map_err(|e| crate::diagnostics::format_eval_error(vm, &e, false))?
     } else if let Some(inst) = parse_installable(resolved_target) {
         eval_devshell_installable(vm, &inst)?
     } else {
         let path = PathBuf::from(resolved_target);
-        let mut v = vm.eval_file(&path).map_err(|e| e.to_string())?;
+        let mut v = vm
+            .eval_file(&path)
+            .map_err(|e| crate::diagnostics::format_eval_error(vm, &e, false))?;
         // Auto-call top-level `{ pkgs ? ... }: ...` functions with CLI `--arg`/`--argstr` or `{}`
         if v.tag() == jix_value::ValueTag::Closure {
             if nix_args.is_empty() && nix_argstrs.is_empty() {
-                v = vm.call_with_empty_set(v).map_err(|e| e.to_string())?;
+                v = vm
+                    .call_with_empty_set(v)
+                    .map_err(|e| crate::diagnostics::format_eval_error(vm, &e, false))?;
             } else {
                 let mut pairs: Vec<(String, jix_value::Value)> = Vec::new();
                 for (name, expr_str) in nix_args {
-                    let av = vm.eval_str(expr_str).map_err(|e| e.to_string())?;
+                    let av = vm
+                        .eval_str(expr_str)
+                        .map_err(|e| crate::diagnostics::format_eval_error(vm, &e, false))?;
                     pairs.push((name.clone(), av));
                 }
                 for (name, s) in nix_argstrs {
@@ -721,7 +739,7 @@ pub fn compute_dev_env_in_vm(
                 }
                 v = vm
                     .call_with_attr_args(v, pairs)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| crate::diagnostics::format_eval_error(vm, &e, false))?;
             }
         }
         v
@@ -751,88 +769,126 @@ pub fn compute_dev_env_in_vm(
         let collect_list_drvs = |vm: &mut Vm,
                                  set_id: jix_value::AttrSetId,
                                  attrs: &[&str],
-                                 dst: &mut Vec<DevInputDrv>| {
+                                 dst: &mut Vec<DevInputDrv>|
+         -> Result<(), String> {
             for attr in attrs {
                 let sym = vm.interner.intern(attr);
                 if let Some(lv) = vm.heap.attrset_get(set_id, sym) {
-                    collect_drvs_from_value(vm, lv, true, dst, &extract_drv_fn, 0);
+                    collect_drvs_from_value(vm, lv, true, dst, &extract_drv_fn, 0)
+                        .map_err(|e| format!("failed to evaluate `{attr}`: {e}"))?;
                 }
             }
+            Ok(())
         };
 
-        collect_list_drvs(vm, aid, PATH_INPUT_ATTRS, &mut input_drvs_to_realize);
+        let clear_on_err = |e: String| -> String {
+            if show_progress {
+                finish_status_line(&format!("jix-env: failed evaluating {label}"));
+            }
+            e
+        };
+
+        collect_list_drvs(vm, aid, PATH_INPUT_ATTRS, &mut input_drvs_to_realize)
+            .map_err(clear_on_err)?;
 
         // Also check `drvAttrs` if top-level didn't expose the build inputs directly
         if input_drvs_to_realize.is_empty() {
             let da_sym = vm.interner.intern("drvAttrs");
-            if let Some(dav) = vm.heap.attrset_get(aid, da_sym)
-                && let Ok(dav) = vm.force(dav)
-                && let Some(daid) = dav.as_attrset()
-            {
-                collect_list_drvs(vm, daid, PATH_INPUT_ATTRS, &mut input_drvs_to_realize);
+            if let Some(dav) = vm.heap.attrset_get(aid, da_sym) {
+                let dav = vm.force(dav).map_err(|e| {
+                    let msg = crate::diagnostics::format_eval_error(vm, &e, false);
+                    clear_on_err(format!("failed to evaluate `drvAttrs`: {msg}"))
+                })?;
+                if let Some(daid) = dav.as_attrset() {
+                    collect_list_drvs(vm, daid, PATH_INPUT_ATTRS, &mut input_drvs_to_realize)
+                        .map_err(clear_on_err)?;
+                    if input_drvs_to_realize.is_empty() {
+                        collect_list_drvs(vm, daid, &["chosenOutputs"], &mut input_drvs_to_realize)
+                            .map_err(clear_on_err)?;
+                    }
+                }
             }
         }
 
         // Also unpack `inputsFrom` (used heavily by `pkgs.mkShell { inputsFrom = [ pkg ]; }`)
         let if_sym = vm.interner.intern("inputsFrom");
-        if let Some(ifv) = vm.heap.attrset_get(aid, if_sym)
-            && let Ok(ifv) = vm.force(ifv)
-            && let Some(lid) = ifv.as_list()
-        {
-            let items: Vec<_> = vm.heap.list(lid).to_vec();
-            for item in items {
-                if let Ok(iv) = vm.force(item)
-                    && let Some(sub_aid) = iv.as_attrset()
-                {
-                    collect_list_drvs(
-                        vm,
-                        sub_aid,
-                        &[
-                            "nativeBuildInputs",
-                            "buildInputs",
-                            "propagatedBuildInputs",
-                            "propagatedNativeBuildInputs",
-                        ],
-                        &mut input_drvs_to_realize,
-                    );
+        if let Some(ifv) = vm.heap.attrset_get(aid, if_sym) {
+            let ifv = vm.force(ifv).map_err(|e| {
+                let msg = crate::diagnostics::format_eval_error(vm, &e, false);
+                clear_on_err(format!("failed to evaluate `inputsFrom`: {msg}"))
+            })?;
+            if let Some(lid) = ifv.as_list() {
+                let items: Vec<_> = vm.heap.list(lid).to_vec();
+                for item in items {
+                    let iv = vm.force(item).map_err(|e| {
+                        let msg = crate::diagnostics::format_eval_error(vm, &e, false);
+                        clear_on_err(format!("failed to evaluate `inputsFrom` entry: {msg}"))
+                    })?;
+                    if let Some(sub_aid) = iv.as_attrset() {
+                        collect_list_drvs(
+                            vm,
+                            sub_aid,
+                            &[
+                                "nativeBuildInputs",
+                                "buildInputs",
+                                "propagatedBuildInputs",
+                                "propagatedNativeBuildInputs",
+                            ],
+                            &mut input_drvs_to_realize,
+                        )
+                        .map_err(clear_on_err)?;
+                    }
                 }
             }
         }
 
         // Check `shellHook` (and realize any string-context deps like `${pkgs.busybox}/bin/tr` or `${_UV_SITE}`!)
         let hook_sym = vm.interner.intern("shellHook");
-        if let Some(hv) = vm.heap.attrset_get(aid, hook_sym)
-            && let Ok(hv) = vm.force(hv)
-            && let Some((sid, ctx_id)) = vm.heap.get_string(hv)
-        {
-            if ctx_id != 0 {
-                push_drv_from_context(vm, ctx_id, false, &mut input_drvs_to_realize);
-            }
-            let h = vm.interner.resolve(sid).trim().to_owned();
-            if !h.is_empty() {
-                shell_hook = Some(h);
+        if let Some(hv) = vm.heap.attrset_get(aid, hook_sym) {
+            let hv = vm.force(hv).map_err(|e| {
+                let msg = crate::diagnostics::format_eval_error(vm, &e, false);
+                clear_on_err(format!("failed to evaluate `shellHook`: {msg}"))
+            })?;
+            if let Some((sid, ctx_id)) = vm.heap.get_string(hv) {
+                if ctx_id != 0 {
+                    push_drv_from_context(vm, ctx_id, false, &mut input_drvs_to_realize);
+                }
+                let h = vm.interner.resolve(sid).trim().to_owned();
+                if !h.is_empty() {
+                    shell_hook = Some(h);
+                }
             }
         }
 
         // Check `env` attrset (e.g. `mkShell { env = { FOO = "bar"; }; }` or `buildEnv.overrideAttrs { env = ...; }`)
         let env_sym = vm.interner.intern("env");
-        if let Some(ev) = vm.heap.attrset_get(aid, env_sym)
-            && let Ok(ev) = vm.force(ev)
-            && let Some(eaid) = ev.as_attrset()
-        {
-            let keys: Vec<_> = vm.heap.attrset_keys(eaid).to_vec();
-            for k in keys {
-                if let Some(kv) = vm.heap.attrset_get(eaid, k)
-                    && let Ok(kv) = vm.force(kv)
-                {
-                    let kname = vm.interner.resolve(k).to_owned();
-                    if let Some((sid, ctx_id)) = vm.heap.get_string(kv) {
-                        if ctx_id != 0 {
-                            push_drv_from_context(vm, ctx_id, false, &mut input_drvs_to_realize);
+        if let Some(ev) = vm.heap.attrset_get(aid, env_sym) {
+            let ev = vm.force(ev).map_err(|e| {
+                let msg = crate::diagnostics::format_eval_error(vm, &e, false);
+                clear_on_err(format!("failed to evaluate `env`: {msg}"))
+            })?;
+            if let Some(eaid) = ev.as_attrset() {
+                let keys: Vec<_> = vm.heap.attrset_keys(eaid).to_vec();
+                for k in keys {
+                    if let Some(kv) = vm.heap.attrset_get(eaid, k) {
+                        let kname = vm.interner.resolve(k).to_owned();
+                        let kv = vm.force(kv).map_err(|e| {
+                            let msg = crate::diagnostics::format_eval_error(vm, &e, false);
+                            clear_on_err(format!("failed to evaluate `env.{kname}`: {msg}"))
+                        })?;
+                        if let Some((sid, ctx_id)) = vm.heap.get_string(kv) {
+                            if ctx_id != 0 {
+                                push_drv_from_context(
+                                    vm,
+                                    ctx_id,
+                                    false,
+                                    &mut input_drvs_to_realize,
+                                );
+                            }
+                            exported_vars.insert(kname, vm.interner.resolve(sid).to_owned());
+                        } else if let Some(n) = vm.heap.get_int(kv) {
+                            exported_vars.insert(kname, n.to_string());
                         }
-                        exported_vars.insert(kname, vm.interner.resolve(sid).to_owned());
-                    } else if let Some(n) = vm.heap.get_int(kv) {
-                        exported_vars.insert(kname, n.to_string());
                     }
                 }
             }
@@ -842,9 +898,25 @@ pub fn compute_dev_env_in_vm(
     // Also inspect the top-level derivation's own ATerm env & `__structuredAttrs` (`__json`)
     // for custom env vars (e.g. `mkShell { FOO = "bar"; }` or `buildEnv.overrideAttrs (_: { NIXUP = ...; } // uvEnvVars)`),
     // and ensure every store path referenced in `shellHook` / exported env vars is realized.
-    if let Ok((drv_path, _out_path, _)) = extract_drv_fn(vm, val)
-        && let Ok(parsed) = load_drv(vm, &drv_path)
-    {
+    // Note: if `val` is a derivation (has `drvPath`), propagate evaluation errors instead of
+    // silently returning a partial/empty devShell without env vars or PATH entries!
+    let is_derivation = val.as_attrset().is_some_and(|aid| {
+        let drv_sym = vm.interner.intern("drvPath");
+        vm.heap.attrset_get(aid, drv_sym).is_some()
+    });
+    if is_derivation {
+        let (drv_path, _out_path, _) = extract_drv_fn(vm, val).map_err(|e| {
+            if show_progress {
+                finish_status_line(&format!("jix-env: failed evaluating {label}"));
+            }
+            format!("failed to evaluate devShell derivation: {e}")
+        })?;
+        let parsed = load_drv(vm, &drv_path).map_err(|e| {
+            if show_progress {
+                finish_status_line(&format!("jix-env: failed evaluating {label}"));
+            }
+            format!("failed to load devShell derivation '{drv_path}': {e}")
+        })?;
         if let Some(json_str) = parsed.env.get("__json") {
             extract_structured_attrs_env(json_str, &mut exported_vars, &mut shell_hook);
         }
@@ -1205,6 +1277,7 @@ pub fn compute_dev_env_in_vm(
         shell_hook,
         watched_files,
         path_vars,
+        realized_store_paths: realized_store_paths.into_iter().collect(),
         from_cache: false,
     })
 }
@@ -1264,6 +1337,7 @@ pub fn compute_dev_env(
                     shell_hook: cached.shell_hook,
                     watched_files: cached.watched_files,
                     path_vars: cached.path_vars,
+                    realized_store_paths: cached.realized_store_paths,
                     from_cache: true,
                 });
             }
@@ -1316,21 +1390,31 @@ pub fn compute_dev_env(
                 nix_argstrs: nix_argstrs.to_vec(),
                 impure,
             };
-            if let Ok(crate::eval_daemon::DaemonResponse::DevEnvResult {
-                ok: true,
-                result: Some(res),
-                ..
-            }) = crate::eval_daemon::unix::send_request(&sock, &req)
-            {
-                if show_progress {
-                    finish_status_line(&format!(
-                        "jix-env: ready in {} ({} bin dir{}, via jixd)",
-                        format_duration_short(t_daemon.elapsed()),
-                        res.bin_dirs.len(),
-                        if res.bin_dirs.len() == 1 { "" } else { "s" }
-                    ));
+            match crate::eval_daemon::unix::send_request(&sock, &req) {
+                Ok(crate::eval_daemon::DaemonResponse::DevEnvResult {
+                    ok: true,
+                    result: Some(res),
+                    ..
+                }) => {
+                    if show_progress {
+                        finish_status_line(&format!(
+                            "jix-env: ready in {} ({} bin dir{}, via jixd)",
+                            format_duration_short(t_daemon.elapsed()),
+                            res.bin_dirs.len(),
+                            if res.bin_dirs.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                    return Ok(res);
                 }
-                return Ok(res);
+                Ok(crate::eval_daemon::DaemonResponse::DevEnvResult {
+                    ok: false, stderr, ..
+                }) if !stderr.trim().is_empty() => {
+                    if show_progress {
+                        finish_status_line(&format!("jix-env: failed evaluating {target_label}"));
+                    }
+                    return Err(stderr);
+                }
+                _ => {}
             }
         }
     }
@@ -1388,6 +1472,7 @@ pub fn commit_cached_dev_env(
         shell_hook: result.shell_hook.clone(),
         watched_files: result.watched_files.clone(),
         path_vars: result.path_vars.clone(),
+        realized_store_paths: result.realized_store_paths.clone(),
     };
     if let Ok(json) = serde_json::to_string(&cached) {
         let _ = db.commit(key, &vfs.into_entry(json));
@@ -1495,7 +1580,19 @@ fn eval_devshell_installable(
         };
         match eval_installable(vm, &try_inst, false) {
             Ok(v) => return Ok(v),
-            Err(e) => last_err = e.to_string(),
+            Err(e) => {
+                let msg = e.to_string();
+                let is_missing_output = msg.contains("flake does not provide attribute")
+                    || msg.starts_with("attribute 'devShells' missing")
+                    || msg.starts_with("attribute 'devShell' missing")
+                    || msg.starts_with("attribute 'packages' missing")
+                    || msg.starts_with("attribute 'legacyPackages' missing")
+                    || msg.starts_with("attribute 'default' missing");
+                if !is_missing_output {
+                    return Err(crate::diagnostics::format_eval_error(vm, &e, false));
+                }
+                last_err = crate::diagnostics::format_eval_error(vm, &e, false);
+            }
         }
     }
     Err(last_err)
@@ -1631,6 +1728,66 @@ struct CachedDevEnv {
     watched_files: Vec<String>,
     #[serde(default)]
     path_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    realized_store_paths: Vec<String>,
+}
+
+/// Sanitize a devShell label/directory name into a Nix-store-safe suffix (e.g. `jix-dev-env-ops`).
+pub(crate) fn sanitize_manifest_name(label: &str) -> String {
+    let base = label
+        .rsplit('/')
+        .next()
+        .unwrap_or(label)
+        .trim_end_matches(".nix")
+        .trim_matches('#');
+    let mut clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches(|c: char| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        "jix-dev-env".to_owned()
+    } else {
+        clean = trimmed.chars().take(48).collect();
+        format!("jix-dev-env-{clean}")
+    }
+}
+
+/// Register a single lightweight `/nix/store/<hash>-jix-dev-env-<name>` closure manifest via
+/// `wopAddTextToStore` whose Nix store `references` point to every realized devShell path.
+///
+/// Works identically for `default.nix` (`buildEnv`), `shell.nix` (`mkShell`), and flakes
+/// (`devShells.<sys>.default`) with zero build time and zero symlink collisions, so `./result`
+/// can be passed straight to `nixcache`, `jix push`, `nix copy`, `cachix`, or `attic`.
+pub fn register_dev_env_manifest(
+    label: &str,
+    store_paths: &[String],
+    store_override: Option<&str>,
+    cfg: &JixConfig,
+) -> Result<String, String> {
+    let mut unique: BTreeSet<String> = BTreeSet::new();
+    for p in store_paths {
+        if p.starts_with("/nix/store/") && !p.is_empty() {
+            unique.insert(p.clone());
+        }
+    }
+    if unique.is_empty() {
+        return Err("devShell resolved to zero /nix/store paths".to_owned());
+    }
+    let refs: Vec<String> = unique.into_iter().collect();
+    let mut body = format!("# jix dev-env closure manifest ({} paths)\n", refs.len());
+    for r in &refs {
+        let _ = writeln!(body, "{r}");
+    }
+    let suffix = sanitize_manifest_name(label);
+    let mut client = NixDaemonClient::connect_configured(store_override, cfg)?;
+    client.add_text_to_store(&suffix, &body, &refs)
 }
 
 /// Print a drop-in `direnv` stdlib integration (`~/.config/direnv/lib/jix.sh`).
@@ -1831,7 +1988,8 @@ mod tests {
             &mut out,
             &|vm, v| crate::extract_drv_paths(vm, v),
             0,
-        );
+        )
+        .unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].output_name, "out");
         assert!(out[0].drv_path.ends_with("-pkg-a.drv"));
@@ -1857,10 +2015,117 @@ mod tests {
             &mut out,
             &|vm, v| crate::extract_drv_paths(vm, v),
             0,
-        );
+        )
+        .unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].output_name, "out");
         assert_eq!(out[1].output_name, "bin");
+    }
+
+    #[test]
+    fn collect_drvs_propagates_eval_errors_and_unwraps_chosen_outputs() {
+        let mut vm = Vm::new();
+        let chosen = vm
+            .eval_str(
+                r#"
+                let d = builtins.derivation { name = "pog-script"; builder = "/bin/sh"; system = "x86_64-linux"; };
+                in [ { paths = [ d ]; priority = 5; } ]
+            "#,
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        collect_drvs_from_value(
+            &mut vm,
+            chosen,
+            true,
+            &mut out,
+            &|vm, v| crate::extract_drv_paths(vm, v),
+            0,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].drv_path.ends_with("-pog-script.drv"));
+
+        let broken = vm.eval_str(r#"[ (throw "missing-ops-pkg") ]"#).unwrap();
+        let err = collect_drvs_from_value(
+            &mut vm,
+            broken,
+            true,
+            &mut out,
+            &|vm, v| crate::extract_drv_paths(vm, v),
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("missing-ops-pkg"),
+            "expected eval error to propagate instead of returning empty, got: {err}"
+        );
+    }
+
+    #[test]
+    fn compute_dev_env_surfaces_eval_errors_instead_of_empty_shell() {
+        let dir = std::env::temp_dir().join(format!("jix-devenv-err-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nix_file = dir.join("default.nix");
+        std::fs::write(
+            &nix_file,
+            r#"{
+              buildInputs = throw "boom-in-buildInputs";
+              shellHook = "echo should-not-run";
+            }"#,
+        )
+        .unwrap();
+
+        let mut vm = Vm::new();
+        let err = compute_dev_env_in_vm(
+            &mut vm,
+            &dir,
+            &nix_file.to_string_lossy(),
+            &[],
+            &[],
+            &[],
+            &dir.join("cache.redb"),
+            None,
+            false,
+            crate::extract_drv_paths,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("boom-in-buildInputs"),
+            "expected buildInputs error to surface, got: {err}"
+        );
+
+        let drv_err_file = dir.join("drv_err.nix");
+        std::fs::write(
+            &drv_err_file,
+            r#"{
+              drvPath = throw "boom-in-drvPath";
+              outPath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fake";
+              shellHook = "echo should-not-run";
+            }"#,
+        )
+        .unwrap();
+        let mut vm2 = Vm::new();
+        let err2 = compute_dev_env_in_vm(
+            &mut vm2,
+            &dir,
+            &drv_err_file.to_string_lossy(),
+            &[],
+            &[],
+            &[],
+            &dir.join("cache.redb"),
+            None,
+            false,
+            crate::extract_drv_paths,
+        )
+        .unwrap_err();
+        assert!(
+            err2.contains("boom-in-drvPath"),
+            "expected drvPath error to surface, got: {err2}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1947,6 +2212,7 @@ mod tests {
             shell_hook: Some("echo hi".to_owned()),
             watched_files: watched,
             path_vars,
+            realized_store_paths: vec!["/nix/store/zzz-first".to_owned()],
             from_cache: false,
         };
         let json: serde_json::Value = serde_json::from_str(&res.render_nix_json()).unwrap();
@@ -1958,5 +2224,13 @@ mod tests {
         assert_eq!(json["variables"]["shellHook"]["type"], "var");
         assert_eq!(json["variables"]["shellHook"]["value"], "echo hi");
         assert!(json["bashFunctions"].is_object());
+
+        assert_eq!(sanitize_manifest_name("ops"), "jix-dev-env-ops");
+        assert_eq!(
+            sanitize_manifest_name("/home/me/ops/default.nix"),
+            "jix-dev-env-default"
+        );
+        assert_eq!(sanitize_manifest_name(".#ci"), "jix-dev-env-ci");
+        assert_eq!(sanitize_manifest_name(".#"), "jix-dev-env");
     }
 }

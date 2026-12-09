@@ -4,6 +4,30 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-08
+
+### Added
+
+- **One-Command DevShell Closure Caching (`jix build --dev` & `jix push --dev`)** (`crates/jix-cli/src/devenv.rs`, `crates/jix-cli/src/main.rs`, `crates/jix-cli/src/push.rs`):
+  - `jix build --dev [target]` realizes the full devShell closure (`buildInputs`, `nativeBuildInputs`, `paths`, `packages`, `inputsFrom`, `propagatedBuildInputs`, plus `shellHook` & env-var refs like `_UV_SITE` and `busybox`) and registers a `<1 ms` closure manifest in `/nix/store/<hash>-jix-dev-env-<name>` via `wopAddTextToStore`, symlinked to `./result` — working identically for `default.nix` (`buildEnv`), `shell.nix` (`mkShell`), and flakes (`devShells.<sys>.default`) with zero build time and zero symlink collisions.
+  - `jix push --dev [target]` realizes and pushes the entire devShell runtime closure straight to S3, Cloudflare R2, Cachix, or `ssh-ng://` in one command.
+  - `jix push` now accepts multiple targets including `./result*` symlinks and `/nix/store/...` paths directly (zero Nix evaluation needed), and falls back to `$JIX_PUSH_URI` / `$POG_URI` when `--to` is omitted.
+- **Full Nix `s3://` URI & R2/S3 Credentials Parity (`jix push`)** (`crates/jix-cli/src/push.rs`):
+  - Parses all upstream Nix / `nixcache` (`POG_URI`) query parameters on `s3://` URIs: `region`, `endpoint` (including bare hosts with default `https://` or `?scheme=`), `profile`, `secret-key` (percent-decoded), and `compression` (`zstd`, `xz`, `none`).
+  - Resolves AWS & Cloudflare R2 credentials from both environment variables (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `aws-vault`) and `$AWS_SHARED_CREDENTIALS_FILE` / `~/.aws/credentials` (respecting `?profile=` and `AWS_PROFILE`), plus `$AWS_CONFIG_FILE` / `~/.aws/config` region fallback.
+- **Classic `jix build -f <file> <attr...>` & List/Attrset Targets** (`crates/jix-cli/src/main.rs`):
+  - Supports `jix build -f . buildInputs`, `jix build -f default.nix scripts`, and `jix push -f . ...`, automatically unpacking lists and attrsets of derivations into one unified parallel build/push batch.
+
+### Fixed
+
+- **Live `jix build` Progress Totals, Remaining Count & Phase Badges** (`crates/jix-vm/src/daemon.rs`):
+  - Wired `nix-daemon` `actBuilds` (`104`), `actCopyPaths` (`103`), `actRealise` (`102`), `resProgress` (`105`), `resSetExpected` (`106`), and `actFileTransfer` (`101`) into `BuildProgressRenderer`, displaying `✓ built done/total · ↓ fetched done/total (MiB) · N left` (and `[done/total, N left]` in plain non-TTY mode) while smoothing out CppNix's transient `+1` spike on build completion.
+  - Fixed `RES_SET_PHASE` ID (`104`, was mistakenly checked as `106`), restoring live `[configurePhase]` / `[buildPhase]` / `[installPhase]` badges on active builds.
+  - Deduplicated nested `actCopyPath` (`100`) rows under active `actSubstitute` (`108`) activities and bumped `wopSetOptions` verbosity to `lvlInfo` (`3`).
+- **Strict DevShell Error Propagation & Rich Diagnostics** (`crates/jix-cli/src/devenv.rs`, `crates/jix-cli/src/diagnostics.rs`, `crates/jix-cli/src/main.rs`):
+  - Stopped silently swallowing evaluation errors inside `buildInputs`, `paths`, `drvAttrs`, `inputsFrom`, `shellHook`, `env`, or `val.drvPath` during `jix print-dev-env` / `jix develop`; errors now fail immediately with `file:line` + stack frames (`diagnostics::format_eval_error`), never cache a partial env, and let `use_nix` / `use_flake` fall back cleanly.
+  - Prevented flake `devShells.<sys>.default` evaluation errors from being masked by fallback `attribute 'packages' missing` errors, made `jixd` fast-fail on dev-env errors, added `drvAttrs.chosenOutputs` support, and bumped `DEVENV_CACHE_KEY_PREFIX` to `jix-env:v3:`.
+
 ## [0.2.1] - 2026-12-08
 
 ### Added

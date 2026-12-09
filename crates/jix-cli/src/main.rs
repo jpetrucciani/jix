@@ -138,12 +138,20 @@ enum Commands {
         include: Vec<String>,
     },
 
-    /// Build one or more derivations via local or remote `nix-daemon` (e.g. `jix build .#a .#b`)
+    /// Build one or more derivations via local or remote `nix-daemon` (e.g. `jix build .#a .#b`, `jix build --dev`, `jix build -f . buildInputs`)
     Build {
-        /// Flake installable(s) (`nixpkgs#hello`, `.#a .#b`) or path(s) to `.nix` file(s)
+        /// Flake installable(s), `.nix` file(s), or attribute path(s) when `-f/--file` is set
         targets: Vec<String>,
 
-        /// Build an inline Nix expression returning a derivation
+        /// Build a devShell closure manifest into a single `./result` store path (works for `default.nix`, `shell.nix`, and flakes!)
+        #[arg(long)]
+        dev: bool,
+
+        /// Evaluate a `.nix` file (or directory's `default.nix`) and build positional attribute(s) (e.g. `jix build -f . buildInputs`)
+        #[arg(short = 'f', long, value_name = "PATH")]
+        file: Option<PathBuf>,
+
+        /// Build an inline Nix expression returning a derivation (or list/attrset of derivations)
         #[arg(short = 'E', long)]
         expr: Option<String>,
 
@@ -664,30 +672,38 @@ enum Commands {
     /// Parallel binary cache / remote store pusher (`ssh-ng://...`, `unix:///...`, `s3://...`, `cachix://...`)
     #[command(visible_alias = "copy")]
     Push {
-        /// Flake installable, `.nix` file, or `/nix/store/*.drv`
-        target: Option<String>,
+        /// Target(s): `./result*` symlinks, `/nix/store/...` paths, flake installables, `.nix` files, or attrs with `-f`
+        targets: Vec<String>,
 
-        /// Inline Nix expression returning a derivation
+        /// Realize and push the entire devShell closure (works identically for `default.nix`, `shell.nix`, and flakes!)
+        #[arg(long)]
+        dev: bool,
+
+        /// Evaluate a `.nix` file (or directory's `default.nix`) and push positional attribute(s)
+        #[arg(short = 'f', long, value_name = "PATH")]
+        file: Option<PathBuf>,
+
+        /// Inline Nix expression returning a derivation (or list/attrset of derivations)
         #[arg(short = 'E', long)]
         expr: Option<String>,
 
-        /// Destination URI (`ssh-ng://user@host`, `unix:///...`, `s3://<bucket>[/<prefix>]`, `cachix://<name>`)
+        /// Destination URI (`s3://...`, `cachix://...`, `ssh-ng://...`, `unix:///...`; defaults to `$JIX_PUSH_URI` or `$POG_URI`)
         #[arg(long)]
-        to: String,
+        to: Option<String>,
 
         /// Custom S3-compatible endpoint URL (e.g. Cloudflare R2, MinIO)
         #[arg(long, value_name = "URL")]
         endpoint: Option<String>,
 
-        /// AWS S3 region (defaults to `AWS_REGION` or `us-east-1`)
+        /// AWS S3 region (defaults to URI `?region=`, `AWS_REGION`, `~/.aws/config`, or `us-east-1`)
         #[arg(long, value_name = "REGION")]
         region: Option<String>,
 
-        /// NAR compression algorithm for `s3://` and `cachix://` uploads (`zstd`, `xz`, `none`)
-        #[arg(long, value_enum, default_value_t = push::PushCompression::Zstd)]
-        compression: push::PushCompression,
+        /// NAR compression algorithm for `s3://` and `cachix://` uploads (`zstd`, `xz`, `none`; overrides URI `?compression=`)
+        #[arg(long, value_enum)]
+        compression: Option<push::PushCompression>,
 
-        /// Optional Nix Ed25519 signing secret key file for `.narinfo` `Sig:` lines
+        /// Optional Nix Ed25519 signing secret key file for `.narinfo` `Sig:` lines (overrides URI `?secret-key=`)
         #[arg(long, value_name = "PATH")]
         secret_key_file: Option<PathBuf>,
 
@@ -1172,7 +1188,9 @@ fn eval_build_target(
 
 /// Extract `(drvPath, outPath, mainProgram_hint)` from a derivation attrset value.
 fn extract_drv_paths(vm: &mut Vm, val: Value) -> Result<(String, String, Option<String>), String> {
-    let val = vm.force(val).map_err(|e| e.to_string())?;
+    let val = vm
+        .force(val)
+        .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
     let Some(aid) = val.as_attrset() else {
         return Err(format!(
             "target evaluated to a {}, expected a derivation attrset",
@@ -1185,12 +1203,16 @@ fn extract_drv_paths(vm: &mut Vm, val: Value) -> Result<(String, String, Option<
         .heap
         .attrset_get(aid, drv_sym)
         .ok_or_else(|| "derivation attrset has no 'drvPath'".to_owned())?;
-    let drv_v = vm.force(drv_v).map_err(|e| e.to_string())?;
+    let drv_v = vm
+        .force(drv_v)
+        .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
     let out_v = vm
         .heap
         .attrset_get(aid, out_sym)
         .ok_or_else(|| "derivation attrset has no 'outPath'".to_owned())?;
-    let out_v = vm.force(out_v).map_err(|e| e.to_string())?;
+    let out_v = vm
+        .force(out_v)
+        .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
 
     let drv_path = vm
         .heap
@@ -1239,6 +1261,146 @@ fn extract_drv_paths(vm: &mut Vm, val: Value) -> Result<(String, String, Option<
     }
 
     Ok((drv_path, out_path, main_prog))
+}
+
+/// Evaluate a `-f <path>` file (or `<dir>/default.nix`) and auto-call a top-level function with
+/// `--arg`/`--argstr` or `{}` (matching `nix build -f . ...`).
+fn eval_file_root(
+    vm: &mut Vm,
+    file: &Path,
+    nix_args: &[String],
+    nix_argstrs: &[String],
+) -> Result<Value, jix_vm::EvalError> {
+    let resolved = if file.is_dir() {
+        file.join("default.nix")
+    } else {
+        file.to_path_buf()
+    };
+    let val = vm.eval_file(&resolved)?;
+    if val.tag() == jix_value::ValueTag::Closure {
+        if nix_args.is_empty() && nix_argstrs.is_empty() {
+            vm.call_with_empty_set(val)
+        } else {
+            apply_cli_func_args(vm, val, nix_args, nix_argstrs)
+        }
+    } else {
+        apply_cli_func_args(vm, val, nix_args, nix_argstrs)
+    }
+}
+
+/// Select a dotted attribute path (e.g. `buildInputs`, `scripts.get_ops_secrets`) from a Nix value.
+fn select_dotted_attr(vm: &mut Vm, root: Value, attr_path: &str) -> Result<Value, String> {
+    let mut cur = vm
+        .force(root)
+        .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
+    for seg in attr_path.split('.').filter(|s| !s.is_empty()) {
+        let Some(aid) = cur.as_attrset() else {
+            return Err(format!(
+                "cannot select attribute '{seg}' in '{attr_path}' from a {}",
+                cur.type_name()
+            ));
+        };
+        let sym = vm.interner.intern(seg);
+        let next = vm
+            .heap
+            .attrset_get(aid, sym)
+            .ok_or_else(|| format!("attribute '{seg}' missing while selecting '{attr_path}'"))?;
+        cur = vm
+            .force(next)
+            .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
+    }
+    Ok(cur)
+}
+
+/// Extract one or more `(drv_path, output_name, out_path)` build targets from a Nix value
+/// (supports a single derivation, a nested list of derivations like `buildInputs`/`paths`,
+/// `{ path = drv; }` `buildEnv` entries, or an attrset of derivations like `scripts`).
+fn collect_build_targets_from_value(
+    vm: &mut Vm,
+    val: Value,
+    dst: &mut Vec<(String, String, String)>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let v = vm
+        .force(val)
+        .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
+    if v.is_null() {
+        return Ok(());
+    }
+    if let Some(lid) = v.as_list() {
+        let items: Vec<_> = vm.heap.list(lid).to_vec();
+        for item in items {
+            collect_build_targets_from_value(vm, item, dst, depth + 1)?;
+        }
+        return Ok(());
+    }
+    if let Some(aid) = v.as_attrset() {
+        let drv_sym = vm.interner.intern("drvPath");
+        if vm.heap.attrset_get(aid, drv_sym).is_some() {
+            let (drv_path, out_path, _) = extract_drv_paths(vm, v)?;
+            let on_sym = vm.interner.intern("outputName");
+            let out_name = vm
+                .heap
+                .attrset_get(aid, on_sym)
+                .and_then(|ov| vm.force(ov).ok())
+                .and_then(|ov| vm.heap.get_string(ov))
+                .map(|(sid, _)| vm.interner.resolve(sid).to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "out".to_owned());
+            dst.push((drv_path, out_name, out_path));
+            return Ok(());
+        }
+        let path_sym = vm.interner.intern("path");
+        if let Some(pv) = vm.heap.attrset_get(aid, path_sym) {
+            return collect_build_targets_from_value(vm, pv, dst, depth + 1);
+        }
+        // Plain attrset of derivations (e.g. `jix build -f . scripts`)
+        let keys: Vec<_> = vm.heap.attrset_keys(aid).to_vec();
+        for k in keys {
+            if let Some(kv) = vm.heap.attrset_get(aid, k) {
+                let forced = vm
+                    .force(kv)
+                    .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
+                if forced.as_attrset().is_some() || forced.as_list().is_some() {
+                    collect_build_targets_from_value(vm, forced, dst, depth + 1)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    if depth == 0 {
+        return Err(format!(
+            "target evaluated to a {}, expected a derivation, list of derivations, or attrset of derivations",
+            v.type_name()
+        ));
+    }
+    Ok(())
+}
+
+/// If `arg` is an existing local realized `/nix/store/...` path or a symlink (such as `./result`
+/// or `./result-1`) resolving into `/nix/store/...` (and NOT a `.drv` or `.nix` file), return
+/// its canonical `/nix/store/<hash>-<name>` root path.
+fn resolve_local_store_path(arg: &str) -> Option<String> {
+    if arg.ends_with(".drv") || arg.ends_with(".nix") || arg.contains('#') {
+        return None;
+    }
+    let p = Path::new(arg);
+    if !p.exists() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(p).ok()?;
+    let s = canon.to_string_lossy();
+    let rest = s.strip_prefix("/nix/store/")?;
+    // Normalize subpaths inside a store entry back to `/nix/store/<hash>-<name>`
+    let root_seg = rest.split('/').next()?;
+    if root_seg.len() > 33 && root_seg.as_bytes()[32] == b'-' {
+        Some(format!("/nix/store/{root_seg}"))
+    } else {
+        None
+    }
 }
 
 fn run_shell_with_bins(bin_dirs: &[PathBuf], command: Option<Vec<String>>) -> ExitCode {
@@ -1686,6 +1848,8 @@ fn main() -> ExitCode {
 
         Commands::Build {
             targets,
+            dev,
+            file,
             expr,
             no_link,
             out_link,
@@ -1696,6 +1860,90 @@ fn main() -> ExitCode {
         } => {
             let t0 = std::time::Instant::now();
             let cfg = JixConfig::load();
+
+            // `jix build --dev [target]`: realize the entire devShell closure (tools, scripts,
+            // propagated inputs, shellHook & env-var refs) into a single `<1ms` Nix store closure
+            // manifest linked to `./result` — works identically for `default.nix`, `shell.nix`, and flakes!
+            if dev {
+                let dev_target = file
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .or_else(|| targets.first().cloned());
+                let use_cache = cache || cfg.enable_cache;
+                let opt_pairs = to_pairs(&cli_options);
+                let ov_pairs = to_pairs(&cli_override_inputs);
+                let arg_pairs = to_pairs(&nix_args);
+                let argstr_pairs = to_pairs(&nix_argstrs);
+                let res = match devenv::compute_dev_env(
+                    dev_target.as_deref(),
+                    &[],
+                    use_cache,
+                    false,
+                    &cfg,
+                    &cache_db_path(&cfg),
+                    store_override,
+                    &opt_pairs,
+                    &ov_pairs,
+                    &include,
+                    &arg_pairs,
+                    &argstr_pairs,
+                    cli.impure,
+                    extract_drv_paths,
+                    apply_cli_overrides_pairs,
+                    apply_includes,
+                ) {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let label = dev_target.clone().unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| "dev".to_owned())
+                });
+                let manifest_path = match devenv::register_dev_env_manifest(
+                    &label,
+                    &res.realized_store_paths,
+                    store_override,
+                    &cfg,
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if !no_link && let Err(e) = create_out_link(&manifest_path, &out_link) {
+                    eprintln!(
+                        "warning: could not create symlink '{}': {e}",
+                        out_link.display()
+                    );
+                }
+                if print_out_paths || no_link {
+                    println!("{manifest_path}");
+                }
+                let link_hint = if no_link {
+                    String::new()
+                } else {
+                    format!(" → {}", out_link.display())
+                };
+                eprintln!(
+                    "✓ dev-env closure ready ({} store paths){link_hint} ({manifest_path})",
+                    res.realized_store_paths.len()
+                );
+                if stats {
+                    eprintln!(
+                        "jix build --dev: paths={} total={:.2}ms manifest={manifest_path}",
+                        res.realized_store_paths.len(),
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+
             let db = if cache || cfg.enable_cache {
                 EvalCache::open(&cache_db_path(&cfg)).ok()
             } else {
@@ -1711,24 +1959,53 @@ fn main() -> ExitCode {
 
             // Evaluate all targets in a SINGLE shared VM so nixpkgs & flake inputs are loaded once!
             let mut resolved_targets: Vec<(String, String, String)> = Vec::new();
-            if targets.is_empty() {
+            if let Some(ref fpath) = file {
+                let root = match eval_file_root(&mut vm, fpath, &nix_args, &nix_argstrs) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        diagnostics::render_error_opts(&vm, &e, show_trace);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if targets.is_empty() {
+                    if let Err(msg) =
+                        collect_build_targets_from_value(&mut vm, root, &mut resolved_targets, 0)
+                    {
+                        eprintln!("error: {msg}");
+                        return ExitCode::FAILURE;
+                    }
+                } else {
+                    for attr in &targets {
+                        let sub = match select_dotted_attr(&mut vm, root, attr) {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                eprintln!("error: {msg}");
+                                return ExitCode::FAILURE;
+                            }
+                        };
+                        if let Err(msg) =
+                            collect_build_targets_from_value(&mut vm, sub, &mut resolved_targets, 0)
+                        {
+                            eprintln!("error: {attr}: {msg}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            } else if targets.is_empty() {
                 let val = match eval_build_target(&mut vm, None, expr.as_deref())
                     .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
                 {
                     Ok(v) => v,
                     Err(e) => {
-                        diagnostics::render_error(&vm, &e);
+                        diagnostics::render_error_opts(&vm, &e, show_trace);
                         return ExitCode::FAILURE;
                     }
                 };
-                match extract_drv_paths(&mut vm, val) {
-                    Ok((drv_path, out_path, _)) => {
-                        resolved_targets.push((drv_path, "out".to_owned(), out_path));
-                    }
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        return ExitCode::FAILURE;
-                    }
+                if let Err(msg) =
+                    collect_build_targets_from_value(&mut vm, val, &mut resolved_targets, 0)
+                {
+                    eprintln!("error: {msg}");
+                    return ExitCode::FAILURE;
                 }
             } else {
                 for target in &targets {
@@ -1737,20 +2014,25 @@ fn main() -> ExitCode {
                     {
                         Ok(v) => v,
                         Err(e) => {
-                            diagnostics::render_error(&vm, &e);
+                            diagnostics::render_error_opts(&vm, &e, show_trace);
                             return ExitCode::FAILURE;
                         }
                     };
-                    match extract_drv_paths(&mut vm, val) {
-                        Ok((drv_path, out_path, _)) => {
-                            resolved_targets.push((drv_path, "out".to_owned(), out_path));
-                        }
-                        Err(msg) => {
-                            eprintln!("error: {target}: {msg}");
-                            return ExitCode::FAILURE;
-                        }
+                    if let Err(msg) =
+                        collect_build_targets_from_value(&mut vm, val, &mut resolved_targets, 0)
+                    {
+                        eprintln!("error: {target}: {msg}");
+                        return ExitCode::FAILURE;
                     }
                 }
+            }
+
+            // Deduplicate `(drv_path, output_name)` preserving exact order
+            let mut seen_drvs = std::collections::HashSet::new();
+            resolved_targets.retain(|(dp, out, _)| seen_drvs.insert((dp.clone(), out.clone())));
+            if resolved_targets.is_empty() {
+                eprintln!("error: no derivations found to build");
+                return ExitCode::FAILURE;
             }
 
             if let Some(d) = db {
@@ -2791,7 +3073,9 @@ fn main() -> ExitCode {
         } => lint::run_lint(&paths, json, deny_warnings),
 
         Commands::Push {
-            target,
+            targets,
+            dev,
+            file,
             expr,
             to,
             endpoint,
@@ -2802,16 +3086,183 @@ fn main() -> ExitCode {
             no_deps,
             include,
         } => {
+            let cfg = JixConfig::load();
+            let to_uri = match to
+                .or_else(|| {
+                    std::env::var("JIX_PUSH_URI")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    std::env::var("POG_URI")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                }) {
+                Some(u) => u,
+                None => {
+                    eprintln!(
+                        "error: no destination URI specified (pass --to <URI> or set JIX_PUSH_URI / POG_URI)"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            let push_opts = push::PushOptions {
+                to: to_uri,
+                include_deps: !no_deps,
+                endpoint,
+                region,
+                compression,
+                secret_key_file,
+                dry_run,
+            };
+
+            // `jix push --dev [target]`: realize the entire devShell closure and push it in one shot!
+            if dev {
+                let dev_target = file
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .or_else(|| targets.first().cloned());
+                let opt_pairs = to_pairs(&cli_options);
+                let ov_pairs = to_pairs(&cli_override_inputs);
+                let arg_pairs = to_pairs(&nix_args);
+                let argstr_pairs = to_pairs(&nix_argstrs);
+                let res = match devenv::compute_dev_env(
+                    dev_target.as_deref(),
+                    &[],
+                    cfg.enable_cache,
+                    false,
+                    &cfg,
+                    &cache_db_path(&cfg),
+                    store_override,
+                    &opt_pairs,
+                    &ov_pairs,
+                    &include,
+                    &arg_pairs,
+                    &argstr_pairs,
+                    cli.impure,
+                    extract_drv_paths,
+                    apply_cli_overrides_pairs,
+                    apply_includes,
+                ) {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let label = dev_target.unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| "dev".to_owned())
+                });
+                let manifest_path = match devenv::register_dev_env_manifest(
+                    &label,
+                    &res.realized_store_paths,
+                    store_override,
+                    &cfg,
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                return match push::run_push_store_roots(
+                    &[manifest_path],
+                    &push_opts,
+                    &cfg,
+                    store_override,
+                ) {
+                    Ok(summary) => {
+                        println!("{summary}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+
+            // Partition realized local store roots (`./result*`, `/nix/store/<hash>-<name>`) from
+            // targets that need Nix evaluation (flake installables, `.nix` files, `-f`, `-E`, `.drv`).
+            let mut store_roots: Vec<String> = Vec::new();
+            let mut eval_targets: Vec<String> = Vec::new();
+            if file.is_none() && expr.is_none() && !targets.is_empty() {
+                for t in &targets {
+                    if let Some(sp) = resolve_local_store_path(t) {
+                        store_roots.push(sp);
+                    } else {
+                        eval_targets.push(t.clone());
+                    }
+                }
+            } else {
+                eval_targets = targets.clone();
+            }
+
+            // Fast path: all targets are already-realized `./result*` or `/nix/store/...` paths (zero eval!)
+            if !store_roots.is_empty()
+                && eval_targets.is_empty()
+                && file.is_none()
+                && expr.is_none()
+            {
+                return match push::run_push_store_roots(
+                    &store_roots,
+                    &push_opts,
+                    &cfg,
+                    store_override,
+                ) {
+                    Ok(summary) => {
+                        println!("{summary}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+
             let mut vm = Vm::new();
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
             apply_includes(&mut vm, include);
-            let drv_path = if let Some(ref t) = target
-                && t.starts_with("/nix/store/")
-                && t.ends_with(".drv")
-            {
-                t.clone()
-            } else {
-                let val = match eval_build_target(&mut vm, target.as_deref(), expr.as_deref())
+
+            let mut drvs_to_push: Vec<(String, String, String)> = Vec::new();
+            if let Some(ref fpath) = file {
+                let root = match eval_file_root(&mut vm, fpath, &nix_args, &nix_argstrs) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        diagnostics::render_error_opts(&vm, &e, show_trace);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if eval_targets.is_empty() {
+                    if let Err(msg) =
+                        collect_build_targets_from_value(&mut vm, root, &mut drvs_to_push, 0)
+                    {
+                        eprintln!("error: {msg}");
+                        return ExitCode::FAILURE;
+                    }
+                } else {
+                    for attr in &eval_targets {
+                        let sub = match select_dotted_attr(&mut vm, root, attr) {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                eprintln!("error: {msg}");
+                                return ExitCode::FAILURE;
+                            }
+                        };
+                        if let Err(msg) =
+                            collect_build_targets_from_value(&mut vm, sub, &mut drvs_to_push, 0)
+                        {
+                            eprintln!("error: {attr}: {msg}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            } else if eval_targets.is_empty() {
+                let val = match eval_build_target(&mut vm, None, expr.as_deref())
                     .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
                 {
                     Ok(v) => v,
@@ -2820,24 +3271,71 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                match extract_drv_paths(&mut vm, val) {
-                    Ok((d, _, _)) => d,
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        return ExitCode::FAILURE;
+                if let Err(msg) =
+                    collect_build_targets_from_value(&mut vm, val, &mut drvs_to_push, 0)
+                {
+                    eprintln!("error: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            } else {
+                for t in &eval_targets {
+                    if t.starts_with("/nix/store/") && t.ends_with(".drv") {
+                        drvs_to_push.push((t.clone(), "out".to_owned(), String::new()));
+                    } else {
+                        let val = match eval_build_target(&mut vm, Some(t.as_str()), None)
+                            .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                diagnostics::render_error_opts(&vm, &e, show_trace);
+                                return ExitCode::FAILURE;
+                            }
+                        };
+                        if let Err(msg) =
+                            collect_build_targets_from_value(&mut vm, val, &mut drvs_to_push, 0)
+                        {
+                            eprintln!("error: {t}: {msg}");
+                            return ExitCode::FAILURE;
+                        }
                     }
                 }
-            };
-            let push_opts = push::PushOptions {
-                to,
-                include_deps: !no_deps,
-                endpoint,
-                region,
-                compression,
-                secret_key_file,
-                dry_run,
-            };
-            match push::run_push(&vm, &drv_path, &push_opts) {
+            }
+
+            // If we have a single `.drv` and no extra local store roots, keep `run_push` direct path
+            if drvs_to_push.len() == 1 && store_roots.is_empty() {
+                let res = push::run_push(&vm, &drvs_to_push[0].0, &push_opts);
+                return match res {
+                    Ok(summary) => {
+                        println!("{summary}");
+                        std::mem::forget(vm);
+                        ExitCode::SUCCESS
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+
+            // Combine all evaluated derivation outputs + local store roots into one unified push
+            let mut combined_roots = store_roots;
+            for (dp, _out_name, out_path) in &drvs_to_push {
+                if !out_path.is_empty() && Path::new(out_path).exists() {
+                    combined_roots.push(out_path.clone());
+                } else if let Ok(parsed) = jix_vm::load_drv(&vm, dp) {
+                    for (_, (op, _, _)) in parsed.outputs {
+                        if !op.is_empty() {
+                            combined_roots.push(op);
+                        }
+                    }
+                }
+            }
+            match push::run_push_store_roots(
+                &combined_roots,
+                &push_opts,
+                &vm.config,
+                store_override,
+            ) {
                 Ok(summary) => {
                     println!("{summary}");
                     std::mem::forget(vm);
@@ -3436,7 +3934,7 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Push {
-                target,
+                targets,
                 to,
                 endpoint,
                 region,
@@ -3445,14 +3943,14 @@ mod tests {
                 dry_run,
                 ..
             } => {
-                assert_eq!(target.as_deref(), Some(".#default"));
-                assert_eq!(to, "s3://my-cache/prefix");
+                assert_eq!(targets, vec![".#default"]);
+                assert_eq!(to.as_deref(), Some("s3://my-cache/prefix"));
                 assert_eq!(
                     endpoint.as_deref(),
                     Some("https://acct.r2.cloudflarestorage.com")
                 );
                 assert_eq!(region.as_deref(), Some("auto"));
-                assert_eq!(compression, push::PushCompression::Xz);
+                assert_eq!(compression, Some(push::PushCompression::Xz));
                 assert_eq!(
                     secret_key_file.as_deref(),
                     Some(Path::new("/etc/nix/signing.key"))
@@ -3460,6 +3958,42 @@ mod tests {
                 assert!(dry_run);
             }
             _ => panic!("expected Push"),
+        }
+
+        // `jix build --dev`, `jix build -f . buildInputs`, `jix push --dev`, `jix push ./result ./result-1`
+        let b_dev = Cli::try_parse_from(["jix", "build", "--dev", "-o", "result-dev"]).unwrap();
+        match b_dev.command {
+            Commands::Build { dev, out_link, .. } => {
+                assert!(dev);
+                assert_eq!(out_link, PathBuf::from("result-dev"));
+            }
+            _ => panic!("expected Build --dev"),
+        }
+        let b_file = Cli::try_parse_from(["jix", "build", "-f", ".", "buildInputs"]).unwrap();
+        match b_file.command {
+            Commands::Build { file, targets, .. } => {
+                assert_eq!(file.as_deref(), Some(Path::new(".")));
+                assert_eq!(targets, vec!["buildInputs"]);
+            }
+            _ => panic!("expected Build -f"),
+        }
+        let p_dev = Cli::try_parse_from(["jix", "push", "--dev", "--dry-run"]).unwrap();
+        match p_dev.command {
+            Commands::Push {
+                dev, to, dry_run, ..
+            } => {
+                assert!(dev);
+                assert_eq!(to, None);
+                assert!(dry_run);
+            }
+            _ => panic!("expected Push --dev"),
+        }
+        let p_multi = Cli::try_parse_from(["jix", "push", "./result", "./result-1"]).unwrap();
+        match p_multi.command {
+            Commands::Push { targets, .. } => {
+                assert_eq!(targets, vec!["./result", "./result-1"]);
+            }
+            _ => panic!("expected Push multi-target"),
         }
 
         // `jix push --to cachix://...`
@@ -3472,8 +4006,8 @@ mod tests {
                 dry_run,
                 ..
             } => {
-                assert_eq!(to, "cachix://my-team");
-                assert_eq!(compression, push::PushCompression::Zstd);
+                assert_eq!(to.as_deref(), Some("cachix://my-team"));
+                assert_eq!(compression, None);
                 assert!(dry_run);
             }
             _ => panic!("expected Push"),

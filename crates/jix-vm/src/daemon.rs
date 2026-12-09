@@ -343,7 +343,7 @@ impl NixDaemonClient {
         self.w_u64(0)?; // keepFailed
         self.w_u64(0)?; // keepGoing
         self.w_u64(0)?; // tryFallback
-        self.w_u64(1)?; // verbosity (lvlError/lvlInfo)
+        self.w_u64(3)?; // verbosity (lvlInfo — preserves actBuild/actSubstitute progress)
         self.w_u64(cfg.max_jobs.unwrap_or(default_jobs))?; // maxBuildJobs (never 0 unless explicitly requested)
         self.w_u64(0)?; // maxSilentTime
         self.w_u64(1)?; // useBuildHook (obsolete)
@@ -657,12 +657,12 @@ impl NixDaemonClient {
                         let typ = self.r_u64()?;
                         let text = self.r_string()?;
                         let fields = self.read_fields()?;
-                        let _parent = self.r_u64()?;
+                        let parent = self.r_u64()?;
                         shared
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .0
-                            .on_start_activity(act, typ, &text, &fields);
+                            .on_start_activity(act, parent, typ, &text, &fields);
                     }
                     STDERR_STOP_ACTIVITY => {
                         let act = self.r_u64()?;
@@ -835,10 +835,33 @@ impl NixDaemonClient {
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_VISIBLE_TASKS: usize = 12;
 
+// Nix `ActivityType` IDs (from CppNix `src/libutil/logging.hh`):
+const ACT_COPY_PATH: u64 = 100;
+const ACT_FILE_TRANSFER: u64 = 101;
+const ACT_REALISE: u64 = 102;
+const ACT_COPY_PATHS: u64 = 103;
+const ACT_BUILDS: u64 = 104;
+const ACT_BUILD: u64 = 105;
+const ACT_SUBSTITUTE: u64 = 108;
+
+// Nix `ResultType` IDs (from CppNix `src/libutil/logging.hh`):
+const RES_BUILD_LOG_LINE: u64 = 101;
+const RES_SET_PHASE: u64 = 104;
+const RES_PROGRESS: u64 = 105;
+const RES_SET_EXPECTED: u64 = 106;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivityKind {
     Build,
     Fetch,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProgressCounts {
+    done: u64,
+    expected: u64,
+    running: u64,
+    failed: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -862,6 +885,14 @@ struct BuildProgressRenderer<W: Write> {
     active: Vec<ActiveTask>,
     built_count: usize,
     fetched_count: usize,
+    realise_act_id: Option<u64>,
+    builds_act_id: Option<u64>,
+    fetches_act_id: Option<u64>,
+    builds_progress: Option<ProgressCounts>,
+    fetches_progress: Option<ProgressCounts>,
+    expected_download_bytes: u64,
+    completed_download_bytes: u64,
+    file_transfers: BTreeMap<u64, u64>,
     had_activity: bool,
     rendered_lines: usize,
     spinner_tick: usize,
@@ -878,6 +909,14 @@ impl<W: Write> BuildProgressRenderer<W> {
             active: Vec::new(),
             built_count: 0,
             fetched_count: 0,
+            realise_act_id: None,
+            builds_act_id: None,
+            fetches_act_id: None,
+            builds_progress: None,
+            fetches_progress: None,
+            expected_download_bytes: 0,
+            completed_download_bytes: 0,
+            file_transfers: BTreeMap::new(),
             had_activity: false,
             rendered_lines: 0,
             spinner_tick: 0,
@@ -889,6 +928,66 @@ impl<W: Write> BuildProgressRenderer<W> {
             let _ = write!(self.writer, "\x1b[{}A\x1b[J", self.rendered_lines);
             self.rendered_lines = 0;
         }
+    }
+
+    fn progress_totals(
+        &self,
+    ) -> (
+        usize,
+        Option<usize>,
+        usize,
+        Option<usize>,
+        Option<usize>,
+        u64,
+    ) {
+        let built_done = self
+            .builds_progress
+            .map(|p| p.done as usize)
+            .unwrap_or(self.built_count)
+            .max(self.built_count);
+        let built_total = self
+            .builds_progress
+            .filter(|p| p.expected > 0)
+            .map(|p| (p.expected as usize).max(built_done));
+
+        let fetched_done = self
+            .fetches_progress
+            .map(|p| p.done as usize)
+            .unwrap_or(self.fetched_count)
+            .max(self.fetched_count);
+        let fetched_total = self
+            .fetches_progress
+            .filter(|p| p.expected > 0)
+            .map(|p| (p.expected as usize).max(fetched_done));
+
+        let left_opt = if built_total.is_some() || fetched_total.is_some() {
+            let b_left = built_total
+                .map(|t| t.saturating_sub(built_done))
+                .unwrap_or(0);
+            let f_left = fetched_total
+                .map(|t| t.saturating_sub(fetched_done))
+                .unwrap_or(0);
+            Some(b_left + f_left)
+        } else {
+            None
+        };
+
+        let failed_total = self.builds_progress.map(|p| p.failed).unwrap_or(0)
+            + self.fetches_progress.map(|p| p.failed).unwrap_or(0);
+
+        (
+            built_done,
+            built_total,
+            fetched_done,
+            fetched_total,
+            left_opt,
+            failed_total,
+        )
+    }
+
+    fn current_download_bytes(&self) -> u64 {
+        let inflight: u64 = self.file_transfers.values().copied().sum();
+        self.completed_download_bytes.saturating_add(inflight)
     }
 
     fn render_dashboard(&mut self) {
@@ -903,22 +1002,72 @@ impl<W: Write> BuildProgressRenderer<W> {
 
         let mut lines: Vec<String> = Vec::with_capacity(1 + self.active.len() * 2);
 
-        // Header line with animated braille spinner, elapsed time, and summary counts
+        // Header line with animated braille spinner, elapsed time, active/done/total & remaining counts
         let frame = SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()];
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
         let elapsed = format_elapsed(self.started_at.elapsed().as_secs_f64());
         let active_n = self.active.len();
-        let plain_header = format!(
-            "{frame} jix build [{elapsed}] · ⚙ active {active_n} · ✓ built {} · ↓ fetched {}",
-            self.built_count, self.fetched_count
+        let (built_done, built_total, fetched_done, fetched_total, left_opt, failed_total) =
+            self.progress_totals();
+
+        let built_str = match built_total {
+            Some(tot) => format!("{built_done}/{tot}"),
+            None => built_done.to_string(),
+        };
+        let fetched_str = match fetched_total {
+            Some(tot) => format!("{fetched_done}/{tot}"),
+            None => fetched_done.to_string(),
+        };
+
+        let dl_suffix_plain = if self.expected_download_bytes >= 1024 {
+            let dl_done = self
+                .current_download_bytes()
+                .min(self.expected_download_bytes);
+            format!(
+                " ({}/{})",
+                format_bytes(dl_done),
+                format_bytes(self.expected_download_bytes)
+            )
+        } else {
+            String::new()
+        };
+        let left_plain = left_opt.map(|n| format!(" · {n} left")).unwrap_or_default();
+        let left_ansi = left_opt
+            .map(|n| format!(" · \x1b[1;33m{n} left\x1b[0m"))
+            .unwrap_or_default();
+        let failed_plain = if failed_total > 0 {
+            format!(" · ✗ failed {failed_total}")
+        } else {
+            String::new()
+        };
+        let failed_ansi = if failed_total > 0 {
+            format!(" · \x1b[1;31m✗ failed {failed_total}\x1b[0m")
+        } else {
+            String::new()
+        };
+
+        let plain_full = format!(
+            "{frame} jix build [{elapsed}] · ⚙ active {active_n} · ✓ built {built_str} · ↓ fetched {fetched_str}{dl_suffix_plain}{left_plain}{failed_plain}"
         );
-        if plain_header.chars().count() <= self.max_width {
+        let plain_compact = format!(
+            "{frame} jix build [{elapsed}] · ⚙ active {active_n} · ✓ built {built_str} · ↓ fetched {fetched_str}{left_plain}{failed_plain}"
+        );
+
+        if plain_full.chars().count() <= self.max_width {
+            let dl_ansi = if dl_suffix_plain.is_empty() {
+                String::new()
+            } else {
+                format!("\x1b[2m{dl_suffix_plain}\x1b[0m")
+            };
             lines.push(format!(
-                "\x1b[1;36m{frame}\x1b[0m \x1b[1mjix build\x1b[0m \x1b[2m[{elapsed}]\x1b[0m · \x1b[33m⚙ active {active_n}\x1b[0m · \x1b[32m✓ built {}\x1b[0m · \x1b[36m↓ fetched {}\x1b[0m",
-                self.built_count, self.fetched_count
+                "\x1b[1;36m{frame}\x1b[0m \x1b[1mjix build\x1b[0m \x1b[2m[{elapsed}]\x1b[0m · \x1b[33m⚙ active {active_n}\x1b[0m · \x1b[32m✓ built {built_str}\x1b[0m · \x1b[36m↓ fetched {fetched_str}\x1b[0m{dl_ansi}{left_ansi}{failed_ansi}"
+            ));
+        } else if plain_compact.chars().count() <= self.max_width {
+            lines.push(format!(
+                "\x1b[1;36m{frame}\x1b[0m \x1b[1mjix build\x1b[0m \x1b[2m[{elapsed}]\x1b[0m · \x1b[33m⚙ active {active_n}\x1b[0m · \x1b[32m✓ built {built_str}\x1b[0m · \x1b[36m↓ fetched {fetched_str}\x1b[0m{left_ansi}{failed_ansi}"
             ));
         } else {
-            lines.push(truncate_to_width(&plain_header, self.max_width));
+            lines.push(truncate_to_width(&plain_compact, self.max_width));
         }
 
         // Tree of currently active derivations (builds & fetches)
@@ -980,13 +1129,10 @@ impl<W: Write> BuildProgressRenderer<W> {
         let _ = self.writer.flush();
     }
 
-    fn on_start_activity(&mut self, id: u64, typ: u64, text: &str, fields: &[String]) {
+    fn on_start_activity(&mut self, id: u64, parent: u64, typ: u64, text: &str, fields: &[String]) {
         if !self.enabled {
             return;
         }
-        // Nix `ActivityType` IDs (from CppNix `logging.hh`):
-        // 100=CopyPath, 101=FileTransfer, 102=Realise, 103=CopyPaths,
-        // 104=Builds (top-level container), 105=Build, 108=Substitute
         let raw_label = if !text.is_empty() {
             text
         } else if let Some(first) = fields.first() {
@@ -995,7 +1141,7 @@ impl<W: Write> BuildProgressRenderer<W> {
             ""
         };
         match typ {
-            105 => {
+            ACT_BUILD => {
                 let short = shorten_drv_label(raw_label);
                 if short.is_empty() {
                     return;
@@ -1015,7 +1161,13 @@ impl<W: Write> BuildProgressRenderer<W> {
                     let _ = writeln!(self.writer, "  ⚙ building {short}...");
                 }
             }
-            108 | 100 => {
+            ACT_SUBSTITUTE | ACT_COPY_PATH => {
+                // `actCopyPath (100)` nested under an active `actSubstitute (108)` is the same
+                // substitution transfer; avoid showing duplicate rows or double-counting fetches.
+                if typ == ACT_COPY_PATH && parent != 0 && self.active.iter().any(|t| t.id == parent)
+                {
+                    return;
+                }
                 let short = shorten_drv_label(raw_label);
                 if short.is_empty() {
                     return;
@@ -1035,8 +1187,29 @@ impl<W: Write> BuildProgressRenderer<W> {
                     let _ = writeln!(self.writer, "  ↓ fetching {short}...");
                 }
             }
-            // Top-level container activities (`actRealise`, `actCopyPaths`, `actBuilds`)
-            102..=104 => {}
+            ACT_FILE_TRANSFER => {
+                self.file_transfers.insert(id, 0);
+                // Keep `.narinfo` / NAR transfer status clean when the TUI dashboard is active.
+                if !text.is_empty() && (!self.is_tty || self.active.is_empty()) {
+                    if self.is_tty {
+                        self.clear_dashboard();
+                        let _ = writeln!(self.writer, "  • {}", sanitize_single_line(text));
+                        self.render_dashboard();
+                    } else {
+                        let _ = writeln!(self.writer, "  • {text}");
+                    }
+                }
+            }
+            // Top-level progress container activities (`actRealise`, `actCopyPaths`, `actBuilds`)
+            ACT_REALISE => {
+                self.realise_act_id = Some(id);
+            }
+            ACT_COPY_PATHS => {
+                self.fetches_act_id = Some(id);
+            }
+            ACT_BUILDS => {
+                self.builds_act_id = Some(id);
+            }
             _ => {
                 if !text.is_empty() {
                     if self.is_tty {
@@ -1055,6 +1228,18 @@ impl<W: Write> BuildProgressRenderer<W> {
         if !self.enabled {
             return;
         }
+        if let Some(bytes) = self.file_transfers.remove(&id) {
+            self.completed_download_bytes = self.completed_download_bytes.saturating_add(bytes);
+        }
+        if self.realise_act_id == Some(id) {
+            self.realise_act_id = None;
+        }
+        if self.builds_act_id == Some(id) {
+            self.builds_act_id = None;
+        }
+        if self.fetches_act_id == Some(id) {
+            self.fetches_act_id = None;
+        }
         let Some(pos) = self.active.iter().position(|t| t.id == id) else {
             return;
         };
@@ -1072,7 +1257,15 @@ impl<W: Write> BuildProgressRenderer<W> {
                     );
                     self.render_dashboard();
                 } else {
-                    let _ = writeln!(self.writer, "  ✓ built {} ({secs:.2}s)", task.label);
+                    let (done, total, _, _, _, _) = self.progress_totals();
+                    let progress_tag = total
+                        .map(|tot| format!(" [{done}/{tot}, {} left]", tot.saturating_sub(done)))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        self.writer,
+                        "  ✓ built {} ({secs:.2}s){progress_tag}",
+                        task.label
+                    );
                 }
             }
             ActivityKind::Fetch => {
@@ -1086,7 +1279,15 @@ impl<W: Write> BuildProgressRenderer<W> {
                     );
                     self.render_dashboard();
                 } else {
-                    let _ = writeln!(self.writer, "  ✓ fetched {} ({secs:.2}s)", task.label);
+                    let (_, _, done, total, _, _) = self.progress_totals();
+                    let progress_tag = total
+                        .map(|tot| format!(" [{done}/{tot}, {} left]", tot.saturating_sub(done)))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        self.writer,
+                        "  ✓ fetched {} ({secs:.2}s){progress_tag}",
+                        task.label
+                    );
                 }
             }
         }
@@ -1096,41 +1297,95 @@ impl<W: Write> BuildProgressRenderer<W> {
         if !self.enabled {
             return;
         }
-        // Nix result types: 101=BuildLogLine, 106=SetPhase
-        if typ == 106
-            && let Some(phase) = fields.first()
-            && !phase.is_empty()
-            && let Some(task) = self.active.iter_mut().find(|t| t.id == id)
-        {
-            let clean_phase = sanitize_single_line(phase);
-            task.phase = Some(clean_phase.clone());
-            let label = task.label.clone();
-            if self.is_tty {
-                self.render_dashboard();
-            } else {
-                let _ = writeln!(self.writer, "    ↳ {label}: {clean_phase}");
-            }
-        } else if typ == 101
-            && let Some(log_line) = fields.first()
-        {
-            let clean = sanitize_single_line(log_line);
-            if clean.is_empty() {
-                return;
-            }
-            if let Some(task) = self.active.iter_mut().find(|t| t.id == id) {
-                task.last_log = Some(clean.clone());
-                if self.is_tty {
-                    self.render_dashboard();
-                } else {
-                    let _ = writeln!(self.writer, "    │ {clean}");
+        match typ {
+            RES_SET_PHASE => {
+                if let Some(phase) = fields.first()
+                    && !phase.is_empty()
+                    && let Some(task) = self.active.iter_mut().find(|t| t.id == id)
+                {
+                    let clean_phase = sanitize_single_line(phase);
+                    task.phase = Some(clean_phase.clone());
+                    let label = task.label.clone();
+                    if self.is_tty {
+                        self.render_dashboard();
+                    } else {
+                        let _ = writeln!(self.writer, "    ↳ {label}: {clean_phase}");
+                    }
                 }
-            } else if self.is_tty {
-                self.clear_dashboard();
-                let _ = writeln!(self.writer, "    │ {clean}");
-                self.render_dashboard();
-            } else {
-                let _ = writeln!(self.writer, "    │ {clean}");
             }
+            RES_PROGRESS => {
+                let done = fields
+                    .first()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let expected = fields
+                    .get(1)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let running = fields
+                    .get(2)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let failed = fields
+                    .get(3)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let raw = ProgressCounts {
+                    done,
+                    expected,
+                    running,
+                    failed,
+                };
+                if self.builds_act_id == Some(id) {
+                    let next = normalize_progress_update(self.builds_progress, raw);
+                    let changed = self.builds_progress != Some(next);
+                    self.builds_progress = Some(next);
+                    if changed && self.is_tty && !self.active.is_empty() {
+                        self.render_dashboard();
+                    }
+                } else if self.fetches_act_id == Some(id) {
+                    let next = normalize_progress_update(self.fetches_progress, raw);
+                    let changed = self.fetches_progress != Some(next);
+                    self.fetches_progress = Some(next);
+                    if changed && self.is_tty && !self.active.is_empty() {
+                        self.render_dashboard();
+                    }
+                } else if let Some(slot) = self.file_transfers.get_mut(&id) {
+                    *slot = done;
+                }
+            }
+            RES_SET_EXPECTED => {
+                if self.realise_act_id == Some(id)
+                    && let Some(target_act) = fields.first().and_then(|s| s.parse::<u64>().ok())
+                    && let Some(expected) = fields.get(1).and_then(|s| s.parse::<u64>().ok())
+                    && target_act == ACT_FILE_TRANSFER
+                {
+                    self.expected_download_bytes = expected;
+                }
+            }
+            RES_BUILD_LOG_LINE => {
+                if let Some(log_line) = fields.first() {
+                    let clean = sanitize_single_line(log_line);
+                    if clean.is_empty() {
+                        return;
+                    }
+                    if let Some(task) = self.active.iter_mut().find(|t| t.id == id) {
+                        task.last_log = Some(clean.clone());
+                        if self.is_tty {
+                            self.render_dashboard();
+                        } else {
+                            let _ = writeln!(self.writer, "    │ {clean}");
+                        }
+                    } else if self.is_tty {
+                        self.clear_dashboard();
+                        let _ = writeln!(self.writer, "    │ {clean}");
+                        self.render_dashboard();
+                    } else {
+                        let _ = writeln!(self.writer, "    │ {clean}");
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1193,6 +1448,38 @@ fn format_elapsed(secs: f64) -> String {
         let mins = (secs / 60.0).floor() as u64;
         let rem = secs - (mins as f64) * 60.0;
         format!("{mins}m{rem:04.1}s")
+    }
+}
+
+/// Smooth out CppNix `Worker::updateProgress()`'s transient `+delta_done` spike on `expected`
+/// when `doneBuilds++` / `doneSubstitutions++` runs just before `~Goal()` decrements `expected`.
+fn normalize_progress_update(
+    prev: Option<ProgressCounts>,
+    mut raw: ProgressCounts,
+) -> ProgressCounts {
+    if let Some(p) = prev
+        && raw.done > p.done
+        && raw.running < p.running
+        && raw.expected == p.expected.saturating_add(raw.done - p.done)
+    {
+        raw.expected = p.expected;
+    }
+    raw
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KiB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MiB", b / MIB)
+    } else {
+        format!("{:.2} GiB", b / GIB)
     }
 }
 
@@ -1650,20 +1937,35 @@ mod tests {
         let mut r = BuildProgressRenderer::new(Vec::<u8>::new(), true, false, 100);
         r.on_start_activity(
             1,
-            105,
+            0,
+            ACT_BUILD,
             "building '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-2.12.drv'",
             &[],
         );
-        r.on_result(1, 106, &["buildPhase".to_owned()]);
-        r.on_result(1, 101, &["cc -O2 hello.c -o hello".to_owned()]);
+        r.on_result(1, RES_SET_PHASE, &["buildPhase".to_owned()]);
+        r.on_result(
+            1,
+            RES_BUILD_LOG_LINE,
+            &["cc -O2 hello.c -o hello".to_owned()],
+        );
         // Top-level `actBuilds` (104) container with empty text must be ignored (no blank phantom task).
-        r.on_start_activity(99, 104, "", &[]);
+        r.on_start_activity(99, 0, ACT_BUILDS, "", &[]);
         r.on_start_activity(
             2,
-            108,
+            0,
+            ACT_SUBSTITUTE,
             "substituting '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-glibc-2.39'",
             &[],
         );
+        // Nested `actCopyPath` (100) under active `actSubstitute` (2) must NOT double-count fetches.
+        r.on_start_activity(
+            3,
+            2,
+            ACT_COPY_PATH,
+            "copying path '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-glibc-2.39' from 'https://cache.nixos.org'",
+            &[],
+        );
+        r.on_stop_activity(3);
         r.on_stop_activity(2);
         r.on_stop_activity(1);
         r.on_stop_activity(99);
@@ -1685,35 +1987,37 @@ mod tests {
 
     #[test]
     fn renderer_tty_mode_draws_clears_and_scrolls_completed() {
-        let mut r = BuildProgressRenderer::new(Vec::<u8>::new(), true, true, 80);
+        let mut r = BuildProgressRenderer::new(Vec::<u8>::new(), true, true, 100);
         r.on_start_activity(
             10,
-            105,
+            0,
+            ACT_BUILD,
             "building '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-openssl-3.3.2.drv'",
             &[],
         );
         assert_eq!(r.rendered_lines, 2); // header + 1 active build
 
-        r.on_result(10, 106, &["configurePhase".to_owned()]);
+        r.on_result(10, RES_SET_PHASE, &["configurePhase".to_owned()]);
         assert_eq!(r.rendered_lines, 2);
 
         r.on_result(
             10,
-            101,
+            RES_BUILD_LOG_LINE,
             &[
-                "very long build log line that should definitely be truncated cleanly to fit within eighty columns easily"
+                "very long build log line that should definitely be truncated cleanly to fit within one hundred columns easily yes indeed"
                     .to_owned(),
             ],
         );
         assert_eq!(r.rendered_lines, 3); // header + task + log line
 
         // Container `actBuilds` (104) should NOT add a phantom line to the TUI tree
-        r.on_start_activity(99, 104, "", &[]);
+        r.on_start_activity(99, 0, ACT_BUILDS, "", &[]);
         assert_eq!(r.rendered_lines, 3);
 
         r.on_start_activity(
             11,
-            108,
+            0,
+            ACT_SUBSTITUTE,
             "substituting '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zlib-1.3.1'",
             &[],
         );
@@ -1760,11 +2064,114 @@ mod tests {
     }
 
     #[test]
+    fn renderer_tty_tracks_expected_totals_remaining_and_download_bytes() {
+        let mut r = BuildProgressRenderer::new(Vec::<u8>::new(), true, true, 120);
+        // Nix daemon top-level container activities
+        r.on_start_activity(100, 0, ACT_REALISE, "", &[]);
+        r.on_start_activity(101, 0, ACT_BUILDS, "", &[]);
+        r.on_start_activity(102, 0, ACT_COPY_PATHS, "", &[]);
+        // Expected totals: 291/315 builds, 26/28 fetches, 10 MiB expected download
+        r.on_result(
+            101,
+            RES_PROGRESS,
+            &[
+                "291".to_owned(),
+                "315".to_owned(),
+                "1".to_owned(),
+                "0".to_owned(),
+            ],
+        );
+        r.on_result(
+            102,
+            RES_PROGRESS,
+            &[
+                "26".to_owned(),
+                "28".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+            ],
+        );
+        r.on_result(
+            100,
+            RES_SET_EXPECTED,
+            &[
+                ACT_FILE_TRANSFER.to_string(),
+                (10 * 1024 * 1024).to_string(),
+            ],
+        );
+        r.on_start_activity(103, 0, ACT_FILE_TRANSFER, "downloading nar", &[]);
+        r.on_result(
+            103,
+            RES_PROGRESS,
+            &[
+                (4 * 1024 * 1024).to_string(),
+                (10 * 1024 * 1024).to_string(),
+                "1".to_owned(),
+                "0".to_owned(),
+            ],
+        );
+        r.on_start_activity(
+            200,
+            0,
+            ACT_BUILD,
+            "building '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cython-3.3.1.drv'",
+            &[],
+        );
+        r.on_result(200, RES_SET_PHASE, &["buildPhase".to_owned()]);
+        // Simulate CppNix transient +1 spike when build finishes before ~DerivationGoal():
+        // done 291->292, running 1->0, expected 315->316 should normalize back to 292/315 (not 292/316).
+        r.on_result(
+            101,
+            RES_PROGRESS,
+            &[
+                "292".to_owned(),
+                "316".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+            ],
+        );
+        r.on_stop_activity(103);
+        r.on_stop_activity(200);
+        r.on_finish(false);
+
+        let out = String::from_utf8(r.writer).unwrap();
+        assert!(
+            out.contains("✓ built 291/315"),
+            "expected done/total build count:\n{out}"
+        );
+        assert!(
+            out.contains("✓ built 292/315"),
+            "expected smoothed 292/315 without transient +1 spike:\n{out}"
+        );
+        assert!(
+            !out.contains("292/316"),
+            "transient +1 spike should be smoothed out:\n{out}"
+        );
+        assert!(
+            out.contains("↓ fetched 26/28"),
+            "expected done/total fetch count:\n{out}"
+        );
+        assert!(
+            out.contains("4.0 MiB/10.0 MiB"),
+            "expected download bytes progress:\n{out}"
+        );
+        assert!(
+            out.contains("26 left"),
+            "expected 24 builds + 2 fetches = 26 left:\n{out}"
+        );
+        assert!(
+            out.contains("[buildPhase]"),
+            "expected buildPhase badge from RES_SET_PHASE (104):\n{out}"
+        );
+    }
+
+    #[test]
     fn renderer_tty_clears_dashboard_on_error() {
         let mut r = BuildProgressRenderer::new(Vec::<u8>::new(), true, true, 100);
         r.on_start_activity(
             1,
-            105,
+            0,
+            ACT_BUILD,
             "building '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-broken-1.0.drv'",
             &[],
         );

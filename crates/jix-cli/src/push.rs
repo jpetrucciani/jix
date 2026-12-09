@@ -61,7 +61,8 @@ pub struct PushOptions {
     pub include_deps: bool,
     pub endpoint: Option<String>,
     pub region: Option<String>,
-    pub compression: PushCompression,
+    /// Explicit CLI compression override (`None` defers to URI `?compression=...` or `Zstd`).
+    pub compression: Option<PushCompression>,
     pub secret_key_file: Option<PathBuf>,
     pub dry_run: bool,
 }
@@ -73,10 +74,16 @@ impl PushOptions {
             include_deps,
             endpoint: None,
             region: None,
-            compression: PushCompression::Zstd,
+            compression: None,
             secret_key_file: None,
             dry_run: false,
         }
+    }
+
+    pub fn effective_compression(&self, uri_default: Option<PushCompression>) -> PushCompression {
+        self.compression
+            .or(uri_default)
+            .unwrap_or(PushCompression::Zstd)
     }
 }
 
@@ -87,6 +94,9 @@ pub struct S3Target {
     pub prefix: String,
     pub region: String,
     pub endpoint: Option<String>,
+    pub profile: Option<String>,
+    pub secret_key_file: Option<PathBuf>,
+    pub compression: Option<PushCompression>,
 }
 
 impl S3Target {
@@ -153,7 +163,49 @@ pub enum PushTarget {
     Cachix(CachixTarget),
 }
 
-/// Parse an `s3://<bucket>[/<prefix>][?region=...&endpoint=...]` URI.
+fn percent_decode_query(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_compression_str(raw: &str) -> Result<PushCompression, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zstd" => Ok(PushCompression::Zstd),
+        "xz" => Ok(PushCompression::Xz),
+        "none" => Ok(PushCompression::None),
+        other => Err(format!(
+            "unsupported S3 compression '{other}' (expected 'zstd', 'xz', or 'none')"
+        )),
+    }
+}
+
+/// Parse an `s3://<bucket>[/<prefix>][?region=...&endpoint=...&profile=...&secret-key=...&compression=...]` URI.
+///
+/// Matches upstream Nix (`nix copy --to s3://...`) & `nixcache` (`POG_URI`) conventions for both
+/// AWS S3 and S3-compatible stores like Cloudflare R2 and MinIO.
 pub fn parse_s3_uri(
     raw: &str,
     cli_endpoint: Option<&str>,
@@ -175,21 +227,43 @@ pub fn parse_s3_uri(
 
     let mut query_region: Option<String> = None;
     let mut query_endpoint: Option<String> = None;
+    let mut query_scheme: Option<String> = None;
+    let mut query_profile: Option<String> = None;
+    let mut query_secret_key: Option<PathBuf> = None;
+    let mut query_compression: Option<PushCompression> = None;
+
     for kv in query_part.split('&').filter(|s| !s.is_empty()) {
-        if let Some((k, v)) = kv.split_once('=') {
+        if let Some((k, raw_v)) = kv.split_once('=') {
+            let v = percent_decode_query(raw_v);
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
             match k {
-                "region" if !v.is_empty() => query_region = Some(v.to_owned()),
-                "endpoint" if !v.is_empty() => query_endpoint = Some(v.to_owned()),
+                "region" => query_region = Some(v.to_owned()),
+                "endpoint" => query_endpoint = Some(v.to_owned()),
+                "scheme" => query_scheme = Some(v.to_owned()),
+                "profile" => query_profile = Some(v.to_owned()),
+                "secret-key" => query_secret_key = Some(PathBuf::from(v)),
+                "compression" => query_compression = Some(parse_compression_str(v)?),
                 _ => {}
             }
         }
     }
 
+    let scheme = query_scheme.as_deref().unwrap_or("https");
     let endpoint = cli_endpoint
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or(query_endpoint);
+        .or(query_endpoint)
+        .map(|ep| {
+            if ep.contains("://") {
+                ep
+            } else {
+                format!("{scheme}://{ep}")
+            }
+        });
 
     let region = cli_region
         .map(str::trim)
@@ -203,6 +277,7 @@ pub fn parse_s3_uri(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         })
+        .or_else(|| read_aws_config_region(query_profile.as_deref()))
         .unwrap_or_else(|| "us-east-1".to_owned());
 
     Ok(S3Target {
@@ -210,6 +285,9 @@ pub fn parse_s3_uri(
         prefix: prefix.to_owned(),
         region,
         endpoint,
+        profile: query_profile,
+        secret_key_file: query_secret_key,
+        compression: query_compression,
     })
 }
 
@@ -261,6 +339,40 @@ pub fn run_push(vm: &Vm, root_drv: &str, opts: &PushOptions) -> Result<String, S
     }
     let paths: Vec<String> = targets.into_iter().map(|(p, _)| p).collect();
     push_store_paths_with_options(&paths, opts, &vm.config)
+}
+
+/// Push one or more already-realized local `/nix/store/...` root paths (e.g. `./result`,
+/// `./result-*`, or a `jix build --dev` closure manifest) and optionally their full runtime
+/// closures via `NixDaemonClient::query_closure`.
+pub fn run_push_store_roots(
+    roots: &[String],
+    opts: &PushOptions,
+    cfg: &JixConfig,
+    local_store_override: Option<&str>,
+) -> Result<String, String> {
+    if roots.is_empty() {
+        return Err("no store paths to push".to_owned());
+    }
+    let mut seen = HashSet::new();
+    let mut all_paths: Vec<String> = Vec::new();
+    if opts.include_deps {
+        let mut local = NixDaemonClient::connect_configured(local_store_override, cfg)?;
+        for root in roots {
+            let infos = local.query_closure(root)?;
+            for info in infos {
+                if seen.insert(info.store_path.clone()) {
+                    all_paths.push(info.store_path);
+                }
+            }
+        }
+    } else {
+        for root in roots {
+            if seen.insert(root.clone()) {
+                all_paths.push(root.clone());
+            }
+        }
+    }
+    push_store_paths_with_options(&all_paths, opts, cfg)
 }
 
 /// Push the runtime closure of a realized output path (`out_path`) to `to_store`, falling back
@@ -863,11 +975,120 @@ pub fn format_amz_date_utc(unix_secs: u64) -> (String, String) {
     (amz_date, date_stamp)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AwsCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
+}
+
+/// Parse an AWS shared credentials INI file (`~/.aws/credentials` or `$AWS_SHARED_CREDENTIALS_FILE`)
+/// for a given profile section (e.g. `"default"` or `"r2"`).
+pub fn parse_aws_credentials_ini(contents: &str, profile: &str) -> Option<AwsCredentials> {
+    let target_header = profile.trim();
+    let mut in_section = false;
+    let mut access_key: Option<String> = None;
+    let mut secret_key: Option<String> = None;
+    let mut session_token: Option<String> = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[')
+            && let Some(section) = rest.strip_suffix(']')
+        {
+            let sec = section.trim();
+            in_section = sec == target_header || sec == format!("profile {target_header}");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "aws_access_key_id" => access_key = Some(val.to_owned()),
+                "aws_secret_access_key" => secret_key = Some(val.to_owned()),
+                "aws_session_token" => session_token = Some(val.to_owned()),
+                _ => {}
+            }
+        }
+    }
+
+    Some(AwsCredentials {
+        access_key_id: access_key?,
+        secret_access_key: secret_key?,
+        session_token,
+    })
+}
+
+fn aws_credentials_file_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("AWS_SHARED_CREDENTIALS_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".aws").join("credentials"))
+}
+
+fn aws_config_file_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("AWS_CONFIG_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".aws").join("config"))
+}
+
+fn read_aws_config_region(explicit_profile: Option<&str>) -> Option<String> {
+    let profile = explicit_profile
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("AWS_PROFILE")
+                .or_else(|_| std::env::var("AWS_DEFAULT_PROFILE"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "default".to_owned());
+    let path = aws_config_file_path()?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    let mut in_section = false;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[')
+            && let Some(section) = rest.strip_suffix(']')
+        {
+            let sec = section.trim();
+            in_section = sec == profile || sec == format!("profile {profile}");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("region")
+        {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
 }
 
 impl AwsCredentials {
@@ -895,6 +1116,48 @@ impl AwsCredentials {
             secret_access_key,
             session_token,
         })
+    }
+
+    /// Resolve AWS / Cloudflare R2 credentials from environment variables (`aws-vault` / CI)
+    /// and `$AWS_SHARED_CREDENTIALS_FILE` / `~/.aws/credentials` (respecting `?profile=...`
+    /// and `AWS_PROFILE`).
+    pub fn resolve(explicit_profile: Option<&str>) -> Result<Self, String> {
+        let from_file = |profile: &str| -> Option<Self> {
+            let path = aws_credentials_file_path()?;
+            let contents = std::fs::read_to_string(path).ok()?;
+            parse_aws_credentials_ini(&contents, profile)
+        };
+
+        // If the `s3://` URI explicitly asked for `?profile=<name>`, honor that profile first.
+        if let Some(prof) = explicit_profile {
+            if let Some(creds) = from_file(prof) {
+                return Ok(creds);
+            }
+            if let Ok(creds) = Self::from_env() {
+                return Ok(creds);
+            }
+            return Err(format!(
+                "AWS credentials for profile '{prof}' not found in AWS_SHARED_CREDENTIALS_FILE / ~/.aws/credentials or environment"
+            ));
+        }
+
+        // Standard AWS SDK order: env vars first (works seamlessly with `aws-vault` / CI),
+        // then `$AWS_SHARED_CREDENTIALS_FILE` / `~/.aws/credentials`.
+        if let Ok(creds) = Self::from_env() {
+            return Ok(creds);
+        }
+        let profile = std::env::var("AWS_PROFILE")
+            .or_else(|_| std::env::var("AWS_DEFAULT_PROFILE"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_owned());
+        if let Some(creds) = from_file(&profile) {
+            return Ok(creds);
+        }
+        Err(format!(
+            "AWS/R2 credentials not found: set AWS_ACCESS_KEY_ID & AWS_SECRET_ACCESS_KEY or configure profile '{profile}' in ~/.aws/credentials (or AWS_SHARED_CREDENTIALS_FILE)"
+        ))
     }
 }
 
@@ -1140,9 +1403,14 @@ fn push_via_s3(
 ) -> Result<String, String> {
     let t0 = Instant::now();
     let (local_paths, skipped_unbuilt) = dedup_local_and_unbuilt(paths);
+    let compression = opts.effective_compression(s3.compression);
 
-    // Load and validate Ed25519 signing key early if provided
-    let signing_key = if let Some(ref key_file) = opts.secret_key_file {
+    // Load and validate Ed25519 signing key early if provided (CLI flag or URI `?secret-key=...`)
+    let effective_key_file = opts
+        .secret_key_file
+        .as_ref()
+        .or(s3.secret_key_file.as_ref());
+    let signing_key = if let Some(key_file) = effective_key_file {
         Some(load_nix_signing_key(key_file)?)
     } else {
         None
@@ -1160,11 +1428,10 @@ fn push_via_s3(
         if !s3.prefix.is_empty() {
             let _ = writeln!(out, "  prefix:          {}", s3.prefix);
         }
-        let _ = writeln!(
-            out,
-            "  compression:     {}",
-            opts.compression.as_narinfo_str()
-        );
+        if let Some(ref prof) = s3.profile {
+            let _ = writeln!(out, "  profile:         {prof}");
+        }
+        let _ = writeln!(out, "  compression:     {}", compression.as_narinfo_str());
         let _ = writeln!(
             out,
             "  signing_key:     {}",
@@ -1188,7 +1455,7 @@ fn push_via_s3(
         return Ok(out);
     }
 
-    let creds = AwsCredentials::from_env()?;
+    let creds = AwsCredentials::resolve(s3.profile.as_deref())?;
     let path_infos = query_local_path_infos(&local_paths, cfg);
 
     // Ensure `nix-cache-info` exists on the bucket/prefix
@@ -1218,7 +1485,7 @@ fn push_via_s3(
                 let artifact = prepare_store_artifact(
                     store_path,
                     path_infos.get(store_path),
-                    opts.compression,
+                    compression,
                     signing_key_ref,
                 )?;
                 // Upload NAR payload first, then `.narinfo` so cache remains consistent
@@ -1257,11 +1524,7 @@ fn push_via_s3(
     let _ = writeln!(out, "jix push -> {}", opts.to);
     let _ = writeln!(out, "  already_present: {already_present}");
     let _ = writeln!(out, "  uploaded:        {uploaded}");
-    let _ = writeln!(
-        out,
-        "  compression:     {}",
-        opts.compression.as_narinfo_str()
-    );
+    let _ = writeln!(out, "  compression:     {}", compression.as_narinfo_str());
     if !skipped_unbuilt.is_empty() {
         let _ = writeln!(
             out,
@@ -1495,7 +1758,7 @@ fn push_via_cachix(
         let _ = writeln!(
             out,
             "  compression:     {}",
-            opts.compression.as_narinfo_str()
+            opts.effective_compression(None).as_narinfo_str()
         );
         let _ = writeln!(
             out,
@@ -1551,6 +1814,7 @@ fn push_via_cachix(
         .build()
         .map_err(|e| format!("failed creating Cachix upload worker pool: {e}"))?;
 
+    let compression = opts.effective_compression(None);
     let results: Vec<Result<(), String>> = pool.install(|| {
         to_upload
             .par_iter()
@@ -1558,7 +1822,7 @@ fn push_via_cachix(
                 let artifact = prepare_store_artifact(
                     store_path,
                     path_infos.get(store_path),
-                    opts.compression,
+                    compression,
                     signing_key_ref,
                 )?;
                 cachix_upload_artifact(cachix, &token, &artifact)
@@ -1574,11 +1838,7 @@ fn push_via_cachix(
     let _ = writeln!(out, "jix push -> cachix://{}", cachix.cache_name);
     let _ = writeln!(out, "  already_present: {already_present}");
     let _ = writeln!(out, "  uploaded:        {}", to_upload.len());
-    let _ = writeln!(
-        out,
-        "  compression:     {}",
-        opts.compression.as_narinfo_str()
-    );
+    let _ = writeln!(out, "  compression:     {}", compression.as_narinfo_str());
     if !skipped_unbuilt.is_empty() {
         let _ = writeln!(
             out,
@@ -1744,7 +2004,7 @@ mod tests {
         assert_eq!(host2, "acct123.r2.cloudflarestorage.com");
         assert_eq!(uri2, "/r2-bucket/nix/prod/nar/xyz.nar.zst");
 
-        // Query parameters supported when CLI flags omitted
+        // Query parameters supported when CLI flags omitted (Cloudflare R2 + AWS S3 + nixcache POG_URI)
         let t3 = parse_s3_uri(
             "s3://local-bucket/cache?region=us-west-2&endpoint=http://127.0.0.1:9000",
             None,
@@ -1753,6 +2013,47 @@ mod tests {
         .unwrap();
         assert_eq!(t3.region, "us-west-2");
         assert_eq!(t3.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+
+        let t4 = parse_s3_uri(
+            "s3://g7c-cache?endpoint=acct999.r2.cloudflarestorage.com&region=auto&profile=r2&compression=xz&secret-key=%2Ftmp%2Fcache.priv.pem",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(t4.bucket, "g7c-cache");
+        assert_eq!(t4.region, "auto");
+        assert_eq!(
+            t4.endpoint.as_deref(),
+            Some("https://acct999.r2.cloudflarestorage.com")
+        );
+        assert_eq!(t4.profile.as_deref(), Some("r2"));
+        assert_eq!(t4.compression, Some(PushCompression::Xz));
+        assert_eq!(
+            t4.secret_key_file,
+            Some(PathBuf::from("/tmp/cache.priv.pem"))
+        );
+
+        let creds_ini = r#"
+# Personal R2 + Work AWS profiles
+[default]
+aws_access_key_id = AKIA_DEFAULT
+aws_secret_access_key = SECRET_DEFAULT
+
+[r2]
+aws_access_key_id = R2_KEY_123
+aws_secret_access_key = R2_SECRET_456
+aws_session_token = R2_TOK_789
+"#;
+        let def_c = parse_aws_credentials_ini(creds_ini, "default").unwrap();
+        assert_eq!(def_c.access_key_id, "AKIA_DEFAULT");
+        assert_eq!(def_c.secret_access_key, "SECRET_DEFAULT");
+        assert_eq!(def_c.session_token, None);
+
+        let r2_c = parse_aws_credentials_ini(creds_ini, "r2").unwrap();
+        assert_eq!(r2_c.access_key_id, "R2_KEY_123");
+        assert_eq!(r2_c.secret_access_key, "R2_SECRET_456");
+        assert_eq!(r2_c.session_token.as_deref(), Some("R2_TOK_789"));
+        assert!(parse_aws_credentials_ini(creds_ini, "missing").is_none());
 
         assert!(parse_s3_uri("s3://", None, None).is_err());
         assert!(parse_s3_uri("https://example.com", None, None).is_err());
@@ -1913,7 +2214,7 @@ Sig: mycache.example.org-1:AAAA==
             include_deps: true,
             endpoint: Some("https://r2.example.com".to_owned()),
             region: Some("auto".to_owned()),
-            compression: PushCompression::Zstd,
+            compression: Some(PushCompression::Zstd),
             secret_key_file: None,
             dry_run: true,
         };
@@ -1928,7 +2229,7 @@ Sig: mycache.example.org-1:AAAA==
             include_deps: true,
             endpoint: None,
             region: None,
-            compression: PushCompression::Zstd,
+            compression: Some(PushCompression::Zstd),
             secret_key_file: None,
             dry_run: true,
         };
@@ -2004,7 +2305,7 @@ Sig: mycache.example.org-1:AAAA==
             include_deps: true,
             endpoint: None,
             region: Some("us-east-1".to_owned()),
-            compression: PushCompression::Zstd,
+            compression: Some(PushCompression::Zstd),
             secret_key_file: Some(key_file.clone()),
             dry_run: true,
         };
