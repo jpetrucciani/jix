@@ -1274,7 +1274,7 @@ fn download_hash_and_upload(
             let already_valid = client.is_valid_path(&expected_store_path).unwrap_or(false);
             if !already_valid {
                 client
-                    .add_path_to_store("source", &source_root, None)
+                    .add_path_to_store("source", &source_root, None, true)
                     .map_err(|e| {
                         format!("failed to upload '{name}' to /nix/store via nix-daemon: {e}")
                     })?;

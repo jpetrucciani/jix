@@ -1065,13 +1065,16 @@ fn print_eval_stats(vm: &Vm, t0: std::time::Instant) {
     let io_ms = vm.profile.io_ns as f64 / 1e6;
     let parse_ms = vm.profile.parse_ns as f64 / 1e6;
     let compile_ms = vm.profile.compile_ns as f64 / 1e6;
-    let eval_ms = (total_ms - io_ms - parse_ms - compile_ms).max(0.0);
+    let fetch_ms = vm.profile.fetch_ns as f64 / 1e6;
+    let eval_ms = (total_ms - io_ms - parse_ms - compile_ms - fetch_ms).max(0.0);
     eprintln!(
-        "jix stats: {:.2}ms (io={:.2}ms parse={:.2}ms compile={:.2}ms eval={:.2}ms [readdir={:.2}ms({}) drv_incl={:.2}ms({})] | files={} chunks={} l15_hits=bc:{}/rd:{}), arena={:.2}MB, thunks={}, closures={}, attrsets={}, lists={}",
+        "jix stats: {:.2}ms (io={:.2}ms parse={:.2}ms compile={:.2}ms fetch={:.2}ms({}) eval={:.2}ms [readdir={:.2}ms({}) drv={:.2}ms({})] | files={} chunks={} l15_hits=bc:{}/rd:{}), arena={:.2}MB, thunks={}, closures={}, attrsets={}, lists={}",
         total_ms,
         io_ms,
         parse_ms,
         compile_ms,
+        fetch_ms,
+        vm.profile.fetch_calls,
         eval_ms,
         vm.profile.readdir_ns as f64 / 1e6,
         vm.profile.readdir_calls,

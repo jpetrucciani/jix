@@ -2058,6 +2058,15 @@ impl Vm {
                     let name = crate::nar::store_name_for_path(&p, custom_name.as_deref());
                     let inner = sha256_hex(format!("fixed:out:sha256:{hex}:").as_bytes());
                     let store_path = make_store_path("/nix/store", "output:out", &inner, &name);
+                    self.pending_store_paths.insert(
+                        store_path.clone(),
+                        crate::daemon::PendingStorePath {
+                            fs_path: host_p,
+                            name,
+                            allowed_files: None,
+                            recursive: false,
+                        },
+                    );
                     let sid = self.interner.intern(&store_path);
                     let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
                     return Ok(self.heap.make_string(sid, ctx));
@@ -2103,9 +2112,14 @@ impl Vm {
             // --- DerivationStrict & Flakes ---
             BuiltinId::DerivationStrict => {
                 let t_drv = std::time::Instant::now();
+                let is_top = self.drv_depth == 0;
+                self.drv_depth += 1;
                 let res = self.exec_derivation_strict(args[0], span, source_id);
+                self.drv_depth -= 1;
                 let elapsed_ns = t_drv.elapsed().as_nanos() as u64;
-                self.profile.drv_ns += elapsed_ns;
+                if is_top {
+                    self.profile.drv_ns += elapsed_ns;
+                }
                 self.profile.drv_calls += 1;
                 if let Ok(val) = res
                     && self.profiler.is_some()
@@ -2150,6 +2164,12 @@ impl Vm {
             BuiltinId::FetchUrl => self.exec_fetch_url(args[0], span, source_id),
             BuiltinId::ParseFlakeRef => self.exec_parse_flake_ref(args[0], span, source_id),
             BuiltinId::FlakeRefToString => self.exec_flake_ref_to_string(args[0], span, source_id),
+            BuiltinId::LazyFlakeInput => {
+                let encoded = self.expect_int(args[0], span, source_id)?;
+                let lock_id = ((encoded as u64) >> 24) as usize;
+                let node_idx = ((encoded as u64) & 0x00ff_ffff) as usize;
+                crate::flake::eval_locked_node_by_id(self, lock_id, node_idx, span, source_id)
+            }
         }
     }
 }
@@ -2445,7 +2465,20 @@ impl Vm {
             if let Some(base) = candidate.strip_prefix("/nix/store/") {
                 let cached = self.config.flake_sources_dir().join(base);
                 if cached.exists() {
-                    self.mount_virtual_store_path(candidate.clone(), cached, Some(hex.clone()));
+                    self.mount_virtual_store_path(
+                        candidate.clone(),
+                        cached.clone(),
+                        Some(hex.clone()),
+                    );
+                    self.pending_store_paths.insert(
+                        candidate.clone(),
+                        crate::daemon::PendingStorePath {
+                            fs_path: cached,
+                            name: name.to_owned(),
+                            allowed_files: None,
+                            recursive: true,
+                        },
+                    );
                     if let Some(ref mut vfs) = self.vfs_trace {
                         vfs.record_immutable_store_file(Path::new(&candidate));
                     }
@@ -2455,69 +2488,50 @@ impl Vm {
                 }
             }
         }
-        if !crate::flake::nix_store_usable() {
-            let store_path = crate::flake::fetch_tarball_nixless(
-                self,
-                &url,
-                name,
-                pinned_hex.as_deref(),
-                span,
-                source_id,
-            )?;
-            if let Some(ref mut vfs) = self.vfs_trace {
-                vfs.record_immutable_store_file(Path::new(&store_path));
-            }
-            let sid = self.interner.intern(&store_path);
-            let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
-            return Ok(self.heap.make_string(sid, ctx));
-        }
-        let mut cmd = std::process::Command::new("nix-prefetch-url");
-        cmd.arg("--unpack").arg("--print-path");
-        if let Some(ref n) = name_opt {
-            cmd.arg("--name").arg(n);
-        }
-        cmd.arg(&url);
-        if let Some(ref s) = sha_opt {
-            cmd.arg(s);
-        }
-        let store_path = match cmd.output() {
-            Ok(out) if out.status.success() => {
+        // Prefer fast direct curl+tar+NAR-verify fetch into `<cache_dir>/flake-sources/`
+        // (avoids slow `nix-prefetch-url` startup on cold Linux/macOS CI runners and caches
+        // across runs in `~/.cache/jix/flake-sources/`), falling back to `nix-prefetch-url`
+        // only when direct fetch fails and Nix is available.
+        let store_path = match crate::flake::fetch_tarball_nixless(
+            self,
+            &url,
+            name,
+            pinned_hex.as_deref(),
+            span,
+            source_id,
+        ) {
+            Ok(sp) => sp,
+            Err(direct_err) => {
+                if !crate::flake::nix_store_usable() {
+                    return Err(direct_err);
+                }
+                let t0 = std::time::Instant::now();
+                let mut cmd = std::process::Command::new("nix-prefetch-url");
+                cmd.arg("--unpack").arg("--print-path");
+                if let Some(ref n) = name_opt {
+                    cmd.arg("--name").arg(n);
+                }
+                cmd.arg(&url);
+                if let Some(ref s) = sha_opt {
+                    cmd.arg(s);
+                }
+                let out = cmd.output().map_err(|_| direct_err.clone())?;
+                self.profile.fetch_ns += t0.elapsed().as_nanos() as u64;
+                self.profile.fetch_calls += 1;
+                if !out.status.success() {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!(
+                            "fetchTarball failed for '{url}': {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
+                        source_id,
+                        span,
+                    ));
+                }
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 stdout.lines().last().unwrap_or("").trim().to_owned()
             }
-            other => match crate::flake::fetch_tarball_nixless(
-                self,
-                &url,
-                name,
-                pinned_hex.as_deref(),
-                span,
-                source_id,
-            ) {
-                Ok(sp) => sp,
-                Err(_) => match other {
-                    Ok(out) => {
-                        return Err(EvalError::runtime(
-                            RuntimeErrorKind::IoError,
-                            format!(
-                                "fetchTarball failed for '{url}': {}",
-                                String::from_utf8_lossy(&out.stderr).trim()
-                            ),
-                            source_id,
-                            span,
-                        ));
-                    }
-                    Err(e) => {
-                        return Err(EvalError::runtime(
-                            RuntimeErrorKind::IoError,
-                            format!(
-                                "fetchTarball failed to invoke nix-prefetch-url for '{url}': {e}"
-                            ),
-                            source_id,
-                            span,
-                        ));
-                    }
-                },
-            },
         };
         if let Some(ref mut vfs) = self.vfs_trace {
             vfs.record_immutable_store_file(Path::new(&store_path));
@@ -2561,36 +2575,145 @@ impl Vm {
             let (u, _) = self.expect_string_owned(v, span, source_id)?;
             (u, None, None)
         };
-        let mut cmd = std::process::Command::new("nix-prefetch-url");
-        cmd.arg("--print-path");
-        if let Some(ref n) = name_opt {
-            cmd.arg("--name").arg(n);
+
+        // Match Nix's default `builtins.fetchurl` store name: URL path basename (stripped of query).
+        let derived_name = name_opt.clone().unwrap_or_else(|| {
+            let without_query = url.split(['?', '#']).next().unwrap_or(&url);
+            let raw = without_query
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("source");
+            crate::nar::store_name_for_path(Path::new(raw), None)
+        });
+        let pinned_hash = sha_opt
+            .as_deref()
+            .and_then(|s| crate::nar::normalize_fod_hash(s, Some("sha256")).ok());
+
+        // Tier 0 & Tier 1: zero-subprocess fast path when `sha256` is pinned and already in
+        // `/nix/store/<hash>-<name>` or `<cache_dir>/flake-sources/<hash>-<name>`!
+        if let Some((ref algo, ref hex)) = pinned_hash {
+            let inner = sha256_hex(format!("fixed:out:{algo}:{hex}:").as_bytes());
+            let candidate = make_store_path("/nix/store", "output:out", &inner, &derived_name);
+            if !crate::flake::no_nix_mode() && Path::new(&candidate).exists() {
+                if let Some(ref mut vfs) = self.vfs_trace {
+                    vfs.record_immutable_store_file(Path::new(&candidate));
+                }
+                let sid = self.interner.intern(&candidate);
+                let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+                return Ok(self.heap.make_string(sid, ctx));
+            }
+            if algo == "sha256"
+                && let Some(base) = candidate.strip_prefix("/nix/store/")
+            {
+                let cached = self.config.flake_sources_dir().join(base);
+                if cached.is_file() {
+                    self.mount_virtual_store_file(candidate.clone(), cached.clone());
+                    self.pending_store_paths.insert(
+                        candidate.clone(),
+                        crate::daemon::PendingStorePath {
+                            fs_path: cached,
+                            name: derived_name.clone(),
+                            allowed_files: None,
+                            recursive: false,
+                        },
+                    );
+                    if let Some(ref mut vfs) = self.vfs_trace {
+                        vfs.record_immutable_store_file(Path::new(&candidate));
+                    }
+                    let sid = self.interner.intern(&candidate);
+                    let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+                    return Ok(self.heap.make_string(sid, ctx));
+                }
+            }
         }
-        cmd.arg(&url);
-        if let Some(ref s) = sha_opt {
-            cmd.arg(s);
-        }
-        let out = cmd.output().map_err(|e| {
-            EvalError::runtime(
-                RuntimeErrorKind::IoError,
-                format!("builtins.fetchurl failed for '{url}': {e}"),
-                source_id,
+
+        // Tier 2: fast direct curl + SHA-256 verify into `<cache_dir>/flake-sources/`,
+        // falling back to `nix-prefetch-url` for non-sha256 algorithms or if `curl` fails.
+        let can_direct_sha256 = pinned_hash
+            .as_ref()
+            .is_none_or(|(algo, _)| algo == "sha256");
+        let store_path = if can_direct_sha256 {
+            let exp_hex = pinned_hash.as_ref().map(|(_, h)| h.as_str());
+            match crate::flake::fetch_url_nixless(
+                self,
+                &url,
+                &derived_name,
+                exp_hex,
                 span,
-            )
-        })?;
-        if !out.status.success() {
-            return Err(EvalError::runtime(
-                RuntimeErrorKind::IoError,
-                format!(
-                    "builtins.fetchurl failed for '{url}': {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
                 source_id,
-                span,
-            ));
+            ) {
+                Ok(sp) => sp,
+                Err(direct_err) => {
+                    if !crate::flake::nix_store_usable() {
+                        return Err(direct_err);
+                    }
+                    let t0 = std::time::Instant::now();
+                    let mut cmd = std::process::Command::new("nix-prefetch-url");
+                    cmd.arg("--print-path");
+                    if let Some(ref n) = name_opt {
+                        cmd.arg("--name").arg(n);
+                    }
+                    cmd.arg(&url);
+                    if let Some(ref s) = sha_opt {
+                        cmd.arg(s);
+                    }
+                    let out = cmd.output().map_err(|_| direct_err.clone())?;
+                    self.profile.fetch_ns += t0.elapsed().as_nanos() as u64;
+                    self.profile.fetch_calls += 1;
+                    if !out.status.success() {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!(
+                                "builtins.fetchurl failed for '{url}': {}",
+                                String::from_utf8_lossy(&out.stderr).trim()
+                            ),
+                            source_id,
+                            span,
+                        ));
+                    }
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    stdout.lines().last().unwrap_or("").trim().to_owned()
+                }
+            }
+        } else {
+            let t0 = std::time::Instant::now();
+            let mut cmd = std::process::Command::new("nix-prefetch-url");
+            cmd.arg("--print-path");
+            if let Some(ref n) = name_opt {
+                cmd.arg("--name").arg(n);
+            }
+            cmd.arg(&url);
+            if let Some(ref s) = sha_opt {
+                cmd.arg(s);
+            }
+            let out = cmd.output().map_err(|e| {
+                EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("builtins.fetchurl failed for '{url}': {e}"),
+                    source_id,
+                    span,
+                )
+            })?;
+            self.profile.fetch_ns += t0.elapsed().as_nanos() as u64;
+            self.profile.fetch_calls += 1;
+            if !out.status.success() {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!(
+                        "builtins.fetchurl failed for '{url}': {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                    source_id,
+                    span,
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.lines().last().unwrap_or("").trim().to_owned()
+        };
+        if let Some(ref mut vfs) = self.vfs_trace {
+            vfs.record_immutable_store_file(Path::new(&store_path));
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let store_path = stdout.lines().last().unwrap_or("").trim().to_owned();
         let sid = self.interner.intern(&store_path);
         let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
         Ok(self.heap.make_string(sid, ctx))

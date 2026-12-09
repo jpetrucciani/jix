@@ -498,7 +498,7 @@ fn push_via_daemon(
         let out_path = &missing_local[0];
         let name = store_path_name(out_path);
         remote
-            .add_path_to_store(name, Path::new(out_path), None)
+            .add_path_to_store(name, Path::new(out_path), None, true)
             .map_err(|e| format!("failed uploading '{out_path}' to '{to_store}': {e}"))?;
         uploaded = 1;
     } else if missing_local.len() > 1 {
@@ -515,7 +515,7 @@ fn push_via_daemon(
                 for out_path in batch {
                     let name = store_path_name(out_path);
                     client
-                        .add_path_to_store(name, Path::new(out_path), None)
+                        .add_path_to_store(name, Path::new(out_path), None, true)
                         .map_err(|e| {
                             format!("failed uploading '{out_path}' to '{to_store}': {e}")
                         })?;

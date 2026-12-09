@@ -128,6 +128,8 @@ pub enum BuiltinId {
     FetchUrl = 116,
     ParseFlakeRef = 117,
     FlakeRefToString = 118,
+    /// Internal-only builtin backing lazy `flake.lock` input thunks (never exposed in `builtins`).
+    LazyFlakeInput = 120,
 }
 
 impl BuiltinId {
@@ -244,6 +246,9 @@ impl BuiltinId {
         if raw == Self::Derivation as u16 {
             return Some(Self::Derivation);
         }
+        if raw == Self::LazyFlakeInput as u16 {
+            return Some(Self::LazyFlakeInput);
+        }
         Self::ALL.iter().copied().find(|&b| b as u16 == raw)
     }
 
@@ -356,6 +361,7 @@ impl BuiltinId {
             Self::FetchUrl => "fetchurl",
             Self::ParseFlakeRef => "parseFlakeRef",
             Self::FlakeRefToString => "flakeRefToString",
+            Self::LazyFlakeInput => "<lazy-flake-input>",
         }
     }
 
@@ -420,7 +426,8 @@ impl BuiltinId {
             | Self::FetchTree
             | Self::FetchUrl
             | Self::ParseFlakeRef
-            | Self::FlakeRefToString => 1,
+            | Self::FlakeRefToString
+            | Self::LazyFlakeInput => 1,
 
             Self::Add
             | Self::Sub

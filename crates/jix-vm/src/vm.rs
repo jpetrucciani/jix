@@ -39,6 +39,7 @@ const BUILTIN_LUT: [Option<BuiltinId>; 128] = {
         i += 1;
     }
     lut[BuiltinId::Derivation as usize] = Some(BuiltinId::Derivation);
+    lut[BuiltinId::LazyFlakeInput as usize] = Some(BuiltinId::LazyFlakeInput);
     lut
 };
 
@@ -143,6 +144,8 @@ pub struct VmProfile {
     pub readdir_ns: u64,
     pub drv_calls: u32,
     pub drv_ns: u64,
+    pub fetch_calls: u32,
+    pub fetch_ns: u64,
     pub update_calls: u32,
     pub update_ns: u64,
     pub l15_bc_hits: u32,
@@ -249,11 +252,13 @@ impl WellKnownSyms {
 /// directly by `jix` without requiring `/nix/store` or `nix-daemon` (Nix-less flake eval).
 #[derive(Clone, Debug)]
 pub struct VirtualStoreMount {
-    /// Canonical host directory backing this store root (e.g. `<cache_dir>/flake-sources/<hash>-source`).
+    /// Canonical host directory or file backing this store root (e.g. `<cache_dir>/flake-sources/<hash>-source`).
     pub host_root: PathBuf,
     /// Pre-verified lowercase SHA-256 NAR hex digest, when known (avoids re-hashing 200 MB trees
     /// on `"${pkgs.path}"`).
     pub nar_sha256_hex: Option<String>,
+    /// `true` for recursive NAR trees (`fixed:r:sha256`), `false` for flat files (`fixed:sha256`, e.g. `fetchurl`).
+    pub recursive: bool,
 }
 
 /// Register-based Nix bytecode VM with flat IC table, VFS tracing, and
@@ -311,6 +316,10 @@ pub struct Vm {
     compiler_scratch: CompilerScratch,
     /// Cache of evaluated flakes by canonical directory path.
     pub(crate) flake_cache: FxHashMap<PathBuf, Value>,
+    /// Loaded `flake.lock` registries backing lazy per-input thunks (`BuiltinId::LazyFlakeInput`).
+    pub(crate) flake_locks: Vec<crate::flake::FlakeLockState>,
+    /// Current nesting depth of `exec_derivation_strict` (prevents double-counting `profile.drv_ns`).
+    pub(crate) drv_depth: u32,
     /// CLI `--override-input <name> <flake-ref>` overrides.
     pub flake_input_overrides: BTreeMap<String, String>,
     /// Optional lexical `scopedImport` global overrides attached per-chunk (zero overhead when empty).
@@ -430,6 +439,8 @@ impl Vm {
             canon_path_cache: FxHashMap::default(),
             compiler_scratch: CompilerScratch::new(),
             flake_cache: FxHashMap::default(),
+            flake_locks: Vec::new(),
+            drv_depth: 0,
             flake_input_overrides: BTreeMap::new(),
             chunk_scopes: Vec::new(),
             attrset_origins: Vec::new(),
@@ -574,6 +585,7 @@ impl Vm {
         self.profiler = None;
         self.debug_frames.clear();
         self.last_debug_trace.clear();
+        self.drv_depth = 0;
         self.profile = VmProfile::default();
         self.import_cache.retain(|p, _| {
             is_immutable_store_path(p) || p.to_str().is_some_and(|s| s.starts_with("<nix/"))
@@ -684,8 +696,38 @@ impl Vm {
             VirtualStoreMount {
                 host_root: canon_host,
                 nar_sha256_hex,
+                recursive: true,
             },
         );
+    }
+
+    /// Mount a verified flat-hashed `/nix/store/<hash>-<name>` file backed by a local host file
+    /// (e.g. `<cache_dir>/flake-sources/<hash>-<name>` from `builtins.fetchurl`).
+    pub fn mount_virtual_store_file(&mut self, store_root: String, host_file: PathBuf) {
+        let canon_host = host_file.canonicalize().unwrap_or(host_file);
+        self.virtual_store_mounts.insert(
+            store_root,
+            VirtualStoreMount {
+                host_root: canon_host,
+                nar_sha256_hex: None,
+                recursive: false,
+            },
+        );
+    }
+
+    /// Allocate a lazy thunk that evaluates locked `flake.lock` node `(lock_id, node_idx)` on
+    /// first force (matching upstream Nix's lazy flake inputs so unused inputs are never fetched).
+    pub(crate) fn make_lazy_flake_input_thunk(&mut self, lock_id: usize, node_idx: usize) -> Value {
+        let encoded = ((lock_id as i64) << 24) | ((node_idx as i64) & 0x00ff_ffff);
+        let tid = self.heap.alloc_thunk(
+            self.call1_thunk_chunk,
+            &[
+                Value::builtin(BuiltinId::LazyFlakeInput as u16),
+                Value::int_inline(encoded),
+            ],
+            &[],
+        );
+        Value::thunk(tid)
     }
 
     /// Transparently remap a virtual `/nix/store/<hash>-<name>[/subpath]` path to its backing
@@ -4148,6 +4190,7 @@ impl Vm {
                     fs_path: host_path,
                     name: store_name,
                     allowed_files: None,
+                    recursive: true,
                 },
             );
             computed
@@ -4188,6 +4231,7 @@ impl Vm {
                 fs_path: host_path,
                 name: store_name,
                 allowed_files: Some(allowed),
+                recursive: true,
             },
         );
         let sid = self.interner.intern(&store_path);
@@ -5369,6 +5413,111 @@ mod tests {
             format!("\"{}\"", parsed["drvPath"].as_str().unwrap()),
             native_drv,
             "virtual store mount .drv hash must match native evaluation byte-for-byte!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flat_builtins_path_registers_non_recursive_pending_store_path() {
+        let dir = std::env::temp_dir().join(format!("jix-flat-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let patch = dir.join("fix.patch");
+        std::fs::write(&patch, "--- a/x\n+++ b/x\n+ok\n").unwrap();
+
+        let mut vm = Vm::new();
+        let val = vm
+            .eval_str(&format!(
+                r#"builtins.path {{ path = {}; name = "fix.patch"; recursive = false; }}"#,
+                patch.display()
+            ))
+            .unwrap();
+        let (sid, ctx) = vm.heap.get_string(val).unwrap();
+        let store_path = vm.interner.resolve(sid).to_owned();
+        assert!(store_path.starts_with("/nix/store/"));
+        assert!(store_path.ends_with("-fix.patch"));
+        assert_ne!(ctx, 0, "flat builtins.path must carry plain string context");
+
+        let pending = vm.pending_store_paths.get(&store_path).expect(
+            "flat builtins.path must be registered in pending_store_paths for nix-daemon upload",
+        );
+        assert!(
+            !pending.recursive,
+            "flat builtins.path must set recursive = false"
+        );
+        assert_eq!(pending.name, "fix.patch");
+        assert_eq!(pending.fs_path, patch);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_flake_lock_skips_unused_inputs() {
+        let dir = std::env::temp_dir().join(format!("jix-lazy-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let used_dir = dir.join("used-input");
+        let root_dir = dir.join("root-flake");
+        std::fs::create_dir_all(&used_dir).unwrap();
+        std::fs::create_dir_all(&root_dir).unwrap();
+
+        std::fs::write(used_dir.join("value.nix"), "12345\n").unwrap();
+        std::fs::write(
+            root_dir.join("flake.nix"),
+            r#"{
+              inputs = {
+                used = { url = "path:../used-input"; flake = false; };
+                unused = { url = "github:invalid-owner/definitely-not-fetched"; flake = false; };
+              };
+              outputs = { self, used, ... }: {
+                answer = import "${used}/value.nix";
+              };
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root_dir.join("flake.lock"),
+            serde_json::json!({
+                "nodes": {
+                    "root": {
+                        "inputs": {
+                            "used": "used",
+                            "unused": "unused"
+                        }
+                    },
+                    "used": {
+                        "flake": false,
+                        "locked": {
+                            "type": "path",
+                            "path": used_dir.to_string_lossy()
+                        }
+                    },
+                    "unused": {
+                        "flake": false,
+                        "locked": {
+                            "type": "github",
+                            "owner": "invalid-owner",
+                            "repo": "definitely-not-fetched",
+                            "rev": "0000000000000000000000000000000000000000",
+                            "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                        }
+                    }
+                },
+                "root": "root",
+                "version": 7
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut vm = Vm::new();
+        let inst = crate::flake::parse_installable(&format!("path:{}#answer", root_dir.display()))
+            .unwrap();
+        let val = crate::flake::eval_installable(&mut vm, &inst, false).unwrap();
+        assert_eq!(val.as_inline_int(), Some(12345));
+        assert_eq!(
+            vm.profile.fetch_calls, 0,
+            "unused flake.lock inputs must NEVER trigger fetches"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

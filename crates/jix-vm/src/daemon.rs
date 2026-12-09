@@ -138,6 +138,9 @@ pub struct PendingStorePath {
     pub fs_path: PathBuf,
     pub name: String,
     pub allowed_files: Option<BTreeSet<PathBuf>>,
+    /// `true` for recursive NAR hashing (`fixed:r:sha256`, default), `false` for flat-file
+    /// hashing (`fixed:sha256`, e.g. `builtins.path { recursive = false; }` / `builtins.fetchurl`).
+    pub recursive: bool,
 }
 
 /// Result of building a derivation through `nix-daemon`.
@@ -549,27 +552,41 @@ impl NixDaemonClient {
         self.r_string()
     }
 
-    /// Upload a local file/directory (optionally filtered) as a canonical NAR stream via
-    /// `wopAddToStore (7)` (`fixed:r:sha256`, framed source).
+    /// Upload a local file/directory (optionally filtered) via `wopAddToStore (7)`:
+    /// - `recursive == true`: sends `"fixed:r:sha256"` with a canonical NAR framed stream.
+    /// - `recursive == false`: sends `"fixed:sha256"` with the raw flat file bytes framed stream
+    ///   (`builtins.path { recursive = false; }` / `builtins.fetchurl`).
     pub fn add_path_to_store(
         &mut self,
         name: &str,
         fs_path: &Path,
         allowed: Option<&BTreeSet<PathBuf>>,
+        recursive: bool,
     ) -> Result<String, String> {
-        // Stream NAR into framed chunks directly to the daemon socket (zero temp files!).
-        let mut nar_buf = Vec::with_capacity(4096);
-        write_nar_filtered(&mut nar_buf, fs_path, allowed)
-            .map_err(|e| format!("failed to serialize NAR for '{}': {e}", fs_path.display()))?;
+        let payload = if recursive {
+            let mut nar_buf = Vec::with_capacity(4096);
+            write_nar_filtered(&mut nar_buf, fs_path, allowed)
+                .map_err(|e| format!("failed to serialize NAR for '{}': {e}", fs_path.display()))?;
+            nar_buf
+        } else {
+            std::fs::read(fs_path)
+                .map_err(|e| format!("failed to read flat file '{}': {e}", fs_path.display()))?
+        };
+
+        let ca_method = if recursive {
+            "fixed:r:sha256"
+        } else {
+            "fixed:sha256"
+        };
 
         self.w_u64(WOP_ADD_TO_STORE)?;
         self.w_str(name)?;
-        self.w_str("fixed:r:sha256")?;
+        self.w_str(ca_method)?;
         self.w_strings(&[])?; // refs
         self.w_u64(0)?; // repair = false
 
         // Framed source: chunks of (u64 len, raw bytes without padding), terminated by 0u64.
-        for chunk in nar_buf.chunks(65_536) {
+        for chunk in payload.chunks(65_536) {
             self.w_u64(chunk.len() as u64)?;
             self.writer
                 .write_all(chunk)
@@ -1666,6 +1683,41 @@ pub(crate) fn try_query_store_nar_hash_hex(store_path: &str) -> Option<String> {
     client.query_path_nar_hash_hex(store_path).ok().flatten()
 }
 
+fn ensure_pending_ref(
+    vm: &Vm,
+    client: &mut NixDaemonClient,
+    store_ref: &str,
+    srcs_uploaded: &mut usize,
+) -> Result<(), String> {
+    if let Some(tf) = vm.pending_text_files.get(store_ref) {
+        if !client.is_valid_path(&tf.store_path)? {
+            let _ = client.add_text_to_store(&tf.name, &tf.content, &tf.refs)?;
+            *srcs_uploaded += 1;
+        }
+    } else if let Some(sp) = vm.pending_store_paths.get(store_ref) {
+        if !client.is_valid_path(store_ref)? {
+            let _ = client.add_path_to_store(
+                &sp.name,
+                &sp.fs_path,
+                sp.allowed_files.as_ref(),
+                sp.recursive,
+            )?;
+            *srcs_uploaded += 1;
+        }
+    } else if let Some(mount) = vm.virtual_store_mounts.get(store_ref)
+        && !client.is_valid_path(store_ref)?
+    {
+        // Extract `<name>` from `/nix/store/<32-char-nix32>-<name>`
+        let name = store_ref
+            .strip_prefix("/nix/store/")
+            .and_then(|rest| rest.get(33..))
+            .unwrap_or("source");
+        let _ = client.add_path_to_store(name, &mount.host_root, None, mount.recursive)?;
+        *srcs_uploaded += 1;
+    }
+    Ok(())
+}
+
 /// Materialize any missing local `inputSrcs`, `builtins.toFile` texts, and `.drv` ATerms
 /// into `/nix/store` via `nix-daemon` (local or remote `ssh-ng://`) and realize `output`.
 pub fn build_derivation_via_daemon(
@@ -1723,20 +1775,9 @@ pub fn build_derivation_with_store(
             ));
         };
 
-        // Upload any missing referenced `builtins.toFile` or local NAR `inputSrcs` first!
+        // Upload any missing referenced `builtins.toFile`, local NAR/flat `inputSrcs`, or virtual store mounts first!
         for r in &pending.refs {
-            if let Some(tf) = vm.pending_text_files.get(r) {
-                if !client.is_valid_path(&tf.store_path)? {
-                    let _ = client.add_text_to_store(&tf.name, &tf.content, &tf.refs)?;
-                    *srcs_uploaded += 1;
-                }
-            } else if let Some(sp) = vm.pending_store_paths.get(r)
-                && !client.is_valid_path(r)?
-            {
-                let _ =
-                    client.add_path_to_store(&sp.name, &sp.fs_path, sp.allowed_files.as_ref())?;
-                *srcs_uploaded += 1;
-            }
+            ensure_pending_ref(vm, client, r, srcs_uploaded)?;
         }
 
         // Recursively upload any missing child derivations first (post-order topological upload).
@@ -1836,21 +1877,7 @@ pub fn build_derivations_with_store(
                 ));
             };
             for r in &pending.refs {
-                if let Some(tf) = vm.pending_text_files.get(r) {
-                    if !client.is_valid_path(&tf.store_path)? {
-                        let _ = client.add_text_to_store(&tf.name, &tf.content, &tf.refs)?;
-                        *srcs_uploaded += 1;
-                    }
-                } else if let Some(sp) = vm.pending_store_paths.get(r)
-                    && !client.is_valid_path(r)?
-                {
-                    let _ = client.add_path_to_store(
-                        &sp.name,
-                        &sp.fs_path,
-                        sp.allowed_files.as_ref(),
-                    )?;
-                    *srcs_uploaded += 1;
-                }
+                ensure_pending_ref(vm, client, r, srcs_uploaded)?;
             }
             for child in &pending.input_drvs {
                 ensure_drv_multi(vm, client, child, visited, drvs_uploaded, srcs_uploaded)?;
@@ -1923,17 +1950,9 @@ pub fn dry_run_derivations_with_store(
                 "derivation '{drv_path}' is not in /nix/store and was not recorded by evaluator"
             ));
         };
+        let mut ignored_srcs = 0usize;
         for r in &pending.refs {
-            if let Some(tf) = vm.pending_text_files.get(r) {
-                if !client.is_valid_path(&tf.store_path)? {
-                    let _ = client.add_text_to_store(&tf.name, &tf.content, &tf.refs)?;
-                }
-            } else if let Some(sp) = vm.pending_store_paths.get(r)
-                && !client.is_valid_path(r)?
-            {
-                let _ =
-                    client.add_path_to_store(&sp.name, &sp.fs_path, sp.allowed_files.as_ref())?;
-            }
+            ensure_pending_ref(vm, client, r, &mut ignored_srcs)?;
         }
         for child in &pending.input_drvs {
             ensure_drv_for_query(vm, client, child, visited)?;

@@ -4,6 +4,23 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-08
+
+### Added
+
+- **Lazy `flake.lock` Inputs & Direct Cold-CI Fetching** (`crates/jix-vm/src/flake.rs`, `crates/jix-vm/src/builtins.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-vm/src/vm.rs`):
+  - Locked `flake.lock` inputs (both root and transitive sub-flake inputs) are now wrapped in lazy thunks (`BuiltinId::LazyFlakeInput`), matching upstream Nix so unused inputs (e.g. `home-manager`, `nixos-hardware`, `nix-darwin`, or secondary `nixpkgs` pins) are never fetched or evaluated.
+  - Added Tier 0 (`/nix/store/<hash>-<name>`) and Tier 1 (`<cache_dir>/flake-sources/<hash>-<name>`) zero-subprocess fast paths plus direct `curl` + SHA-256 verification to `builtins.fetchurl`, eliminating redundant `nix-prefetch-url` subprocesses on both warm and cold stores.
+  - Preferred direct `curl` + `tar` + NAR-verified fetching into `<cache_dir>/flake-sources/` before falling back to `nix flake prefetch` / `nix-prefetch-url`, cutting cold Linux/macOS CI startup overhead and caching fetched inputs automatically inside `~/.cache/jix/flake-sources/`.
+
+### Fixed
+
+- **Upload Flat `builtins.path { recursive = false; ... }` & `builtins.fetchurl` Paths to `nix-daemon`** (`crates/jix-vm/src/daemon.rs`, `crates/jix-vm/src/exec_builtin.rs`):
+  - Registered flat-hashed `builtins.path { recursive = false; }` (and direct `builtins.fetchurl`) store paths in `pending_store_paths` (`recursive: false`) and updated `NixDaemonClient::add_path_to_store` (`wopAddToStore (7)`) to stream raw flat file bytes with `"fixed:sha256"` (and canonical NAR streams with `"fixed:r:sha256"` for recursive paths), fixing `jix build` / `jix run` on cold `/nix/store` for derivations referencing flat patch files (e.g. `nix2container` / `foundry`).
+  - Also taught `ensure_pending_ref` to upload missing `virtual_store_mounts` inputs during `jix build` / `jix run` / `--dry-run`.
+- **Accurate Non-Overlapping `drv` & `fetch` Stats (`--stats`)** (`crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-cli/src/main.rs`):
+  - Stopped double-counting nested recursive `derivationStrict` calls in `profile.drv_ns` (`drv_depth` guard) and added dedicated `fetch=<ms>(<count>)` reporting so `--stats` clearly separates derivation evaluation time from network/prefetch wait.
+
 ## [0.2.3] - 2026-12-08
 
 ### Added

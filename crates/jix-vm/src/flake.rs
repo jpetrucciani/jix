@@ -574,7 +574,7 @@ fn fetch_git_to_virtual_store(
     Ok((store_path, actual_hex))
 }
 
-/// Public helper for `builtins.fetchTarball` Nix-less fallback (`exec_builtin.rs`).
+/// Public helper for `builtins.fetchTarball` direct/Nix-less fetching (`exec_builtin.rs`).
 pub(crate) fn fetch_tarball_nixless(
     vm: &mut Vm,
     url: &str,
@@ -583,6 +583,7 @@ pub(crate) fn fetch_tarball_nixless(
     span: Span,
     source_id: SourceId,
 ) -> Result<String, EvalError> {
+    let t0 = std::time::Instant::now();
     let (store_path, _hex) = fetch_and_unpack_archive_to_virtual_store(
         vm,
         url,
@@ -592,6 +593,169 @@ pub(crate) fn fetch_tarball_nixless(
         span,
         source_id,
     )?;
+    vm.profile.fetch_ns += t0.elapsed().as_nanos() as u64;
+    vm.profile.fetch_calls += 1;
+    if let Some(mount) = vm.virtual_store_mounts.get(&store_path) {
+        vm.pending_store_paths.insert(
+            store_path.clone(),
+            crate::daemon::PendingStorePath {
+                fs_path: mount.host_root.clone(),
+                name: name.to_owned(),
+                allowed_files: None,
+                recursive: true,
+            },
+        );
+    }
+    Ok(store_path)
+}
+
+/// Public helper for `builtins.fetchurl` direct/Nix-less fetching (`exec_builtin.rs`).
+/// Downloads a single file with `curl`, verifies its flat SHA-256 hash (when pinned), stores it
+/// atomically under `<cache_dir>/flake-sources/<store_basename>`, mounts virtually, and registers
+/// it in `vm.pending_store_paths` (`recursive: false`) so `jix build` / `jix run` can upload it
+/// to `nix-daemon` via `wopAddToStore` (`fixed:sha256`) if needed.
+pub(crate) fn fetch_url_nixless(
+    vm: &mut Vm,
+    url: &str,
+    name: &str,
+    expected_sha256_hex: Option<&str>,
+    span: Span,
+    source_id: SourceId,
+) -> Result<String, EvalError> {
+    let sources_dir = vm.config.flake_sources_dir();
+    std::fs::create_dir_all(&sources_dir).map_err(|e| {
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!(
+                "cannot create flake source cache directory '{}': {e}",
+                sources_dir.display()
+            ),
+            source_id,
+            span,
+        )
+    })?;
+
+    let flat_store_path = |hex: &str| {
+        let inner = crate::builtins::sha256_hex(format!("fixed:out:sha256:{hex}:").as_bytes());
+        crate::builtins::make_store_path("/nix/store", "output:out", &inner, name)
+    };
+
+    if let Some(exp_hex) = expected_sha256_hex {
+        let candidate = flat_store_path(exp_hex);
+        if let Some(base) = candidate.strip_prefix("/nix/store/") {
+            let cached = sources_dir.join(base);
+            if cached.is_file() {
+                vm.mount_virtual_store_file(candidate.clone(), cached.clone());
+                vm.pending_store_paths.insert(
+                    candidate.clone(),
+                    crate::daemon::PendingStorePath {
+                        fs_path: cached,
+                        name: name.to_owned(),
+                        allowed_files: None,
+                        recursive: false,
+                    },
+                );
+                return Ok(candidate);
+            }
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let seq = NIXLESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_file = sources_dir.join(format!(".tmp-url-{}-{seq}", std::process::id()));
+    let curl_out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "1",
+            "-H",
+            concat!("User-Agent: jix/", env!("CARGO_PKG_VERSION")),
+        ])
+        .arg("-o")
+        .arg(&tmp_file)
+        .arg(url)
+        .output()
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_file);
+            EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!("failed to invoke `curl` to fetch '{url}': {e}"),
+                source_id,
+                span,
+            )
+        })?;
+    vm.profile.fetch_ns += t0.elapsed().as_nanos() as u64;
+    vm.profile.fetch_calls += 1;
+
+    if !curl_out.status.success() {
+        let stderr = String::from_utf8_lossy(&curl_out.stderr);
+        let _ = std::fs::remove_file(&tmp_file);
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("failed to download '{url}': {}", stderr.trim()),
+            source_id,
+            span,
+        ));
+    }
+
+    let bytes = std::fs::read(&tmp_file).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_file);
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("failed to read downloaded file for '{url}': {e}"),
+            source_id,
+            span,
+        )
+    })?;
+    let actual_hex = crate::builtins::sha256_hex(&bytes);
+    if let Some(exp_hex) = expected_sha256_hex
+        && actual_hex != exp_hex
+    {
+        let _ = std::fs::remove_file(&tmp_file);
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::Other,
+            format!(
+                "hash mismatch for '{url}': expected sha256:{exp_hex}, got sha256:{actual_hex}"
+            ),
+            source_id,
+            span,
+        ));
+    }
+
+    let store_path = flat_store_path(&actual_hex);
+    let base_name = store_path
+        .strip_prefix("/nix/store/")
+        .unwrap_or(&store_path);
+    let final_file = sources_dir.join(base_name);
+    if !final_file.exists()
+        && let Err(e) = std::fs::rename(&tmp_file, &final_file)
+        && !final_file.exists()
+    {
+        let _ = std::fs::remove_file(&tmp_file);
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!(
+                "failed to commit downloaded file to '{}': {e}",
+                final_file.display()
+            ),
+            source_id,
+            span,
+        ));
+    }
+    let _ = std::fs::remove_file(&tmp_file);
+
+    vm.mount_virtual_store_file(store_path.clone(), final_file.clone());
+    vm.pending_store_paths.insert(
+        store_path.clone(),
+        crate::daemon::PendingStorePath {
+            fs_path: final_file,
+            name: name.to_owned(),
+            allowed_files: None,
+            recursive: false,
+        },
+    );
     Ok(store_path)
 }
 
@@ -1224,34 +1388,90 @@ fn resolve_lock_node_name<'a>(lock: &'a FlakeLock, input_ref: &'a LockInputRef) 
     }
 }
 
-fn eval_locked_node(
+/// Stored `flake.lock` state backing lazy per-input thunks (`BuiltinId::LazyFlakeInput`).
+///
+/// Matches upstream Nix's lazy flake input semantics: locked inputs are ONLY fetched and
+/// evaluated when `outputs` actually forces them, avoiding unnecessary network/prefetch work
+/// for unused inputs (e.g. `home-manager`, `nixos-hardware`, or a secondary `nixpkgs` pin).
+pub(crate) struct FlakeLockState {
+    lock: FlakeLock,
+    node_names: Vec<String>,
+    node_indices: BTreeMap<String, usize>,
+    node_cache: BTreeMap<String, Value>,
+}
+
+impl FlakeLockState {
+    fn new(lock: FlakeLock) -> Self {
+        let mut node_names = Vec::with_capacity(lock.nodes.len());
+        let mut node_indices = BTreeMap::new();
+        for (idx, name) in lock.nodes.keys().enumerate() {
+            node_names.push(name.clone());
+            node_indices.insert(name.clone(), idx);
+        }
+        Self {
+            lock,
+            node_names,
+            node_indices,
+            node_cache: BTreeMap::new(),
+        }
+    }
+}
+
+/// Evaluate a single locked `flake.lock` node on demand when its lazy input thunk is forced.
+pub(crate) fn eval_locked_node_by_id(
     vm: &mut Vm,
-    lock: &FlakeLock,
-    node_name: &str,
-    node_cache: &mut BTreeMap<String, Value>,
+    lock_id: usize,
+    node_idx: usize,
     span: Span,
     source_id: SourceId,
 ) -> Result<Value, EvalError> {
-    if let Some(&cached) = node_cache.get(node_name) {
-        return Ok(cached);
-    }
-
-    let node = lock.nodes.get(node_name).ok_or_else(|| {
-        EvalError::runtime(
-            RuntimeErrorKind::Other,
-            format!("missing flake.lock node '{node_name}'"),
-            source_id,
-            span,
-        )
-    })?;
-    let locked = node.locked.as_ref().ok_or_else(|| {
-        EvalError::runtime(
-            RuntimeErrorKind::Other,
-            format!("flake.lock node '{node_name}' has no locked entry"),
-            source_id,
-            span,
-        )
-    })?;
+    let (node_name, cached_opt, locked, is_flake, sub_input_specs) = {
+        let state = vm.flake_locks.get(lock_id).ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::Other,
+                format!("invalid flake lock id {lock_id}"),
+                source_id,
+                span,
+            )
+        })?;
+        let node_name = state.node_names.get(node_idx).cloned().ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::Other,
+                format!("invalid flake lock node index {node_idx}"),
+                source_id,
+                span,
+            )
+        })?;
+        if let Some(&cached) = state.node_cache.get(&node_name) {
+            return Ok(cached);
+        }
+        let node = state.lock.nodes.get(&node_name).ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::Other,
+                format!("missing flake.lock node '{node_name}'"),
+                source_id,
+                span,
+            )
+        })?;
+        let locked = node.locked.clone().ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::Other,
+                format!("flake.lock node '{node_name}' has no locked entry"),
+                source_id,
+                span,
+            )
+        })?;
+        let mut sub_specs = Vec::with_capacity(node.inputs.len());
+        for (inp_name, inp_ref) in &node.inputs {
+            if let Some(target_name) = resolve_lock_node_name(&state.lock, inp_ref)
+                && let Some(&target_idx) = state.node_indices.get(target_name)
+            {
+                sub_specs.push((inp_name.clone(), target_idx));
+            }
+        }
+        (node_name, None::<Value>, locked, node.flake, sub_specs)
+    };
+    let _ = cached_opt;
 
     // Tier 0 & Tier 1: zero-subprocess lookup from `/nix/store/<narHash>-source` or
     // `<cache_dir>/flake-sources/<narHash>-source` (virtual store mount).
@@ -1267,38 +1487,47 @@ fn eval_locked_node(
             )
         })?;
         resolve_local_dir(Path::new(p), &format!("path:{p}"), span, source_id)?
-    } else if !nix_store_usable() {
-        if let Some(fetched) = locked.fetch_nixless(vm, span, source_id)? {
-            fetched
-        } else {
-            return Err(EvalError::runtime(
-                RuntimeErrorKind::Other,
-                format!(
-                    "unsupported flake.lock input type '{}' for Nix-less evaluation of node '{node_name}'",
-                    locked.kind
-                ),
-                source_id,
-                span,
-            ));
-        }
     } else {
-        let url = locked.to_flake_url().ok_or_else(|| {
-            EvalError::runtime(
-                RuntimeErrorKind::Other,
-                format!(
-                    "unsupported flake.lock input type '{}' for node '{node_name}'",
-                    locked.kind
-                ),
-                source_id,
-                span,
-            )
-        })?;
-        match resolve_flake_source(vm, &url, span, source_id) {
-            Ok(src) => src,
-            Err(nix_err) => match locked.fetch_nixless(vm, span, source_id) {
-                Ok(Some(src)) => src,
-                _ => return Err(nix_err),
-            },
+        // Tier 2: fast direct curl+tar+NAR-verify fetch into `<cache_dir>/flake-sources/`
+        // (avoids per-input `nix flake prefetch` startup & daemon overhead on cold Linux/macOS CI
+        // runners, and caches automatically across runs in `~/.cache/jix/flake-sources/`!).
+        let t_fetch = std::time::Instant::now();
+        let direct = locked.fetch_nixless(vm, span, source_id);
+        match direct {
+            Ok(Some(fetched)) => {
+                vm.profile.fetch_ns += t_fetch.elapsed().as_nanos() as u64;
+                vm.profile.fetch_calls += 1;
+                fetched
+            }
+            Ok(None) | Err(_) if nix_store_usable() => {
+                let url = locked.to_flake_url().ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!(
+                            "unsupported flake.lock input type '{}' for node '{node_name}'",
+                            locked.kind
+                        ),
+                        source_id,
+                        span,
+                    )
+                })?;
+                let res = resolve_flake_source(vm, &url, span, source_id)?;
+                vm.profile.fetch_ns += t_fetch.elapsed().as_nanos() as u64;
+                vm.profile.fetch_calls += 1;
+                res
+            }
+            Ok(None) => {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::Other,
+                    format!(
+                        "unsupported flake.lock input type '{}' for Nix-less evaluation of node '{node_name}'",
+                        locked.kind
+                    ),
+                    source_id,
+                    span,
+                ));
+            }
+            Err(e) => return Err(e),
         }
     };
     if info.rev.is_none() {
@@ -1313,22 +1542,24 @@ fn eval_locked_node(
         info.last_modified = lm;
     }
 
-    if node.flake == Some(false) {
+    if is_flake == Some(false) {
         let src_val = build_source_info_attrset(vm, &info);
-        node_cache.insert(node_name.to_owned(), src_val);
+        if let Some(state) = vm.flake_locks.get_mut(lock_id) {
+            state.node_cache.insert(node_name, src_val);
+        }
         return Ok(src_val);
     }
 
-    // Recursively evaluate sub-flake with its locked inputs from the root lockfile (memoized!).
-    let mut sub_inputs: Vec<(String, Value)> = Vec::new();
-    for (inp_name, inp_ref) in &node.inputs {
-        if let Some(target_node) = resolve_lock_node_name(lock, inp_ref) {
-            let val = eval_locked_node(vm, lock, target_node, node_cache, span, source_id)?;
-            sub_inputs.push((inp_name.clone(), val));
-        }
+    // Sub-flake inputs are ALSO lazy thunks pointing into the same lockfile (memoized!).
+    let mut sub_inputs: Vec<(String, Value)> = Vec::with_capacity(sub_input_specs.len());
+    for (inp_name, target_idx) in sub_input_specs {
+        let thunk_val = vm.make_lazy_flake_input_thunk(lock_id, target_idx);
+        sub_inputs.push((inp_name, thunk_val));
     }
     let val = eval_flake_dir_with_inputs(vm, &info, Some(sub_inputs), span, source_id)?;
-    node_cache.insert(node_name.to_owned(), val);
+    if let Some(state) = vm.flake_locks.get_mut(lock_id) {
+        state.node_cache.insert(node_name, val);
+    }
     Ok(val)
 }
 
@@ -1461,24 +1692,29 @@ fn eval_flake_dir_with_inputs(
                     span,
                 )
             })?;
-            let mut list = Vec::new();
-            let mut node_cache: BTreeMap<String, Value> = BTreeMap::new();
-            if let Some(root_node) = lock.nodes.get(&lock.root) {
+            let state = FlakeLockState::new(lock);
+            let mut root_specs: Vec<(String, Option<String>, Option<usize>)> = Vec::new();
+            if let Some(root_node) = state.lock.nodes.get(&state.lock.root) {
                 for (inp_name, inp_ref) in &root_node.inputs {
                     if let Some(override_ref) = vm.flake_input_overrides.get(inp_name).cloned() {
-                        let val = eval_flake(vm, &override_ref, span, source_id)?;
-                        list.push((inp_name.clone(), val));
-                    } else if let Some(target_node) = resolve_lock_node_name(&lock, inp_ref) {
-                        let val = eval_locked_node(
-                            vm,
-                            &lock,
-                            target_node,
-                            &mut node_cache,
-                            span,
-                            source_id,
-                        )?;
-                        list.push((inp_name.clone(), val));
+                        root_specs.push((inp_name.clone(), Some(override_ref), None));
+                    } else if let Some(target_node) = resolve_lock_node_name(&state.lock, inp_ref)
+                        && let Some(&target_idx) = state.node_indices.get(target_node)
+                    {
+                        root_specs.push((inp_name.clone(), None, Some(target_idx)));
                     }
+                }
+            }
+            let lock_id = vm.flake_locks.len();
+            vm.flake_locks.push(state);
+            let mut list = Vec::with_capacity(root_specs.len());
+            for (inp_name, override_ref, target_idx) in root_specs {
+                if let Some(ov) = override_ref {
+                    let val = eval_flake(vm, &ov, span, source_id)?;
+                    list.push((inp_name, val));
+                } else if let Some(idx) = target_idx {
+                    let thunk_val = vm.make_lazy_flake_input_thunk(lock_id, idx);
+                    list.push((inp_name, thunk_val));
                 }
             }
             list
