@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
@@ -1273,6 +1274,66 @@ fn is_retryable_http_status(code: &str) -> bool {
     matches!(code, "408" | "429" | "500" | "502" | "503" | "504")
 }
 
+/// RAII temporary file used for `--upload-file` / `--data-binary @<path>` uploads so `curl`
+/// stats the exact length and sends a single native `Content-Length` header without
+/// `Transfer-Encoding: chunked` or stdin pipe `EPIPE` races.
+struct TempUploadFile {
+    path: PathBuf,
+}
+
+impl TempUploadFile {
+    fn write(prefix: &str, bytes: &[u8]) -> Result<Self, String> {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("jix-{prefix}-{}-{seq}.tmp", std::process::id()));
+        std::fs::write(&path, bytes).map_err(|e| {
+            format!(
+                "failed writing temporary upload file '{}': {e}",
+                path.display()
+            )
+        })?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempUploadFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn split_curl_body_and_status(stdout: &str) -> (&str, &str) {
+    match stdout.rsplit_once('\n') {
+        Some((body, code)) => (body.trim(), code.trim()),
+        None => ("", stdout.trim()),
+    }
+}
+
+fn format_curl_error_detail(resp_body: &str, stderr: &str) -> String {
+    let body = resp_body.trim();
+    let err = stderr.trim();
+    let clipped_body = if body.len() > 512 {
+        let mut end = 512;
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &body[..end])
+    } else {
+        body.to_owned()
+    };
+    match (clipped_body.is_empty(), err.is_empty()) {
+        (false, false) => format!("{clipped_body} ({err})"),
+        (false, true) => clipped_body,
+        (true, false) => err.to_owned(),
+        (true, true) => "empty error response".to_owned(),
+    }
+}
+
 fn s3_head_exists(s3: &S3Target, creds: &AwsCredentials, rel_key: &str) -> Result<bool, String> {
     let key = s3.object_key(rel_key);
     let (url, host, canonical_uri) = s3.object_url_parts(&key)?;
@@ -1357,7 +1418,7 @@ fn s3_put_object(
     let key = s3.object_key(rel_key);
     let (url, host, canonical_uri) = s3.object_url_parts(&key)?;
     let payload_sha = sha256_hex(body);
-    let content_len = body.len().to_string();
+    let tmp = TempUploadFile::write("s3-put", body)?;
     let mut last_err = String::new();
 
     for attempt in 0..3u32 {
@@ -1378,62 +1439,51 @@ fn s3_put_object(
         );
 
         let mut cmd = Command::new("curl");
-        // Stream directly via `-T -` with explicit Content-Length & disabled `Expect: 100-continue`
-        // so large NARs never double-buffer inside curl or stall on R2/S3, and enforce connect +
-        // low-speed stall timeouts so hung connections fail fast and retry.
-        cmd.args([
-            "-sS",
-            "-X",
-            "PUT",
-            "-T",
-            "-",
-            "--connect-timeout",
-            "15",
-            "--speed-time",
-            "60",
-            "--speed-limit",
-            "1024",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-        ])
-        .args(["-H", &format!("Host: {host}")])
-        .args(["-H", &format!("Content-Type: {content_type}")])
-        .args(["-H", &format!("Content-Length: {content_len}")])
-        .args(["-H", "Expect:"])
-        .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
-        .args([
-            "-H",
-            &format!("x-amz-content-sha256: {}", sig.payload_sha256),
-        ])
-        .args(["-H", &format!("Authorization: {}", sig.authorization)]);
+        // Upload from a regular file via `--upload-file` so `curl` stats the exact file size and
+        // sends a single native `Content-Length` header without `Transfer-Encoding: chunked`
+        // (note: `-T - -H "Content-Length: N"` causes curl to emit BOTH `Transfer-Encoding: chunked`
+        // and `Content-Length`, which Cloudflare R2 / S3 immediately reject with HTTP 400).
+        cmd.args(["-sS", "-X", "PUT", "--upload-file"])
+            .arg(tmp.path())
+            .args([
+                "--connect-timeout",
+                "15",
+                "--speed-time",
+                "60",
+                "--speed-limit",
+                "1024",
+                "-w",
+                "\n%{http_code}",
+            ])
+            .args(["-H", &format!("Host: {host}")])
+            .args(["-H", &format!("Content-Type: {content_type}")])
+            .args(["-H", "Expect:"])
+            .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
+            .args([
+                "-H",
+                &format!("x-amz-content-sha256: {}", sig.payload_sha256),
+            ])
+            .args(["-H", &format!("Authorization: {}", sig.authorization)]);
         if let Some(ref tok) = creds.session_token {
             cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
         }
-        cmd.arg(&url)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.arg(&url);
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("failed spawning `curl` for S3 PUT '{url}': {e}"))?;
-        let (write_res, out) = pipe_stdin_and_wait(child, body)
-            .map_err(|e| format!("failed waiting for `curl` on '{url}': {e}"))?;
-        let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if out.status.success() && code.starts_with('2') && write_res.is_ok() {
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed running `curl` for S3 PUT '{url}': {e}"))?;
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        let (resp_body, code) = split_curl_body_and_status(&stdout_str);
+        if out.status.success() && code.starts_with('2') {
             return Ok(());
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = if let Err(ref we) = write_res
-            && stderr.trim().is_empty()
+        let detail = format_curl_error_detail(resp_body, &stderr);
+        let msg = format!("S3 PUT '{url}' failed (HTTP {code}): {detail}");
+        let is_fatal_4xx = code.starts_with('4') && !is_retryable_http_status(code);
+        if !is_fatal_4xx
+            && (!out.status.success() || is_retryable_http_status(code) || code.is_empty())
         {
-            format!("S3 PUT '{url}' failed (HTTP {code}): stdin write error: {we}")
-        } else {
-            format!("S3 PUT '{url}' failed (HTTP {code}): {}", stderr.trim())
-        };
-        if !out.status.success() || is_retryable_http_status(&code) || code.is_empty() {
             last_err = msg;
             continue;
         }
@@ -1689,7 +1739,10 @@ fn cachix_upload_artifact(
         cachix.cache_name,
         artifact.nar_info.compression.as_narinfo_str()
     );
-    let nar_child = Command::new("curl")
+    let nar_tmp = TempUploadFile::write("cachix-nar", &artifact.compressed_nar)?;
+    let mut data_arg = std::ffi::OsString::from("@");
+    data_arg.push(nar_tmp.path().as_os_str());
+    let nar_out = Command::new("curl")
         .args([
             "-sS",
             "-X",
@@ -1707,28 +1760,20 @@ fn cachix_upload_artifact(
             "-H",
             "Expect:",
             "--data-binary",
-            "@-",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-            &nar_url,
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed spawning `curl` for Cachix NAR upload: {e}"))?;
+        .arg(&data_arg)
+        .args(["-w", "\n%{http_code}", &nar_url])
+        .output()
+        .map_err(|e| format!("failed running `curl` for Cachix NAR upload: {e}"))?;
 
-    let (nar_write_res, nar_out) = pipe_stdin_and_wait(nar_child, &artifact.compressed_nar)
-        .map_err(|e| format!("failed waiting for Cachix NAR upload: {e}"))?;
-    let nar_code = String::from_utf8_lossy(&nar_out.stdout).trim().to_owned();
-    if !nar_out.status.success() || !nar_code.starts_with('2') || nar_write_res.is_err() {
+    let nar_stdout = String::from_utf8_lossy(&nar_out.stdout);
+    let (nar_resp_body, nar_code) = split_curl_body_and_status(&nar_stdout);
+    if !nar_out.status.success() || !nar_code.starts_with('2') {
         let stderr = String::from_utf8_lossy(&nar_out.stderr);
+        let detail = format_curl_error_detail(nar_resp_body, &stderr);
         return Err(format!(
-            "Cachix NAR upload failed for '{}' (HTTP {nar_code}): {}",
-            artifact.nar_info.store_path,
-            stderr.trim()
+            "Cachix NAR upload failed for '{}' (HTTP {nar_code}): {detail}",
+            artifact.nar_info.store_path
         ));
     }
 
@@ -2420,5 +2465,165 @@ Sig: mycache.example.org-1:AAAA==
             // Verify zstd frame magic header (`28 B5 2F FD`)
             assert_eq!(&compressed[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
         }
+    }
+
+    #[test]
+    fn s3_put_object_sends_exact_content_length_without_chunked_encoding() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut header_buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !header_buf.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    header_buf.push(byte[0]);
+                }
+                let header_str = String::from_utf8(header_buf).unwrap();
+                let mut content_len = 0usize;
+                for line in header_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                stream.read_exact(&mut body).unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                captured.push((header_str, body));
+            }
+            captured
+        });
+
+        let s3 = S3Target {
+            bucket: "test-bucket".to_owned(),
+            prefix: String::new(),
+            region: "auto".to_owned(),
+            endpoint: Some(format!("http://{addr}")),
+            profile: None,
+            secret_key_file: None,
+            compression: Some(PushCompression::Zstd),
+        };
+        let creds = AwsCredentials {
+            access_key_id: "AKIAEXAMPLE".to_owned(),
+            secret_access_key: "secret".to_owned(),
+            session_token: None,
+        };
+
+        let big_payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        s3_put_object(
+            &s3,
+            &creds,
+            "nar/test.nar.zst",
+            &big_payload,
+            "application/x-nix-nar",
+        )
+        .unwrap();
+        s3_put_object(&s3, &creds, "nar/empty.nar", &[], "application/x-nix-nar").unwrap();
+
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 2);
+
+        let (hdr_big, body_big) = &captured[0];
+        let hdr_big_lower = hdr_big.to_ascii_lowercase();
+        assert!(
+            hdr_big_lower.contains("content-length: 262144\r\n"),
+            "missing exact Content-Length:\n{hdr_big}"
+        );
+        assert!(
+            !hdr_big_lower.contains("transfer-encoding:"),
+            "must NOT send Transfer-Encoding: chunked (R2 rejects with HTTP 400):\n{hdr_big}"
+        );
+        assert!(
+            !hdr_big_lower.contains("expect:"),
+            "must NOT send Expect header:\n{hdr_big}"
+        );
+        assert!(
+            hdr_big_lower.contains(&format!(
+                "x-amz-content-sha256: {}\r\n",
+                sha256_hex(&big_payload)
+            )),
+            "missing matching x-amz-content-sha256:\n{hdr_big}"
+        );
+        assert_eq!(body_big, &big_payload);
+
+        let (hdr_empty, body_empty) = &captured[1];
+        let hdr_empty_lower = hdr_empty.to_ascii_lowercase();
+        assert!(
+            hdr_empty_lower.contains("content-length: 0\r\n"),
+            "missing Content-Length: 0:\n{hdr_empty}"
+        );
+        assert!(!hdr_empty_lower.contains("transfer-encoding:"));
+        assert!(body_empty.is_empty());
+    }
+
+    #[test]
+    fn s3_put_object_surfaces_http_400_xml_body_without_retrying() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let xml = "<Error><Code>InvalidRequest</Code><Message>Rejected by R2</Message></Error>";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                xml.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let s3 = S3Target {
+            bucket: "test-bucket".to_owned(),
+            prefix: String::new(),
+            region: "auto".to_owned(),
+            endpoint: Some(format!("http://{addr}")),
+            profile: None,
+            secret_key_file: None,
+            compression: None,
+        };
+        let creds = AwsCredentials {
+            access_key_id: "AKIAEXAMPLE".to_owned(),
+            secret_access_key: "secret".to_owned(),
+            session_token: None,
+        };
+
+        let err = s3_put_object(
+            &s3,
+            &creds,
+            "nar/bad.nar.zst",
+            &vec![0x55u8; 128 * 1024],
+            "application/x-nix-nar",
+        )
+        .unwrap_err();
+        server.join().unwrap();
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "HTTP 400 must fail immediately without retrying"
+        );
+        assert!(err.contains("HTTP 400"), "expected HTTP 400 in: {err}");
+        assert!(
+            err.contains("<Code>InvalidRequest</Code>"),
+            "expected S3/R2 XML error body in: {err}"
+        );
     }
 }

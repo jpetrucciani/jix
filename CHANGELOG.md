@@ -4,6 +4,15 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.6] - 2026-12-09
+
+### Fixed
+
+- **Cloudflare R2 / S3 HTTP 400 on Multi-MB `jix push` Uploads** (`crates/jix-cli/src/push.rs`):
+  - Replaced `curl -T - -H "Content-Length: <len>"` in `s3_put_object` (which caused `curl` to send both `Transfer-Encoding: chunked` and `Content-Length` simultaneously, triggering immediate HTTP 400 rejections and `EPIPE` from Cloudflare R2) with an RAII `TempUploadFile` + `--upload-file <path>` so `curl` stats the file and sends a single native `Content-Length` header with zero chunked framing and zero stdin pipe races (also applied to `cachix_upload_artifact` via `--data-binary @<path>`).
+  - Replaced `-o /dev/null` with `-w "\n%{http_code}"` so non-2xx S3/R2/Cachix XML/JSON error bodies are surfaced cleanly in diagnostics, and stopped retrying fatal 4xx responses (`400`/`401`/`403`/`404`).
+  - Added local-TCP integration tests verifying exact wire `Content-Length` (no `Transfer-Encoding` or `Expect`) for 256 KiB and 0-byte uploads and immediate HTTP 400 XML body surfacing.
+
 ## [0.2.5] - 2026-12-09
 
 ### Added
