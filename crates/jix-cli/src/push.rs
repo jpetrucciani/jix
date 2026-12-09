@@ -1703,7 +1703,10 @@ fn stream_serialize_and_compress_nar_into<W: Write + Send>(
         .map_err(|e| format!("failed waiting for '{prog}': {e}"))?;
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-        return Err(format!("'{prog}' compression failed: {}", stderr_text.trim()));
+        return Err(format!(
+            "'{prog}' compression failed: {}",
+            stderr_text.trim()
+        ));
     }
     let (nar_hash, nar_size) = write_res.map_err(|e| {
         format!(
@@ -2810,7 +2813,8 @@ fn push_via_file_cache(
                     &stats,
                     signing_key_ref,
                 );
-                let guard = progress.begin_upload(store_path, nar_info.file_size, nar_info.nar_size);
+                let guard =
+                    progress.begin_upload(store_path, nar_info.file_size, nar_info.nar_size);
 
                 // Commit NAR strictly before `.narinfo` (atomic rename + atomic `.narinfo` write)
                 let nar_dst = target.root.join(&nar_info.url);

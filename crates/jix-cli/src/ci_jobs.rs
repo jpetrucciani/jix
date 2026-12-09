@@ -770,8 +770,8 @@ pub fn run_flake_check(
                         wvm = Some((vm_inst, fl_res));
                     }
 
-                    let is_heavy_host_unit = unit.len() == 1
-                        && matches!(unit[0].1.kind, CheckKind::NixosConfiguration);
+                    let is_heavy_host_unit =
+                        unit.len() == 1 && matches!(unit[0].1.kind, CheckKind::NixosConfiguration);
 
                     for (orig_idx, task) in unit {
                         if !keep_going && cancel.load(std::sync::atomic::Ordering::Relaxed) {

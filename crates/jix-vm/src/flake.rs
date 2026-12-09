@@ -1451,9 +1451,7 @@ fn store_cached_prefetch(vm: &Vm, url: &str, info: &FlakeSourceInfo) {
     if let Ok(bytes) = serde_json::to_vec(&entry) {
         let seq = NIXLESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = cache_path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &bytes).is_ok()
-            && std::fs::rename(&tmp, &cache_path).is_err()
-        {
+        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &cache_path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -2574,7 +2572,11 @@ mod tests {
         assert!(!is_immutable_prefetch_url(
             "git+https://github.com/MinishLab/semble"
         ));
-        assert!(!is_immutable_prefetch_url("github:NixOS/nixpkgs/nixos-unstable"));
-        assert!(!is_immutable_prefetch_url("git+https://example.com/repo?rev=main"));
+        assert!(!is_immutable_prefetch_url(
+            "github:NixOS/nixpkgs/nixos-unstable"
+        ));
+        assert!(!is_immutable_prefetch_url(
+            "git+https://example.com/repo?rev=main"
+        ));
     }
 }
