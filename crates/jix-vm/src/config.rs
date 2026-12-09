@@ -29,6 +29,7 @@ pub struct JixConfig {
     // --- `jix`-specific options (from `/etc/nix/jix.conf` & `~/.config/jix/jix.conf`) ---
     pub enable_cache: bool,
     pub enable_l15_cache: bool,
+    pub l15_cache_url: Option<String>,
     pub use_daemon: bool,
     pub cache_dir: Option<PathBuf>,
     pub default_nixpkgs: Option<PathBuf>,
@@ -55,6 +56,7 @@ impl Default for JixConfig {
             raw_nix_settings: BTreeMap::new(),
             enable_cache: false,
             enable_l15_cache: true,
+            l15_cache_url: None,
             use_daemon: false,
             cache_dir: None,
             default_nixpkgs: None,
@@ -114,6 +116,11 @@ impl JixConfig {
         {
             cfg.comma_index_url = Some(ci.trim().to_owned());
         }
+        if let Ok(l15_url) = std::env::var("JIX_L15_CACHE_URL")
+            && !l15_url.trim().is_empty()
+        {
+            cfg.l15_cache_url = Some(l15_url.trim().to_owned());
+        }
 
         cfg
     }
@@ -140,6 +147,13 @@ impl JixConfig {
             }
             "l15-cache" | "bytecode-cache" => {
                 self.enable_l15_cache = matches!(v, "true" | "1" | "yes");
+            }
+            "l15-cache-url" => {
+                self.l15_cache_url = if v.trim().is_empty() {
+                    None
+                } else {
+                    Some(v.trim().to_owned())
+                };
             }
             "extra-substituters" => {
                 self.extra_substituters
@@ -289,6 +303,7 @@ impl JixConfig {
                 "l15-cache" | "bytecode-cache" => {
                     self.enable_l15_cache = matches!(v, "true" | "1" | "yes")
                 }
+                "l15-cache-url" => self.l15_cache_url = Some(v.to_owned()),
                 "daemon" | "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
                 "cache-dir" => self.cache_dir = Some(PathBuf::from(v)),
                 "default-nixpkgs" => self.default_nixpkgs = Some(PathBuf::from(v)),

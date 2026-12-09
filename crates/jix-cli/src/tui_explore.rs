@@ -5,13 +5,15 @@
 //! - Pure deterministic state machines (`GcTuiState`, `BloatTuiState`) and pure renderers so
 //!   navigation, marking, sorting, pruning confirmation, and reference drill-down are fully unit-tested.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
+use std::path::Path;
 
 use crate::closure_diff::format_bytes_human;
 use crate::gc_cmd::{
-    GcReport, GcRootAnalysis, RootHealth, compute_combined_reclaimable_bytes, format_gc_report,
+    GcReport, GcRootAnalysis, RootHealth, RootOrigin, compute_combined_reclaimable_bytes,
+    format_gc_report,
 };
 
 /// Normalized keyboard input events for the interactive TUI.
@@ -24,6 +26,10 @@ pub enum Key {
     Space,
     ToggleSort,
     Delete,
+    Unlink,
+    Filter,
+    Search,
+    GroupByProject,
     ConfirmYes,
     ConfirmNo,
     Home,
@@ -44,6 +50,10 @@ pub fn parse_key_bytes(bytes: &[u8]) -> Key {
         [b' '] => Key::Space,
         [b's'] | [b'S'] => Key::ToggleSort,
         [b'd'] | [b'D'] => Key::Delete,
+        [b'u'] | [b'U'] => Key::Unlink,
+        [b'f'] | [b'F'] => Key::Filter,
+        [b'/'] => Key::Search,
+        [b'p'] | [b'P'] => Key::GroupByProject,
         [b'y'] | [b'Y'] => Key::ConfirmYes,
         [b'n'] | [b'N'] => Key::ConfirmNo,
         [b'g'] | [b'\x1b', b'[', b'H'] | [b'\x1b', b'[', b'1', b'~'] => Key::Home,
@@ -139,12 +149,17 @@ mod raw_tty {
         }
 
         pub fn read_key(&self) -> io::Result<Key> {
+            Ok(self.read_event()?.0)
+        }
+
+        /// Read a normalized `Key` plus optional printable ASCII character (used for live `/` search).
+        pub fn read_event(&self) -> io::Result<(Key, Option<char>)> {
             let stdin = io::stdin();
             let mut handle = stdin.lock();
             let mut buf = [0u8; 8];
             let n = handle.read(&mut buf[..1])?;
             if n == 0 {
-                return Ok(Key::Quit);
+                return Ok((Key::Quit, None));
             }
             if buf[0] == 0x1b {
                 // Switch briefly to timed non-blocking read (100 ms) to capture multi-byte ANSI
@@ -155,9 +170,15 @@ mod raw_tty {
                 let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &timed);
                 let extra = handle.read(&mut buf[1..6]).unwrap_or(0);
                 let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &self.raw);
-                return Ok(parse_key_bytes(&buf[..1 + extra]));
+                return Ok((parse_key_bytes(&buf[..1 + extra]), None));
             }
-            Ok(parse_key_bytes(&buf[..1]))
+            let b = buf[0];
+            let raw_char = if (0x20..=0x7e).contains(&b) {
+                Some(b as char)
+            } else {
+                None
+            };
+            Ok((parse_key_bytes(&buf[..1]), raw_char))
         }
     }
 
@@ -241,12 +262,106 @@ impl GcSortMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcFilterMode {
+    All,
+    Projects,
+    StaleOrBroken,
+}
+
+impl GcFilterMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Projects => "projects",
+            Self::StaleOrBroken => "stale/broken",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Projects,
+            Self::Projects => Self::StaleOrBroken,
+            Self::StaleOrBroken => Self::All,
+        }
+    }
+
+    fn matches(self, root: &GcRootAnalysis) -> bool {
+        match self {
+            Self::All => true,
+            Self::Projects => matches!(
+                root.origin,
+                RootOrigin::AutoGcRoot | RootOrigin::DirenvJixRoot
+            ),
+            Self::StaleOrBroken => !matches!(root.health, RootHealth::Active),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcConfirmMode {
+    PruneAndGc,
+    UnlinkOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GcTuiAction {
     Continue,
     Quit,
-    /// User confirmed pruning the given root indices (indices into `GcReport.roots`).
-    Prune(Vec<usize>),
+    /// User confirmed removing the given root indices (indices into `GcReport.roots`).
+    /// When `run_gc` is `false`, only the root symlinks are unlinked without invoking store GC.
+    Prune {
+        indices: Vec<usize>,
+        run_gc: bool,
+    },
+}
+
+/// A visible row in `jix gc --tui` (either a single root or a grouped project directory).
+#[derive(Clone, Debug)]
+pub struct GcDisplayRow {
+    pub key: String,
+    pub label: String,
+    pub root_indices: Vec<usize>,
+    pub unique_bytes: u64,
+    pub total_bytes: u64,
+    pub age_days: Option<u64>,
+    pub health: RootHealth,
+    pub closure_path_count: usize,
+    pub unique_path_count: usize,
+}
+
+/// Derive a human-readable project directory group key for a GC root.
+pub fn project_group_key(root: &GcRootAnalysis) -> String {
+    match &root.origin {
+        RootOrigin::ProfileGeneration { profile, .. } => format!("profile:{profile}"),
+        RootOrigin::AutoGcRoot | RootOrigin::DirenvJixRoot => {
+            if let Some(pos) = root.display_path.find("/.direnv/") {
+                let prefix = &root.display_path[..pos];
+                if prefix.is_empty() {
+                    "/".to_owned()
+                } else {
+                    format!("{prefix}/")
+                }
+            } else if let Some(parent) = Path::new(&root.display_path).parent() {
+                let s = parent.to_string_lossy();
+                if s.is_empty() || s == "/" {
+                    "/".to_owned()
+                } else {
+                    format!("{s}/")
+                }
+            } else {
+                root.display_path.clone()
+            }
+        }
+    }
+}
+
+fn health_severity(h: &RootHealth) -> u8 {
+    match h {
+        RootHealth::Active => 0,
+        RootHealth::Stale { .. } => 1,
+        RootHealth::Broken { .. } => 2,
+    }
 }
 
 /// Interactive state machine for `jix gc --tui`.
@@ -256,70 +371,182 @@ pub struct GcTuiState {
     pub path_sizes: HashMap<String, u64>,
     pub total_unique_store_bytes: u64,
     pub total_unique_store_paths: usize,
-    pub order: Vec<usize>,
+    pub rows: Vec<GcDisplayRow>,
     pub sort_mode: GcSortMode,
+    pub filter_mode: GcFilterMode,
+    pub group_by_project: bool,
+    pub search_mode: bool,
+    pub search_query: String,
     pub cursor: usize,
     pub scroll: usize,
     pub marked: HashSet<usize>,
-    pub confirming_prune: bool,
+    pub confirm_mode: Option<GcConfirmMode>,
     pub dry_run: bool,
+    pub no_gc: bool,
     pub status_message: Option<String>,
 }
 
 impl GcTuiState {
-    pub fn new(report: &GcReport, path_sizes: HashMap<String, u64>, dry_run: bool) -> Self {
-        let order: Vec<usize> = (0..report.roots.len()).collect();
+    pub fn new(
+        report: &GcReport,
+        path_sizes: HashMap<String, u64>,
+        dry_run: bool,
+        no_gc: bool,
+    ) -> Self {
         let mut state = Self {
             roots: report.roots.clone(),
             path_sizes,
             total_unique_store_bytes: report.total_unique_store_bytes,
             total_unique_store_paths: report.total_unique_store_paths,
-            order,
+            rows: Vec::new(),
             sort_mode: GcSortMode::UniqueBytes,
+            filter_mode: GcFilterMode::All,
+            group_by_project: false,
+            search_mode: false,
+            search_query: String::new(),
             cursor: 0,
             scroll: 0,
             marked: HashSet::new(),
-            confirming_prune: false,
+            confirm_mode: None,
             dry_run,
+            no_gc,
             status_message: None,
         };
-        state.resort();
+        state.rebuild_rows();
         state
     }
 
-    pub fn resort(&mut self) {
-        let selected_root = self.selected_root_index();
-        let mode = self.sort_mode;
-        let roots = &self.roots;
-        self.order.sort_by(|&a, &b| {
-            let ra = &roots[a];
-            let rb = &roots[b];
-            match mode {
-                GcSortMode::UniqueBytes => rb
-                    .unique_bytes
-                    .cmp(&ra.unique_bytes)
-                    .then_with(|| rb.total_bytes.cmp(&ra.total_bytes))
-                    .then_with(|| ra.display_path.cmp(&rb.display_path)),
-                GcSortMode::TotalBytes => rb
-                    .total_bytes
-                    .cmp(&ra.total_bytes)
-                    .then_with(|| rb.unique_bytes.cmp(&ra.unique_bytes))
-                    .then_with(|| ra.display_path.cmp(&rb.display_path)),
+    pub fn rebuild_rows(&mut self) {
+        let selected_key = self.rows.get(self.cursor).map(|r| r.key.clone());
+        let query_lower = self.search_query.to_ascii_lowercase();
+
+        let matching_indices: Vec<usize> = self
+            .roots
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| self.filter_mode.matches(r))
+            .map(|(i, _)| i)
+            .collect();
+
+        let mut rows = if self.group_by_project {
+            let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for idx in matching_indices {
+                let key = project_group_key(&self.roots[idx]);
+                groups.entry(key).or_default().push(idx);
             }
+
+            let mut out = Vec::with_capacity(groups.len());
+            for (group_key, indices) in groups {
+                let label = if indices.len() == 1 {
+                    self.roots[indices[0]].display_path.clone()
+                } else {
+                    format!("{group_key} ({} roots)", indices.len())
+                };
+                if !query_lower.is_empty()
+                    && !label.to_ascii_lowercase().contains(&query_lower)
+                    && !indices.iter().any(|&i| {
+                        self.roots[i]
+                            .display_path
+                            .to_ascii_lowercase()
+                            .contains(&query_lower)
+                    })
+                {
+                    continue;
+                }
+
+                let idx_set: HashSet<usize> = indices.iter().copied().collect();
+                let (unique_bytes, unique_path_count) = if indices.len() == 1 {
+                    let r = &self.roots[indices[0]];
+                    (r.unique_bytes, r.unique_path_count)
+                } else {
+                    compute_combined_reclaimable_bytes(&self.roots, &idx_set, &self.path_sizes)
+                };
+
+                let mut union_paths: HashSet<&str> = HashSet::new();
+                let mut max_age: Option<u64> = None;
+                let mut worst_health = RootHealth::Active;
+                for &i in &indices {
+                    let r = &self.roots[i];
+                    for p in &r.closure_paths {
+                        union_paths.insert(p.as_str());
+                    }
+                    if let Some(age) = r.age_days {
+                        max_age = Some(max_age.map_or(age, |cur| cur.max(age)));
+                    }
+                    if health_severity(&r.health) > health_severity(&worst_health) {
+                        worst_health = r.health.clone();
+                    }
+                }
+                let total_bytes: u64 = union_paths
+                    .iter()
+                    .map(|p| self.path_sizes.get(*p).copied().unwrap_or(0))
+                    .sum();
+
+                out.push(GcDisplayRow {
+                    key: group_key,
+                    label,
+                    root_indices: indices,
+                    unique_bytes,
+                    total_bytes,
+                    age_days: max_age,
+                    health: worst_health,
+                    closure_path_count: union_paths.len(),
+                    unique_path_count,
+                });
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(matching_indices.len());
+            for idx in matching_indices {
+                let r = &self.roots[idx];
+                if !query_lower.is_empty()
+                    && !r.display_path.to_ascii_lowercase().contains(&query_lower)
+                {
+                    continue;
+                }
+                out.push(GcDisplayRow {
+                    key: format!("root:{idx}"),
+                    label: r.display_path.clone(),
+                    root_indices: vec![idx],
+                    unique_bytes: r.unique_bytes,
+                    total_bytes: r.total_bytes,
+                    age_days: r.age_days,
+                    health: r.health.clone(),
+                    closure_path_count: r.closure_path_count,
+                    unique_path_count: r.unique_path_count,
+                });
+            }
+            out
+        };
+
+        let mode = self.sort_mode;
+        rows.sort_by(|a, b| match mode {
+            GcSortMode::UniqueBytes => b
+                .unique_bytes
+                .cmp(&a.unique_bytes)
+                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                .then_with(|| a.label.cmp(&b.label)),
+            GcSortMode::TotalBytes => b
+                .total_bytes
+                .cmp(&a.total_bytes)
+                .then_with(|| b.unique_bytes.cmp(&a.unique_bytes))
+                .then_with(|| a.label.cmp(&b.label)),
         });
-        if let Some(root_idx) = selected_root
-            && let Some(new_pos) = self.order.iter().position(|&idx| idx == root_idx)
+
+        self.rows = rows;
+        if let Some(key) = selected_key
+            && let Some(new_pos) = self.rows.iter().position(|r| r.key == key)
         {
             self.cursor = new_pos;
-        } else if !self.order.is_empty() {
-            self.cursor = self.cursor.min(self.order.len() - 1);
+        } else if !self.rows.is_empty() {
+            self.cursor = self.cursor.min(self.rows.len() - 1);
         } else {
             self.cursor = 0;
         }
     }
 
-    pub fn selected_root_index(&self) -> Option<usize> {
-        self.order.get(self.cursor).copied()
+    pub fn selected_row(&self) -> Option<&GcDisplayRow> {
+        self.rows.get(self.cursor)
     }
 
     /// Compute exact combined reclaimable `(bytes, path_count)` for all currently marked roots.
@@ -339,18 +566,67 @@ impl GcTuiState {
         }
     }
 
+    #[cfg(test)]
     pub fn handle_key(&mut self, key: Key, visible_rows: usize) -> GcTuiAction {
-        if self.confirming_prune {
+        self.handle_input(key, None, visible_rows)
+    }
+
+    pub fn handle_input(
+        &mut self,
+        key: Key,
+        raw_char: Option<char>,
+        visible_rows: usize,
+    ) -> GcTuiAction {
+        let page = visible_rows.max(1);
+
+        if self.search_mode {
+            match (key, raw_char) {
+                (Key::Enter, None) => {
+                    self.search_mode = false;
+                    self.status_message = if self.search_query.is_empty() {
+                        Some("Search cleared.".to_owned())
+                    } else {
+                        Some(format!(
+                            "Filtered by '{}' ({} row(s); Esc to clear)",
+                            self.search_query,
+                            self.rows.len()
+                        ))
+                    };
+                }
+                (Key::Quit, None) => {
+                    self.search_mode = false;
+                    self.search_query.clear();
+                    self.rebuild_rows();
+                    self.adjust_scroll(page);
+                    self.status_message = Some("Search cancelled.".to_owned());
+                }
+                (Key::Back, None) => {
+                    self.search_query.pop();
+                    self.rebuild_rows();
+                    self.adjust_scroll(page);
+                }
+                (_, Some(ch)) if !ch.is_control() => {
+                    self.search_query.push(ch);
+                    self.rebuild_rows();
+                    self.adjust_scroll(page);
+                }
+                _ => {}
+            }
+            return GcTuiAction::Continue;
+        }
+
+        if let Some(mode) = self.confirm_mode {
             match key {
                 Key::ConfirmYes | Key::Enter => {
-                    self.confirming_prune = false;
+                    self.confirm_mode = None;
                     let mut indices: Vec<usize> = self.marked.iter().copied().collect();
                     indices.sort_unstable();
-                    return GcTuiAction::Prune(indices);
+                    let run_gc = matches!(mode, GcConfirmMode::PruneAndGc) && !self.no_gc;
+                    return GcTuiAction::Prune { indices, run_gc };
                 }
                 Key::ConfirmNo | Key::Quit | Key::Back => {
-                    self.confirming_prune = false;
-                    self.status_message = Some("Prune cancelled.".to_owned());
+                    self.confirm_mode = None;
+                    self.status_message = Some("Action cancelled.".to_owned());
                     return GcTuiAction::Continue;
                 }
                 _ => return GcTuiAction::Continue,
@@ -358,11 +634,20 @@ impl GcTuiState {
         }
 
         self.status_message = None;
-        let len = self.order.len();
-        let page = visible_rows.max(1);
+        let len = self.rows.len();
 
         match key {
-            Key::Quit => return GcTuiAction::Quit,
+            Key::Quit => {
+                // Pressing standalone Esc when a search query is active clears the search first
+                if raw_char.is_none() && !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.rebuild_rows();
+                    self.adjust_scroll(page);
+                    self.status_message = Some("Search filter cleared.".to_owned());
+                    return GcTuiAction::Continue;
+                }
+                return GcTuiAction::Quit;
+            }
             Key::Down => {
                 if len > 0 && self.cursor + 1 < len {
                     self.cursor += 1;
@@ -396,9 +681,17 @@ impl GcTuiState {
                 self.adjust_scroll(page);
             }
             Key::Space => {
-                if let Some(root_idx) = self.selected_root_index() {
-                    if !self.marked.remove(&root_idx) {
-                        self.marked.insert(root_idx);
+                if let Some(row) = self.rows.get(self.cursor) {
+                    let indices = row.root_indices.clone();
+                    let all_marked = indices.iter().all(|idx| self.marked.contains(idx));
+                    if all_marked {
+                        for idx in indices {
+                            self.marked.remove(&idx);
+                        }
+                    } else {
+                        for idx in indices {
+                            self.marked.insert(idx);
+                        }
                     }
                     if self.cursor + 1 < len {
                         self.cursor += 1;
@@ -408,19 +701,57 @@ impl GcTuiState {
             }
             Key::ToggleSort => {
                 self.sort_mode = self.sort_mode.toggle();
-                self.resort();
+                self.rebuild_rows();
                 self.adjust_scroll(page);
                 self.status_message = Some(format!(
                     "Sorted by {} bytes (descending)",
                     self.sort_mode.label()
                 ));
             }
+            Key::Filter => {
+                self.filter_mode = self.filter_mode.next();
+                self.rebuild_rows();
+                self.adjust_scroll(page);
+                self.status_message = Some(format!(
+                    "Filter: {} ({} row(s))",
+                    self.filter_mode.label(),
+                    self.rows.len()
+                ));
+            }
+            Key::GroupByProject => {
+                self.group_by_project = !self.group_by_project;
+                self.rebuild_rows();
+                self.adjust_scroll(page);
+                self.status_message = Some(if self.group_by_project {
+                    format!(
+                        "Grouped by project directory ({} group(s))",
+                        self.rows.len()
+                    )
+                } else {
+                    format!("Flat root view ({} root(s))", self.rows.len())
+                });
+            }
+            Key::Search => {
+                self.search_mode = true;
+            }
             Key::Delete => {
                 if self.marked.is_empty() {
                     self.status_message =
                         Some("No roots marked — press Space to mark roots first.".to_owned());
                 } else {
-                    self.confirming_prune = true;
+                    self.confirm_mode = Some(if self.no_gc {
+                        GcConfirmMode::UnlinkOnly
+                    } else {
+                        GcConfirmMode::PruneAndGc
+                    });
+                }
+            }
+            Key::Unlink => {
+                if self.marked.is_empty() {
+                    self.status_message =
+                        Some("No roots marked — press Space to mark roots first.".to_owned());
+                } else {
+                    self.confirm_mode = Some(GcConfirmMode::UnlinkOnly);
                 }
             }
             _ => {}
@@ -440,19 +771,35 @@ impl GcTuiState {
             ("", "", "", "", "", "", "", "")
         };
 
-        let w = width.max(60);
+        let w = width.max(66);
         let visible_rows = height.saturating_sub(7).max(1);
         let (reclaim_bytes, reclaim_paths) = self.marked_reclaimable();
 
         let mut out = String::new();
-        let mode_badge = if self.dry_run { " [DRY-RUN]" } else { "" };
+        let mode_badge = match (self.dry_run, self.no_gc) {
+            (true, _) => " [DRY-RUN]",
+            (false, true) => " [NO-GC]",
+            (false, false) => "",
+        };
+        let view_label = if self.group_by_project {
+            "projects"
+        } else {
+            "flat"
+        };
+        let search_badge = if !self.search_query.is_empty() {
+            format!("  |  /{}", self.search_query)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "{bold}jix gc --tui{mode_badge}{reset}  |  roots: {}  |  store union: {} ({} paths)  |  sort: {cyan}{}{reset}",
+            "{bold}jix gc --tui{mode_badge}{reset}  |  showing: {}/{}  |  union: {} ({} paths)  |  sort: {cyan}{}{reset}  |  filter: {cyan}{}{reset}  |  view: {cyan}{view_label}{reset}{search_badge}",
+            self.rows.len(),
             self.roots.len(),
             format_bytes_human(self.total_unique_store_bytes),
             self.total_unique_store_paths,
             self.sort_mode.label(),
+            self.filter_mode.label(),
         );
         let _ = writeln!(
             out,
@@ -463,14 +810,14 @@ impl GcTuiState {
         );
         let _ = writeln!(
             out,
-            "{bold}  MK  {:^14}  {:>6}  {:>10}  {:>10}  {:<6}  ROOT{reset}",
-            "USAGE", "PCT", "UNIQUE", "CLOSURE", "STATUS"
+            "{bold}  MK  {:^14}  {:>6}  {:>10}  {:>10}  {:>5}  {:<6}  ROOT{reset}",
+            "USAGE", "PCT", "UNIQUE", "CLOSURE", "AGE", "STATUS"
         );
-        let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(120)));
+        let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(128)));
 
         let bar_width = 14usize;
         let max_metric = self
-            .roots
+            .rows
             .iter()
             .map(|r| match self.sort_mode {
                 GcSortMode::UniqueBytes => r.unique_bytes,
@@ -481,81 +828,129 @@ impl GcTuiState {
             .max(1);
         let denom_bytes = self.total_unique_store_bytes.max(max_metric).max(1);
 
-        // Columns before ROOT: 2 (cursor) + 3 ([x]) + 2 + 14 (bar) + 2 + 6 (pct) + 2 + 10 (uniq) + 2 + 10 (tot) + 2 + 6 (status) + 2 = 63
-        let path_col_width = w.saturating_sub(63).max(16);
+        // Columns before ROOT: 2 (cursor) + 3 ([x]) + 2 + 14 (bar) + 2 + 6 (pct) + 2 + 10 (uniq) + 2 + 10 (tot) + 2 + 5 (age) + 2 + 6 (status) + 2 = 70
+        let path_col_width = w.saturating_sub(70).max(16);
 
-        if self.order.is_empty() {
-            let _ = writeln!(out, "  (no GC roots discovered)");
+        if self.rows.is_empty() {
+            if self.roots.is_empty() {
+                let _ = writeln!(out, "  (no GC roots discovered)");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  (no roots match current filter '{}' / search '{}')",
+                    self.filter_mode.label(),
+                    self.search_query
+                );
+            }
         } else {
-            let start = self.scroll.min(self.order.len().saturating_sub(1));
-            let end = (start + visible_rows).min(self.order.len());
-            for (pos, &root_idx) in self.order[start..end].iter().enumerate() {
+            let start = self.scroll.min(self.rows.len().saturating_sub(1));
+            let end = (start + visible_rows).min(self.rows.len());
+            for (pos, row) in self.rows[start..end].iter().enumerate() {
                 let row_idx = start + pos;
-                let r = &self.roots[root_idx];
                 let is_selected = row_idx == self.cursor;
-                let is_marked = self.marked.contains(&root_idx);
+                let marked_count = row
+                    .root_indices
+                    .iter()
+                    .filter(|idx| self.marked.contains(idx))
+                    .count();
+                let mark_str = if marked_count == 0 {
+                    "[ ]"
+                } else if marked_count == row.root_indices.len() {
+                    "[x]"
+                } else {
+                    "[-]"
+                };
                 let metric = match self.sort_mode {
-                    GcSortMode::UniqueBytes => r.unique_bytes,
-                    GcSortMode::TotalBytes => r.total_bytes,
+                    GcSortMode::UniqueBytes => row.unique_bytes,
+                    GcSortMode::TotalBytes => row.total_bytes,
                 };
                 let pct = (metric as f64 / denom_bytes as f64) * 100.0;
                 let bar = render_bar(metric, max_metric, bar_width);
-                let status = health_status_label(&r.health);
+                let age_str = row
+                    .age_days
+                    .map(|d| format!("{d}d"))
+                    .unwrap_or_else(|| "-".to_owned());
+                let status = health_status_label(&row.health);
                 let st_col = if is_selected {
                     ""
                 } else {
-                    match r.health {
+                    match row.health {
                         RootHealth::Active => green,
                         RootHealth::Stale { .. } => yellow,
                         RootHealth::Broken { .. } => red,
                     }
                 };
                 let st_end = if is_selected { "" } else { reset };
-                let mark_str = if is_marked { "[x]" } else { "[ ]" };
                 let pointer = if is_selected { ">" } else { " " };
-                let path_display = truncate_chars(&r.display_path, path_col_width);
+                let path_display = truncate_chars(&row.label, path_col_width);
 
                 if is_selected {
                     let _ = writeln!(
                         out,
-                        "{rev}{pointer} {mark_str} {bar}  {:>5.1}%  {:>10}  {:>10}  {:<6}  {path_display}{reset}",
+                        "{rev}{pointer} {mark_str} {bar}  {:>5.1}%  {:>10}  {:>10}  {:>5}  {:<6}  {path_display}{reset}",
                         pct,
-                        format_bytes_human(r.unique_bytes),
-                        format_bytes_human(r.total_bytes),
+                        format_bytes_human(row.unique_bytes),
+                        format_bytes_human(row.total_bytes),
+                        age_str,
                         status,
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "{pointer} {mark_str} {bar}  {:>5.1}%  {cyan}{:>10}{reset}  {:>10}  {st_col}{:<6}{st_end}  {path_display}",
+                        "{pointer} {mark_str} {bar}  {:>5.1}%  {cyan}{:>10}{reset}  {:>10}  {dim}{:>5}{reset}  {st_col}{:<6}{st_end}  {path_display}",
                         pct,
-                        format_bytes_human(r.unique_bytes),
-                        format_bytes_human(r.total_bytes),
+                        format_bytes_human(row.unique_bytes),
+                        format_bytes_human(row.total_bytes),
+                        age_str,
                         status,
                     );
                 }
             }
         }
 
-        let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(120)));
-        if self.confirming_prune {
-            let verb = if self.dry_run {
-                "Dry-run preview prune"
-            } else {
-                "Prune"
+        let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(128)));
+        if self.search_mode {
+            let _ = writeln!(
+                out,
+                "{bold}{cyan}SEARCH: /{}_  ({} match(es))  [Enter = apply, Esc = clear]{reset}",
+                self.search_query,
+                self.rows.len(),
+            );
+        } else if let Some(confirm) = self.confirm_mode {
+            let prompt = match (self.dry_run, confirm) {
+                (true, GcConfirmMode::UnlinkOnly) => format!(
+                    "Dry-run preview unlink {} marked root(s) (no GC; ~{} / {} paths reclaimable)",
+                    self.marked.len(),
+                    format_bytes_human(reclaim_bytes),
+                    reclaim_paths
+                ),
+                (true, GcConfirmMode::PruneAndGc) => format!(
+                    "Dry-run preview prune {} marked root(s) (reclaim ~{} / {} paths)",
+                    self.marked.len(),
+                    format_bytes_human(reclaim_bytes),
+                    reclaim_paths
+                ),
+                (false, GcConfirmMode::UnlinkOnly) => format!(
+                    "Unlink {} marked root(s) WITHOUT running GC (~{} / {} paths reclaimable later)",
+                    self.marked.len(),
+                    format_bytes_human(reclaim_bytes),
+                    reclaim_paths
+                ),
+                (false, GcConfirmMode::PruneAndGc) => format!(
+                    "Prune {} marked root(s) + run GC (reclaim ~{} / {} paths)",
+                    self.marked.len(),
+                    format_bytes_human(reclaim_bytes),
+                    reclaim_paths
+                ),
             };
             let _ = writeln!(
                 out,
-                "{bold}{yellow}CONFIRM: {verb} {} marked root(s) (reclaim ~{} / {} paths)? [y/Enter = confirm, n/Esc = cancel]{reset}",
-                self.marked.len(),
-                format_bytes_human(reclaim_bytes),
-                reclaim_paths
+                "{bold}{yellow}CONFIRM: {prompt}? [y/Enter = confirm, n/Esc = cancel]{reset}",
             );
         } else if let Some(ref msg) = self.status_message {
             let _ = writeln!(out, "{yellow}{msg}{reset}");
-        } else if let Some(idx) = self.selected_root_index() {
-            let r = &self.roots[idx];
-            let reason = match &r.health {
+        } else if let Some(row) = self.selected_row() {
+            let reason = match &row.health {
                 RootHealth::Active => "alive".to_owned(),
                 RootHealth::Stale { reason } => format!("stale: {reason}"),
                 RootHealth::Broken { reason } => format!("broken: {reason}"),
@@ -563,10 +958,10 @@ impl GcTuiState {
             let _ = writeln!(
                 out,
                 "{dim}Selected: {} ({}, {} closure paths, {} unique){reset}",
-                truncate_chars(&r.display_path, w.saturating_sub(42).max(16)),
+                truncate_chars(&row.label, w.saturating_sub(42).max(16)),
                 reason,
-                r.closure_path_count,
-                r.unique_path_count,
+                row.closure_path_count,
+                row.unique_path_count,
             );
         } else {
             let _ = writeln!(out);
@@ -574,7 +969,7 @@ impl GcTuiState {
 
         let _ = write!(
             out,
-            "{dim}Keys: j/k/↑↓ move  Space mark  s sort (unique/total)  d prune marked  q/Esc quit{reset}"
+            "{dim}Keys: j/k move  Space mark  u unlink-only  d unlink+GC  f filter  / search  p group  s sort  q quit{reset}"
         );
         out
     }
@@ -587,8 +982,8 @@ pub enum GcTuiOutcome {
     FallbackNonTty,
     /// User quit without pruning.
     Quit,
-    /// User confirmed pruning the returned root indices (into `report.roots`).
-    PruneIndices(Vec<usize>),
+    /// User confirmed unlinking/pruning the returned root indices (into `report.roots`).
+    PruneIndices { indices: Vec<usize>, run_gc: bool },
 }
 
 /// Run the interactive GC root TUI (`jix gc --tui`), falling back gracefully to printing
@@ -597,6 +992,7 @@ pub fn run_gc_tui(
     report: &GcReport,
     path_sizes: HashMap<String, u64>,
     dry_run: bool,
+    no_gc: bool,
 ) -> Result<GcTuiOutcome, String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         print!("{}", format_gc_report(report, false));
@@ -606,7 +1002,7 @@ pub fn run_gc_tui(
     #[cfg(unix)]
     {
         let tty = raw_tty::RawTerminal::enter()?;
-        let mut state = GcTuiState::new(report, path_sizes, dry_run);
+        let mut state = GcTuiState::new(report, path_sizes, dry_run, no_gc);
         loop {
             let (w, h) = detect_term_size();
             let visible_rows = h.saturating_sub(7).max(1);
@@ -614,20 +1010,22 @@ pub fn run_gc_tui(
             let frame = state.render(w, h, true);
             tty.draw(&frame)
                 .map_err(|e| format!("terminal write error: {e}"))?;
-            let key = tty
-                .read_key()
+            let (key, raw_char) = tty
+                .read_event()
                 .map_err(|e| format!("terminal read error: {e}"))?;
-            match state.handle_key(key, visible_rows) {
+            match state.handle_input(key, raw_char, visible_rows) {
                 GcTuiAction::Continue => {}
                 GcTuiAction::Quit => return Ok(GcTuiOutcome::Quit),
-                GcTuiAction::Prune(indices) => return Ok(GcTuiOutcome::PruneIndices(indices)),
+                GcTuiAction::Prune { indices, run_gc } => {
+                    return Ok(GcTuiOutcome::PruneIndices { indices, run_gc });
+                }
             }
         }
     }
 
     #[cfg(not(unix))]
     {
-        let _ = (path_sizes, dry_run);
+        let _ = (path_sizes, dry_run, no_gc);
         print!("{}", format_gc_report(report, false));
         Ok(GcTuiOutcome::FallbackNonTty)
     }
@@ -1138,7 +1536,7 @@ mod tests {
         ];
 
         let report = analyze_root_closures(inputs, &sizes);
-        GcTuiState::new(&report, sizes, dry_run)
+        GcTuiState::new(&report, sizes, dry_run, false)
     }
 
     #[test]
@@ -1150,6 +1548,10 @@ mod tests {
         assert_eq!(parse_key_bytes(b" "), Key::Space);
         assert_eq!(parse_key_bytes(b"s"), Key::ToggleSort);
         assert_eq!(parse_key_bytes(b"d"), Key::Delete);
+        assert_eq!(parse_key_bytes(b"u"), Key::Unlink);
+        assert_eq!(parse_key_bytes(b"f"), Key::Filter);
+        assert_eq!(parse_key_bytes(b"/"), Key::Search);
+        assert_eq!(parse_key_bytes(b"p"), Key::GroupByProject);
         assert_eq!(parse_key_bytes(b"\r"), Key::Enter);
         assert_eq!(parse_key_bytes(b"\x1b[C"), Key::Enter);
         assert_eq!(parse_key_bytes(b"\x7f"), Key::Back);
@@ -1165,18 +1567,10 @@ mod tests {
         assert_eq!(state.roots.len(), 3);
         assert_eq!(state.sort_mode, GcSortMode::UniqueBytes);
 
-        // Initial sort by unique bytes: old-result (500 MiB) > system-42-link (1000 MiB? wait ddd is unique too!)
-        // Wait: ddd-shared-big is only referenced by system-42-link so system-42-link has 1000 MiB unique,
-        // old-result has 500 MiB unique, broken-link has 0.
-        assert_eq!(
-            state.roots[state.order[0]].display_path,
-            "/nix/var/nix/profiles/system-42-link"
-        );
-        assert_eq!(
-            state.roots[state.order[1]].display_path,
-            "/home/user/old-result"
-        );
-        assert_eq!(state.roots[state.order[2]].display_path, "/tmp/broken-link");
+        // Initial sort by unique bytes: system-42-link (1000 MiB) > old-result (500 MiB) > broken-link (0)
+        assert_eq!(state.rows[0].label, "/nix/var/nix/profiles/system-42-link");
+        assert_eq!(state.rows[1].label, "/home/user/old-result");
+        assert_eq!(state.rows[2].label, "/tmp/broken-link");
 
         // Navigate down to stale old-result and mark it with Space (cursor auto-advances to broken-link)
         assert_eq!(state.handle_key(Key::Down, 10), GcTuiAction::Continue);
@@ -1194,13 +1588,15 @@ mod tests {
         assert_eq!(reclaim_bytes, 500 * 1024 * 1024);
         assert_eq!(reclaim_paths, 1);
 
-        // Toggle sort to TotalBytes and verify status message + render snapshot
+        // Toggle sort to TotalBytes and verify status message + render snapshot (including AGE column)
         assert_eq!(state.handle_key(Key::ToggleSort, 10), GcTuiAction::Continue);
         assert_eq!(state.sort_mode, GcSortMode::TotalBytes);
 
-        let snap = state.render(100, 20, false);
+        let snap = state.render(110, 20, false);
         assert!(snap.contains("jix gc --tui"), "snapshot:\n{snap}");
         assert!(snap.contains("sort: total"), "snapshot:\n{snap}");
+        assert!(snap.contains("AGE"), "snapshot:\n{snap}");
+        assert!(snap.contains("10d"), "snapshot:\n{snap}");
         assert!(snap.contains("Marked: 2 root(s)"), "snapshot:\n{snap}");
         assert!(snap.contains("500.0 MiB"), "snapshot:\n{snap}");
         assert!(snap.contains("alive"), "snapshot:\n{snap}");
@@ -1208,27 +1604,180 @@ mod tests {
         assert!(snap.contains("broken"), "snapshot:\n{snap}");
         assert!(snap.contains("[x]"), "snapshot:\n{snap}");
 
-        // Press 'd' to enter confirmation, 'n' to cancel, then 'd' + 'y' to confirm prune
-        assert_eq!(state.handle_key(Key::Delete, 10), GcTuiAction::Continue);
-        assert!(state.confirming_prune);
-        let confirm_snap = state.render(100, 20, false);
+        // Press 'u' to unlink-only (no GC) and confirm with 'y'
+        assert_eq!(state.handle_key(Key::Unlink, 10), GcTuiAction::Continue);
+        assert_eq!(state.confirm_mode, Some(GcConfirmMode::UnlinkOnly));
+        let unlink_snap = state.render(110, 20, false);
         assert!(
-            confirm_snap.contains("CONFIRM: Prune 2 marked root(s)"),
+            unlink_snap.contains("Unlink 2 marked root(s) WITHOUT running GC"),
+            "unlink confirm:\n{unlink_snap}"
+        );
+        match state.handle_key(Key::ConfirmYes, 10) {
+            GcTuiAction::Prune { indices, run_gc } => {
+                assert_eq!(indices.len(), 2);
+                assert!(!run_gc);
+            }
+            other => panic!("expected Prune unlink-only, got {other:?}"),
+        }
+
+        // Press 'd' to enter PruneAndGc confirmation, 'n' to cancel, then 'd' + 'y' to confirm prune + GC
+        assert_eq!(state.handle_key(Key::Delete, 10), GcTuiAction::Continue);
+        assert_eq!(state.confirm_mode, Some(GcConfirmMode::PruneAndGc));
+        let confirm_snap = state.render(110, 20, false);
+        assert!(
+            confirm_snap.contains("CONFIRM: Prune 2 marked root(s) + run GC"),
             "confirm:\n{confirm_snap}"
         );
         assert_eq!(state.handle_key(Key::ConfirmNo, 10), GcTuiAction::Continue);
-        assert!(!state.confirming_prune);
+        assert_eq!(state.confirm_mode, None);
 
         assert_eq!(state.handle_key(Key::Delete, 10), GcTuiAction::Continue);
         match state.handle_key(Key::ConfirmYes, 10) {
-            GcTuiAction::Prune(indices) => assert_eq!(indices.len(), 2),
-            other => panic!("expected Prune, got {other:?}"),
+            GcTuiAction::Prune { indices, run_gc } => {
+                assert_eq!(indices.len(), 2);
+                assert!(run_gc);
+            }
+            other => panic!("expected Prune+GC, got {other:?}"),
         }
 
         // Dry-run badge check
         let dry_state = sample_gc_state(true);
-        let dry_snap = dry_state.render(100, 20, false);
+        let dry_snap = dry_state.render(110, 20, false);
         assert!(dry_snap.contains("[DRY-RUN]"), "dry snapshot:\n{dry_snap}");
+    }
+
+    #[test]
+    fn gc_tui_filter_search_and_project_grouping() {
+        let mut sizes = HashMap::new();
+        sizes.insert("/nix/store/aaa-shared".to_owned(), 100 * 1024 * 1024);
+        sizes.insert("/nix/store/bbb-proj-shared".to_owned(), 400 * 1024 * 1024);
+        sizes.insert("/nix/store/ccc-proj-r1".to_owned(), 50 * 1024 * 1024);
+        sizes.insert("/nix/store/ddd-proj-r2".to_owned(), 25 * 1024 * 1024);
+        sizes.insert("/nix/store/eee-sys".to_owned(), 200 * 1024 * 1024);
+
+        let inputs = vec![
+            RootClosureInput {
+                root: DiscoveredRoot {
+                    display_path: PathBuf::from(
+                        "/home/jacobi/dev/old-ops/.direnv/jix-gcroots/env-0",
+                    ),
+                    prune_path: PathBuf::from("/home/jacobi/dev/old-ops/.direnv/jix-gcroots/env-0"),
+                    auto_link_path: None,
+                    store_path: Some("/nix/store/ccc-proj-r1".into()),
+                    origin: RootOrigin::DirenvJixRoot,
+                    health: RootHealth::Stale {
+                        reason: "45d old".into(),
+                    },
+                    age_secs: Some(45 * 86_400),
+                },
+                closure_paths: vec![
+                    "/nix/store/aaa-shared".into(),
+                    "/nix/store/bbb-proj-shared".into(),
+                    "/nix/store/ccc-proj-r1".into(),
+                ],
+            },
+            RootClosureInput {
+                root: DiscoveredRoot {
+                    display_path: PathBuf::from("/home/jacobi/dev/old-ops/result"),
+                    prune_path: PathBuf::from("/home/jacobi/dev/old-ops/result"),
+                    auto_link_path: Some(PathBuf::from("/nix/var/nix/gcroots/auto/hash1")),
+                    store_path: Some("/nix/store/ddd-proj-r2".into()),
+                    origin: RootOrigin::AutoGcRoot,
+                    health: RootHealth::Active,
+                    age_secs: Some(5 * 86_400),
+                },
+                closure_paths: vec![
+                    "/nix/store/aaa-shared".into(),
+                    "/nix/store/bbb-proj-shared".into(),
+                    "/nix/store/ddd-proj-r2".into(),
+                ],
+            },
+            RootClosureInput {
+                root: DiscoveredRoot {
+                    display_path: PathBuf::from("/nix/var/nix/profiles/system-99-link"),
+                    prune_path: PathBuf::from("/nix/var/nix/profiles/system-99-link"),
+                    auto_link_path: None,
+                    store_path: Some("/nix/store/eee-sys".into()),
+                    origin: RootOrigin::ProfileGeneration {
+                        profile: "system".into(),
+                        generation: 99,
+                        is_current: true,
+                    },
+                    health: RootHealth::Active,
+                    age_secs: Some(2 * 86_400),
+                },
+                closure_paths: vec!["/nix/store/aaa-shared".into(), "/nix/store/eee-sys".into()],
+            },
+        ];
+
+        let report = analyze_root_closures(inputs, &sizes);
+        let mut state = GcTuiState::new(&report, sizes, false, false);
+        assert_eq!(state.rows.len(), 3);
+
+        // Toggle project grouping (`p`): both old-ops roots collapse into one row whose combined
+        // unique reclaimable bytes include `bbb-proj-shared` (400 + 50 + 25 = 475 MiB)!
+        assert_eq!(
+            state.handle_key(Key::GroupByProject, 10),
+            GcTuiAction::Continue
+        );
+        assert!(state.group_by_project);
+        assert_eq!(state.rows.len(), 2);
+        assert_eq!(state.rows[0].label, "/home/jacobi/dev/old-ops/ (2 roots)");
+        assert_eq!(state.rows[0].unique_bytes, 475 * 1024 * 1024);
+        assert_eq!(state.rows[0].age_days, Some(45));
+
+        // Pressing Space marks both underlying roots in one keypress
+        assert_eq!(state.handle_key(Key::Space, 10), GcTuiAction::Continue);
+        assert_eq!(state.marked.len(), 2);
+        let (reclaim, paths) = state.marked_reclaimable();
+        assert_eq!(reclaim, 475 * 1024 * 1024);
+        assert_eq!(paths, 3);
+
+        // Filter toggle (`f`): Projects hides profile generation; StaleOrBroken keeps only stale root
+        assert_eq!(state.handle_key(Key::Filter, 10), GcTuiAction::Continue);
+        assert_eq!(state.filter_mode, GcFilterMode::Projects);
+        assert_eq!(state.rows.len(), 1);
+        assert!(state.rows[0].label.contains("old-ops"));
+
+        assert_eq!(state.handle_key(Key::Filter, 10), GcTuiAction::Continue);
+        assert_eq!(state.filter_mode, GcFilterMode::StaleOrBroken);
+        assert_eq!(state.rows.len(), 1);
+
+        // Reset filter to All, switch back to flat, test `/` live search
+        assert_eq!(state.handle_key(Key::Filter, 10), GcTuiAction::Continue);
+        assert_eq!(state.filter_mode, GcFilterMode::All);
+        assert_eq!(
+            state.handle_key(Key::GroupByProject, 10),
+            GcTuiAction::Continue
+        );
+        assert_eq!(state.rows.len(), 3);
+
+        // Enter search mode and type "ops" (including letters that are shortcuts in normal mode!)
+        assert_eq!(
+            state.handle_input(Key::Search, Some('/'), 10),
+            GcTuiAction::Continue
+        );
+        assert!(state.search_mode);
+        for ch in ['o', 'p', 's'] {
+            state.handle_input(parse_key_bytes(&[ch as u8]), Some(ch), 10);
+        }
+        assert_eq!(state.search_query, "ops");
+        assert_eq!(state.rows.len(), 2);
+
+        // Backspace removes 's', then Enter applies search
+        state.handle_input(Key::Back, None, 10);
+        assert_eq!(state.search_query, "op");
+        state.handle_input(Key::Enter, None, 10);
+        assert!(!state.search_mode);
+        assert_eq!(state.rows.len(), 2);
+
+        // Esc in normal mode clears active search before quitting
+        assert_eq!(
+            state.handle_input(Key::Quit, None, 10),
+            GcTuiAction::Continue
+        );
+        assert!(state.search_query.is_empty());
+        assert_eq!(state.rows.len(), 3);
     }
 
     #[test]

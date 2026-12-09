@@ -10,7 +10,10 @@ pub use bytecode::{
     DirectBuiltinSpec, DynAttrEntry, FlatCompiledChunks, FormalDefault, FormalMatchEntry,
     FormalSpec, Op, ParamSpec, Reg, lookup_direct_builtin, lookup_global_direct_builtin,
 };
-pub use codec::{decode_program, decode_program_into, encode_flat_program, encode_program};
+pub use codec::{
+    BYTECODE_CODEC_VERSION, decode_program, decode_program_into, encode_flat_program,
+    encode_program,
+};
 pub use compiler::{
     CompileError, CompilerScratch, GLOBAL_NAMES, compile, compile_flat_into, compile_with_globals,
     default_globals,

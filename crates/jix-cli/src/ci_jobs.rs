@@ -1,19 +1,24 @@
 //! Multi-core parallel `jix flake check` & `jix eval-jobs` (built-in `nix-eval-jobs` replacement).
 //!
-//! Discovers top-level check / package attributes, evaluates them in parallel across a
-//! configurable `rayon` worker pool (each worker sharing the persistent L1.5 cache), and
-//! optionally pipelines `.drv` realization to `nix-daemon` as each attribute completes.
+//! Discovers flake outputs (`checks`, `packages`, `devShells`, `apps`, `formatter`, `overlays`,
+//! `nixosModules`, `homeManagerModules`, `darwinModules`, `templates`, `nixosConfigurations`) and
+//! evaluates them in parallel across warm per-worker VMs sharing a lock-free read-only L1.5
+//! `redb` cache (`Arc<EvalCache>`). Each worker evaluates the root flake ONCE and reuses all
+//! forced `nixpkgs` / `packageSets` / overlay thunks across every output assigned to it.
 
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use jix_cache::EvalCache;
-use jix_value::ValueTag;
+use jix_value::{Value, ValueTag};
 use jix_vm::{
     JixConfig, Vm, build_derivation_with_store, detect_current_system, eval_flake,
     eval_installable, parse_installable,
 };
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -33,11 +38,539 @@ pub struct EvalJobLine {
     pub error: Option<String>,
 }
 
-/// Evaluate (and optionally build) all `checks.<system>.*` of a flake in parallel!
+/// Options controlling `jix flake check`.
+#[derive(Clone, Debug)]
+pub struct FlakeCheckOptions {
+    pub no_build: bool,
+    pub all_systems: bool,
+    pub jobs: Option<usize>,
+    pub json: bool,
+    pub keep_going: bool,
+    /// Optional section filter (`checks`, `packages`, `devshells`, `apps`, `formatter`,
+    /// `overlays`, `modules`, `templates`, `nixos`). `None` checks the full upstream schema.
+    pub only: Option<Vec<String>>,
+}
+
+impl FlakeCheckOptions {
+    fn includes(&self, canonical: &str) -> bool {
+        let Some(ref list) = self.only else {
+            return true;
+        };
+        list.iter().any(|raw| {
+            let norm = raw.trim().to_ascii_lowercase().replace(['-', '_'], "");
+            match canonical {
+                "checks" => matches!(norm.as_str(), "check" | "checks"),
+                "packages" => matches!(norm.as_str(), "pkg" | "pkgs" | "package" | "packages"),
+                "devshells" => {
+                    matches!(norm.as_str(), "shell" | "shells" | "devshell" | "devshells")
+                }
+                "formatter" => matches!(norm.as_str(), "fmt" | "formatter"),
+                "apps" => matches!(norm.as_str(), "app" | "apps"),
+                "overlays" => matches!(norm.as_str(), "overlay" | "overlays"),
+                "modules" => matches!(
+                    norm.as_str(),
+                    "module"
+                        | "modules"
+                        | "nixosmodules"
+                        | "homemanagermodules"
+                        | "darwinmodules"
+                        | "flakemodules"
+                ),
+                "templates" => matches!(norm.as_str(), "template" | "templates"),
+                "nixos" => matches!(
+                    norm.as_str(),
+                    "nixos" | "hosts" | "nixosconfiguration" | "nixosconfigurations"
+                ),
+                _ => norm == canonical,
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum CheckKind {
+    Check,
+    Package,
+    DevShell,
+    Formatter,
+    App,
+    Overlay,
+    Module,
+    Template,
+    NixosConfiguration,
+}
+
+#[derive(Clone, Debug)]
+struct FlakeCheckTask {
+    attr_path: String,
+    attr_segs: Vec<String>,
+    kind: CheckKind,
+    build: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct FlakeCheckReportItem {
+    attr: String,
+    kind: CheckKind,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(rename = "evalMs")]
+    eval_ms: f64,
+}
+
+fn quote_attr_seg(seg: &str) -> String {
+    if !seg.is_empty()
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !seg.as_bytes()[0].is_ascii_digit()
+    {
+        seg.to_owned()
+    } else {
+        format!("\"{}\"", seg.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+fn make_task(segs: &[&str], kind: CheckKind, build: bool) -> FlakeCheckTask {
+    let attr_path = segs
+        .iter()
+        .map(|s| quote_attr_seg(s))
+        .collect::<Vec<_>>()
+        .join(".");
+    FlakeCheckTask {
+        attr_path,
+        attr_segs: segs.iter().map(|s| (*s).to_owned()).collect(),
+        kind,
+        build,
+    }
+}
+
+fn select_attr_segments(vm: &mut Vm, mut cur: Value, segs: &[String]) -> Result<Value, String> {
+    for seg in segs {
+        let v = vm.force(cur).map_err(|e| e.to_string())?;
+        let aid = v.as_attrset().ok_or_else(|| {
+            format!(
+                "expected attrset while selecting '{seg}', got {}",
+                v.type_name()
+            )
+        })?;
+        let sym = vm.interner.intern(seg);
+        cur = vm
+            .heap
+            .attrset_get(aid, sym)
+            .ok_or_else(|| format!("attribute '{seg}' missing"))?;
+    }
+    Ok(cur)
+}
+
+fn discover_flake_check_tasks(
+    vm: &mut Vm,
+    fl: Value,
+    sys: &str,
+    opts: &FlakeCheckOptions,
+) -> Vec<FlakeCheckTask> {
+    let mut tasks = Vec::new();
+    let top_keys = extract_attr_names(vm, fl);
+
+    let systems_for = |vm: &mut Vm, section: &str| -> Vec<String> {
+        let all = extract_nested_attr_names(vm, fl, &[section]);
+        if opts.all_systems {
+            all
+        } else {
+            all.into_iter().filter(|s| s == sys).collect()
+        }
+    };
+
+    // 1. checks.<system>.* (evaluated and optionally built)
+    if opts.includes("checks") && top_keys.iter().any(|k| k == "checks") {
+        for s in systems_for(vm, "checks") {
+            for name in extract_nested_attr_names(vm, fl, &["checks", &s]) {
+                tasks.push(make_task(
+                    &["checks", &s, &name],
+                    CheckKind::Check,
+                    !opts.no_build,
+                ));
+            }
+        }
+    }
+
+    // 2. packages.<system>.* (derivation schema check)
+    if opts.includes("packages") {
+        if top_keys.iter().any(|k| k == "packages") {
+            for s in systems_for(vm, "packages") {
+                for name in extract_nested_attr_names(vm, fl, &["packages", &s]) {
+                    tasks.push(make_task(
+                        &["packages", &s, &name],
+                        CheckKind::Package,
+                        false,
+                    ));
+                }
+            }
+        }
+        if top_keys.iter().any(|k| k == "defaultPackage") {
+            for s in systems_for(vm, "defaultPackage") {
+                tasks.push(make_task(
+                    &["defaultPackage", &s],
+                    CheckKind::Package,
+                    false,
+                ));
+            }
+        }
+    }
+
+    // 3. devShells.<system>.* (derivation schema check)
+    if opts.includes("devshells") {
+        if top_keys.iter().any(|k| k == "devShells") {
+            for s in systems_for(vm, "devShells") {
+                for name in extract_nested_attr_names(vm, fl, &["devShells", &s]) {
+                    tasks.push(make_task(
+                        &["devShells", &s, &name],
+                        CheckKind::DevShell,
+                        false,
+                    ));
+                }
+            }
+        }
+        if top_keys.iter().any(|k| k == "devShell") {
+            for s in systems_for(vm, "devShell") {
+                tasks.push(make_task(&["devShell", &s], CheckKind::DevShell, false));
+            }
+        }
+    }
+
+    // 4. formatter.<system> (derivation schema check)
+    if opts.includes("formatter") && top_keys.iter().any(|k| k == "formatter") {
+        for s in systems_for(vm, "formatter") {
+            tasks.push(make_task(&["formatter", &s], CheckKind::Formatter, false));
+        }
+    }
+
+    // 5. apps.<system>.* (`type == "app"` & string `program`)
+    if opts.includes("apps") {
+        if top_keys.iter().any(|k| k == "apps") {
+            for s in systems_for(vm, "apps") {
+                for name in extract_nested_attr_names(vm, fl, &["apps", &s]) {
+                    tasks.push(make_task(&["apps", &s, &name], CheckKind::App, false));
+                }
+            }
+        }
+        if top_keys.iter().any(|k| k == "defaultApp") {
+            for s in systems_for(vm, "defaultApp") {
+                tasks.push(make_task(&["defaultApp", &s], CheckKind::App, false));
+            }
+        }
+    }
+
+    // 6. overlays.* / overlay
+    if opts.includes("overlays") {
+        if top_keys.iter().any(|k| k == "overlays") {
+            for name in extract_nested_attr_names(vm, fl, &["overlays"]) {
+                tasks.push(make_task(&["overlays", &name], CheckKind::Overlay, false));
+            }
+        }
+        if top_keys.iter().any(|k| k == "overlay") {
+            tasks.push(make_task(&["overlay"], CheckKind::Overlay, false));
+        }
+    }
+
+    // 7. Modules (`nixosModules`, `homeManagerModules`, `darwinModules`, `flakeModules`)
+    if opts.includes("modules") {
+        for section in [
+            "nixosModules",
+            "homeManagerModules",
+            "darwinModules",
+            "flakeModules",
+        ] {
+            if top_keys.iter().any(|k| k == section) {
+                for name in extract_nested_attr_names(vm, fl, &[section]) {
+                    tasks.push(make_task(&[section, &name], CheckKind::Module, false));
+                }
+            }
+        }
+    }
+
+    // 8. templates.*
+    if opts.includes("templates") && top_keys.iter().any(|k| k == "templates") {
+        for name in extract_nested_attr_names(vm, fl, &["templates"]) {
+            tasks.push(make_task(&["templates", &name], CheckKind::Template, false));
+        }
+    }
+
+    // 9. nixosConfigurations.* (`config.system.build.toplevel`)
+    if opts.includes("nixos") && top_keys.iter().any(|k| k == "nixosConfigurations") {
+        for name in extract_nested_attr_names(vm, fl, &["nixosConfigurations"]) {
+            tasks.push(make_task(
+                &[
+                    "nixosConfigurations",
+                    &name,
+                    "config",
+                    "system",
+                    "build",
+                    "toplevel",
+                ],
+                CheckKind::NixosConfiguration,
+                false,
+            ));
+        }
+    }
+
+    tasks
+}
+
+fn validate_task_value(
+    wvm: &mut Vm,
+    task: &FlakeCheckTask,
+    val: Value,
+    store_override: Option<&str>,
+) -> Result<String, String> {
+    match task.kind {
+        CheckKind::Check
+        | CheckKind::Package
+        | CheckKind::DevShell
+        | CheckKind::Formatter
+        | CheckKind::NixosConfiguration => {
+            let (drv_path, out_path, _) = extract_drv_basic(wvm, val)?;
+            if task.build {
+                let outcome = build_derivation_with_store(
+                    wvm,
+                    &drv_path,
+                    "out",
+                    &out_path,
+                    store_override,
+                    false,
+                )?;
+                Ok(outcome.output_path)
+            } else {
+                Ok(drv_path)
+            }
+        }
+        CheckKind::App => {
+            let v = wvm.force(val).map_err(|e| e.to_string())?;
+            let aid = v
+                .as_attrset()
+                .ok_or_else(|| format!("expected app attrset, got {}", v.type_name()))?;
+            let type_sym = wvm.interner.intern("type");
+            let prog_sym = wvm.interner.intern("program");
+            let type_val = wvm
+                .heap
+                .attrset_get(aid, type_sym)
+                .ok_or_else(|| "app attrset is missing 'type'".to_owned())?;
+            let type_val = wvm.force(type_val).map_err(|e| e.to_string())?;
+            let (tsid, _) = wvm
+                .heap
+                .get_string(type_val)
+                .ok_or_else(|| "app 'type' must be a string".to_owned())?;
+            let tstr = wvm.interner.resolve(tsid);
+            if tstr != "app" {
+                return Err(format!("app 'type' must be \"app\", got \"{tstr}\""));
+            }
+            let prog_val = wvm
+                .heap
+                .attrset_get(aid, prog_sym)
+                .ok_or_else(|| "app attrset is missing 'program'".to_owned())?;
+            let prog_val = wvm.force(prog_val).map_err(|e| e.to_string())?;
+            let (psid, _) = wvm
+                .heap
+                .get_string(prog_val)
+                .ok_or_else(|| "app 'program' must be a string".to_owned())?;
+            Ok(wvm.interner.resolve(psid).to_owned())
+        }
+        CheckKind::Overlay => {
+            let v = wvm.force(val).map_err(|e| e.to_string())?;
+            if matches!(v.tag(), ValueTag::Closure | ValueTag::Builtin) {
+                Ok("overlay function".to_owned())
+            } else {
+                Err(format!(
+                    "expected overlay function (final: prev: ...), got {}",
+                    v.type_name()
+                ))
+            }
+        }
+        CheckKind::Module => {
+            let v = wvm.force(val).map_err(|e| e.to_string())?;
+            if matches!(
+                v.tag(),
+                ValueTag::AttrSet | ValueTag::Closure | ValueTag::Builtin | ValueTag::Path
+            ) {
+                Ok(format!("module ({})", v.type_name()))
+            } else {
+                Err(format!(
+                    "expected module (attrset, function, or path), got {}",
+                    v.type_name()
+                ))
+            }
+        }
+        CheckKind::Template => {
+            let v = wvm.force(val).map_err(|e| e.to_string())?;
+            let aid = v
+                .as_attrset()
+                .ok_or_else(|| format!("expected template attrset, got {}", v.type_name()))?;
+            let path_sym = wvm.interner.intern("path");
+            let desc_sym = wvm.interner.intern("description");
+            let path_val = wvm
+                .heap
+                .attrset_get(aid, path_sym)
+                .ok_or_else(|| "template is missing 'path'".to_owned())?;
+            let path_val = wvm.force(path_val).map_err(|e| e.to_string())?;
+            if !matches!(path_val.tag(), ValueTag::Path | ValueTag::String) {
+                return Err(format!(
+                    "template 'path' must be a path or string, got {}",
+                    path_val.type_name()
+                ));
+            }
+            let desc_val = wvm
+                .heap
+                .attrset_get(aid, desc_sym)
+                .ok_or_else(|| "template is missing 'description'".to_owned())?;
+            let desc_val = wvm.force(desc_val).map_err(|e| e.to_string())?;
+            let (dsid, _) = wvm
+                .heap
+                .get_string(desc_val)
+                .ok_or_else(|| "template 'description' must be a string".to_owned())?;
+            Ok(wvm.interner.resolve(dsid).to_owned())
+        }
+    }
+}
+
+struct CheckProgressState {
+    done: usize,
+    passed: usize,
+    failed: usize,
+    active: Vec<String>,
+    spinner_idx: usize,
+    last_draw: Instant,
+    tty_drawn: bool,
+}
+
+struct CheckProgress {
+    enabled: bool,
+    is_tty: bool,
+    total: usize,
+    started_at: Instant,
+    state: Mutex<CheckProgressState>,
+}
+
+impl CheckProgress {
+    fn new(enabled: bool, total: usize) -> Self {
+        let is_tty = enabled
+            && io::stderr().is_terminal()
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::env::var("TERM").ok().as_deref() != Some("dumb");
+        let now = Instant::now();
+        Self {
+            enabled,
+            is_tty,
+            total,
+            started_at: now,
+            state: Mutex::new(CheckProgressState {
+                done: 0,
+                passed: 0,
+                failed: 0,
+                active: Vec::new(),
+                spinner_idx: 0,
+                last_draw: now - Duration::from_secs(1),
+                tty_drawn: false,
+            }),
+        }
+    }
+
+    fn on_start(&self, attr: &str) {
+        if !self.enabled {
+            return;
+        }
+        let mut st = self.state.lock();
+        st.active.push(attr.to_owned());
+        if self.is_tty {
+            self.draw_tty_locked(&mut st, false);
+        }
+    }
+
+    fn on_done(&self, item: &FlakeCheckReportItem) {
+        if !self.enabled {
+            return;
+        }
+        let mut st = self.state.lock();
+        if let Some(pos) = st.active.iter().position(|a| a == &item.attr) {
+            st.active.swap_remove(pos);
+        }
+        st.done += 1;
+        if item.ok {
+            st.passed += 1;
+        } else {
+            st.failed += 1;
+        }
+        if self.is_tty && st.tty_drawn {
+            let mut stderr = io::stderr().lock();
+            let _ = write!(stderr, "\r\x1b[2K");
+            let _ = stderr.flush();
+            st.tty_drawn = false;
+        }
+        if item.ok {
+            let detail = item.detail.as_deref().unwrap_or("");
+            println!("  ✓ {} ({:.1}ms) -> {detail}", item.attr, item.eval_ms);
+        } else {
+            let err = item.error.as_deref().unwrap_or("unknown error");
+            eprintln!("  ✗ {}: {err}", item.attr);
+        }
+        if self.is_tty && st.done < self.total {
+            self.draw_tty_locked(&mut st, true);
+        }
+    }
+
+    fn finish(&self) {
+        if !self.is_tty {
+            return;
+        }
+        let mut st = self.state.lock();
+        st.active.clear();
+        if st.tty_drawn {
+            let mut stderr = io::stderr().lock();
+            let _ = write!(stderr, "\r\x1b[2K");
+            let _ = stderr.flush();
+            st.tty_drawn = false;
+        }
+    }
+
+    fn draw_tty_locked(&self, st: &mut CheckProgressState, force: bool) {
+        if !force && st.last_draw.elapsed() < Duration::from_millis(80) {
+            return;
+        }
+        st.last_draw = Instant::now();
+        const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let frame = SPINNER[st.spinner_idx % SPINNER.len()];
+        st.spinner_idx = st.spinner_idx.wrapping_add(1);
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        let cur = st
+            .active
+            .first()
+            .map(|a| {
+                let short = if a.len() > 42 {
+                    format!("{}…", &a[..41])
+                } else {
+                    a.clone()
+                };
+                format!(" · ⚙ {short}")
+            })
+            .unwrap_or_default();
+        let mut stderr = io::stderr().lock();
+        let _ = write!(
+            stderr,
+            "\r\x1b[2K{frame} jix flake check [{elapsed:.1}s] · {}/{} · ✓ {} · ✗ {}{cur}",
+            st.done, self.total, st.passed, st.failed,
+        );
+        let _ = stderr.flush();
+        st.tty_drawn = true;
+    }
+}
+
+/// Evaluate (and optionally build) flake outputs & checks in parallel with full upstream schema parity!
 pub fn run_flake_check(
     flake_ref: &str,
-    no_build: bool,
-    jobs: Option<usize>,
+    opts: &FlakeCheckOptions,
     store_override: Option<&str>,
     cli_options: &[(String, String)],
     cli_override_inputs: &[(String, String)],
@@ -45,10 +578,19 @@ pub fn run_flake_check(
 ) -> ExitCode {
     let t0 = Instant::now();
     let sys = detect_current_system().to_owned();
+    let cfg = JixConfig::load();
+    let shared_cache: Option<Arc<EvalCache>> = if cfg.enable_l15_cache {
+        EvalCache::open(cache_path).ok().map(Arc::new)
+    } else {
+        None
+    };
 
-    // Step 1: Discover `checks.<system>` attribute names in a lightweight coordinator VM
+    // Step 1: Discover all flake outputs to validate in a coordinator VM
     let mut vm = Vm::new();
     apply_cli_opts_simple(&mut vm, store_override, cli_options, cli_override_inputs);
+    if let Some(ref c) = shared_cache {
+        vm.attach_l15_cache(c);
+    }
     let fl = match eval_flake(&mut vm, flake_ref, jix_syntax::Span::default(), 0) {
         Ok(v) => v,
         Err(e) => {
@@ -56,35 +598,60 @@ pub fn run_flake_check(
             return ExitCode::FAILURE;
         }
     };
-    let check_names = extract_nested_attr_names(&mut vm, fl, &["checks", &sys]);
-    if check_names.is_empty() {
-        eprintln!(
-            "jix flake check: no checks.{sys} found in '{flake_ref}' ({:.1}ms)",
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-        std::mem::forget(vm);
-        return ExitCode::SUCCESS;
+    let tasks = discover_flake_check_tasks(&mut vm, fl, &sys, opts);
+    if let Some(ref c) = shared_cache {
+        vm.flush_l15_cache(c);
     }
-    eprintln!(
-        "jix flake check: evaluating {} check(s) for {sys} ({} worker(s))...",
-        check_names.len(),
-        jobs.unwrap_or_else(|| std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(check_names.len()))
-    );
     std::mem::forget(vm);
 
-    let num_threads = jobs
+    if tasks.is_empty() {
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "flake": flake_ref,
+                    "system": sys,
+                    "checked": 0,
+                    "failed": 0,
+                    "elapsed_ms": (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
+                    "results": [],
+                })
+            );
+        } else {
+            eprintln!(
+                "jix flake check: no checkable outputs found in '{flake_ref}' for {sys} ({:.1}ms)",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let num_threads = opts
+        .jobs
         .unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
         })
-        .min(check_names.len().max(1));
+        .min(tasks.len().max(1));
+
+    if !opts.json {
+        eprintln!(
+            "jix flake check: checking {} flake output(s) for {} ({} worker(s){})...",
+            tasks.len(),
+            if opts.all_systems {
+                "all systems"
+            } else {
+                &sys
+            },
+            num_threads,
+            if opts.no_build { ", --no-build" } else { "" },
+        );
+    }
 
     let pool = match rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
+        .stack_size(32 * 1024 * 1024)
         .build()
     {
         Ok(p) => p,
@@ -94,16 +661,15 @@ pub fn run_flake_check(
         }
     };
 
-    let cfg = JixConfig::load();
-    let _ = cache_path; // L1.5 redb takes exclusive flock; parallel workers run lock-free!
-    let _ = cfg;
+    let progress = CheckProgress::new(!opts.json, tasks.len());
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let keep_going = opts.keep_going;
 
-    type CheckResult = (String, Result<(String, f64), String>);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    // Warm per-worker VM pool: each CPU worker bootstraps `nixpkgs` ONCE and reuses the
-    // warm immutable `/nix/store/` imports & flake cache across all checks assigned to it!
-    let results: Vec<CheckResult> = pool.install(|| {
-        check_names
+    // Warm per-worker VM pool: each worker shares the lock-free read-only L1.5 cache AND
+    // evaluates `flake_ref` ONCE in `map_init`, keeping `fl`, `packageSets`, `nixpkgs`, and
+    // all forced thunks hot in RAM across every output assigned to it!
+    let reports: Vec<FlakeCheckReportItem> = pool.install(|| {
+        tasks
             .par_iter()
             .map_init(
                 || {
@@ -114,66 +680,94 @@ pub fn run_flake_check(
                         cli_options,
                         cli_override_inputs,
                     );
-                    wvm
+                    if let Some(ref c) = shared_cache {
+                        wvm.attach_l15_cache(c);
+                    }
+                    let fl_res = eval_flake(&mut wvm, flake_ref, jix_syntax::Span::default(), 0)
+                        .map_err(|e| e.to_string());
+                    (wvm, fl_res)
                 },
-                |wvm, name| {
+                |(wvm, fl_res), task| {
+                    if !keep_going && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return FlakeCheckReportItem {
+                            attr: task.attr_path.clone(),
+                            kind: task.kind,
+                            ok: false,
+                            detail: None,
+                            error: Some("skipped after earlier failure".to_owned()),
+                            eval_ms: 0.0,
+                        };
+                    }
                     let wt = Instant::now();
-                    wvm.reset_for_next_request(cwd.clone());
-                    apply_cli_opts_simple(wvm, store_override, cli_options, cli_override_inputs);
-                    let inst_str = format!("{flake_ref}#checks.{sys}.{name}");
-                    let res = parse_installable(&inst_str)
-                        .ok_or_else(|| format!("invalid installable '{inst_str}'"))
-                        .and_then(|inst| {
-                            eval_installable(wvm, &inst, false).map_err(|e| e.to_string())
-                        })
-                        .and_then(|val| extract_drv_basic(wvm, val))
-                        .and_then(|(drv_path, out_path, _)| {
-                            if no_build {
-                                Ok(out_path)
-                            } else {
-                                let outcome = build_derivation_with_store(
-                                    wvm,
-                                    &drv_path,
-                                    "out",
-                                    &out_path,
-                                    store_override,
-                                    false,
-                                )?;
-                                Ok(outcome.output_path)
+                    progress.on_start(&task.attr_path);
+                    wvm.clear_exec_stacks();
+                    let res = match fl_res {
+                        Ok(fl_val) => select_attr_segments(wvm, *fl_val, &task.attr_segs)
+                            .and_then(|val| validate_task_value(wvm, task, val, store_override)),
+                        Err(e) => Err(e.clone()),
+                    };
+                    let eval_ms = wt.elapsed().as_secs_f64() * 1000.0;
+                    let item = match res {
+                        Ok(detail) => FlakeCheckReportItem {
+                            attr: task.attr_path.clone(),
+                            kind: task.kind,
+                            ok: true,
+                            detail: Some(detail),
+                            error: None,
+                            eval_ms: (eval_ms * 10.0).round() / 10.0,
+                        },
+                        Err(err) => {
+                            if !keep_going {
+                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
-                        });
-                    let ms = wt.elapsed().as_secs_f64() * 1000.0;
-                    (name.clone(), res.map(|p| (p, ms)))
+                            FlakeCheckReportItem {
+                                attr: task.attr_path.clone(),
+                                kind: task.kind,
+                                ok: false,
+                                detail: None,
+                                error: Some(err),
+                                eval_ms: (eval_ms * 10.0).round() / 10.0,
+                            }
+                        }
+                    };
+                    progress.on_done(&item);
+                    item
                 },
             )
             .collect()
     });
+    progress.finish();
 
-    let mut failed = 0usize;
-    for (name, res) in &results {
-        match res {
-            Ok((out_path, ms)) => {
-                println!("  ✓ checks.{sys}.{name} ({ms:.1}ms) -> {out_path}");
-            }
-            Err(err) => {
-                failed += 1;
-                eprintln!("  ✗ checks.{sys}.{name}: {err}");
-            }
-        }
-    }
-
+    let failed = reports.iter().filter(|r| !r.ok).count();
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if failed == 0 {
+
+    if opts.json {
+        let doc = serde_json::json!({
+            "flake": flake_ref,
+            "system": sys,
+            "checked": reports.len(),
+            "failed": failed,
+            "elapsed_ms": (total_ms * 10.0).round() / 10.0,
+            "results": reports,
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&doc) {
+            println!("{s}");
+        }
+    } else if failed == 0 {
         eprintln!(
-            "jix flake check: all {} check(s) passed in {total_ms:.1}ms",
-            results.len()
+            "jix flake check: all {} output(s) passed in {total_ms:.1}ms",
+            reports.len()
         );
-        ExitCode::SUCCESS
     } else {
         eprintln!(
-            "jix flake check: {failed}/{} check(s) failed in {total_ms:.1}ms",
-            results.len()
+            "jix flake check: {failed}/{} output(s) failed in {total_ms:.1}ms",
+            reports.len()
         );
+    }
+
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
         ExitCode::FAILURE
     }
 }
@@ -185,11 +779,21 @@ pub fn run_eval_jobs(
     store_override: Option<&str>,
     cli_options: &[(String, String)],
     cli_override_inputs: &[(String, String)],
-    _cache_path: &Path,
+    cache_path: &Path,
 ) -> ExitCode {
     let sys = detect_current_system().to_owned();
+    let cfg = JixConfig::load();
+    let shared_cache: Option<Arc<EvalCache>> = if cfg.enable_l15_cache {
+        EvalCache::open(cache_path).ok().map(Arc::new)
+    } else {
+        None
+    };
+
     let mut vm = Vm::new();
     apply_cli_opts_simple(&mut vm, store_override, cli_options, cli_override_inputs);
+    if let Some(ref c) = shared_cache {
+        vm.attach_l15_cache(c);
+    }
 
     // Determine (base_ref, attr_prefix) and discover child attr names
     let has_explicit_attr = parse_installable(target)
@@ -217,7 +821,6 @@ pub fn run_eval_jobs(
                     return ExitCode::FAILURE;
                 }
             };
-            // Default to `packages.<system>` if present, else `checks.<system>`
             let pnames = extract_nested_attr_names(&mut vm, fl, &["packages", &sys]);
             if !pnames.is_empty() {
                 (inst.flake_ref, format!("packages.{sys}"), fl)
@@ -248,6 +851,9 @@ pub fn run_eval_jobs(
         let segs: Vec<&str> = prefix_path.split('.').collect();
         extract_nested_attr_names(&mut vm, root_val, &segs)
     };
+    if let Some(ref c) = shared_cache {
+        vm.flush_l15_cache(c);
+    }
     std::mem::forget(vm);
 
     if attr_names.is_empty() {
@@ -264,6 +870,7 @@ pub fn run_eval_jobs(
 
     let pool = match rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
+        .stack_size(32 * 1024 * 1024)
         .build()
     {
         Ok(p) => p,
@@ -273,7 +880,7 @@ pub fn run_eval_jobs(
         }
     };
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let root_inst_str = format!("{base_ref}#{prefix_path}");
     let lines: Vec<EvalJobLine> = pool.install(|| {
         attr_names
             .par_iter()
@@ -286,20 +893,27 @@ pub fn run_eval_jobs(
                         cli_options,
                         cli_override_inputs,
                     );
-                    wvm
-                },
-                |wvm, attr| {
-                    let wt = Instant::now();
-                    wvm.reset_for_next_request(cwd.clone());
-                    apply_cli_opts_simple(wvm, store_override, cli_options, cli_override_inputs);
-                    let full_attr = format!("{prefix_path}.{attr}");
-                    let inst_str = format!("{base_ref}#{full_attr}");
-                    let res = parse_installable(&inst_str)
-                        .ok_or_else(|| format!("invalid installable '{inst_str}'"))
+                    if let Some(ref c) = shared_cache {
+                        wvm.attach_l15_cache(c);
+                    }
+                    let root_res = parse_installable(&root_inst_str)
+                        .ok_or_else(|| format!("invalid installable '{root_inst_str}'"))
                         .and_then(|inst| {
-                            eval_installable(wvm, &inst, false).map_err(|e| e.to_string())
-                        })
-                        .and_then(|val| extract_drv_basic(wvm, val));
+                            eval_installable(&mut wvm, &inst, false).map_err(|e| e.to_string())
+                        });
+                    (wvm, root_res)
+                },
+                |(wvm, root_res), attr| {
+                    let wt = Instant::now();
+                    wvm.clear_exec_stacks();
+                    let full_attr = format!("{prefix_path}.{}", quote_attr_seg(attr));
+                    let res = match root_res {
+                        Ok(root_v) => {
+                            select_attr_segments(wvm, *root_v, std::slice::from_ref(attr))
+                                .and_then(|val| extract_drv_basic(wvm, val))
+                        }
+                        Err(e) => Err(e.clone()),
+                    };
                     let eval_ms = wt.elapsed().as_secs_f64() * 1000.0;
                     match res {
                         Ok((drv_path, out_path, name)) => EvalJobLine {
@@ -335,7 +949,6 @@ pub fn run_eval_jobs(
             println!("{s}");
         }
     }
-    let _ = EvalCache::default_path(); // keep import clean
     if had_error {
         ExitCode::FAILURE
     } else {
@@ -361,7 +974,7 @@ fn apply_cli_opts_simple(
     }
 }
 
-fn extract_attr_names(vm: &mut Vm, val: jix_value::Value) -> Vec<String> {
+fn extract_attr_names(vm: &mut Vm, val: Value) -> Vec<String> {
     let Ok(v) = vm.force(val) else {
         return Vec::new();
     };
@@ -378,7 +991,7 @@ fn extract_attr_names(vm: &mut Vm, val: jix_value::Value) -> Vec<String> {
     names
 }
 
-fn extract_nested_attr_names(vm: &mut Vm, mut cur: jix_value::Value, path: &[&str]) -> Vec<String> {
+fn extract_nested_attr_names(vm: &mut Vm, mut cur: Value, path: &[&str]) -> Vec<String> {
     for seg in path {
         let Ok(v) = vm.force(cur) else {
             return Vec::new();
@@ -395,10 +1008,7 @@ fn extract_nested_attr_names(vm: &mut Vm, mut cur: jix_value::Value, path: &[&st
     extract_attr_names(vm, cur)
 }
 
-fn extract_drv_basic(
-    vm: &mut Vm,
-    val: jix_value::Value,
-) -> Result<(String, String, Option<String>), String> {
+fn extract_drv_basic(vm: &mut Vm, val: Value) -> Result<(String, String, Option<String>), String> {
     let v = vm.force(val).map_err(|e| e.to_string())?;
     if v.tag() != ValueTag::AttrSet {
         return Err(format!(
@@ -441,4 +1051,84 @@ fn extract_drv_basic(
     };
 
     Ok((drv_path, out_path, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_attr_seg_quotes_dotted_and_numeric_names() {
+        assert_eq!(quote_attr_seg("hello-world"), "hello-world");
+        assert_eq!(quote_attr_seg("x86_64-linux"), "x86_64-linux");
+        assert_eq!(quote_attr_seg("python3.14"), "\"python3.14\"");
+        assert_eq!(quote_attr_seg("123pkg"), "\"123pkg\"");
+    }
+
+    #[test]
+    fn discover_flake_check_tasks_covers_full_schema_and_only_filter() {
+        let tmp = std::env::temp_dir().join(format!("jix-flake-check-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sys = detect_current_system();
+        std::fs::write(
+            tmp.join("flake.nix"),
+            format!(
+                r#"{{
+  outputs = {{ self }}: {{
+    checks.{sys}.c1 = derivation {{ name = "c1"; system = "{sys}"; builder = "/bin/sh"; }};
+    packages.{sys}.default = derivation {{ name = "pkg"; system = "{sys}"; builder = "/bin/sh"; }};
+    devShells.{sys}.default = derivation {{ name = "dev"; system = "{sys}"; builder = "/bin/sh"; }};
+    formatter.{sys} = derivation {{ name = "fmt"; system = "{sys}"; builder = "/bin/sh"; }};
+    apps.{sys}.default = {{ type = "app"; program = "/bin/echo"; }};
+    overlays.default = final: prev: {{}};
+    nixosModules.default = {{ ... }}: {{}};
+    templates.basic = {{ path = ./.; description = "Basic template"; }};
+  }};
+}}
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut vm = Vm::new();
+        let flake_ref = format!("path:{}", tmp.display());
+        let fl = eval_flake(&mut vm, &flake_ref, jix_syntax::Span::default(), 0).unwrap();
+        let opts = FlakeCheckOptions {
+            no_build: true,
+            all_systems: false,
+            jobs: Some(2),
+            json: false,
+            keep_going: true,
+            only: None,
+        };
+        let tasks = discover_flake_check_tasks(&mut vm, fl, &sys, &opts);
+        let kinds: Vec<CheckKind> = tasks.iter().map(|t| t.kind).collect();
+        assert!(kinds.contains(&CheckKind::Check));
+        assert!(kinds.contains(&CheckKind::Package));
+        assert!(kinds.contains(&CheckKind::DevShell));
+        assert!(kinds.contains(&CheckKind::Formatter));
+        assert!(kinds.contains(&CheckKind::App));
+        assert!(kinds.contains(&CheckKind::Overlay));
+        assert!(kinds.contains(&CheckKind::Module));
+        assert!(kinds.contains(&CheckKind::Template));
+
+        // Validate every discovered output directly off shared `fl`!
+        for task in &tasks {
+            vm.clear_exec_stacks();
+            let val = select_attr_segments(&mut vm, fl, &task.attr_segs).unwrap();
+            validate_task_value(&mut vm, task, val, None).unwrap();
+        }
+
+        // `--only checks` restricts strictly to `checks`
+        let checks_only_opts = FlakeCheckOptions {
+            only: Some(vec!["checks".to_owned()]),
+            ..opts
+        };
+        let only_tasks = discover_flake_check_tasks(&mut vm, fl, &sys, &checks_only_opts);
+        assert_eq!(only_tasks.len(), 1);
+        assert_eq!(only_tasks[0].kind, CheckKind::Check);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

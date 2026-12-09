@@ -4,6 +4,36 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.7] - 2026-12-09
+
+### Added
+
+- **Native Live Progress, Batched HTTP/2 `HEAD` Checks & Machine-Readable Output for `jix push`** (`crates/jix-cli/src/push.rs`, `crates/jix-cli/src/main.rs`):
+  - Added `--progress=auto|tty|plain|json|none` and `-j`/`--jobs <N>` (up to 32 workers) on `jix push` and `jix flake archive`: live ANSI TTY progress bar on `stderr` showing checked/total, uploaded/cached counts, MB & MB/s throughput, elapsed time, and active largest upload; periodic zero-ANSI CI lines in `plain` mode; and structured NDJSON events (`closure_resolved`, `path_cached`, `path_uploading`, `path_uploaded`, `path_failed`, `summary`) in `json` mode across `s3://`, `file://`, `cachix://`, and `ssh-ng://`/`unix://`.
+  - Added `--json` and `--no-truncate` to `jix push` (never truncating `--dry-run` path lists) and throughput (`MB/s` / `avg_mb_per_sec`) to final summaries.
+  - Batched S3/R2 `HEAD` existence checks (`curl --next`, 16 keys per reused TCP/TLS/HTTP2 connection) and deferred `wopQueryPathInfo` lazily to missing paths only, dramatically speeding up incremental pushes.
+- **Local `file://` Binary Cache URI Support in `jix push`** (`crates/jix-cli/src/push.rs`):
+  - Supports `file:///path/to/cache[?compression=zstd|xz|none&secret-key=/path/to/key]` with parallel atomic writes (NAR committed before `.narinfo`), `nix-cache-info`, pure-Rust Ed25519 signing, dry-run, and live progress.
+- **Secret Hygiene & Env Signing Config for `jix push`** (`crates/jix-cli/src/push.rs`):
+  - Added `JIX_PUSH_SECRET_KEY_FILE` env var fallback (`--secret-key-file` > `JIX_PUSH_SECRET_KEY_FILE` > URI `?secret-key=`).
+  - Redacted sensitive URI query parameters (`secret-key`, `token`, `aws-secret-access-key`, `password`, `auth`) as `***` in printed summaries, dry-run output, JSON, and progress logs.
+- **Portable Shareable L1.5 Bytecode Cache (`jix cache info|export|import|gc` & Remote Read-Through)** (`crates/jix-cache/src/lib.rs`, `crates/jix-ir/src/codec.rs`, `crates/jix-vm/src/config.rs`, `crates/jix-vm/src/vm.rs`, `crates/jix-cli/src/main.rs`):
+  - Exposed `BYTECODE_CODEC_VERSION` (`v5`); immutable `/nix/store/` L1.5 entries remain keyed strictly on store path + codec version (immune to `jix` patch releases and local repo edits).
+  - Added `jix cache info`, `jix cache export <bundle.jixl15.gz> [--filter <substr> | --flake <ref> --input <name>]`, `jix cache import <path-or-https-url>` (auto-gzip export, auto-gzip/zstd/raw import, safe codec-version guard), and `jix cache gc` / `prune` (prunes dead GC'd `/nix/store/` roots + stale L2 files and compacts `eval.redb`).
+  - Added `l15-cache-url` (`jix.conf` / `--option l15-cache-url`) and `JIX_L15_CACHE_URL` env var with lockfile-serialized one-shot CI bootstrap (`tla/L15CacheBootstrap.tla`), and shared lock-free `Arc<EvalCache>` across parallel `rayon` workers in `jix flake check` and `jix eval-jobs`.
+- **Full-Schema Parallel `jix flake check --no-build` & `jix flake archive --to <URI>`** (`crates/jix-cli/src/ci_jobs.rs`, `crates/jix-cli/src/flake_archive.rs`, `crates/jix-vm/src/flake.rs`):
+  - Upgraded `jix flake check` to validate full upstream flake output schemas in parallel (`checks.<sys>.*`, `packages.<sys>.*`, `devShells.<sys>.*`, `apps.<sys>.*`, `formatter.<sys>`, `overlays.*`, `nixosModules`/`homeManagerModules`/`darwinModules`/`flakeModules`, `templates.*`, `nixosConfigurations.*`) with `--all-systems`, `--checks-only`, `--only <sections>`, `-k`/`--keep-going`, `--json`, streaming live TTY/CI progress, and shared-flake per-worker VMs (evaluating the root flake ONCE per worker instead of per output!).
+  - Added `jix flake archive [flake_ref] [--to s3://...|file://...|cachix://...|ssh-ng://...] [--json] [--dry-run] [--progress ...] [-j N]` archiving Git-tracked flake roots + all transitive locked inputs via `jix push`'s uploader & signing pipeline.
+- **Zero-Dependency Pure-Rust `.tar.zst` / `.tar.gz` / `.tar` Unpacking in `JIX_NO_NIX=1`** (`crates/jix-vm/src/flake.rs`):
+  - Added pure-Rust `tar` + `flate2` (`rust_backend`) + `ruzstd` archive extraction (magic-byte detected, preserving executable bits & symlinks, safe against read-only dir modes) so `jix-static` unpacks `nixexprs.tar.zst` and GitHub/GitLab `.tar.gz` archives in minimal containers with zero `tar` or `zstd` binaries on `PATH`.
+- **Upgraded Interactive `jix gc --tui` (`--no-gc` / Unlink-Only, Filter/Search, `AGE`, Project Grouping)** (`crates/jix-cli/src/tui_explore.rs`, `crates/jix-cli/src/gc_cmd.rs`, `crates/jix-cli/src/main.rs`):
+  - Added `u` (unlink marked GC root symlinks **without** running store GC) alongside `d` (unlink + GC), plus `--no-gc` / `--unlink-only` CLI flags on `jix gc`.
+  - Added `f` filter cycling (`all` → `projects` → `stale/broken`), `/` live text search (`Enter` applies, `Esc` clears), an `AGE` column (`42d`), and `p` project directory grouping (collapsing multiple `.direnv/jix-gcroots/*` and `result*` symlinks per repo into a single row with combined reclaimable bytes).
+- **Searchable VitePress Documentation Site** (`docs/`, `.github/workflows/docs.yml`):
+  - Added a VitePress docs site with local full-text search, dedicated guides (Getting Started, `direnv` & Shells, Eval/Daemon/Caches, Builds & Push, Flakes & CI, System/Store/GC TUI, Comma & Search, Debugging & LSP, Configuration & Modules, Architecture, Benchmarks, TLA+ Verification), and GitHub Pages auto-deploy workflow.
+- **Formal TLA+ Verification (`everystate`)** (`tla/L15CacheBootstrap.tla`, `tla/PushProgress.tla`):
+  - Exhaustively model-checked concurrent `JIX_L15_CACHE_URL` lockfile bootstrap (`SingleWriterImport`, `MarkerImpliesValidDb`, `NoCorruptDb`, `LockReleasedAtEnd`) and `PushProgressTracker` RAII `ActiveUploadGuard` error teardown (`ActiveClearedOnExit`, `AccountingSound`, `CleanAfterFinish`), fixing both concurrent bootstrap write races and active-upload leaks on worker errors.
+
 ## [0.2.6] - 2026-12-09
 
 ### Fixed

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="jix-bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#134e4a"/>
+    </linearGradient>
+    <linearGradient id="jix-accent" x1="28" y1="20" x2="100" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5de4c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <polygon points="64,6 114,35 114,93 64,122 14,93 14,35" fill="url(#jix-bg)" stroke="url(#jix-accent)" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M64 24L88 38V66L64 80L40 66V38L64 24Z" stroke="#5de4c7" stroke-opacity="0.32" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M72 24L44 68H63L56 104L84 60H65L72 24Z" fill="url(#jix-accent)"/>
+</svg>

@@ -224,6 +224,137 @@ fn url_looks_like_zip(url: &str, archive_path: &Path) -> bool {
     false
 }
 
+fn extract_tar_reader<R: std::io::Read>(reader: R, extract_dir: &Path) -> Result<(), String> {
+    let mut archive = tar::Archive::new(reader);
+    archive.set_preserve_permissions(true);
+    archive.set_preserve_mtime(false);
+    archive.set_unpack_xattrs(false);
+
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("failed reading tar archive: {e}"))?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("corrupt tar entry: {e}"))?;
+        let etype = entry.header().entry_type();
+        if etype.is_pax_global_extensions()
+            || etype.is_pax_local_extensions()
+            || etype.is_gnu_longname()
+            || etype.is_gnu_longlink()
+        {
+            continue;
+        }
+        if etype.is_dir() {
+            // Create directories with owner-writable permissions so read-only tar directory
+            // modes (e.g. 0555) never block extracting child entries or cleanup.
+            let rel = entry
+                .path()
+                .map_err(|e| format!("invalid tar directory path: {e}"))?;
+            let mut dst = extract_dir.to_path_buf();
+            for comp in rel.components() {
+                if let std::path::Component::Normal(c) = comp {
+                    dst.push(c);
+                }
+            }
+            std::fs::create_dir_all(&dst)
+                .map_err(|e| format!("failed creating dir '{}': {e}", dst.display()))?;
+            continue;
+        }
+        entry
+            .unpack_in(extract_dir)
+            .map_err(|e| format!("failed extracting tar entry: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Extract a downloaded flake/fetchTarball archive into `extract_dir`.
+///
+/// Handles `.tar.zst` (`ruzstd`), `.tar.gz`/`.tgz` (`flate2` pure Rust), and plain `.tar`
+/// completely in-process with zero external `tar`/`zstd`/`gzip` subprocesses so `jix-static`
+/// works in minimal containers without system archive tools on `PATH`. Falls back to `unzip`
+/// or `tar -xf` only for `.zip`, `.tar.xz`, and `.tar.bz2`.
+fn extract_archive_to_dir(
+    url: &str,
+    archive_path: &Path,
+    extract_dir: &Path,
+) -> Result<(), String> {
+    use std::io::Read;
+
+    let mut header = [0u8; 265];
+    let n = {
+        let mut f = std::fs::File::open(archive_path)
+            .map_err(|e| format!("failed opening archive '{}': {e}", archive_path.display()))?;
+        let mut total = 0usize;
+        while total < header.len() {
+            match f.read(&mut header[total..]) {
+                Ok(0) => break,
+                Ok(k) => total += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed reading archive header '{}': {e}",
+                        archive_path.display()
+                    ));
+                }
+            }
+        }
+        total
+    };
+
+    // 1. Zstd-compressed tarball (`.tar.zst`, e.g. `nixexprs.tar.zst`) — 100% pure Rust!
+    if n >= 4 && header[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+        let file = std::fs::File::open(archive_path)
+            .map_err(|e| format!("failed opening zstd archive: {e}"))?;
+        let reader = std::io::BufReader::new(file);
+        let decoder = ruzstd::StreamingDecoder::new(reader)
+            .map_err(|e| format!("failed initializing zstd decoder: {e}"))?;
+        return extract_tar_reader(decoder, extract_dir);
+    }
+
+    // 2. Gzip-compressed tarball (`.tar.gz`, `.tgz`, GitHub/GitLab archives) — 100% pure Rust!
+    if n >= 2 && header[..2] == [0x1F, 0x8B] {
+        let file = std::fs::File::open(archive_path)
+            .map_err(|e| format!("failed opening gzip archive: {e}"))?;
+        let reader = std::io::BufReader::new(file);
+        let decoder = flate2::read::MultiGzDecoder::new(reader);
+        return extract_tar_reader(decoder, extract_dir);
+    }
+
+    // 3. Uncompressed POSIX/GNU tar (`.tar`) — 100% pure Rust!
+    if n >= 262 && &header[257..262] == b"ustar" {
+        let file = std::fs::File::open(archive_path)
+            .map_err(|e| format!("failed opening tar archive: {e}"))?;
+        let reader = std::io::BufReader::new(file);
+        return extract_tar_reader(reader, extract_dir);
+    }
+
+    // 4. Fallback for `.zip`, `.tar.xz`, `.tar.bz2`
+    let unpack_out = if url_looks_like_zip(url, archive_path) {
+        Command::new("unzip")
+            .arg("-q")
+            .arg(archive_path)
+            .arg("-d")
+            .arg(extract_dir)
+            .output()
+    } else {
+        Command::new("tar")
+            .arg("-xf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(extract_dir)
+            .output()
+    }
+    .map_err(|e| format!("failed to unpack archive from '{url}': {e}"))?;
+
+    if !unpack_out.status.success() {
+        let stderr = String::from_utf8_lossy(&unpack_out.stderr);
+        return Err(format!(
+            "failed to extract archive from '{url}': {}",
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Find the unpacked tree root inside `extract_dir`: if `extract_dir` contains a single
 /// top-level directory (standard GitHub/GitLab/tarball layout), return that directory;
 /// otherwise return `extract_dir` itself.
@@ -334,36 +465,11 @@ fn fetch_and_unpack_archive_to_virtual_store(
         ));
     }
 
-    let unpack_out = if url_looks_like_zip(url, &archive_path) {
-        Command::new("unzip")
-            .arg("-q")
-            .arg(&archive_path)
-            .arg("-d")
-            .arg(&extract_dir)
-            .output()
-    } else {
-        Command::new("tar")
-            .arg("-xf")
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&extract_dir)
-            .output()
-    }
-    .map_err(|e| {
-        cleanup(&tmp_dir);
-        EvalError::runtime(
-            RuntimeErrorKind::IoError,
-            format!("failed to unpack archive from '{url}': {e}"),
-            source_id,
-            span,
-        )
-    })?;
-    if !unpack_out.status.success() {
-        let stderr = String::from_utf8_lossy(&unpack_out.stderr);
+    if let Err(msg) = extract_archive_to_dir(url, &archive_path, &extract_dir) {
         cleanup(&tmp_dir);
         return Err(EvalError::runtime(
             RuntimeErrorKind::IoError,
-            format!("failed to extract archive from '{url}': {}", stderr.trim()),
+            msg,
             source_id,
             span,
         ));
@@ -1627,6 +1733,223 @@ pub fn inspect_flake_metadata(vm: &mut Vm, flake_ref: &str) -> Result<FlakeMetad
     })
 }
 
+/// Recursive node in the `nix flake archive --json` output tree.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct FlakeArchiveNode {
+    pub path: String,
+    pub inputs: BTreeMap<String, FlakeArchiveNode>,
+}
+
+/// Resolved flake root + transitive locked inputs ready for `jix flake archive [--to <URI>]`.
+#[derive(Clone, Debug)]
+pub struct FlakeArchiveTree {
+    pub root: FlakeArchiveNode,
+    /// Deduplicated list of store paths (root + all transitive inputs) to push/archive.
+    pub store_paths: Vec<String>,
+}
+
+/// When archiving a local Git flake (not an explicit `path:` ref), restrict the archived tree to
+/// Git-tracked files (plus their ancestor directories) — matching upstream `nix flake archive`
+/// and avoiding copying `.git/`, `target/`, `.direnv/`, or untracked build artifacts.
+fn collect_git_tracked_allowed_set(dir: &Path) -> Option<std::collections::BTreeSet<PathBuf>> {
+    if !dir.join(".git").exists() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "-z"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut allowed = std::collections::BTreeSet::new();
+    allowed.insert(dir.to_path_buf());
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let full = dir.join(rel);
+        if std::fs::symlink_metadata(&full).is_err() {
+            continue;
+        }
+        let mut cur = full.as_path();
+        while cur != dir {
+            if !allowed.insert(cur.to_path_buf()) {
+                break;
+            }
+            match cur.parent() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+    Some(allowed)
+}
+
+fn ensure_dir_in_local_store(
+    vm: &mut Vm,
+    dir: &Path,
+    use_git_filter: bool,
+    store_override: Option<&str>,
+) -> Result<String, String> {
+    let dir_str = dir.to_string_lossy();
+    if dir_str.starts_with("/nix/store/") && dir.exists() {
+        return Ok(dir_str.into_owned());
+    }
+    // Check if this is a virtual store path backed by `<cache_dir>/flake-sources/`
+    if let Some(mount) = vm.virtual_store_mounts.get(dir_str.as_ref()) {
+        let host_clone = mount.host_root.clone();
+        if let Ok(mut daemon) =
+            crate::daemon::NixDaemonClient::connect_configured(store_override, &vm.config)
+            && let Ok(added) = daemon.add_path_to_store("source", &host_clone, None, true)
+        {
+            return Ok(added);
+        }
+        return Ok(host_clone.to_string_lossy().into_owned());
+    }
+    let allowed = if use_git_filter {
+        collect_git_tracked_allowed_set(dir)
+    } else {
+        None
+    };
+    if let Ok(mut daemon) =
+        crate::daemon::NixDaemonClient::connect_configured(store_override, &vm.config)
+        && let Ok(added) = daemon.add_path_to_store("source", dir, allowed.as_ref(), true)
+    {
+        return Ok(added);
+    }
+    // Fallback when nix-daemon is unavailable: compute store path or use directory directly
+    Ok(dir_str.into_owned())
+}
+
+struct ArchiveResolveState {
+    visited: std::collections::HashSet<String>,
+    resolved_cache: std::collections::HashMap<String, FlakeArchiveNode>,
+    all_paths: Vec<String>,
+    all_seen: std::collections::HashSet<String>,
+}
+
+fn resolve_archive_lock_node(
+    vm: &mut Vm,
+    lock: &FlakeLock,
+    node_name: &str,
+    store_override: Option<&str>,
+    st: &mut ArchiveResolveState,
+) -> Result<FlakeArchiveNode, String> {
+    if let Some(existing) = st.resolved_cache.get(node_name) {
+        return Ok(existing.clone());
+    }
+    let Some(node) = lock.nodes.get(node_name) else {
+        return Err(format!("flake.lock is missing node '{node_name}'"));
+    };
+    let span = Span::default();
+    let raw_path = if let Some(ref locked) = node.locked {
+        if let Some(local) = locked.try_resolve_local_or_cached(vm) {
+            local.path
+        } else if let Ok(Some(src)) = locked.fetch_nixless(vm, span, 0) {
+            src.path
+        } else if let Some(url) = locked.to_flake_url() {
+            resolve_flake_source(vm, &url, span, 0)
+                .map_err(|e| format!("failed resolving flake input '{node_name}' ({url}): {e}"))?
+                .path
+        } else {
+            return Err(format!(
+                "cannot resolve locked flake input '{node_name}' (unsupported type '{}')",
+                locked.kind
+            ));
+        }
+    } else {
+        return Err(format!("flake.lock node '{node_name}' has no locked entry"));
+    };
+
+    let store_path = ensure_dir_in_local_store(vm, &raw_path, false, store_override)?;
+    if st.all_seen.insert(store_path.clone()) {
+        st.all_paths.push(store_path.clone());
+    }
+
+    let mut inputs_map = BTreeMap::new();
+    if st.visited.insert(node_name.to_owned()) {
+        for (inp_name, inp_ref) in &node.inputs {
+            if let Some(child_node_name) = resolve_lock_node_name(lock, inp_ref)
+                && child_node_name != lock.root
+            {
+                let child =
+                    resolve_archive_lock_node(vm, lock, child_node_name, store_override, st)?;
+                inputs_map.insert(inp_name.clone(), child);
+            }
+        }
+        st.visited.remove(node_name);
+    }
+
+    let archive_node = FlakeArchiveNode {
+        path: store_path,
+        inputs: inputs_map,
+    };
+    st.resolved_cache
+        .insert(node_name.to_owned(), archive_node.clone());
+    Ok(archive_node)
+}
+
+/// Resolve a flake's source tree and all transitive locked inputs into `/nix/store` paths
+/// for `jix flake archive [--to <URI>]`.
+pub fn resolve_flake_archive_tree(
+    vm: &mut Vm,
+    flake_ref: &str,
+    store_override: Option<&str>,
+) -> Result<FlakeArchiveTree, String> {
+    let span = Span::default();
+    let info = resolve_flake_source(vm, flake_ref, span, 0)
+        .map_err(|e| format!("cannot resolve flake '{flake_ref}': {e}"))?;
+    let use_git_filter = !flake_ref.trim().starts_with("path:");
+    let root_store_path =
+        ensure_dir_in_local_store(vm, &info.path, use_git_filter, store_override)?;
+
+    let mut st = ArchiveResolveState {
+        visited: std::collections::HashSet::new(),
+        resolved_cache: std::collections::HashMap::new(),
+        all_paths: vec![root_store_path.clone()],
+        all_seen: std::collections::HashSet::from([root_store_path.clone()]),
+    };
+
+    let mut root_inputs = BTreeMap::new();
+    let lock_path = info.path.join("flake.lock");
+    if lock_path.exists() {
+        let text = std::fs::read_to_string(&lock_path)
+            .map_err(|e| format!("failed reading '{}': {e}", lock_path.display()))?;
+        let lock: FlakeLock = serde_json::from_str(&text)
+            .map_err(|e| format!("failed parsing '{}': {e}", lock_path.display()))?;
+        if let Some(root_node) = lock.nodes.get(&lock.root) {
+            for (inp_name, inp_ref) in &root_node.inputs {
+                if let Some(child_node_name) = resolve_lock_node_name(&lock, inp_ref)
+                    && child_node_name != lock.root
+                {
+                    let child = resolve_archive_lock_node(
+                        vm,
+                        &lock,
+                        child_node_name,
+                        store_override,
+                        &mut st,
+                    )?;
+                    root_inputs.insert(inp_name.clone(), child);
+                }
+            }
+        }
+    }
+
+    Ok(FlakeArchiveTree {
+        root: FlakeArchiveNode {
+            path: root_store_path,
+            inputs: root_inputs,
+        },
+        store_paths: st.all_paths,
+    })
+}
+
 fn eval_flake_dir_with_inputs(
     vm: &mut Vm,
     info: &FlakeSourceInfo,
@@ -1969,4 +2292,133 @@ pub fn format_flake_show(vm: &mut Vm, flake_ref: &str) -> Result<String, EvalErr
         lines.push(format!("{branch} {kname}: {kind_desc}"));
     }
     Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn build_sample_tar_bytes() -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_mode(0o555); // read-only dir mode must still allow child extraction!
+            dir_hdr.set_size(0);
+            dir_hdr.set_cksum();
+            builder
+                .append_data(&mut dir_hdr, "repo-abc123", &[][..])
+                .unwrap();
+
+            let mut flake_hdr = tar::Header::new_gnu();
+            let flake_src = b"{ outputs = { self }: { ok = true; }; }\n";
+            flake_hdr.set_entry_type(tar::EntryType::Regular);
+            flake_hdr.set_mode(0o644);
+            flake_hdr.set_size(flake_src.len() as u64);
+            flake_hdr.set_cksum();
+            builder
+                .append_data(&mut flake_hdr, "repo-abc123/flake.nix", &flake_src[..])
+                .unwrap();
+
+            let mut bin_hdr = tar::Header::new_gnu();
+            let bin_src = b"#!/bin/sh\necho hi\n";
+            bin_hdr.set_entry_type(tar::EntryType::Regular);
+            bin_hdr.set_mode(0o755);
+            bin_hdr.set_size(bin_src.len() as u64);
+            bin_hdr.set_cksum();
+            builder
+                .append_data(&mut bin_hdr, "repo-abc123/run.sh", &bin_src[..])
+                .unwrap();
+
+            let mut sym_hdr = tar::Header::new_gnu();
+            sym_hdr.set_entry_type(tar::EntryType::Symlink);
+            sym_hdr.set_mode(0o777);
+            sym_hdr.set_size(0);
+            builder
+                .append_link(&mut sym_hdr, "repo-abc123/link.nix", "flake.nix")
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+        tar_bytes
+    }
+
+    /// Encode bytes into a valid RFC 8878 Zstandard frame using raw blocks (`Block_Type = 0`).
+    fn wrap_zstd_raw_frame(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 32);
+        out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]); // Zstd magic
+        out.push(0xA0); // Single_Segment_Flag = 1, FCS_Field_Size = 2 (4-byte LE size)
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let chunk_len = (data.len() - offset).min(128 * 1024);
+            let is_last = offset + chunk_len == data.len();
+            let hdr: u32 = ((chunk_len as u32) << 3) | u32::from(is_last);
+            out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+            out.extend_from_slice(&data[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+        out
+    }
+
+    #[test]
+    fn extract_archive_to_dir_unpacks_tar_gz_and_tar_zst_in_pure_rust() {
+        let tar_bytes = build_sample_tar_bytes();
+        let base = std::env::temp_dir().join(format!("jix-pure-unpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. `.tar.gz`
+        let gz_path = base.join("sample.tar.gz");
+        {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&tar_bytes).unwrap();
+            let gz_bytes = enc.finish().unwrap();
+            std::fs::write(&gz_path, gz_bytes).unwrap();
+        }
+        let gz_out = base.join("out-gz");
+        std::fs::create_dir_all(&gz_out).unwrap();
+        extract_archive_to_dir("https://example.invalid/sample.tar.gz", &gz_path, &gz_out).unwrap();
+        let gz_root = find_unpacked_root(&gz_out).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(gz_root.join("flake.nix")).unwrap(),
+            "{ outputs = { self }: { ok = true; }; }\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(gz_root.join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "executable bit must be preserved");
+        }
+        assert_eq!(
+            std::fs::read_link(gz_root.join("link.nix")).unwrap(),
+            PathBuf::from("flake.nix")
+        );
+
+        // 2. `.tar.zst`
+        let zst_path = base.join("sample.tar.zst");
+        std::fs::write(&zst_path, wrap_zstd_raw_frame(&tar_bytes)).unwrap();
+        let zst_out = base.join("out-zst");
+        std::fs::create_dir_all(&zst_out).unwrap();
+        extract_archive_to_dir(
+            "https://example.invalid/nixexprs.tar.zst",
+            &zst_path,
+            &zst_out,
+        )
+        .unwrap();
+        let zst_root = find_unpacked_root(&zst_out).unwrap();
+        assert_eq!(
+            crate::nar::nar_sha256_hex_filtered(&gz_root, None).unwrap(),
+            crate::nar::nar_sha256_hex_filtered(&zst_root, None).unwrap(),
+            "NAR hash must be identical between .tar.gz and .tar.zst pure-Rust unpacks"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

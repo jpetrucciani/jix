@@ -374,8 +374,14 @@ fn run_once(
                 .unwrap_or_else(EvalCache::default_path);
             let code = crate::ci_jobs::run_flake_check(
                 flake_ref,
-                *no_build,
-                *jobs,
+                &crate::ci_jobs::FlakeCheckOptions {
+                    no_build: *no_build,
+                    all_systems: false,
+                    jobs: *jobs,
+                    json: false,
+                    keep_going: true,
+                    only: None,
+                },
                 store_override,
                 options,
                 override_inputs,

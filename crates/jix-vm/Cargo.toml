@@ -9,6 +9,7 @@ default = []
 jit = ["dep:jix-jit"]
 
 [dependencies]
+flate2.workspace = true
 jix-arena = { path = "../jix-arena" }
 jix-cache = { path = "../jix-cache" }
 jix-ir = { path = "../jix-ir" }
@@ -17,7 +18,9 @@ jix-syntax = { path = "../jix-syntax" }
 jix-value = { path = "../jix-value" }
 rayon.workspace = true
 regex.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar.workspace = true
 thiserror.workspace = true

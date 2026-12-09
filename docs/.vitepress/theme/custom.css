@@ -1,0 +1,47 @@
+:root {
+  --vp-layout-max-width: 1680px;
+  --vp-sidebar-width: clamp(240px, 20vw, 300px);
+  --vp-c-brand-1: #4fd1c5;
+  --vp-c-brand-2: #5de4c7;
+  --vp-c-brand-3: #38b2ac;
+  --vp-c-brand-soft: rgba(93, 228, 199, 0.14);
+}
+
+:root:not(.dark) {
+  --vp-c-brand-1: #0d9488;
+  --vp-c-brand-2: #0f766e;
+  --vp-c-brand-3: #14b8a6;
+  --vp-c-brand-soft: rgba(13, 148, 136, 0.12);
+}
+
+@media (min-width: 1280px) {
+  .VPDoc.has-aside .content {
+    width: min(1180px, calc(100vw - var(--vp-sidebar-width) - 224px - 96px)) !important;
+    max-width: none !important;
+    min-width: 720px;
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+
+  .VPDoc.has-aside .content-container {
+    max-width: none !important;
+    width: 100%;
+    margin: 0 !important;
+  }
+
+  .VPDoc .aside {
+    max-width: 208px;
+    padding-left: 24px;
+  }
+
+  .VPDoc .aside-container,
+  .VPDoc .aside-curtain {
+    width: 176px;
+  }
+}
+
+@media (min-width: 1440px) {
+  .VPSidebar {
+    padding-left: 24px;
+  }
+}

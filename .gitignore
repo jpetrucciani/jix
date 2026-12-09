@@ -15,3 +15,8 @@ target/
 *.redb
 *.folded
 tla/*_trace.jsonl
+
+# Docs (VitePress)
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/

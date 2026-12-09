@@ -27,6 +27,10 @@ let
       "tla/**"
       "benchmarks/**"
       "Cargo.lock"
+      "docs/node_modules/**"
+      "docs/.vitepress/cache/**"
+      "docs/.vitepress/dist/**"
+      "docs/pnpm-lock.yaml"
     ];
     extraPrograms = {
       rustfmt = {

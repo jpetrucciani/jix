@@ -1,17 +1,18 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::io;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use redb::{Database, ReadOnlyTable, ReadTransaction, TableDefinition};
+use redb::{Database, ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const BYTECODE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("bytecode_l15_v1");
 const READDIR_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("readdir_l15_v1");
+const L15_BUNDLE_MAGIC: &[u8; 8] = b"JIXL15\x00\x01";
 
 /// Collapse any path inside an immutable content-addressed Nix store object
 /// (`/nix/store/<32-char-nix32>-<name>/...`) to its top-level store root
@@ -425,6 +426,493 @@ impl EvalCache {
             .map_err(|e| CacheError::Db(e.to_string()))?;
         Ok(())
     }
+
+    /// Inspect L1.5 + L2 + `flake-sources` cache statistics without mutating `eval.redb`.
+    pub fn l15_stats(&self, codec_version: u32) -> Result<L15CacheStats, CacheError> {
+        let mut bc_entries = 0usize;
+        let mut rd_entries = 0usize;
+        let mut bc_bytes = 0u64;
+        let mut rd_bytes = 0u64;
+        let mut store_roots = BTreeSet::new();
+
+        if self.db_path.exists() {
+            let db = self.l15_db()?;
+            let txn = db.begin_read().map_err(|e| CacheError::Db(e.to_string()))?;
+            if let Ok(table) = txn.open_table(BYTECODE_TABLE) {
+                for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+                    let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                    bc_entries += 1;
+                    bc_bytes += v.value().len() as u64;
+                    if let Some(root) = immutable_store_root(Path::new(k.value())) {
+                        store_roots.insert(root);
+                    }
+                }
+            }
+            if let Ok(table) = txn.open_table(READDIR_TABLE) {
+                for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+                    let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                    rd_entries += 1;
+                    rd_bytes += v.value().len() as u64;
+                    if let Some(root) = immutable_store_root(Path::new(k.value())) {
+                        store_roots.insert(root);
+                    }
+                }
+            }
+        }
+
+        let db_size_bytes = std::fs::metadata(&self.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let l2_entries = std::fs::read_dir(&self.l2_dir)
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+                    .count()
+            })
+            .unwrap_or(0);
+        let flake_sources = std::fs::read_dir(&self.flake_sources_dir)
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| !e.file_name().to_str().is_some_and(|n| n.starts_with('.')))
+                    .count()
+            })
+            .unwrap_or(0);
+
+        Ok(L15CacheStats {
+            cache_dir: self
+                .db_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .display()
+                .to_string(),
+            db_path: self.db_path.display().to_string(),
+            db_size_bytes,
+            codec_version,
+            bytecode_entries: bc_entries,
+            bytecode_bytes: bc_bytes,
+            readdir_entries: rd_entries,
+            readdir_bytes: rd_bytes,
+            store_roots: store_roots.into_iter().collect(),
+            l2_entries,
+            flake_sources,
+        })
+    }
+
+    /// Export immutable `/nix/store/` L1.5 bytecode & `readDir` entries into a portable,
+    /// deterministic binary bundle (gzip-compressed automatically when `out_path` ends with `.gz`).
+    ///
+    /// Entries are keyed strictly by `/nix/store/<hash>-<name>/<rel>` + `codec_version`, so
+    /// exported bundles can be shared across CI runners, repos, and patch releases of `jix`.
+    pub fn export_l15_bundle(
+        &self,
+        out_path: &Path,
+        codec_version: u32,
+        filter_substr: Option<&str>,
+    ) -> Result<L15BundleStats, CacheError> {
+        let mut bc_items: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut rd_items: Vec<(String, Vec<u8>)> = Vec::new();
+
+        if self.db_path.exists() {
+            let db = self.l15_db()?;
+            let txn = db.begin_read().map_err(|e| CacheError::Db(e.to_string()))?;
+            if let Ok(table) = txn.open_table(BYTECODE_TABLE) {
+                for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+                    let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                    let ks = k.value();
+                    if !ks.starts_with("/nix/store/") {
+                        continue;
+                    }
+                    if let Some(f) = filter_substr
+                        && !ks.contains(f)
+                    {
+                        continue;
+                    }
+                    bc_items.push((ks.to_owned(), v.value().to_vec()));
+                }
+            }
+            if let Ok(table) = txn.open_table(READDIR_TABLE) {
+                for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+                    let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                    let ks = k.value();
+                    if !ks.starts_with("/nix/store/") {
+                        continue;
+                    }
+                    if let Some(f) = filter_substr
+                        && !ks.contains(f)
+                    {
+                        continue;
+                    }
+                    rd_items.push((ks.to_owned(), v.value().to_vec()));
+                }
+            }
+        }
+
+        let mut raw = Vec::with_capacity(64 * 1024);
+        raw.extend_from_slice(L15_BUNDLE_MAGIC);
+        raw.extend_from_slice(&codec_version.to_le_bytes());
+        raw.extend_from_slice(&(bc_items.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&(rd_items.len() as u32).to_le_bytes());
+        for (k, v) in &bc_items {
+            write_bundle_kv(&mut raw, k.as_bytes(), v);
+        }
+        for (k, v) in &rd_items {
+            write_bundle_kv(&mut raw, k.as_bytes(), v);
+        }
+
+        let use_gzip = out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(".gz"));
+        let final_bytes = if use_gzip {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&raw)?;
+            enc.finish()?
+        } else {
+            raw
+        };
+
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = out_path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp, &final_bytes)?;
+        if let Err(e) = std::fs::rename(&tmp, out_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CacheError::Io(e));
+        }
+
+        Ok(L15BundleStats {
+            path: out_path.display().to_string(),
+            codec_version,
+            bytecode_entries: bc_items.len(),
+            readdir_entries: rd_items.len(),
+            bytes_written: final_bytes.len() as u64,
+            compressed_gzip: use_gzip,
+        })
+    }
+
+    /// Import a portable L1.5 bundle (raw, `.gz`, or `.zst`) into `eval.redb` in a single atomic
+    /// write transaction. Safely skips bundles with a different `codec_version`.
+    pub fn import_l15_bundle_bytes(
+        &self,
+        raw_input: &[u8],
+        expected_codec_version: u32,
+    ) -> Result<L15ImportStats, CacheError> {
+        let decompressed: Vec<u8> = if raw_input.len() >= 2 && raw_input[..2] == [0x1F, 0x8B] {
+            let mut dec = flate2::read::MultiGzDecoder::new(raw_input);
+            let mut buf = Vec::new();
+            dec.read_to_end(&mut buf)?;
+            buf
+        } else if raw_input.len() >= 4 && raw_input[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+            let mut dec = ruzstd::StreamingDecoder::new(raw_input)
+                .map_err(|e| CacheError::Db(format!("zstd decode error: {e}")))?;
+            let mut buf = Vec::new();
+            dec.read_to_end(&mut buf)?;
+            buf
+        } else {
+            raw_input.to_vec()
+        };
+
+        if decompressed.len() < 20 || &decompressed[..8] != L15_BUNDLE_MAGIC {
+            return Err(CacheError::Db(
+                "invalid L1.5 cache bundle (bad magic header)".to_owned(),
+            ));
+        }
+        let bundle_codec = u32::from_le_bytes(decompressed[8..12].try_into().unwrap());
+        let bc_count = u32::from_le_bytes(decompressed[12..16].try_into().unwrap()) as usize;
+        let rd_count = u32::from_le_bytes(decompressed[16..20].try_into().unwrap()) as usize;
+
+        if bundle_codec != expected_codec_version {
+            return Ok(L15ImportStats {
+                bundle_codec_version: bundle_codec,
+                expected_codec_version,
+                bytecode_imported: 0,
+                readdir_imported: 0,
+                skipped_version_mismatch: true,
+            });
+        }
+
+        let mut pos = 20usize;
+        let mut bc_items = Vec::with_capacity(bc_count);
+        for _ in 0..bc_count {
+            let (k, v) = read_bundle_kv(&decompressed, &mut pos)?;
+            if k.starts_with("/nix/store/") {
+                bc_items.push((k, v));
+            }
+        }
+        let mut rd_items = Vec::with_capacity(rd_count);
+        for _ in 0..rd_count {
+            let (k, v) = read_bundle_kv(&decompressed, &mut pos)?;
+            if k.starts_with("/nix/store/") {
+                rd_items.push((k, v));
+            }
+        }
+
+        if !bc_items.is_empty() || !rd_items.is_empty() {
+            let db = self.l15_db()?;
+            let mut write_txn = db
+                .begin_write()
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            write_txn.set_quick_repair(true);
+            if !bc_items.is_empty() {
+                let mut table = write_txn
+                    .open_table(BYTECODE_TABLE)
+                    .map_err(|e| CacheError::Db(e.to_string()))?;
+                for (k, v) in &bc_items {
+                    table
+                        .insert(*k, *v)
+                        .map_err(|e| CacheError::Db(e.to_string()))?;
+                }
+            }
+            if !rd_items.is_empty() {
+                let mut table = write_txn
+                    .open_table(READDIR_TABLE)
+                    .map_err(|e| CacheError::Db(e.to_string()))?;
+                for (k, v) in &rd_items {
+                    table
+                        .insert(*k, *v)
+                        .map_err(|e| CacheError::Db(e.to_string()))?;
+                }
+            }
+            write_txn
+                .commit()
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+
+        Ok(L15ImportStats {
+            bundle_codec_version: bundle_codec,
+            expected_codec_version,
+            bytecode_imported: bc_items.len(),
+            readdir_imported: rd_items.len(),
+            skipped_version_mismatch: false,
+        })
+    }
+
+    /// Marker path recording that a remote L1.5 read-through bundle was already bootstrapped.
+    pub fn l15_bootstrap_marker(&self, url: &str, codec_version: u32) -> PathBuf {
+        let key = sha256_hex(format!("l15-v{codec_version}|{url}").as_bytes());
+        self.db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".l15-bootstrap-{}.done", &key[..16]))
+    }
+
+    /// Exclusive lockfile path serializing concurrent `JIX_L15_CACHE_URL` bootstraps
+    /// across processes (`tla/L15CacheBootstrap.tla`).
+    pub fn l15_bootstrap_lock(&self, url: &str, codec_version: u32) -> PathBuf {
+        let key = sha256_hex(format!("l15-v{codec_version}|{url}").as_bytes());
+        self.db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".l15-bootstrap-{}.lock", &key[..16]))
+    }
+
+    /// Prune L1.5 bytecode/`readDir` entries and L2 JSON files referencing `/nix/store/` roots
+    /// that no longer exist on disk (or in `<cache_dir>/flake-sources/`), compacting `eval.redb`.
+    pub fn gc_l15_and_l2(&self, dry_run: bool) -> Result<CacheGcStats, CacheError> {
+        let db_size_before = std::fs::metadata(&self.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut dead_roots = BTreeSet::new();
+        let mut dead_bc_keys: Vec<String> = Vec::new();
+        let mut dead_rd_keys: Vec<String> = Vec::new();
+        let mut root_alive_cache: BTreeMap<String, bool> = BTreeMap::new();
+
+        if self.db_path.exists() {
+            let db = self.l15_db()?;
+            let txn = db.begin_read().map_err(|e| CacheError::Db(e.to_string()))?;
+            if let Ok(table) = txn.open_table(BYTECODE_TABLE) {
+                for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+                    let (k, _) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                    let ks = k.value();
+                    if let Some(root) = immutable_store_root(Path::new(ks)) {
+                        let alive = *root_alive_cache
+                            .entry(root.clone())
+                            .or_insert_with(|| self.path_exists_with_virtual_store(&root));
+                        if !alive {
+                            dead_roots.insert(root);
+                            dead_bc_keys.push(ks.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Ok(table) = txn.open_table(READDIR_TABLE) {
+                for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+                    let (k, _) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                    let ks = k.value();
+                    if let Some(root) = immutable_store_root(Path::new(ks)) {
+                        let alive = *root_alive_cache
+                            .entry(root.clone())
+                            .or_insert_with(|| self.path_exists_with_virtual_store(&root));
+                        if !alive {
+                            dead_roots.insert(root);
+                            dead_rd_keys.push(ks.to_owned());
+                        }
+                    }
+                }
+            }
+            drop(txn);
+
+            if !dry_run && (!dead_bc_keys.is_empty() || !dead_rd_keys.is_empty()) {
+                let mut write_txn = db
+                    .begin_write()
+                    .map_err(|e| CacheError::Db(e.to_string()))?;
+                write_txn.set_quick_repair(true);
+                if !dead_bc_keys.is_empty() {
+                    let mut table = write_txn
+                        .open_table(BYTECODE_TABLE)
+                        .map_err(|e| CacheError::Db(e.to_string()))?;
+                    for k in &dead_bc_keys {
+                        let _ = table.remove(k.as_str());
+                    }
+                }
+                if !dead_rd_keys.is_empty() {
+                    let mut table = write_txn
+                        .open_table(READDIR_TABLE)
+                        .map_err(|e| CacheError::Db(e.to_string()))?;
+                    for k in &dead_rd_keys {
+                        let _ = table.remove(k.as_str());
+                    }
+                }
+                write_txn
+                    .commit()
+                    .map_err(|e| CacheError::Db(e.to_string()))?;
+                // Compact `eval.redb` via a separate mutable open or note redb's `compact()` requires `&mut Database`
+            }
+        }
+
+        // Prune stale or corrupt L2 JSON entries
+        let mut l2_removed = 0usize;
+        if let Ok(rd) = std::fs::read_dir(&self.l2_dir) {
+            for entry in rd.filter_map(Result::ok) {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let is_stale = match std::fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<CacheEntry>(&s).ok())
+                {
+                    None => true,
+                    Some(ce) => {
+                        let dead_file = ce.file_deps.iter().any(|(fp, _)| {
+                            fp.starts_with("/nix/store/")
+                                && !self.path_exists_with_virtual_store(fp)
+                        });
+                        let dead_dir = ce.dir_deps.iter().any(|(dp, _)| {
+                            dp.starts_with("/nix/store/")
+                                && !self.path_exists_with_virtual_store(dp)
+                        });
+                        dead_file || dead_dir
+                    }
+                };
+                if is_stale {
+                    l2_removed += 1;
+                    if !dry_run {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+
+        let db_size_after = std::fs::metadata(&self.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        Ok(CacheGcStats {
+            dry_run,
+            db_size_before_bytes: db_size_before,
+            db_size_after_bytes: db_size_after,
+            dead_store_roots: dead_roots.len(),
+            bytecode_removed: dead_bc_keys.len(),
+            readdir_removed: dead_rd_keys.len(),
+            l2_removed,
+        })
+    }
+
+    /// Standalone compaction helper (requires owning `EvalCache` so `redb::Database::compact`
+    /// can reclaim freed pages on disk after `gc_l15_and_l2`).
+    pub fn compact_db(mut self) -> Result<u64, CacheError> {
+        if let Some(Ok(db)) = self.db.get_mut() {
+            let _ = db.compact();
+        } else if self.db_path.exists()
+            && let Ok(mut db) = Database::create(&self.db_path)
+        {
+            let _ = db.compact();
+        }
+        Ok(std::fs::metadata(&self.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CacheGcStats {
+    pub dry_run: bool,
+    pub db_size_before_bytes: u64,
+    pub db_size_after_bytes: u64,
+    pub dead_store_roots: usize,
+    pub bytecode_removed: usize,
+    pub readdir_removed: usize,
+    pub l2_removed: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct L15CacheStats {
+    pub cache_dir: String,
+    pub db_path: String,
+    pub db_size_bytes: u64,
+    pub codec_version: u32,
+    pub bytecode_entries: usize,
+    pub bytecode_bytes: u64,
+    pub readdir_entries: usize,
+    pub readdir_bytes: u64,
+    pub store_roots: Vec<String>,
+    pub l2_entries: usize,
+    pub flake_sources: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct L15BundleStats {
+    pub path: String,
+    pub codec_version: u32,
+    pub bytecode_entries: usize,
+    pub readdir_entries: usize,
+    pub bytes_written: u64,
+    pub compressed_gzip: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct L15ImportStats {
+    pub bundle_codec_version: u32,
+    pub expected_codec_version: u32,
+    pub bytecode_imported: usize,
+    pub readdir_imported: usize,
+    pub skipped_version_mismatch: bool,
+}
+
+fn write_bundle_kv(out: &mut Vec<u8>, key: &[u8], val: &[u8]) {
+    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(val);
+}
+
+fn read_bundle_kv<'a>(data: &'a [u8], pos: &mut usize) -> Result<(&'a str, &'a [u8]), CacheError> {
+    if *pos + 8 > data.len() {
+        return Err(CacheError::Db("truncated L1.5 bundle header".to_owned()));
+    }
+    let klen = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
+    let vlen = u32::from_le_bytes(data[*pos + 4..*pos + 8].try_into().unwrap()) as usize;
+    *pos += 8;
+    if *pos + klen + vlen > data.len() {
+        return Err(CacheError::Db("truncated L1.5 bundle payload".to_owned()));
+    }
+    let k = std::str::from_utf8(&data[*pos..*pos + klen])
+        .map_err(|e| CacheError::Db(format!("invalid UTF-8 key in L1.5 bundle: {e}")))?;
+    *pos += klen;
+    let v = &data[*pos..*pos + vlen];
+    *pos += vlen;
+    Ok((k, v))
 }
 
 /// Shared read-only view into the L1.5 immutable `/nix/store/` bytecode & `readDir` tables.
@@ -642,6 +1130,163 @@ mod tests {
             "L2 cache should invalidate once virtual store root is evicted"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l15_bundle_export_import_roundtrip_and_version_guard() {
+        let dir = std::env::temp_dir().join(format!("jix-l15-bundle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_cache = EvalCache::open(&src_dir.join("eval.redb")).unwrap();
+        let bc_key =
+            "/nix/store/00000000000000000000000000000000-source/pkgs/top-level/default.nix";
+        let other_key = "/nix/store/11111111111111111111111111111111-other/flake.nix";
+        let rd_key = "/nix/store/00000000000000000000000000000000-source/pkgs";
+        src_cache
+            .commit_l15_batch(
+                &[
+                    (bc_key.to_owned(), b"JIXB_FAKE_BLOB_1".to_vec()),
+                    (other_key.to_owned(), b"JIXB_FAKE_BLOB_2".to_vec()),
+                ],
+                &[(
+                    rd_key.to_owned(),
+                    vec![("top-level".to_owned(), DIR_KIND_DIRECTORY)],
+                )],
+            )
+            .unwrap();
+
+        let bundle_path = dir.join("nixpkgs-l15.jixl15.gz");
+        let exported = src_cache
+            .export_l15_bundle(
+                &bundle_path,
+                5,
+                Some("00000000000000000000000000000000-source"),
+            )
+            .unwrap();
+        assert!(exported.compressed_gzip);
+        assert_eq!(exported.bytecode_entries, 1);
+        assert_eq!(exported.readdir_entries, 1);
+
+        let bundle_bytes = std::fs::read(&bundle_path).unwrap();
+        let dst_cache = EvalCache::open(&dst_dir.join("eval.redb")).unwrap();
+
+        // Version mismatch safely skips without erroring or polluting dst_cache
+        let mismatch = dst_cache
+            .import_l15_bundle_bytes(&bundle_bytes, 99)
+            .unwrap();
+        assert!(mismatch.skipped_version_mismatch);
+        assert_eq!(mismatch.bytecode_imported, 0);
+
+        // Matching codec version imports all filtered entries cleanly
+        let imported = dst_cache.import_l15_bundle_bytes(&bundle_bytes, 5).unwrap();
+        assert!(!imported.skipped_version_mismatch);
+        assert_eq!(imported.bytecode_imported, 1);
+        assert_eq!(imported.readdir_imported, 1);
+
+        let reader = dst_cache.open_l15_reader().unwrap();
+        assert_eq!(
+            reader.get_bytecode(bc_key).as_deref(),
+            Some(&b"JIXB_FAKE_BLOB_1"[..])
+        );
+        assert_eq!(reader.get_bytecode(other_key), None);
+        assert_eq!(
+            reader.get_readdir(rd_key),
+            Some(vec![("top-level".to_owned(), DIR_KIND_DIRECTORY)])
+        );
+
+        let stats = dst_cache.l15_stats(5).unwrap();
+        assert_eq!(stats.bytecode_entries, 1);
+        assert_eq!(stats.readdir_entries, 1);
+        assert_eq!(
+            stats.store_roots,
+            vec!["/nix/store/00000000000000000000000000000000-source"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_gc_prunes_dead_store_roots_and_stale_l2_entries() {
+        let dir = std::env::temp_dir().join(format!("jix-cache-gc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let alive_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-alive";
+        let dead_name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dead";
+        std::fs::create_dir_all(dir.join("flake-sources").join(alive_name)).unwrap();
+
+        let cache = EvalCache::open(&dir.join("eval.redb")).unwrap();
+        let alive_bc = format!("/nix/store/{alive_name}/default.nix");
+        let dead_bc = format!("/nix/store/{dead_name}/default.nix");
+        let dead_rd = format!("/nix/store/{dead_name}/pkgs");
+        cache
+            .commit_l15_batch(
+                &[
+                    (alive_bc.clone(), b"ALIVE".to_vec()),
+                    (dead_bc.clone(), b"DEAD".to_vec()),
+                ],
+                &[(dead_rd.clone(), vec![("a".to_owned(), DIR_KIND_REGULAR)])],
+            )
+            .unwrap();
+
+        let k_alive = EvalCache::make_key("alive", false, false, false);
+        let k_dead = EvalCache::make_key("dead", false, false, false);
+        cache
+            .commit(
+                &k_alive,
+                &CacheEntry {
+                    output: "1".to_owned(),
+                    file_deps: vec![(
+                        format!("/nix/store/{alive_name}"),
+                        "immutable-store".to_owned(),
+                    )],
+                    dir_deps: vec![],
+                    exists_deps: vec![],
+                },
+            )
+            .unwrap();
+        cache
+            .commit(
+                &k_dead,
+                &CacheEntry {
+                    output: "2".to_owned(),
+                    file_deps: vec![(
+                        format!("/nix/store/{dead_name}"),
+                        "immutable-store".to_owned(),
+                    )],
+                    dir_deps: vec![],
+                    exists_deps: vec![],
+                },
+            )
+            .unwrap();
+
+        let dry = cache.gc_l15_and_l2(true).unwrap();
+        assert_eq!(dry.dead_store_roots, 1);
+        assert_eq!(dry.bytecode_removed, 1);
+        assert_eq!(dry.readdir_removed, 1);
+        assert_eq!(dry.l2_removed, 1);
+
+        let real = cache.gc_l15_and_l2(false).unwrap();
+        assert_eq!(real.dead_store_roots, 1);
+        assert_eq!(real.bytecode_removed, 1);
+        assert_eq!(real.readdir_removed, 1);
+        assert_eq!(real.l2_removed, 1);
+
+        let reader = cache.open_l15_reader().unwrap();
+        assert_eq!(
+            reader.get_bytecode(&alive_bc).as_deref(),
+            Some(&b"ALIVE"[..])
+        );
+        assert_eq!(reader.get_bytecode(&dead_bc), None);
+        assert_eq!(reader.get_readdir(&dead_rd), None);
+        drop(reader);
+        assert_eq!(cache.lookup(&k_alive).unwrap(), Some("1".to_owned()));
+        assert_eq!(cache.lookup(&k_dead).unwrap(), None);
+
+        let _ = cache.compact_db().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

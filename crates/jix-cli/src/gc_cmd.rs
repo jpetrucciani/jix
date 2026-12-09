@@ -130,6 +130,7 @@ pub struct GcOptions {
     pub keep_generations: Option<usize>,
     pub older_than: Option<String>,
     pub dry_run: bool,
+    pub no_gc: bool,
     pub json: bool,
     pub tui: bool,
     pub store_override: Option<String>,
@@ -900,10 +901,11 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
     let report = analyze_root_closures(inputs, &path_sizes);
 
     if opts.tui && !opts.json {
-        match crate::tui_explore::run_gc_tui(&report, path_sizes.clone(), opts.dry_run) {
+        match crate::tui_explore::run_gc_tui(&report, path_sizes.clone(), opts.dry_run, opts.no_gc)
+        {
             Ok(crate::tui_explore::GcTuiOutcome::FallbackNonTty)
             | Ok(crate::tui_explore::GcTuiOutcome::Quit) => return ExitCode::SUCCESS,
-            Ok(crate::tui_explore::GcTuiOutcome::PruneIndices(indices)) => {
+            Ok(crate::tui_explore::GcTuiOutcome::PruneIndices { indices, run_gc }) => {
                 let candidates: Vec<(usize, String)> = indices
                     .into_iter()
                     .filter(|&idx| idx < report.roots.len())
@@ -918,6 +920,7 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
                     reclaim_bytes,
                     reclaim_paths,
                     opts.dry_run,
+                    run_gc && !opts.no_gc,
                     false,
                     true,
                     opts.store_override.as_deref(),
@@ -1000,6 +1003,7 @@ pub fn run_gc(opts: GcOptions) -> ExitCode {
         reclaim_bytes,
         reclaim_paths,
         opts.dry_run,
+        !opts.no_gc,
         opts.json,
         has_prune_policy,
         opts.store_override.as_deref(),
@@ -1014,6 +1018,7 @@ fn execute_prune_plan(
     reclaim_bytes: u64,
     reclaim_paths: usize,
     dry_run: bool,
+    run_gc: bool,
     json: bool,
     has_prune_policy: bool,
     store_override: Option<&str>,
@@ -1087,6 +1092,16 @@ fn execute_prune_plan(
     }
     if skipped_perm > 0 && !json {
         eprintln!("note: {skipped_perm} root(s) require elevated privileges to remove.");
+    }
+
+    if !run_gc {
+        if !json {
+            println!(
+                "Skipped store garbage collection (--no-gc / unlink-only). Run `jix gc` later to reclaim ~{}.",
+                format_bytes_human(reclaim_bytes)
+            );
+        }
+        return ExitCode::SUCCESS;
     }
 
     // Run garbage collection natively over the nix-daemon socket (`wopCollectGarbage`),

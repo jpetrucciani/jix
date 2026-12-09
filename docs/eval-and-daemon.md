@@ -1,0 +1,124 @@
+# Evaluation, Daemon & Caches
+
+`jix` layers four caching tiers on top of a fast register bytecode VM so both cold evaluations and repeated daily/CI invocations finish quickly.
+
+## `jix eval`
+
+`jix eval` supports standard flake installables, files, and inline expressions:
+
+```bash
+# Flake attribute
+jix eval --raw .#packages.x86_64-linux.default.outPath
+
+# Inline expression
+jix eval --json -E 'builtins.map (x: x * x) [1 2 3 4]'
+
+# File + attribute + function transform
+jix eval -f default.nix --apply builtins.attrNames --json
+
+# Pass arguments and impure environment
+jix eval --impure --argstr system x86_64-linux -f ./expr.nix
+```
+
+### Common `eval` flags
+
+| Flag                              | Description                                                      |
+| --------------------------------- | ---------------------------------------------------------------- |
+| `--raw`                           | Print string output without Nix quoting                          |
+| `--json`                          | Serialize output as JSON (implies strict evaluation)             |
+| `--strict`                        | Recursively force all thunks in the result                       |
+| `--impure`                        | Allow impure builtins (`currentTime`, `getEnv`, `currentSystem`) |
+| `--apply EXPR`                    | Apply a Nix function to the evaluated value before printing      |
+| `-E` / `--expr EXPR`              | Evaluate an inline Nix expression                                |
+| `-f` / `--file PATH`              | Evaluate a Nix file                                              |
+| `--arg NAME EXPR`                 | Pass an evaluated Nix argument to a top-level function           |
+| `--argstr NAME VAL`               | Pass a string argument to a top-level function                   |
+| `--override-input IN REF`         | Temporarily override a flake input                               |
+| `--no-write-lock-file`            | Do not modify `flake.lock`                                       |
+| `--cache`                         | Enable the zero-write L2 evaluation result cache                 |
+| `--daemon`                        | Route evaluation through resident `jixd` (auto-spawns if needed) |
+| `--profile` / `--flamegraph FILE` | Profile evaluation or emit `.folded` / Speedscope `.json`        |
+| `--debugger`                      | Drop into interactive frame debugger on runtime error            |
+| `--stats`                         | Print phase timing & cache hit/miss breakdown to `stderr`        |
+| `--show-trace`                    | Show full unfiltered evaluation stack trace                      |
+
+## Three-Tier Caching Architecture
+
+### L1.5 — Persistent Bytecode & `readDir` Cache (`eval.redb`)
+
+- Stored in `<cache_dir>/eval.redb` (defaults to `~/.cache/jix/eval.redb`).
+- Immutable `/nix/store/` entries are keyed strictly by **store path + bytecode codec version** (`v5`), so editing local repo files or upgrading `jix` patch versions never invalidates cached `nixpkgs` bytecode.
+- Enabled by default (`l15-cache = true`).
+
+### L2 — Zero-Write Result Cache (`--cache`)
+
+- Tracks every file read during evaluation using a formally verified `HashAtRead` VFS tracer (`tla/EvalCache.tla`).
+- Cache hits perform **zero disk writes, zero `fsync`s, and zero exclusive locks**, making parallel invocations safe and immune to disk I/O contention.
+- Validates that all referenced `/nix/store/` outputs still exist before returning a cached dev-env or derivation result.
+- Enable per-command with `--cache` or globally via `cache = true` in `jix.conf`.
+
+### Resident Warm Daemon (`jix daemon` / `jixd`)
+
+Even a brand-new, never-seen expression against `nixpkgs` normally pays an ~800–1,500 ms `nixpkgs` bootstrap tax on each process start. `jixd` keeps immutable `/nix/store/` imports, evaluated flakes, NAR hashes, and compiled bytecode warm in RAM across invocations while evicting mutable workspace files between requests.
+
+```bash
+# Start manually (optional — `--daemon` auto-spawns on demand)
+jix daemon start --prewarm
+
+# Run an uncached expression against warm RAM state (~3–5 ms)
+jix eval --daemon --stats -E '(builtins.getFlake ".").legacyPackages.x86_64-linux.hello.outPath'
+
+# Inspect memory/cache stats or stop
+jix daemon status
+jix daemon stop
+```
+
+Set `use-daemon = true` in `~/.config/jix/jix.conf` to use `jixd` automatically. Session isolation across requests (`-I`, `--option`, `--override-input`, `--impure`) is formally verified in `tla/DaemonSession.tla`.
+
+## Shareable L1.5 Cache Bundles (`jix cache`)
+
+You can export the immutable `/nix/store/` entries from your local L1.5 cache into a compact portable `.jixl15.gz` bundle and share it across CI runners or machines:
+
+```bash
+# Inspect local L1.5 & L2 cache stats
+jix cache info --json
+
+# Export only the locked nixpkgs input from a flake
+jix cache export nixpkgs-l15.jixl15.gz --flake . --input nixpkgs
+
+# Export by substring filter
+jix cache export store-l15.jixl15.gz --filter "-source"
+
+# Import from a local file or HTTPS URL
+jix cache import nixpkgs-l15.jixl15.gz
+jix cache import https://static.g7c.us/jix/nixpkgs-l15.jixl15.gz
+
+# Prune L1.5 & L2 entries whose /nix/store paths were garbage-collected and compact eval.redb
+jix cache gc --dry-run
+jix cache gc
+```
+
+### Automatic remote bootstrap (`JIX_L15_CACHE_URL`)
+
+Set `JIX_L15_CACHE_URL` (or `l15-cache-url = ...` in `jix.conf`) to automatically download and import a pre-warmed L1.5 bundle once per machine/runner cache directory:
+
+```bash
+export JIX_L15_CACHE_URL="https://static.g7c.us/jix/nixpkgs-l15.jixl15.gz"
+```
+
+Concurrent processes coordinate with an exclusive `O_CREAT|O_EXCL` lockfile and only write the bootstrap marker after `eval.redb` commits (`tla/L15CacheBootstrap.tla`).
+
+## Nix-less Locked-Flake Evaluation (`JIX_NO_NIX=1`)
+
+For bare CI containers or machines without Nix installed, `JIX_NO_NIX=1` evaluates locked flakes (`flake.lock`) and pinned `builtins.fetchTarball` / `builtins.fetchurl` without touching `nix-daemon` or `/nix/store`:
+
+```bash
+JIX_NO_NIX=1 jix eval --raw .#packages.x86_64-linux.default.drvPath
+```
+
+How it works:
+
+- Unused flake inputs are wrapped in lazy thunks and never fetched.
+- Needed locked inputs are downloaded over HTTPS, unpacked **100% in pure Rust** (`.tar.zst`, `.tar.gz`, `.tar` — no `tar` or `zstd` binaries required), verified against their locked NAR hash, stored atomically in `<cache_dir>/flake-sources/`, and mounted virtually at `/nix/store/<hash>-source`.
+- Produces bit-for-bit identical `.drvPath` and `outPath` values to upstream Nix.
+- Verified against concurrent runner races and L2 eviction in `tla/FlakeSourceCache.tla`.

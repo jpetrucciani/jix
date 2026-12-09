@@ -613,8 +613,69 @@ impl Vm {
             .retain(|(p, _), _| is_immutable_store_path(p));
     }
 
+    /// Clear transient execution stacks between independent attribute selections on the SAME
+    /// already-evaluated flake snapshot (keeping `flake_cache`, `import_cache`, and forced
+    /// thunks warm across parallel worker tasks in `jix flake check` / `jix eval-jobs`).
+    pub fn clear_exec_stacks(&mut self) {
+        self.reg_stack.clear();
+        self.with_stack.clear();
+        self.with_base = 0;
+        self.with_slice_cache = None;
+        self.debug_frames.clear();
+        self.drv_depth = 0;
+    }
+
     /// Attach an L1.5 immutable `/nix/store/` bytecode & `readDir` cache reader.
     pub fn attach_l15_cache(&mut self, cache: &EvalCache) {
+        if let Some(ref url) = self.config.l15_cache_url {
+            let marker = cache.l15_bootstrap_marker(url, jix_ir::BYTECODE_CODEC_VERSION);
+            if !marker.exists() {
+                // Serialize concurrent multi-process bootstrap via exclusive `O_CREAT|O_EXCL`
+                // lockfile (`tla/L15CacheBootstrap.tla`). Clean up stale locks >5 min old.
+                let lock_path = cache.l15_bootstrap_lock(url, jix_ir::BYTECODE_CODEC_VERSION);
+                if let Ok(meta) = std::fs::metadata(&lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && modified.elapsed().is_ok_and(|d| d.as_secs() > 300)
+                {
+                    let _ = std::fs::remove_file(&lock_path);
+                }
+                if std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+                    .is_ok()
+                {
+                    struct LockGuard(PathBuf);
+                    impl Drop for LockGuard {
+                        fn drop(&mut self) {
+                            let _ = std::fs::remove_file(&self.0);
+                        }
+                    }
+                    let _guard = LockGuard(lock_path);
+                    if !marker.exists() {
+                        let bytes_opt = if url.starts_with("http://") || url.starts_with("https://")
+                        {
+                            std::process::Command::new("curl")
+                                .args(["-fsSL", "--connect-timeout", "10", "--max-time", "60", url])
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success())
+                                .map(|o| o.stdout)
+                        } else {
+                            let local = url.strip_prefix("file://").unwrap_or(url.as_str());
+                            std::fs::read(local).ok()
+                        };
+                        if let Some(bytes) = bytes_opt
+                            && let Ok(stats) = cache
+                                .import_l15_bundle_bytes(&bytes, jix_ir::BYTECODE_CODEC_VERSION)
+                            && !stats.skipped_version_mismatch
+                        {
+                            let _ = std::fs::write(&marker, b"ok\n");
+                        }
+                    }
+                }
+            }
+        }
         self.l15_reader = cache.open_l15_reader();
     }
 

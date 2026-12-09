@@ -13,14 +13,15 @@ pub mod ed25519;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 use jix_vm::{JixConfig, NixDaemonClient, PathInfo, Vm, collect_drv_closure, load_drv};
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -55,7 +56,18 @@ impl PushCompression {
     }
 }
 
-/// Options controlling `jix push` across Nix daemon, S3, and Cachix targets.
+/// Progress output mode for `jix push` (`--progress=auto|tty|plain|json|none`).
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PushProgressMode {
+    #[default]
+    Auto,
+    Tty,
+    Plain,
+    Json,
+    None,
+}
+
+/// Options controlling `jix push` across Nix daemon, S3, file://, and Cachix targets.
 #[derive(Clone, Debug)]
 pub struct PushOptions {
     pub to: String,
@@ -66,6 +78,10 @@ pub struct PushOptions {
     pub compression: Option<PushCompression>,
     pub secret_key_file: Option<PathBuf>,
     pub dry_run: bool,
+    pub progress: PushProgressMode,
+    pub json: bool,
+    pub no_truncate: bool,
+    pub jobs: Option<usize>,
 }
 
 impl PushOptions {
@@ -78,7 +94,15 @@ impl PushOptions {
             compression: None,
             secret_key_file: None,
             dry_run: false,
+            progress: PushProgressMode::Auto,
+            json: false,
+            no_truncate: false,
+            jobs: None,
         }
+    }
+
+    pub fn effective_jobs(&self, item_count: usize) -> usize {
+        self.jobs.unwrap_or(4).clamp(1, 32).min(item_count.max(1))
     }
 
     pub fn effective_compression(&self, uri_default: Option<PushCompression>) -> PushCompression {
@@ -86,6 +110,62 @@ impl PushOptions {
             .or(uri_default)
             .unwrap_or(PushCompression::Zstd)
     }
+
+    /// Resolve Ed25519 signing secret key path in precedence order:
+    /// 1. `--secret-key-file` CLI flag
+    /// 2. `JIX_PUSH_SECRET_KEY_FILE` environment variable
+    /// 3. URI `?secret-key=...` query parameter
+    pub fn effective_secret_key_file(&self, uri_default: Option<&Path>) -> Option<PathBuf> {
+        if let Some(ref p) = self.secret_key_file {
+            return Some(p.clone());
+        }
+        if let Ok(env_path) = std::env::var("JIX_PUSH_SECRET_KEY_FILE") {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        uri_default.map(Path::to_path_buf)
+    }
+}
+
+/// Redact sensitive query parameters (such as `secret-key=...`, `token=...`,
+/// `aws-secret-access-key=...`) from a destination URI before printing to logs or JSON.
+pub fn redact_uri_for_display(raw: &str) -> String {
+    let Some((base, query)) = raw.split_once('?') else {
+        return raw.to_owned();
+    };
+    let redacted: Vec<String> = query
+        .split('&')
+        .map(|part| {
+            if let Some((k, _v)) = part.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "secret-key"
+                        | "secret_key"
+                        | "aws-secret-access-key"
+                        | "secret-access-key"
+                        | "token"
+                        | "access-token"
+                        | "password"
+                        | "auth"
+                ) {
+                    return format!("{k}=***");
+                }
+            }
+            part.to_owned()
+        })
+        .collect();
+    format!("{base}?{}", redacted.join("&"))
+}
+
+/// Parsed `file:///path/to/cache` local binary cache destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileCacheTarget {
+    pub root: PathBuf,
+    pub secret_key_file: Option<PathBuf>,
+    pub compression: Option<PushCompression>,
 }
 
 /// Parsed `s3://<bucket>[/<prefix>]` binary cache destination.
@@ -161,6 +241,7 @@ pub struct CachixTarget {
 pub enum PushTarget {
     NixDaemon(String),
     S3(S3Target),
+    FileCache(FileCacheTarget),
     Cachix(CachixTarget),
 }
 
@@ -316,7 +397,47 @@ pub fn parse_cachix_uri(raw: &str) -> Result<CachixTarget, String> {
     })
 }
 
-/// Classify a `--to` URI into `S3`, `Cachix`, or `NixDaemon`.
+/// Parse a `file:///path/to/cache[?compression=zstd|xz|none&secret-key=/path/to/key]` URI.
+pub fn parse_file_cache_uri(raw: &str) -> Result<FileCacheTarget, String> {
+    let rest = raw
+        .trim()
+        .strip_prefix("file://")
+        .ok_or_else(|| format!("not a file:// URI: '{raw}'"))?;
+    let (raw_path, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+    let decoded_path = percent_decode_query(raw_path);
+    let path_str = decoded_path
+        .strip_prefix("localhost")
+        .unwrap_or(&decoded_path)
+        .trim();
+    if path_str.is_empty() {
+        return Err(format!("missing directory path in '{raw}'"));
+    }
+
+    let mut secret_key_file: Option<PathBuf> = None;
+    let mut compression: Option<PushCompression> = None;
+    for kv in query_part.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, raw_v)) = kv.split_once('=') {
+            let v = percent_decode_query(raw_v);
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match k {
+                "secret-key" => secret_key_file = Some(PathBuf::from(v)),
+                "compression" => compression = Some(parse_compression_str(v)?),
+                _ => {}
+            }
+        }
+    }
+
+    Ok(FileCacheTarget {
+        root: PathBuf::from(path_str),
+        secret_key_file,
+        compression,
+    })
+}
+
+/// Classify a `--to` URI into `S3`, `FileCache`, `Cachix`, or `NixDaemon`.
 pub fn parse_push_target(opts: &PushOptions) -> Result<PushTarget, String> {
     let trimmed = opts.to.trim();
     if trimmed.starts_with("s3://") {
@@ -325,6 +446,8 @@ pub fn parse_push_target(opts: &PushOptions) -> Result<PushTarget, String> {
             opts.endpoint.as_deref(),
             opts.region.as_deref(),
         )?))
+    } else if trimmed.starts_with("file://") {
+        Ok(PushTarget::FileCache(parse_file_cache_uri(trimmed)?))
     } else if trimmed.starts_with("cachix://") {
         Ok(PushTarget::Cachix(parse_cachix_uri(trimmed)?))
     } else {
@@ -411,7 +534,7 @@ pub fn push_store_paths(
     push_store_paths_with_options(paths, &opts, cfg)
 }
 
-/// Dispatch store path pushing to Nix daemon, S3 binary cache, or Cachix.
+/// Dispatch store path pushing to Nix daemon, S3 binary cache, `file://` binary cache, or Cachix.
 pub fn push_store_paths_with_options(
     paths: &[String],
     opts: &PushOptions,
@@ -421,73 +544,575 @@ pub fn push_store_paths_with_options(
         return Err("no store paths to push".to_owned());
     }
     match parse_push_target(opts)? {
-        PushTarget::NixDaemon(to_store) => push_via_daemon(paths, &to_store, opts.dry_run, cfg),
+        PushTarget::NixDaemon(to_store) => push_via_daemon(paths, &to_store, opts, cfg),
         PushTarget::S3(s3) => push_via_s3(paths, &s3, opts, cfg),
+        PushTarget::FileCache(file_cache) => push_via_file_cache(paths, &file_cache, opts, cfg),
         PushTarget::Cachix(cachix) => push_via_cachix(paths, &cachix, opts, cfg),
+    }
+}
+
+// ============================================================================
+// Live Push Progress Reporter (`auto | tty | plain | json | none`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedProgressMode {
+    Tty,
+    Plain,
+    Json,
+    None,
+}
+
+fn resolve_progress_mode(mode: PushProgressMode) -> ResolvedProgressMode {
+    match mode {
+        PushProgressMode::Auto => {
+            if io::stderr().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none()
+                && std::env::var("TERM").ok().as_deref() != Some("dumb")
+            {
+                ResolvedProgressMode::Tty
+            } else {
+                ResolvedProgressMode::Plain
+            }
+        }
+        PushProgressMode::Tty => ResolvedProgressMode::Tty,
+        PushProgressMode::Plain => ResolvedProgressMode::Plain,
+        PushProgressMode::Json => ResolvedProgressMode::Json,
+        PushProgressMode::None => ResolvedProgressMode::None,
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn avg_mb_per_sec(bytes: u64, elapsed_ms: f64) -> Option<f64> {
+    if bytes == 0 || elapsed_ms <= 1.0 {
+        return None;
+    }
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    let secs = elapsed_ms / 1000.0;
+    Some(((mb / secs) * 10.0).round() / 10.0)
+}
+
+fn format_bytes_with_rate(bytes: u64, elapsed_ms: f64) -> String {
+    let base = format_bytes_human(bytes);
+    if let Some(mbps) = avg_mb_per_sec(bytes, elapsed_ms) {
+        format!("{base} ({mbps:.1} MB/s)")
+    } else {
+        base
+    }
+}
+
+struct ActiveUpload {
+    store_path: String,
+    name: String,
+    file_size: u64,
+}
+
+struct ProgressState {
+    checked: usize,
+    already_present: usize,
+    uploaded: usize,
+    failed: usize,
+    bytes_uploaded: u64,
+    active: Vec<ActiveUpload>,
+    spinner_idx: usize,
+    last_tty_draw: Instant,
+    last_plain_log: Instant,
+    tty_drawn: bool,
+    recorded_events: Option<Vec<String>>,
+}
+
+/// RAII active-upload guard enforcing `tla/PushProgress.tla`'s `ActiveClearedOnExit` invariant:
+/// if an upload returns early with `Err` (or unwinds), `Drop` removes the path from `active`
+/// and records `path_failed` automatically.
+struct ActiveUploadGuard<'a> {
+    tracker: &'a PushProgressTracker,
+    store_path: String,
+    file_size: u64,
+    nar_size: u64,
+    finished: bool,
+}
+
+impl<'a> ActiveUploadGuard<'a> {
+    fn finish_ok(mut self, elapsed_ms: f64) {
+        self.finished = true;
+        self.tracker
+            .on_path_uploaded(&self.store_path, self.file_size, self.nar_size, elapsed_ms);
+    }
+
+    fn finish_err(mut self, err: &str) {
+        self.finished = true;
+        self.tracker.on_path_failed(&self.store_path, err);
+    }
+}
+
+impl Drop for ActiveUploadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.tracker
+                .on_path_failed(&self.store_path, "upload aborted");
+        }
+    }
+}
+
+struct PushProgressTracker {
+    mode: ResolvedProgressMode,
+    to_display: String,
+    total_paths: usize,
+    skipped_unbuilt: usize,
+    started_at: Instant,
+    state: Mutex<ProgressState>,
+}
+
+impl PushProgressTracker {
+    fn new(
+        mode: PushProgressMode,
+        to_display: String,
+        total_paths: usize,
+        skipped_unbuilt: usize,
+    ) -> Self {
+        let resolved = resolve_progress_mode(mode);
+        let now = Instant::now();
+        let tracker = Self {
+            mode: resolved,
+            to_display,
+            total_paths,
+            skipped_unbuilt,
+            started_at: now,
+            state: Mutex::new(ProgressState {
+                checked: 0,
+                already_present: 0,
+                uploaded: 0,
+                failed: 0,
+                bytes_uploaded: 0,
+                active: Vec::new(),
+                spinner_idx: 0,
+                last_tty_draw: now - Duration::from_secs(1),
+                last_plain_log: now,
+                tty_drawn: false,
+                recorded_events: None,
+            }),
+        };
+        tracker.emit_closure_resolved();
+        tracker
+    }
+
+    #[cfg(test)]
+    fn new_recording_json(to_display: String, total_paths: usize, skipped_unbuilt: usize) -> Self {
+        let now = Instant::now();
+        let tracker = Self {
+            mode: ResolvedProgressMode::Json,
+            to_display,
+            total_paths,
+            skipped_unbuilt,
+            started_at: now,
+            state: Mutex::new(ProgressState {
+                checked: 0,
+                already_present: 0,
+                uploaded: 0,
+                failed: 0,
+                bytes_uploaded: 0,
+                active: Vec::new(),
+                spinner_idx: 0,
+                last_tty_draw: now,
+                last_plain_log: now,
+                tty_drawn: false,
+                recorded_events: Some(Vec::new()),
+            }),
+        };
+        tracker.emit_closure_resolved();
+        tracker
+    }
+
+    #[cfg(test)]
+    fn take_recorded_events(&self) -> Vec<String> {
+        self.state.lock().recorded_events.take().unwrap_or_default()
+    }
+
+    fn emit_json_line(&self, state: &mut ProgressState, val: serde_json::Value) {
+        if let Ok(line) = serde_json::to_string(&val) {
+            if let Some(ref mut rec) = state.recorded_events {
+                rec.push(line);
+            } else {
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(stderr, "{line}");
+                let _ = stderr.flush();
+            }
+        }
+    }
+
+    fn emit_closure_resolved(&self) {
+        let mut st = self.state.lock();
+        match self.mode {
+            ResolvedProgressMode::Json => {
+                let ev = serde_json::json!({
+                    "event": "closure_resolved",
+                    "to": self.to_display,
+                    "total_paths": self.total_paths,
+                    "skipped_unbuilt": self.skipped_unbuilt,
+                });
+                self.emit_json_line(&mut st, ev);
+            }
+            ResolvedProgressMode::Plain if self.total_paths > 0 => {
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
+                    "jix push: resolved {} path(s) -> {}",
+                    self.total_paths, self.to_display
+                );
+            }
+            ResolvedProgressMode::Tty => {
+                self.draw_tty_locked(&mut st, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_path_cached(&self, store_path: &str) {
+        let mut st = self.state.lock();
+        st.checked += 1;
+        st.already_present += 1;
+        match self.mode {
+            ResolvedProgressMode::Json => {
+                let ev = serde_json::json!({
+                    "event": "path_cached",
+                    "path": store_path,
+                    "checked": st.checked,
+                    "total": self.total_paths,
+                });
+                self.emit_json_line(&mut st, ev);
+            }
+            ResolvedProgressMode::Tty => {
+                self.draw_tty_locked(&mut st, false);
+            }
+            ResolvedProgressMode::Plain => {
+                if st.last_plain_log.elapsed() >= Duration::from_secs(2)
+                    || st.checked == self.total_paths
+                {
+                    st.last_plain_log = Instant::now();
+                    let mut stderr = io::stderr().lock();
+                    let _ = writeln!(
+                        stderr,
+                        "jix push: [{}/{}] uploaded {}, cached {} ({})",
+                        st.checked,
+                        self.total_paths,
+                        st.uploaded,
+                        st.already_present,
+                        format_bytes_human(st.bytes_uploaded),
+                    );
+                }
+            }
+            ResolvedProgressMode::None => {}
+        }
+    }
+
+    fn on_path_uploading(&self, store_path: &str, file_size: u64, nar_size: u64) {
+        let mut st = self.state.lock();
+        let name = store_path_name(store_path).to_owned();
+        st.active.push(ActiveUpload {
+            store_path: store_path.to_owned(),
+            name: name.clone(),
+            file_size,
+        });
+        match self.mode {
+            ResolvedProgressMode::Json => {
+                let ev = serde_json::json!({
+                    "event": "path_uploading",
+                    "path": store_path,
+                    "name": name,
+                    "file_size": file_size,
+                    "nar_size": nar_size,
+                    "checked": st.checked,
+                    "total": self.total_paths,
+                });
+                self.emit_json_line(&mut st, ev);
+            }
+            ResolvedProgressMode::Tty => {
+                self.draw_tty_locked(&mut st, true);
+            }
+            ResolvedProgressMode::Plain | ResolvedProgressMode::None => {}
+        }
+    }
+
+    fn on_path_uploaded(&self, store_path: &str, file_size: u64, nar_size: u64, elapsed_ms: f64) {
+        let mut st = self.state.lock();
+        let name = store_path_name(store_path).to_owned();
+        if let Some(pos) = st.active.iter().position(|a| a.store_path == store_path) {
+            st.active.swap_remove(pos);
+        }
+        st.checked += 1;
+        st.uploaded += 1;
+        st.bytes_uploaded += file_size;
+        match self.mode {
+            ResolvedProgressMode::Json => {
+                let ev = serde_json::json!({
+                    "event": "path_uploaded",
+                    "path": store_path,
+                    "name": name,
+                    "file_size": file_size,
+                    "nar_size": nar_size,
+                    "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+                    "checked": st.checked,
+                    "total": self.total_paths,
+                    "uploaded": st.uploaded,
+                    "bytes_uploaded": st.bytes_uploaded,
+                });
+                self.emit_json_line(&mut st, ev);
+            }
+            ResolvedProgressMode::Tty => {
+                self.draw_tty_locked(&mut st, true);
+            }
+            ResolvedProgressMode::Plain => {
+                st.last_plain_log = Instant::now();
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
+                    "jix push: [{}/{}] ↑ {name} ({}, {:.1}s)",
+                    st.checked,
+                    self.total_paths,
+                    format_bytes_human(file_size),
+                    elapsed_ms / 1000.0,
+                );
+            }
+            ResolvedProgressMode::None => {}
+        }
+    }
+
+    fn begin_upload(
+        &self,
+        store_path: &str,
+        file_size: u64,
+        nar_size: u64,
+    ) -> ActiveUploadGuard<'_> {
+        self.on_path_uploading(store_path, file_size, nar_size);
+        ActiveUploadGuard {
+            tracker: self,
+            store_path: store_path.to_owned(),
+            file_size,
+            nar_size,
+            finished: false,
+        }
+    }
+
+    fn on_path_failed(&self, store_path: &str, err: &str) {
+        let mut st = self.state.lock();
+        let name = store_path_name(store_path).to_owned();
+        if let Some(pos) = st.active.iter().position(|a| a.store_path == store_path) {
+            st.active.swap_remove(pos);
+        }
+        st.checked += 1;
+        st.failed += 1;
+        match self.mode {
+            ResolvedProgressMode::Json => {
+                let ev = serde_json::json!({
+                    "event": "path_failed",
+                    "path": store_path,
+                    "name": name,
+                    "error": err,
+                    "checked": st.checked,
+                    "total": self.total_paths,
+                    "failed": st.failed,
+                });
+                self.emit_json_line(&mut st, ev);
+            }
+            ResolvedProgressMode::Tty => {
+                self.draw_tty_locked(&mut st, true);
+            }
+            ResolvedProgressMode::Plain => {
+                st.last_plain_log = Instant::now();
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
+                    "jix push: [{}/{}] ✗ {name}: {err}",
+                    st.checked, self.total_paths,
+                );
+            }
+            ResolvedProgressMode::None => {}
+        }
+    }
+
+    fn on_finish(&self, is_error: bool) -> u64 {
+        let mut st = self.state.lock();
+        st.active.clear();
+        let bytes = st.bytes_uploaded;
+        match self.mode {
+            ResolvedProgressMode::Tty => {
+                if st.tty_drawn {
+                    let mut stderr = io::stderr().lock();
+                    let _ = write!(stderr, "\r\x1b[2K");
+                    let _ = stderr.flush();
+                    st.tty_drawn = false;
+                }
+            }
+            ResolvedProgressMode::Json => {
+                let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+                let ev = serde_json::json!({
+                    "event": "summary",
+                    "to": self.to_display,
+                    "total_paths": self.total_paths,
+                    "uploaded": st.uploaded,
+                    "already_present": st.already_present,
+                    "failed": st.failed,
+                    "skipped_unbuilt": self.skipped_unbuilt,
+                    "bytes_uploaded": bytes,
+                    "avg_mb_per_sec": avg_mb_per_sec(bytes, elapsed_ms),
+                    "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+                    "error": is_error,
+                });
+                self.emit_json_line(&mut st, ev);
+            }
+            ResolvedProgressMode::Plain | ResolvedProgressMode::None => {}
+        }
+        bytes
+    }
+
+    fn draw_tty_locked(&self, st: &mut ProgressState, force: bool) {
+        if !force && st.last_tty_draw.elapsed() < Duration::from_millis(80) {
+            return;
+        }
+        st.last_tty_draw = Instant::now();
+        const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let frame = SPINNER[st.spinner_idx % SPINNER.len()];
+        st.spinner_idx = st.spinner_idx.wrapping_add(1);
+
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        let speed_str = if elapsed > 0.05 && st.bytes_uploaded > 0 {
+            let mbps = (st.bytes_uploaded as f64 / (1024.0 * 1024.0)) / elapsed;
+            format!(", {mbps:.1} MB/s")
+        } else {
+            String::new()
+        };
+        let largest_active = st
+            .active
+            .iter()
+            .max_by_key(|a| a.file_size)
+            .map(|a| {
+                let short = if a.name.len() > 28 {
+                    format!("{}…", &a.name[..27])
+                } else {
+                    a.name.clone()
+                };
+                format!(" · ⚙ {short} ({})", format_bytes_human(a.file_size))
+            })
+            .unwrap_or_default();
+
+        let mut stderr = io::stderr().lock();
+        let _ = write!(
+            stderr,
+            "\r\x1b[2K{frame} jix push [{elapsed:.1}s] · {}/{} · ↑ {} ({}{speed_str}) · ✓ {} cached{largest_active}",
+            st.checked,
+            self.total_paths,
+            st.uploaded,
+            format_bytes_human(st.bytes_uploaded),
+            st.already_present,
+        );
+        let _ = stderr.flush();
+        st.tty_drawn = true;
+    }
+}
+
+fn format_dry_run_path_list(
+    out: &mut String,
+    paths: &[String],
+    no_truncate: bool,
+    suffix_fn: Option<&dyn Fn(&str) -> String>,
+) {
+    let limit = if no_truncate { paths.len() } else { 20 };
+    for p in paths.iter().take(limit) {
+        if let Some(f) = suffix_fn {
+            let _ = writeln!(out, "    - {p} -> {}", f(p));
+        } else {
+            let _ = writeln!(out, "    - {p}");
+        }
+    }
+    if !no_truncate && paths.len() > 20 {
+        let _ = writeln!(
+            out,
+            "    ... and {} more (pass --no-truncate or --json to list all)",
+            paths.len() - 20
+        );
     }
 }
 
 fn push_via_daemon(
     paths: &[String],
     to_store: &str,
-    dry_run: bool,
+    opts: &PushOptions,
     cfg: &JixConfig,
 ) -> Result<String, String> {
     let t0 = Instant::now();
+    let display_to = redact_uri_for_display(to_store);
 
-    if dry_run {
-        let mut unique = Vec::new();
-        let mut seen = HashSet::with_capacity(paths.len());
-        let mut skipped_unbuilt = 0usize;
-        for p in paths {
-            if seen.insert(p.as_str()) {
-                if Path::new(p).exists() {
-                    unique.push(p.clone());
-                } else {
-                    skipped_unbuilt += 1;
-                }
-            }
+    if opts.dry_run {
+        let (unique, skipped_unbuilt) = dedup_local_and_unbuilt(paths);
+        if opts.json {
+            let doc = serde_json::json!({
+                "dry_run": true,
+                "backend": "daemon",
+                "to": display_to,
+                "would_upload": unique.len(),
+                "skipped_unbuilt": skipped_unbuilt.len(),
+                "paths": unique,
+            });
+            return serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("failed serializing dry-run JSON: {e}"));
         }
         let mut out = String::new();
-        let _ = writeln!(out, "jix push --dry-run -> {to_store}");
+        let _ = writeln!(out, "jix push --dry-run -> {display_to}");
         let _ = writeln!(out, "  would_upload:    {} path(s)", unique.len());
-        if skipped_unbuilt > 0 {
-            let _ = writeln!(out, "  skipped_unbuilt: {skipped_unbuilt}");
+        if !skipped_unbuilt.is_empty() {
+            let _ = writeln!(out, "  skipped_unbuilt: {}", skipped_unbuilt.len());
         }
-        for p in unique.iter().take(20) {
-            let _ = writeln!(out, "    - {p}");
-        }
-        if unique.len() > 20 {
-            let _ = writeln!(out, "    ... and {} more", unique.len() - 20);
-        }
+        format_dry_run_path_list(&mut out, &unique, opts.no_truncate, None);
         return Ok(out);
     }
 
+    let (local_candidates, skipped_unbuilt) = dedup_local_and_unbuilt(paths);
+    let progress = PushProgressTracker::new(
+        opts.progress,
+        display_to.clone(),
+        local_candidates.len(),
+        skipped_unbuilt.len(),
+    );
+
     // 1. Single-connection remote validity check for the whole candidate set
-    let mut remote = NixDaemonClient::connect_configured(Some(to_store), cfg)?;
+    let mut remote = match NixDaemonClient::connect_configured(Some(to_store), cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            progress.on_finish(true);
+            return Err(e);
+        }
+    };
     let mut already_present = 0usize;
     let mut missing_local: Vec<String> = Vec::new();
-    let mut skipped_unbuilt: Vec<String> = Vec::new();
-    let mut seen = HashSet::with_capacity(paths.len());
 
-    for out_path in paths {
-        if !seen.insert(out_path.as_str()) {
-            continue;
-        }
+    for out_path in &local_candidates {
         match remote.is_valid_path(out_path) {
             Ok(true) => {
                 already_present += 1;
+                progress.on_path_cached(out_path);
             }
             Ok(false) => {
-                if Path::new(out_path).exists() {
-                    missing_local.push(out_path.clone());
-                } else {
-                    skipped_unbuilt.push(out_path.clone());
-                }
+                missing_local.push(out_path.clone());
             }
             Err(e) => {
+                progress.on_finish(true);
                 return Err(format!(
-                    "failed checking validity of '{out_path}' on '{to_store}': {e}"
+                    "failed checking validity of '{out_path}' on '{display_to}': {e}"
                 ));
             }
         }
@@ -498,13 +1123,19 @@ fn push_via_daemon(
     if missing_local.len() == 1 {
         let out_path = &missing_local[0];
         let name = store_path_name(out_path);
-        remote
-            .add_path_to_store(name, Path::new(out_path), None, true)
-            .map_err(|e| format!("failed uploading '{out_path}' to '{to_store}': {e}"))?;
+        let ut = Instant::now();
+        let guard = progress.begin_upload(out_path, 0, 0);
+        if let Err(e) = remote.add_path_to_store(name, Path::new(out_path), None, true) {
+            let msg = format!("failed uploading '{out_path}' to '{display_to}': {e}");
+            guard.finish_err(&msg);
+            progress.on_finish(true);
+            return Err(msg);
+        }
+        guard.finish_ok(ut.elapsed().as_secs_f64() * 1000.0);
         uploaded = 1;
     } else if missing_local.len() > 1 {
         drop(remote);
-        let num_workers = missing_local.len().min(4);
+        let num_workers = opts.effective_jobs(missing_local.len());
         let chunk_size = missing_local.len().div_ceil(num_workers);
         let chunks: Vec<&[String]> = missing_local.chunks(chunk_size).collect();
 
@@ -515,11 +1146,15 @@ fn push_via_daemon(
                 let mut count = 0usize;
                 for out_path in batch {
                     let name = store_path_name(out_path);
-                    client
-                        .add_path_to_store(name, Path::new(out_path), None, true)
-                        .map_err(|e| {
-                            format!("failed uploading '{out_path}' to '{to_store}': {e}")
-                        })?;
+                    let ut = Instant::now();
+                    let guard = progress.begin_upload(out_path, 0, 0);
+                    if let Err(e) = client.add_path_to_store(name, Path::new(out_path), None, true)
+                    {
+                        let msg = format!("failed uploading '{out_path}' to '{display_to}': {e}");
+                        guard.finish_err(&msg);
+                        return Err(msg);
+                    }
+                    guard.finish_ok(ut.elapsed().as_secs_f64() * 1000.0);
                     count += 1;
                 }
                 Ok(count)
@@ -527,13 +1162,34 @@ fn push_via_daemon(
             .collect();
 
         for res in results {
-            uploaded += res?;
+            match res {
+                Ok(n) => uploaded += n,
+                Err(e) => {
+                    progress.on_finish(true);
+                    return Err(e);
+                }
+            }
         }
     }
 
+    let bytes_uploaded = progress.on_finish(false);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if opts.json {
+        let doc = serde_json::json!({
+            "dry_run": false,
+            "backend": "daemon",
+            "to": display_to,
+            "already_present": already_present,
+            "uploaded": uploaded,
+            "skipped_unbuilt": skipped_unbuilt.len(),
+            "bytes_uploaded": bytes_uploaded,
+            "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+        });
+        return serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("failed serializing push JSON: {e}"));
+    }
     let mut out = String::new();
-    let _ = writeln!(out, "jix push -> {to_store}");
+    let _ = writeln!(out, "jix push -> {display_to}");
     let _ = writeln!(out, "  already_present: {already_present}");
     let _ = writeln!(out, "  uploaded:        {uploaded}");
     if !skipped_unbuilt.is_empty() {
@@ -1408,6 +2064,100 @@ fn s3_head_exists(s3: &S3Target, creds: &AwsCredentials, rel_key: &str) -> Resul
     Err(last_err)
 }
 
+/// Check existence of up to `rel_keys.len()` objects in a single `curl` invocation using `--next`
+/// so all HEAD requests reuse ONE TCP/TLS/HTTP2 connection instead of spawning a separate process
+/// and TLS handshake per path. Falls back cleanly to per-path `s3_head_exists` with retries if
+/// the batch encounters transient HTTP/network errors.
+fn s3_head_exists_batch(
+    s3: &S3Target,
+    creds: &AwsCredentials,
+    rel_keys: &[String],
+) -> Result<Vec<bool>, String> {
+    if rel_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    if rel_keys.len() == 1 {
+        return Ok(vec![s3_head_exists(s3, creds, &rel_keys[0])?]);
+    }
+
+    let empty_sha = sha256_hex(&[]);
+    let amz_date = current_amz_date();
+    let mut cmd = Command::new("curl");
+
+    for (idx, rel_key) in rel_keys.iter().enumerate() {
+        if idx > 0 {
+            cmd.arg("--next");
+        }
+        let key = s3.object_key(rel_key);
+        let (url, host, canonical_uri) = s3.object_url_parts(&key)?;
+        let sig = sign_aws_sigv4(
+            "HEAD",
+            &host,
+            &canonical_uri,
+            "",
+            &s3.region,
+            "s3",
+            creds,
+            &amz_date,
+            &empty_sha,
+        );
+        cmd.args([
+            "-sS",
+            "-I",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}\n",
+        ])
+        .args(["-H", &format!("Host: {host}")])
+        .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
+        .args([
+            "-H",
+            &format!("x-amz-content-sha256: {}", sig.payload_sha256),
+        ])
+        .args(["-H", &format!("Authorization: {}", sig.authorization)]);
+        if let Some(ref tok) = creds.session_token {
+            cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
+        }
+        cmd.arg(&url);
+    }
+
+    if let Ok(out) = cmd.output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let codes: Vec<&str> = stdout.lines().map(str::trim).collect();
+        if codes.len() == rel_keys.len() {
+            let mut parsed = Vec::with_capacity(rel_keys.len());
+            let mut all_decisive = true;
+            for code in codes {
+                match code {
+                    "200" => parsed.push(true),
+                    "404" => parsed.push(false),
+                    _ => {
+                        all_decisive = false;
+                        break;
+                    }
+                }
+            }
+            if all_decisive {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    // Fallback: retry each key individually with full exponential backoff & error diagnostics
+    let mut results = Vec::with_capacity(rel_keys.len());
+    for rel_key in rel_keys {
+        results.push(s3_head_exists(s3, creds, rel_key)?);
+    }
+    Ok(results)
+}
+
 fn s3_put_object(
     s3: &S3Target,
     creds: &AwsCredentials,
@@ -1529,24 +2279,51 @@ fn push_via_s3(
     cfg: &JixConfig,
 ) -> Result<String, String> {
     let t0 = Instant::now();
+    let display_to = redact_uri_for_display(&opts.to);
     let (local_paths, skipped_unbuilt) = dedup_local_and_unbuilt(paths);
     let compression = opts.effective_compression(s3.compression);
 
-    // Load and validate Ed25519 signing key early if provided (CLI flag or URI `?secret-key=...`)
-    let effective_key_file = opts
-        .secret_key_file
-        .as_ref()
-        .or(s3.secret_key_file.as_ref());
-    let signing_key = if let Some(key_file) = effective_key_file {
+    // Load and validate Ed25519 signing key early (`--secret-key-file` > `JIX_PUSH_SECRET_KEY_FILE` > URI `?secret-key=`)
+    let effective_key_file = opts.effective_secret_key_file(s3.secret_key_file.as_deref());
+    let signing_key = if let Some(ref key_file) = effective_key_file {
         Some(load_nix_signing_key(key_file)?)
     } else {
         None
     };
 
     if opts.dry_run {
-        let mut out = String::new();
         let endpoint_desc = s3.endpoint.as_deref().unwrap_or("AWS S3");
-        let _ = writeln!(out, "jix push --dry-run -> {}", opts.to);
+        if opts.json {
+            let entries: Vec<serde_json::Value> = local_paths
+                .iter()
+                .map(|p| {
+                    let hash = extract_store_hash(p).unwrap_or("unknown");
+                    serde_json::json!({
+                        "store_path": p,
+                        "narinfo_key": s3.object_key(&format!("{hash}.narinfo")),
+                    })
+                })
+                .collect();
+            let doc = serde_json::json!({
+                "dry_run": true,
+                "backend": "s3",
+                "to": display_to,
+                "bucket": s3.bucket,
+                "region": s3.region,
+                "endpoint": endpoint_desc,
+                "prefix": s3.prefix,
+                "profile": s3.profile,
+                "compression": compression.as_narinfo_str(),
+                "signing_key": signing_key.as_ref().map(NixSigningKey::key_name),
+                "would_upload": local_paths.len(),
+                "skipped_unbuilt": skipped_unbuilt.len(),
+                "paths": entries,
+            });
+            return serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("failed serializing dry-run JSON: {e}"));
+        }
+        let mut out = String::new();
+        let _ = writeln!(out, "jix push --dry-run -> {display_to}");
         let _ = writeln!(
             out,
             "  bucket:          {} (region: {}, endpoint: {})",
@@ -1571,19 +2348,15 @@ fn push_via_s3(
         if !skipped_unbuilt.is_empty() {
             let _ = writeln!(out, "  skipped_unbuilt: {}", skipped_unbuilt.len());
         }
-        for p in local_paths.iter().take(20) {
+        let key_fmt = |p: &str| {
             let hash = extract_store_hash(p).unwrap_or("unknown");
-            let narinfo_key = s3.object_key(&format!("{hash}.narinfo"));
-            let _ = writeln!(out, "    - {p} -> {narinfo_key}");
-        }
-        if local_paths.len() > 20 {
-            let _ = writeln!(out, "    ... and {} more", local_paths.len() - 20);
-        }
+            s3.object_key(&format!("{hash}.narinfo"))
+        };
+        format_dry_run_path_list(&mut out, &local_paths, opts.no_truncate, Some(&key_fmt));
         return Ok(out);
     }
 
     let creds = AwsCredentials::resolve(s3.profile.as_deref())?;
-    let path_infos = query_local_path_infos(&local_paths, cfg);
 
     // Ensure `nix-cache-info` exists on the bucket/prefix
     if !s3_head_exists(s3, &creds, "nix-cache-info").unwrap_or(true) {
@@ -1591,66 +2364,396 @@ fn push_via_s3(
         s3_put_object(s3, &creds, "nix-cache-info", cache_info, "text/plain")?;
     }
 
-    // Parallel HEAD checks + NAR/narinfo uploads (bounded to 4 workers)
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(local_paths.len().clamp(1, 4))
+    let progress = PushProgressTracker::new(
+        opts.progress,
+        display_to.clone(),
+        local_paths.len(),
+        skipped_unbuilt.len(),
+    );
+
+    let num_workers = opts.effective_jobs(local_paths.len());
+    let pool = match rayon::ThreadPoolBuilder::new()
+        .num_threads(num_workers)
         .build()
-        .map_err(|e| format!("failed creating S3 upload worker pool: {e}"))?;
+    {
+        Ok(p) => p,
+        Err(e) => {
+            progress.on_finish(true);
+            return Err(format!("failed creating S3 upload worker pool: {e}"));
+        }
+    };
 
-    let signing_key_ref = signing_key.as_ref();
+    // Phase 1: Batched HTTP/2 HEAD checks (16 keys per reused TCP/TLS connection per worker)
+    let mut keyed_paths: Vec<(String, String)> = Vec::with_capacity(local_paths.len());
+    for store_path in &local_paths {
+        let Some(hash) = extract_store_hash(store_path) else {
+            progress.on_finish(true);
+            return Err(format!("invalid store path '{store_path}'"));
+        };
+        keyed_paths.push((format!("{hash}.narinfo"), store_path.clone()));
+    }
 
-    let results: Vec<Result<bool, String>> = pool.install(|| {
-        local_paths
+    type HeadBatchResult = Result<Vec<(String, String, bool)>, String>;
+    let head_chunks: Vec<&[(String, String)]> = keyed_paths.chunks(16).collect();
+    let head_results: Vec<HeadBatchResult> = pool.install(|| {
+        head_chunks
             .par_iter()
-            .map(|store_path| {
-                let hash = extract_store_hash(store_path)
-                    .ok_or_else(|| format!("invalid store path '{store_path}'"))?;
-                let narinfo_rel = format!("{hash}.narinfo");
-                if s3_head_exists(s3, &creds, &narinfo_rel)? {
-                    return Ok(false); // already present
+            .map(|chunk| {
+                let rel_keys: Vec<String> = chunk.iter().map(|(k, _)| k.clone()).collect();
+                let exists_vec = s3_head_exists_batch(s3, &creds, &rel_keys)?;
+                let mut out = Vec::with_capacity(chunk.len());
+                for ((rel_key, store_path), exists) in chunk.iter().zip(exists_vec) {
+                    if exists {
+                        progress.on_path_cached(store_path);
+                    }
+                    out.push((rel_key.clone(), store_path.clone(), exists));
                 }
+                Ok(out)
+            })
+            .collect()
+    });
+
+    let mut already_present = 0usize;
+    let mut missing_items: Vec<(String, String)> = Vec::new();
+    for res in head_results {
+        match res {
+            Ok(batch) => {
+                for (rel_key, store_path, exists) in batch {
+                    if exists {
+                        already_present += 1;
+                    } else {
+                        missing_items.push((rel_key, store_path));
+                    }
+                }
+            }
+            Err(e) => {
+                progress.on_finish(true);
+                return Err(e);
+            }
+        }
+    }
+
+    // Phase 2: Query `PathInfo` lazily ONLY for paths that actually need uploading!
+    let missing_paths: Vec<String> = missing_items.iter().map(|(_, p)| p.clone()).collect();
+    let path_infos = if missing_paths.is_empty() {
+        HashMap::new()
+    } else {
+        query_local_path_infos(&missing_paths, cfg)
+    };
+
+    // Phase 3: Parallel NAR-then-narinfo uploads with RAII `ActiveUploadGuard`
+    let signing_key_ref = signing_key.as_ref();
+    let upload_results: Vec<Result<(), String>> = pool.install(|| {
+        missing_items
+            .par_iter()
+            .map(|(narinfo_rel, store_path)| {
+                let ut = Instant::now();
                 let artifact = prepare_store_artifact(
                     store_path,
                     path_infos.get(store_path),
                     compression,
                     signing_key_ref,
                 )?;
+                let file_size = artifact.nar_info.file_size;
+                let nar_size = artifact.nar_info.nar_size;
+                let guard = progress.begin_upload(store_path, file_size, nar_size);
                 // Upload NAR payload first, then `.narinfo` so cache remains consistent
-                s3_put_object(
+                if let Err(e) = s3_put_object(
                     s3,
                     &creds,
                     &artifact.nar_info.url,
                     &artifact.compressed_nar,
                     "application/x-nix-nar",
-                )?;
+                ) {
+                    guard.finish_err(&e);
+                    return Err(e);
+                }
                 let narinfo_body = format_narinfo(&artifact.nar_info);
-                s3_put_object(
+                if let Err(e) = s3_put_object(
                     s3,
                     &creds,
-                    &narinfo_rel,
+                    narinfo_rel,
                     narinfo_body.as_bytes(),
                     "text/x-nix-narinfo",
-                )?;
-                Ok(true) // uploaded
+                ) {
+                    guard.finish_err(&e);
+                    return Err(e);
+                }
+                guard.finish_ok(ut.elapsed().as_secs_f64() * 1000.0);
+                Ok(())
             })
             .collect()
     });
 
-    let mut already_present = 0usize;
     let mut uploaded = 0usize;
-    for res in results {
-        if res? {
-            uploaded += 1;
-        } else {
-            already_present += 1;
+    for res in upload_results {
+        match res {
+            Ok(()) => uploaded += 1,
+            Err(e) => {
+                progress.on_finish(true);
+                return Err(e);
+            }
         }
     }
 
+    let bytes_uploaded = progress.on_finish(false);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if opts.json {
+        let doc = serde_json::json!({
+            "dry_run": false,
+            "backend": "s3",
+            "to": display_to,
+            "already_present": already_present,
+            "uploaded": uploaded,
+            "skipped_unbuilt": skipped_unbuilt.len(),
+            "bytes_uploaded": bytes_uploaded,
+            "avg_mb_per_sec": avg_mb_per_sec(bytes_uploaded, elapsed_ms),
+            "compression": compression.as_narinfo_str(),
+            "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+        });
+        return serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("failed serializing push JSON: {e}"));
+    }
     let mut out = String::new();
-    let _ = writeln!(out, "jix push -> {}", opts.to);
+    let _ = writeln!(out, "jix push -> {display_to}");
     let _ = writeln!(out, "  already_present: {already_present}");
     let _ = writeln!(out, "  uploaded:        {uploaded}");
+    let _ = writeln!(
+        out,
+        "  bytes_uploaded:  {}",
+        format_bytes_with_rate(bytes_uploaded, elapsed_ms)
+    );
+    let _ = writeln!(out, "  compression:     {}", compression.as_narinfo_str());
+    if !skipped_unbuilt.is_empty() {
+        let _ = writeln!(
+            out,
+            "  skipped_unbuilt: {} (build locally first before pushing)",
+            skipped_unbuilt.len()
+        );
+    }
+    let _ = writeln!(out, "  elapsed:         {elapsed_ms:.1}ms");
+    Ok(out)
+}
+
+// ============================================================================
+// Local `file://` Binary Cache Push (`file:///path/to/cache`)
+// ============================================================================
+
+fn atomic_write_file(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating dir '{}': {e}", parent.display()))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("obj");
+    let tmp = dst.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("failed writing '{}': {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed committing '{}': {e}", dst.display()));
+    }
+    Ok(())
+}
+
+fn push_via_file_cache(
+    paths: &[String],
+    target: &FileCacheTarget,
+    opts: &PushOptions,
+    cfg: &JixConfig,
+) -> Result<String, String> {
+    let t0 = Instant::now();
+    let display_to = redact_uri_for_display(&opts.to);
+    let (local_paths, skipped_unbuilt) = dedup_local_and_unbuilt(paths);
+    let compression = opts.effective_compression(target.compression);
+
+    let effective_key_file = opts.effective_secret_key_file(target.secret_key_file.as_deref());
+    let signing_key = if let Some(ref key_file) = effective_key_file {
+        Some(load_nix_signing_key(key_file)?)
+    } else {
+        None
+    };
+
+    if opts.dry_run {
+        if opts.json {
+            let entries: Vec<serde_json::Value> = local_paths
+                .iter()
+                .map(|p| {
+                    let hash = extract_store_hash(p).unwrap_or("unknown");
+                    serde_json::json!({
+                        "store_path": p,
+                        "narinfo_path": target.root.join(format!("{hash}.narinfo")).display().to_string(),
+                    })
+                })
+                .collect();
+            let doc = serde_json::json!({
+                "dry_run": true,
+                "backend": "file",
+                "to": display_to,
+                "root": target.root.display().to_string(),
+                "compression": compression.as_narinfo_str(),
+                "signing_key": signing_key.as_ref().map(NixSigningKey::key_name),
+                "would_upload": local_paths.len(),
+                "skipped_unbuilt": skipped_unbuilt.len(),
+                "paths": entries,
+            });
+            return serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("failed serializing dry-run JSON: {e}"));
+        }
+        let mut out = String::new();
+        let _ = writeln!(out, "jix push --dry-run -> {display_to}");
+        let _ = writeln!(out, "  directory:       {}", target.root.display());
+        let _ = writeln!(out, "  compression:     {}", compression.as_narinfo_str());
+        let _ = writeln!(
+            out,
+            "  signing_key:     {}",
+            signing_key
+                .as_ref()
+                .map(NixSigningKey::key_name)
+                .unwrap_or("none")
+        );
+        let _ = writeln!(out, "  would_upload:    {} path(s)", local_paths.len());
+        if !skipped_unbuilt.is_empty() {
+            let _ = writeln!(out, "  skipped_unbuilt: {}", skipped_unbuilt.len());
+        }
+        let key_fmt = |p: &str| {
+            let hash = extract_store_hash(p).unwrap_or("unknown");
+            format!("{hash}.narinfo")
+        };
+        format_dry_run_path_list(&mut out, &local_paths, opts.no_truncate, Some(&key_fmt));
+        return Ok(out);
+    }
+
+    std::fs::create_dir_all(target.root.join("nar")).map_err(|e| {
+        format!(
+            "failed creating file cache '{}': {e}",
+            target.root.display()
+        )
+    })?;
+    let cache_info_path = target.root.join("nix-cache-info");
+    if !cache_info_path.exists() {
+        atomic_write_file(
+            &cache_info_path,
+            b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n",
+        )?;
+    }
+
+    let progress = PushProgressTracker::new(
+        opts.progress,
+        display_to.clone(),
+        local_paths.len(),
+        skipped_unbuilt.len(),
+    );
+
+    // Phase 1: Instant local existence check
+    let mut already_present = 0usize;
+    let mut missing_items: Vec<(PathBuf, String)> = Vec::new();
+    for store_path in &local_paths {
+        let Some(hash) = extract_store_hash(store_path) else {
+            progress.on_finish(true);
+            return Err(format!("invalid store path '{store_path}'"));
+        };
+        let narinfo_dst = target.root.join(format!("{hash}.narinfo"));
+        if narinfo_dst.exists() {
+            progress.on_path_cached(store_path);
+            already_present += 1;
+        } else {
+            missing_items.push((narinfo_dst, store_path.clone()));
+        }
+    }
+
+    // Phase 2: Query `PathInfo` lazily ONLY for missing paths
+    let missing_paths: Vec<String> = missing_items.iter().map(|(_, p)| p.clone()).collect();
+    let path_infos = if missing_paths.is_empty() {
+        HashMap::new()
+    } else {
+        query_local_path_infos(&missing_paths, cfg)
+    };
+
+    let pool = match rayon::ThreadPoolBuilder::new()
+        .num_threads(opts.effective_jobs(missing_items.len()))
+        .build()
+    {
+        Ok(p) => p,
+        Err(e) => {
+            progress.on_finish(true);
+            return Err(format!("failed creating file cache worker pool: {e}"));
+        }
+    };
+
+    let signing_key_ref = signing_key.as_ref();
+    let results: Vec<Result<(), String>> = pool.install(|| {
+        missing_items
+            .par_iter()
+            .map(|(narinfo_dst, store_path)| {
+                let ut = Instant::now();
+                let artifact = prepare_store_artifact(
+                    store_path,
+                    path_infos.get(store_path),
+                    compression,
+                    signing_key_ref,
+                )?;
+                let file_size = artifact.nar_info.file_size;
+                let nar_size = artifact.nar_info.nar_size;
+                let guard = progress.begin_upload(store_path, file_size, nar_size);
+
+                // Commit NAR strictly before `.narinfo` (atomic write+rename)
+                let nar_dst = target.root.join(&artifact.nar_info.url);
+                if let Err(e) = atomic_write_file(&nar_dst, &artifact.compressed_nar) {
+                    guard.finish_err(&e);
+                    return Err(e);
+                }
+                let narinfo_body = format_narinfo(&artifact.nar_info);
+                if let Err(e) = atomic_write_file(narinfo_dst, narinfo_body.as_bytes()) {
+                    guard.finish_err(&e);
+                    return Err(e);
+                }
+
+                guard.finish_ok(ut.elapsed().as_secs_f64() * 1000.0);
+                Ok(())
+            })
+            .collect()
+    });
+
+    let mut uploaded = 0usize;
+    for res in results {
+        match res {
+            Ok(()) => uploaded += 1,
+            Err(e) => {
+                progress.on_finish(true);
+                return Err(e);
+            }
+        }
+    }
+
+    let bytes_uploaded = progress.on_finish(false);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if opts.json {
+        let doc = serde_json::json!({
+            "dry_run": false,
+            "backend": "file",
+            "to": display_to,
+            "root": target.root.display().to_string(),
+            "already_present": already_present,
+            "uploaded": uploaded,
+            "skipped_unbuilt": skipped_unbuilt.len(),
+            "bytes_uploaded": bytes_uploaded,
+            "avg_mb_per_sec": avg_mb_per_sec(bytes_uploaded, elapsed_ms),
+            "compression": compression.as_narinfo_str(),
+            "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+        });
+        return serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("failed serializing push JSON: {e}"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "jix push -> {display_to}");
+    let _ = writeln!(out, "  already_present: {already_present}");
+    let _ = writeln!(out, "  uploaded:        {uploaded}");
+    let _ = writeln!(
+        out,
+        "  bytes_uploaded:  {}",
+        format_bytes_with_rate(bytes_uploaded, elapsed_ms)
+    );
     let _ = writeln!(out, "  compression:     {}", compression.as_narinfo_str());
     if !skipped_unbuilt.is_empty() {
         let _ = writeln!(
@@ -1854,9 +2957,12 @@ fn push_via_cachix(
     cfg: &JixConfig,
 ) -> Result<String, String> {
     let t0 = Instant::now();
+    let display_to = format!("cachix://{}", cachix.cache_name);
     let (local_paths, skipped_unbuilt) = dedup_local_and_unbuilt(paths);
+    let compression = opts.effective_compression(None);
 
-    let signing_key = if let Some(ref key_file) = opts.secret_key_file {
+    let effective_key_file = opts.effective_secret_key_file(None);
+    let signing_key = if let Some(ref key_file) = effective_key_file {
         Some(load_nix_signing_key(key_file)?)
     } else {
         None
@@ -1868,8 +2974,23 @@ fn push_via_cachix(
         .filter(|s| !s.is_empty());
 
     if opts.dry_run {
+        if opts.json {
+            let doc = serde_json::json!({
+                "dry_run": true,
+                "backend": "cachix",
+                "to": display_to,
+                "auth_token_set": token.is_some(),
+                "compression": compression.as_narinfo_str(),
+                "signing_key": signing_key.as_ref().map(NixSigningKey::key_name),
+                "would_upload": local_paths.len(),
+                "skipped_unbuilt": skipped_unbuilt.len(),
+                "paths": local_paths,
+            });
+            return serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("failed serializing dry-run JSON: {e}"));
+        }
         let mut out = String::new();
-        let _ = writeln!(out, "jix push --dry-run -> cachix://{}", cachix.cache_name);
+        let _ = writeln!(out, "jix push --dry-run -> {display_to}");
         let _ = writeln!(
             out,
             "  auth_token:      {}",
@@ -1879,11 +3000,7 @@ fn push_via_cachix(
                 "CACHIX_AUTH_TOKEN not set (required for non-dry-run push)"
             }
         );
-        let _ = writeln!(
-            out,
-            "  compression:     {}",
-            opts.effective_compression(None).as_narinfo_str()
-        );
+        let _ = writeln!(out, "  compression:     {}", compression.as_narinfo_str());
         let _ = writeln!(
             out,
             "  signing_key:     {}",
@@ -1896,12 +3013,7 @@ fn push_via_cachix(
         if !skipped_unbuilt.is_empty() {
             let _ = writeln!(out, "  skipped_unbuilt: {}", skipped_unbuilt.len());
         }
-        for p in local_paths.iter().take(20) {
-            let _ = writeln!(out, "    - {p}");
-        }
-        if local_paths.len() > 20 {
-            let _ = writeln!(out, "    ... and {} more", local_paths.len() - 20);
-        }
+        format_dry_run_path_list(&mut out, &local_paths, opts.no_truncate, None);
         return Ok(out);
     }
 
@@ -1913,55 +3025,114 @@ fn push_via_cachix(
         )
     })?;
 
+    let progress = PushProgressTracker::new(
+        opts.progress,
+        display_to.clone(),
+        local_paths.len(),
+        skipped_unbuilt.len(),
+    );
+
     let mut hash_to_path: Vec<(String, String)> = Vec::with_capacity(local_paths.len());
     for p in &local_paths {
-        let hash = extract_store_hash(p)
-            .ok_or_else(|| format!("invalid /nix/store path '{p}'"))?
-            .to_owned();
+        let hash = match extract_store_hash(p) {
+            Some(h) => h.to_owned(),
+            None => {
+                progress.on_finish(true);
+                return Err(format!("invalid /nix/store path '{p}'"));
+            }
+        };
         hash_to_path.push((hash, p.clone()));
     }
     let all_hashes: Vec<String> = hash_to_path.iter().map(|(h, _)| h.clone()).collect();
-    let missing_hashes = cachix_query_missing_hashes(cachix, &token, &all_hashes)?;
+    let missing_hashes = match cachix_query_missing_hashes(cachix, &token, &all_hashes) {
+        Ok(m) => m,
+        Err(e) => {
+            progress.on_finish(true);
+            return Err(e);
+        }
+    };
 
-    let to_upload: Vec<String> = hash_to_path
-        .into_iter()
-        .filter(|(h, _)| missing_hashes.contains(h))
-        .map(|(_, p)| p)
-        .collect();
+    let mut to_upload: Vec<String> = Vec::new();
+    for (h, p) in hash_to_path {
+        if missing_hashes.contains(&h) {
+            to_upload.push(p);
+        } else {
+            progress.on_path_cached(&p);
+        }
+    }
     let already_present = local_paths.len().saturating_sub(to_upload.len());
 
     let path_infos = query_local_path_infos(&to_upload, cfg);
     let signing_key_ref = signing_key.as_ref();
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(to_upload.len().clamp(1, 4))
+    let pool = match rayon::ThreadPoolBuilder::new()
+        .num_threads(opts.effective_jobs(to_upload.len()))
         .build()
-        .map_err(|e| format!("failed creating Cachix upload worker pool: {e}"))?;
+    {
+        Ok(p) => p,
+        Err(e) => {
+            progress.on_finish(true);
+            return Err(format!("failed creating Cachix upload worker pool: {e}"));
+        }
+    };
 
-    let compression = opts.effective_compression(None);
     let results: Vec<Result<(), String>> = pool.install(|| {
         to_upload
             .par_iter()
             .map(|store_path| {
+                let ut = Instant::now();
                 let artifact = prepare_store_artifact(
                     store_path,
                     path_infos.get(store_path),
                     compression,
                     signing_key_ref,
                 )?;
-                cachix_upload_artifact(cachix, &token, &artifact)
+                let file_size = artifact.nar_info.file_size;
+                let nar_size = artifact.nar_info.nar_size;
+                let guard = progress.begin_upload(store_path, file_size, nar_size);
+                if let Err(e) = cachix_upload_artifact(cachix, &token, &artifact) {
+                    guard.finish_err(&e);
+                    return Err(e);
+                }
+                guard.finish_ok(ut.elapsed().as_secs_f64() * 1000.0);
+                Ok(())
             })
             .collect()
     });
     for res in results {
-        res?;
+        if let Err(e) = res {
+            progress.on_finish(true);
+            return Err(e);
+        }
     }
 
+    let bytes_uploaded = progress.on_finish(false);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if opts.json {
+        let doc = serde_json::json!({
+            "dry_run": false,
+            "backend": "cachix",
+            "to": display_to,
+            "already_present": already_present,
+            "uploaded": to_upload.len(),
+            "skipped_unbuilt": skipped_unbuilt.len(),
+            "bytes_uploaded": bytes_uploaded,
+            "avg_mb_per_sec": avg_mb_per_sec(bytes_uploaded, elapsed_ms),
+            "compression": compression.as_narinfo_str(),
+            "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+        });
+        return serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("failed serializing push JSON: {e}"));
+    }
     let mut out = String::new();
-    let _ = writeln!(out, "jix push -> cachix://{}", cachix.cache_name);
+    let _ = writeln!(out, "jix push -> {display_to}");
     let _ = writeln!(out, "  already_present: {already_present}");
     let _ = writeln!(out, "  uploaded:        {}", to_upload.len());
+    let _ = writeln!(
+        out,
+        "  bytes_uploaded:  {}",
+        format_bytes_with_rate(bytes_uploaded, elapsed_ms)
+    );
     let _ = writeln!(out, "  compression:     {}", compression.as_narinfo_str());
     if !skipped_unbuilt.is_empty() {
         let _ = writeln!(
@@ -2341,6 +3512,10 @@ Sig: mycache.example.org-1:AAAA==
             compression: Some(PushCompression::Zstd),
             secret_key_file: None,
             dry_run: true,
+            progress: PushProgressMode::None,
+            json: false,
+            no_truncate: false,
+            jobs: None,
         };
         let s3_dry =
             push_store_paths_with_options(&[file.to_string_lossy().into_owned()], &s3_opts, &cfg)
@@ -2356,6 +3531,10 @@ Sig: mycache.example.org-1:AAAA==
             compression: Some(PushCompression::Zstd),
             secret_key_file: None,
             dry_run: true,
+            progress: PushProgressMode::None,
+            json: false,
+            no_truncate: false,
+            jobs: None,
         };
         let cachix_dry = push_store_paths_with_options(
             &[file.to_string_lossy().into_owned()],
@@ -2432,6 +3611,10 @@ Sig: mycache.example.org-1:AAAA==
             compression: Some(PushCompression::Zstd),
             secret_key_file: Some(key_file.clone()),
             dry_run: true,
+            progress: PushProgressMode::None,
+            json: false,
+            no_truncate: false,
+            jobs: None,
         };
         let s3_dry =
             push_store_paths_with_options(&[file.to_string_lossy().into_owned()], &s3_opts, &cfg)
@@ -2624,6 +3807,373 @@ Sig: mycache.example.org-1:AAAA==
         assert!(
             err.contains("<Code>InvalidRequest</Code>"),
             "expected S3/R2 XML error body in: {err}"
+        );
+    }
+
+    #[test]
+    fn redact_uri_for_display_masks_secret_params() {
+        assert_eq!(
+            redact_uri_for_display(
+                "s3://my-cache?profile=cloudflare&endpoint=https://r2.example.com&secret-key=/etc/nix/cache.sec&compression=zstd"
+            ),
+            "s3://my-cache?profile=cloudflare&endpoint=https://r2.example.com&secret-key=***&compression=zstd"
+        );
+        assert_eq!(
+            redact_uri_for_display("file:///tmp/cache?token=abc123&compression=none"),
+            "file:///tmp/cache?token=***&compression=none"
+        );
+        assert_eq!(
+            redact_uri_for_display("ssh-ng://builder@host"),
+            "ssh-ng://builder@host"
+        );
+    }
+
+    #[test]
+    fn file_cache_push_end_to_end_with_signing_and_dry_run_json() {
+        let tmp = std::env::temp_dir().join(format!("jix-file-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cache_dir = tmp.join("cache");
+        let fake_store = tmp.join("store");
+        std::fs::create_dir_all(&fake_store).unwrap();
+
+        // Create 25 fake store-shaped paths to verify `--no-truncate` and `--json` dry-run!
+        let mut fake_paths = Vec::new();
+        for i in 0..25usize {
+            let p = fake_store.join(format!("{i:032}-pkg-{i}"));
+            std::fs::write(&p, format!("payload-{i}\n")).unwrap();
+            fake_paths.push(p.to_string_lossy().into_owned());
+        }
+
+        let key_file = tmp.join("cache.sec");
+        std::fs::write(
+            &key_file,
+            "jix-test-1:Ze29c9euOQEeGSMAcpVVEkLr7NcHQZmXNTDNwV5ZtoqNpA/PdMBDA7bdPyPZz2iz+65moXjYdjrenduHnjEiiA==\n",
+        )
+        .unwrap();
+
+        let uri = format!(
+            "file://{}?compression=none&secret-key={}",
+            cache_dir.display(),
+            key_file.display()
+        );
+        let cfg = JixConfig::default();
+
+        // 1. Default dry-run redacts secret-key and truncates at 20
+        let dry_default = push_store_paths_with_options(
+            &fake_paths,
+            &PushOptions {
+                to: uri.clone(),
+                include_deps: false,
+                endpoint: None,
+                region: None,
+                compression: None,
+                secret_key_file: None,
+                dry_run: true,
+                progress: PushProgressMode::None,
+                json: false,
+                no_truncate: false,
+                jobs: None,
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert!(dry_default.contains("secret-key=***"));
+        assert!(!dry_default.contains("cache.sec"));
+        assert!(dry_default.contains("... and 5 more"));
+
+        // 2. `--no-truncate` prints all 25 paths
+        let dry_full = push_store_paths_with_options(
+            &fake_paths,
+            &PushOptions {
+                to: uri.clone(),
+                include_deps: false,
+                endpoint: None,
+                region: None,
+                compression: None,
+                secret_key_file: None,
+                dry_run: true,
+                progress: PushProgressMode::None,
+                json: false,
+                no_truncate: true,
+                jobs: None,
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert!(!dry_full.contains("... and"));
+        assert!(dry_full.contains("pkg-24"));
+
+        // 3. `--dry-run --json` returns full structured JSON with all 25 paths and redacted URI
+        let dry_json_str = push_store_paths_with_options(
+            &fake_paths,
+            &PushOptions {
+                to: uri.clone(),
+                include_deps: false,
+                endpoint: None,
+                region: None,
+                compression: None,
+                secret_key_file: None,
+                dry_run: true,
+                progress: PushProgressMode::None,
+                json: true,
+                no_truncate: false,
+                jobs: None,
+            },
+            &cfg,
+        )
+        .unwrap();
+        let dry_json: serde_json::Value = serde_json::from_str(&dry_json_str).unwrap();
+        assert_eq!(dry_json["backend"], "file");
+        assert_eq!(dry_json["would_upload"], 25);
+        assert_eq!(dry_json["paths"].as_array().unwrap().len(), 25);
+        assert!(dry_json["to"].as_str().unwrap().contains("secret-key=***"));
+
+        // 4. Actual push to `file://` creates `nix-cache-info`, NARs, and signed `.narinfo`s.
+        let real_store_files: Vec<String> = std::fs::read_dir("/nix/store")
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                let meta = std::fs::symlink_metadata(&p).ok()?;
+                if meta.is_file() && meta.len() < 8192 {
+                    let s = p.to_string_lossy().into_owned();
+                    if extract_store_hash(&s).is_some() {
+                        return Some(s);
+                    }
+                }
+                None
+            })
+            .take(2)
+            .collect();
+
+        if !real_store_files.is_empty() {
+            let expected = real_store_files.len();
+            let first_push = push_store_paths_with_options(
+                &real_store_files,
+                &PushOptions {
+                    to: uri.clone(),
+                    include_deps: false,
+                    endpoint: None,
+                    region: None,
+                    compression: None,
+                    secret_key_file: None,
+                    dry_run: false,
+                    progress: PushProgressMode::None,
+                    json: true,
+                    no_truncate: false,
+                    jobs: None,
+                },
+                &cfg,
+            )
+            .unwrap();
+            let first_json: serde_json::Value = serde_json::from_str(&first_push).unwrap();
+            assert_eq!(first_json["uploaded"], expected);
+            assert_eq!(first_json["already_present"], 0);
+            assert!(cache_dir.join("nix-cache-info").exists());
+            let hash0 = extract_store_hash(&real_store_files[0]).unwrap();
+            let narinfo0 =
+                std::fs::read_to_string(cache_dir.join(format!("{hash0}.narinfo"))).unwrap();
+            assert!(narinfo0.contains("Sig: jix-test-1:"));
+
+            // 5. Second push hits cache for all paths!
+            let second_push = push_store_paths_with_options(
+                &real_store_files,
+                &PushOptions {
+                    to: uri,
+                    include_deps: false,
+                    endpoint: None,
+                    region: None,
+                    compression: None,
+                    secret_key_file: None,
+                    dry_run: false,
+                    progress: PushProgressMode::None,
+                    json: true,
+                    no_truncate: false,
+                    jobs: None,
+                },
+                &cfg,
+            )
+            .unwrap();
+            let second_json: serde_json::Value = serde_json::from_str(&second_push).unwrap();
+            assert_eq!(second_json["uploaded"], 0);
+            assert_eq!(second_json["already_present"], expected);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn push_progress_tracker_emits_expected_ndjson_events() {
+        let tracker =
+            PushProgressTracker::new_recording_json("s3://bucket?secret-key=***".to_owned(), 2, 0);
+        tracker.on_path_cached("/nix/store/00000000000000000000000000000000-cached");
+        tracker.on_path_uploading(
+            "/nix/store/11111111111111111111111111111111-fresh",
+            4096,
+            8192,
+        );
+        tracker.on_path_uploaded(
+            "/nix/store/11111111111111111111111111111111-fresh",
+            4096,
+            8192,
+            12.3,
+        );
+        let bytes = tracker.on_finish(false);
+        assert_eq!(bytes, 4096);
+
+        let events: Vec<serde_json::Value> = tracker
+            .take_recorded_events()
+            .into_iter()
+            .map(|l| serde_json::from_str(&l).unwrap())
+            .collect();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| e["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "closure_resolved",
+                "path_cached",
+                "path_uploading",
+                "path_uploaded",
+                "summary"
+            ]
+        );
+        assert_eq!(events[4]["uploaded"], 1);
+        assert_eq!(events[4]["already_present"], 1);
+        assert_eq!(events[4]["bytes_uploaded"], 4096);
+    }
+
+    #[test]
+    fn push_progress_active_guard_clears_active_on_error_and_emits_path_failed() {
+        let tracker = PushProgressTracker::new_recording_json("s3://bucket".to_owned(), 2, 0);
+        {
+            let guard = tracker.begin_upload(
+                "/nix/store/11111111111111111111111111111111-failpkg",
+                1024,
+                2048,
+            );
+            assert_eq!(tracker.state.lock().active.len(), 1);
+            guard.finish_err("HTTP 503");
+        }
+        assert!(
+            tracker.state.lock().active.is_empty(),
+            "failed upload must never remain in active set (PushProgress.tla ActiveClearedOnExit)"
+        );
+        {
+            // Dropping guard without calling finish_ok/finish_err (e.g. `?` early return) must also clear active!
+            let _guard = tracker.begin_upload(
+                "/nix/store/22222222222222222222222222222222-abortpkg",
+                512,
+                1024,
+            );
+            assert_eq!(tracker.state.lock().active.len(), 1);
+        }
+        assert!(tracker.state.lock().active.is_empty());
+        let _ = tracker.on_finish(true);
+
+        let events: Vec<serde_json::Value> = tracker
+            .take_recorded_events()
+            .into_iter()
+            .map(|l| serde_json::from_str(&l).unwrap())
+            .collect();
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| e["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "closure_resolved",
+                "path_uploading",
+                "path_failed",
+                "path_uploading",
+                "path_failed",
+                "summary"
+            ]
+        );
+        assert_eq!(events[5]["failed"], 2);
+        assert_eq!(events[5]["error"], true);
+    }
+
+    #[test]
+    fn s3_head_exists_batch_checks_multiple_objects_on_reused_connection() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut conn_count = 0usize;
+            let mut handled = 0usize;
+            while handled < 4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                conn_count += 1;
+                loop {
+                    let mut header_buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    let mut eof = false;
+                    while !header_buf.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(0) | Err(_) => {
+                                eof = true;
+                                break;
+                            }
+                            Ok(_) => header_buf.push(byte[0]),
+                        }
+                    }
+                    if eof || header_buf.is_empty() {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&header_buf);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let status = if first_line.contains("present") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                    };
+                    stream.write_all(status.as_bytes()).unwrap();
+                    handled += 1;
+                    if handled >= 4 {
+                        break;
+                    }
+                }
+            }
+            conn_count
+        });
+
+        let s3 = S3Target {
+            bucket: "test-bucket".to_owned(),
+            prefix: String::new(),
+            region: "auto".to_owned(),
+            endpoint: Some(format!("http://{addr}")),
+            profile: None,
+            secret_key_file: None,
+            compression: None,
+        };
+        let creds = AwsCredentials {
+            access_key_id: "AKIAEXAMPLE".to_owned(),
+            secret_access_key: "secret".to_owned(),
+            session_token: None,
+        };
+
+        let keys = vec![
+            "present1.narinfo".to_owned(),
+            "missing1.narinfo".to_owned(),
+            "present2.narinfo".to_owned(),
+            "missing2.narinfo".to_owned(),
+        ];
+        let results = s3_head_exists_batch(&s3, &creds, &keys).unwrap();
+        let conn_count = server.join().unwrap();
+
+        assert_eq!(results, vec![true, false, true, false]);
+        assert_eq!(
+            conn_count, 1,
+            "all 4 batched HEAD requests should reuse a single TCP connection"
         );
     }
 }

@@ -17,6 +17,7 @@ mod diagnostics;
 mod diff;
 mod edit;
 mod eval_daemon;
+mod flake_archive;
 mod flake_update;
 mod gc_cmd;
 mod generations;
@@ -690,7 +691,7 @@ enum Commands {
         deny_warnings: bool,
     },
 
-    /// Parallel binary cache / remote store pusher (`ssh-ng://...`, `unix:///...`, `s3://...`, `cachix://...`)
+    /// Parallel binary cache / remote store pusher (`s3://...`, `file:///...`, `cachix://...`, `ssh-ng://...`, `unix:///...`)
     #[command(visible_alias = "copy")]
     Push {
         /// Target(s): `./result*` symlinks, `/nix/store/...` paths, flake installables, `.nix` files, or attrs with `-f`
@@ -708,7 +709,7 @@ enum Commands {
         #[arg(short = 'E', long)]
         expr: Option<String>,
 
-        /// Destination URI (`s3://...`, `cachix://...`, `ssh-ng://...`, `unix:///...`; defaults to `$JIX_PUSH_URI` or `$POG_URI`)
+        /// Destination URI (`s3://...`, `file:///...`, `cachix://...`, `ssh-ng://...`, `unix:///...`; defaults to `$JIX_PUSH_URI` or `$POG_URI`)
         #[arg(long)]
         to: Option<String>,
 
@@ -720,13 +721,29 @@ enum Commands {
         #[arg(long, value_name = "REGION")]
         region: Option<String>,
 
-        /// NAR compression algorithm for `s3://` and `cachix://` uploads (`zstd`, `xz`, `none`; overrides URI `?compression=`)
+        /// NAR compression algorithm for `s3://`, `file://`, and `cachix://` uploads (`zstd`, `xz`, `none`; overrides URI `?compression=`)
         #[arg(long, value_enum)]
         compression: Option<push::PushCompression>,
 
-        /// Optional Nix Ed25519 signing secret key file for `.narinfo` `Sig:` lines (overrides URI `?secret-key=`)
+        /// Optional Nix Ed25519 signing secret key file for `.narinfo` `Sig:` lines (overrides `$JIX_PUSH_SECRET_KEY_FILE` and URI `?secret-key=`)
         #[arg(long, value_name = "PATH")]
         secret_key_file: Option<PathBuf>,
+
+        /// Live progress reporting mode on stderr (`auto`, `tty`, `plain`, `json` NDJSON, or `none`)
+        #[arg(long, value_enum, default_value_t = push::PushProgressMode::Auto)]
+        progress: push::PushProgressMode,
+
+        /// Output structured machine-readable JSON (never truncates `--dry-run` path lists)
+        #[arg(long)]
+        json: bool,
+
+        /// List every store path in `--dry-run` output without truncating after 20 entries
+        #[arg(long)]
+        no_truncate: bool,
+
+        /// Parallel worker count for existence checks & uploads (default: 4, max: 32)
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
 
         /// Preview store paths that would be pushed without uploading
         #[arg(long)]
@@ -812,6 +829,10 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
 
+        /// Unlink selected GC root symlinks without invoking store garbage collection
+        #[arg(long, visible_alias = "unlink-only")]
+        no_gc: bool,
+
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -841,7 +862,13 @@ enum Commands {
         action: StoreCommands,
     },
 
-    /// Inspect or check Nix flakes (`flakes` & `nix-command` enabled by default)
+    /// Inspect, export, or import portable L1.5 bytecode caches (`jix cache info|export|import`)
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommands,
+    },
+
+    /// Inspect, check, lock, update, or archive Nix flakes (`flakes` & `nix-command` enabled by default)
     Flake {
         #[command(subcommand)]
         action: FlakeCommands,
@@ -979,6 +1006,60 @@ enum StoreCommands {
 }
 
 #[derive(Subcommand)]
+enum CacheCommands {
+    /// Show L1.5 bytecode/readDir, L2, and `flake-sources` cache statistics
+    Info {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Export immutable `/nix/store/` L1.5 bytecode & `readDir` cache entries to a portable bundle (`.gz` auto-compressed)
+    Export {
+        /// Output bundle file path (e.g. `nixpkgs-l15.jixl15.gz`)
+        output: PathBuf,
+
+        /// Optional substring filter to export only matching store roots (e.g. nixpkgs store hash)
+        #[arg(long)]
+        filter: Option<String>,
+
+        /// Auto-detect store root filter from a flake's `flake.lock` (defaults to `--input nixpkgs`)
+        #[arg(long)]
+        flake: Option<String>,
+
+        /// Flake input name to export when `--flake` is used (or implies `--flake .`, e.g. `--input nixpkgs`)
+        #[arg(long)]
+        input: Option<String>,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Import a portable L1.5 bytecode bundle from a local file or `http(s)://` URL into `eval.redb`
+    Import {
+        /// Local bundle path or `https://...` URL (raw, `.gz`, or `.zst`)
+        source: String,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Prune L1.5 & L2 cache entries referencing GC'd `/nix/store/` roots and compact `eval.redb`
+    #[command(visible_alias = "prune")]
+    Gc {
+        /// Preview dead roots and entries that would be removed without modifying the cache
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum FlakeCommands {
     /// Show outputs provided by a flake (defaults to `.`)
     Show {
@@ -994,17 +1075,80 @@ enum FlakeCommands {
         flake_ref: String,
     },
 
-    /// Evaluate and build `checks.<system>.*` in parallel across CPU cores (defaults to `.`)
+    /// Evaluate and validate flake outputs & `checks.<system>.*` in parallel across CPU cores (defaults to `.`)
     Check {
         /// Flake reference (e.g. `.`, `/path/to/flake`)
         #[arg(default_value = ".")]
         flake_ref: String,
 
-        /// Only evaluate checks without building them
+        /// Only evaluate outputs & checks without building derivations
         #[arg(long)]
         no_build: bool,
 
+        /// Check outputs for all systems in the flake (not only the current system)
+        #[arg(long)]
+        all_systems: bool,
+
+        /// Continue checking remaining outputs after a failure
+        #[arg(short = 'k', long, default_value_t = true)]
+        keep_going: bool,
+
+        /// Output structured machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Only check `checks.<system>.*` (shortcut for `--only checks`)
+        #[arg(long)]
+        checks_only: bool,
+
+        /// Restrict checks to specific flake output sections (comma-separated: `checks,packages,devshells,apps,formatter,overlays,modules,templates,nixos`)
+        #[arg(long, value_delimiter = ',')]
+        only: Option<Vec<String>>,
+
         /// Parallel worker count (defaults to CPU cores)
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
+    },
+
+    /// Archive a flake and all its locked inputs to the local store or a binary cache (`s3://`, `file://`, `cachix://`, `ssh-ng://`)
+    Archive {
+        /// Flake reference (defaults to `.`)
+        #[arg(default_value = ".")]
+        flake_ref: String,
+
+        /// Optional destination URI (`s3://...`, `file:///...`, `cachix://...`, `ssh-ng://...`)
+        #[arg(long)]
+        to: Option<String>,
+
+        /// Custom S3-compatible endpoint URL (e.g. Cloudflare R2, MinIO)
+        #[arg(long, value_name = "URL")]
+        endpoint: Option<String>,
+
+        /// AWS S3 region
+        #[arg(long, value_name = "REGION")]
+        region: Option<String>,
+
+        /// NAR compression algorithm (`zstd`, `xz`, `none`)
+        #[arg(long, value_enum)]
+        compression: Option<push::PushCompression>,
+
+        /// Optional Nix Ed25519 signing secret key file (overrides `$JIX_PUSH_SECRET_KEY_FILE` and URI `?secret-key=`)
+        #[arg(long, value_name = "PATH")]
+        secret_key_file: Option<PathBuf>,
+
+        /// Preview paths that would be archived without uploading
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output upstream-compatible JSON (`{ "path": "...", "inputs": { ... } }`)
+        #[arg(long)]
+        json: bool,
+
+        /// Live progress reporting mode on stderr (`auto`, `tty`, `plain`, `json`, `none`)
+        #[arg(long, value_enum, default_value_t = push::PushProgressMode::Auto)]
+        progress: push::PushProgressMode,
+
+        /// Parallel worker count for existence checks & uploads (default: 4, max: 32)
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
     },
@@ -3163,6 +3307,10 @@ fn main() -> ExitCode {
             region,
             compression,
             secret_key_file,
+            progress,
+            json,
+            no_truncate,
+            jobs,
             dry_run,
             no_deps,
             include,
@@ -3195,6 +3343,10 @@ fn main() -> ExitCode {
                 compression,
                 secret_key_file,
                 dry_run,
+                progress,
+                json,
+                no_truncate,
+                jobs,
             };
 
             // `jix push --dev [target]`: realize the entire devShell closure and push it in one shot!
@@ -3480,12 +3632,14 @@ fn main() -> ExitCode {
             keep_generations,
             older_than,
             dry_run,
+            no_gc,
             json,
         } => gc_cmd::run_gc(gc_cmd::GcOptions {
             analyze,
             keep_generations,
             older_than,
             dry_run,
+            no_gc,
             json,
             tui,
             store_override: store_override.map(str::to_owned),
@@ -3511,6 +3665,222 @@ fn main() -> ExitCode {
         Commands::Store { action } => match action {
             StoreCommands::Roots { json } => gc_cmd::run_store_roots(json, store_override),
         },
+
+        Commands::Cache { action } => {
+            let cfg = JixConfig::load();
+            let db_path = cache_db_path(&cfg);
+            let cache = match EvalCache::open(&db_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: failed opening cache '{}': {e}", db_path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let codec_ver = jix_ir::BYTECODE_CODEC_VERSION;
+            match action {
+                CacheCommands::Info { json } => match cache.l15_stats(codec_ver) {
+                    Ok(stats) => {
+                        if json {
+                            if let Ok(s) = serde_json::to_string_pretty(&stats) {
+                                println!("{s}");
+                            }
+                        } else {
+                            println!("jix cache info");
+                            println!("  cache_dir:        {}", stats.cache_dir);
+                            println!("  codec_version:    v{}", stats.codec_version);
+                            println!(
+                                "  l15_db_size:      {:.2} MiB ({})",
+                                stats.db_size_bytes as f64 / (1024.0 * 1024.0),
+                                stats.db_path
+                            );
+                            println!(
+                                "  l15_bytecode:     {} entries ({:.2} MiB)",
+                                stats.bytecode_entries,
+                                stats.bytecode_bytes as f64 / (1024.0 * 1024.0)
+                            );
+                            println!(
+                                "  l15_readdir:      {} entries ({:.2} MiB)",
+                                stats.readdir_entries,
+                                stats.readdir_bytes as f64 / (1024.0 * 1024.0)
+                            );
+                            println!("  l15_store_roots:  {}", stats.store_roots.len());
+                            for r in stats.store_roots.iter().take(10) {
+                                println!("    - {r}");
+                            }
+                            if stats.store_roots.len() > 10 {
+                                println!("    ... and {} more", stats.store_roots.len() - 10);
+                            }
+                            println!("  l2_entries:       {}", stats.l2_entries);
+                            println!("  flake_sources:    {}", stats.flake_sources);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed inspecting cache: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                CacheCommands::Export {
+                    output,
+                    filter,
+                    flake,
+                    input,
+                    json,
+                } => {
+                    let effective_filter = if filter.is_some() {
+                        filter
+                    } else if flake.is_some() || input.is_some() {
+                        let flake_ref = flake.as_deref().unwrap_or(".");
+                        let input_name = input.as_deref().unwrap_or("nixpkgs");
+                        let mut vm = Vm::new();
+                        match inspect_flake_metadata(&mut vm, flake_ref) {
+                            Ok(meta) => {
+                                let found = meta
+                                    .inputs
+                                    .into_iter()
+                                    .find(|(n, _)| n == input_name)
+                                    .map(|(_, p)| p.display().to_string());
+                                std::mem::forget(vm);
+                                match found {
+                                    Some(p) => Some(p),
+                                    None => {
+                                        eprintln!(
+                                            "error: flake '{flake_ref}' has no locked input named '{input_name}'"
+                                        );
+                                        return ExitCode::FAILURE;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                diagnostics::render_error_opts(&vm, &e, show_trace);
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match cache.export_l15_bundle(&output, codec_ver, effective_filter.as_deref()) {
+                        Ok(stats) => {
+                            if json {
+                                if let Ok(s) = serde_json::to_string_pretty(&stats) {
+                                    println!("{s}");
+                                }
+                            } else {
+                                println!(
+                                    "jix cache export -> {} (v{}, {} bytecode + {} readDir entries, {:.2} MiB{})",
+                                    stats.path,
+                                    stats.codec_version,
+                                    stats.bytecode_entries,
+                                    stats.readdir_entries,
+                                    stats.bytes_written as f64 / (1024.0 * 1024.0),
+                                    if stats.compressed_gzip { ", gzip" } else { "" },
+                                );
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("error: failed exporting L1.5 cache: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                CacheCommands::Gc { dry_run, json } => match cache.gc_l15_and_l2(dry_run) {
+                    Ok(mut stats) => {
+                        if !dry_run
+                            && (stats.bytecode_removed > 0 || stats.readdir_removed > 0)
+                            && let Ok(after) = cache.compact_db()
+                        {
+                            stats.db_size_after_bytes = after;
+                        }
+                        if json {
+                            if let Ok(s) = serde_json::to_string_pretty(&stats) {
+                                println!("{s}");
+                            }
+                        } else {
+                            let mode = if dry_run { " --dry-run" } else { "" };
+                            let before_mb = stats.db_size_before_bytes as f64 / (1024.0 * 1024.0);
+                            let after_mb = stats.db_size_after_bytes as f64 / (1024.0 * 1024.0);
+                            println!("jix cache gc{mode}");
+                            println!("  dead_store_roots: {}", stats.dead_store_roots);
+                            println!("  l15_bytecode:     {} removed", stats.bytecode_removed);
+                            println!("  l15_readdir:      {} removed", stats.readdir_removed);
+                            println!("  l2_entries:       {} removed", stats.l2_removed);
+                            println!("  l15_db_size:      {before_mb:.2} MiB -> {after_mb:.2} MiB");
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed pruning cache: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                CacheCommands::Import { source, json } => {
+                    let bytes = if source.starts_with("http://") || source.starts_with("https://") {
+                        match Command::new("curl")
+                            .args([
+                                "-fsSL",
+                                "--connect-timeout",
+                                "15",
+                                "--max-time",
+                                "120",
+                                &source,
+                            ])
+                            .output()
+                        {
+                            Ok(o) if o.status.success() => o.stdout,
+                            Ok(o) => {
+                                eprintln!(
+                                    "error: failed downloading L1.5 cache bundle '{}': {}",
+                                    source,
+                                    String::from_utf8_lossy(&o.stderr).trim()
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                            Err(e) => {
+                                eprintln!("error: failed running curl for '{source}': {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        let p = source.strip_prefix("file://").unwrap_or(source.as_str());
+                        match std::fs::read(p) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                eprintln!("error: failed reading L1.5 bundle '{p}': {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    };
+                    match cache.import_l15_bundle_bytes(&bytes, codec_ver) {
+                        Ok(stats) => {
+                            if json {
+                                if let Ok(s) = serde_json::to_string_pretty(&stats) {
+                                    println!("{s}");
+                                }
+                            } else if stats.skipped_version_mismatch {
+                                eprintln!(
+                                    "jix cache import: skipped bundle (codec v{} != expected v{})",
+                                    stats.bundle_codec_version, stats.expected_codec_version
+                                );
+                            } else {
+                                println!(
+                                    "jix cache import <- {} (v{}, {} bytecode + {} readDir entries merged)",
+                                    source,
+                                    stats.bundle_codec_version,
+                                    stats.bytecode_imported,
+                                    stats.readdir_imported,
+                                );
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("error: failed importing L1.5 cache: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+            }
+        }
 
         Commands::Flake { action } => {
             let cfg = JixConfig::load();
@@ -3574,16 +3944,69 @@ fn main() -> ExitCode {
                 FlakeCommands::Check {
                     flake_ref,
                     no_build,
+                    all_systems,
+                    keep_going,
+                    json,
+                    checks_only,
+                    only,
                     jobs,
                 } => ci_jobs::run_flake_check(
                     &flake_ref,
-                    no_build,
-                    jobs,
+                    &ci_jobs::FlakeCheckOptions {
+                        no_build,
+                        all_systems,
+                        jobs,
+                        json,
+                        keep_going,
+                        only: if checks_only {
+                            Some(vec!["checks".to_owned()])
+                        } else {
+                            only
+                        },
+                    },
                     store_override,
                     &to_pairs(&cli_options),
                     &to_pairs(&cli_override_inputs),
                     &cache_db_path(&cfg),
                 ),
+                FlakeCommands::Archive {
+                    flake_ref,
+                    to,
+                    endpoint,
+                    region,
+                    compression,
+                    secret_key_file,
+                    dry_run,
+                    json,
+                    progress,
+                    jobs,
+                } => {
+                    let mut vm = Vm::new();
+                    apply_cli_overrides(
+                        &mut vm,
+                        store_override,
+                        &cli_options,
+                        &cli_override_inputs,
+                    );
+                    let code = flake_archive::run_flake_archive(
+                        &mut vm,
+                        &flake_archive::FlakeArchiveOptions {
+                            flake_ref,
+                            to,
+                            endpoint,
+                            region,
+                            compression,
+                            secret_key_file,
+                            dry_run,
+                            json,
+                            progress,
+                            jobs,
+                        },
+                        store_override,
+                    );
+                    std::mem::forget(vm);
+                    code
+                }
                 FlakeCommands::Lock {
                     dir,
                     dry_run,
@@ -3905,6 +4328,7 @@ mod tests {
                 keep_generations,
                 older_than,
                 dry_run,
+                no_gc,
                 json,
             } => {
                 assert!(analyze);
@@ -3912,7 +4336,17 @@ mod tests {
                 assert_eq!(keep_generations, Some(5));
                 assert_eq!(older_than.as_deref(), Some("30d"));
                 assert!(dry_run);
+                assert!(!no_gc);
                 assert!(json);
+            }
+            _ => panic!("expected Gc"),
+        }
+
+        let cli = Cli::try_parse_from(["jix", "gc", "--tui", "--unlink-only"]).unwrap();
+        match cli.command {
+            Commands::Gc { tui, no_gc, .. } => {
+                assert!(tui);
+                assert!(no_gc);
             }
             _ => panic!("expected Gc"),
         }
@@ -4404,6 +4838,150 @@ mod tests {
                 assert_eq!(command, Some(vec!["rg".to_owned(), "--version".to_owned()]));
             }
             _ => panic!("expected Develop"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_v027_push_progress_cache_and_flake_archive() {
+        // `jix push ./result --to file:///tmp/cache --progress json --dry-run --json --no-truncate`
+        let cli = Cli::try_parse_from([
+            "jix",
+            "push",
+            "./result",
+            "--to",
+            "file:///tmp/cache",
+            "--progress",
+            "json",
+            "--dry-run",
+            "--json",
+            "--no-truncate",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Push {
+                to,
+                progress,
+                dry_run,
+                json,
+                no_truncate,
+                ..
+            } => {
+                assert_eq!(to.as_deref(), Some("file:///tmp/cache"));
+                assert_eq!(progress, push::PushProgressMode::Json);
+                assert!(dry_run);
+                assert!(json);
+                assert!(no_truncate);
+            }
+            _ => panic!("expected Push"),
+        }
+
+        // `jix cache export /tmp/l15.jixl15.gz --filter nixpkgs --json`
+        let cli = Cli::try_parse_from([
+            "jix",
+            "cache",
+            "export",
+            "/tmp/l15.jixl15.gz",
+            "--filter",
+            "nixpkgs",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Cache {
+                action:
+                    CacheCommands::Export {
+                        output,
+                        filter,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(output, PathBuf::from("/tmp/l15.jixl15.gz"));
+                assert_eq!(filter.as_deref(), Some("nixpkgs"));
+                assert!(json);
+            }
+            _ => panic!("expected Cache Export"),
+        }
+
+        // `jix cache gc --dry-run --json`
+        let cli = Cli::try_parse_from(["jix", "cache", "gc", "--dry-run", "--json"]).unwrap();
+        match cli.command {
+            Commands::Cache {
+                action: CacheCommands::Gc { dry_run, json },
+            } => {
+                assert!(dry_run);
+                assert!(json);
+            }
+            _ => panic!("expected Cache Gc"),
+        }
+
+        // `jix flake check --no-build --checks-only --all-systems --json -j 4`
+        let cli = Cli::try_parse_from([
+            "jix",
+            "flake",
+            "check",
+            "--no-build",
+            "--checks-only",
+            "--all-systems",
+            "--json",
+            "-j",
+            "4",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Flake {
+                action:
+                    FlakeCommands::Check {
+                        no_build,
+                        checks_only,
+                        all_systems,
+                        json,
+                        jobs,
+                        ..
+                    },
+            } => {
+                assert!(no_build);
+                assert!(checks_only);
+                assert!(all_systems);
+                assert!(json);
+                assert_eq!(jobs, Some(4));
+            }
+            _ => panic!("expected Flake Check"),
+        }
+
+        // `jix flake archive . --to s3://my-bucket --dry-run --json --progress plain`
+        let cli = Cli::try_parse_from([
+            "jix",
+            "flake",
+            "archive",
+            ".",
+            "--to",
+            "s3://my-bucket",
+            "--dry-run",
+            "--json",
+            "--progress",
+            "plain",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Flake {
+                action:
+                    FlakeCommands::Archive {
+                        flake_ref,
+                        to,
+                        dry_run,
+                        json,
+                        progress,
+                        ..
+                    },
+            } => {
+                assert_eq!(flake_ref, ".");
+                assert_eq!(to.as_deref(), Some("s3://my-bucket"));
+                assert!(dry_run);
+                assert!(json);
+                assert_eq!(progress, push::PushProgressMode::Plain);
+            }
+            _ => panic!("expected Flake Archive"),
         }
     }
 }

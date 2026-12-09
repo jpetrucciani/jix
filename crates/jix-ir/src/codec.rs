@@ -12,7 +12,13 @@ use crate::bytecode::{
 };
 
 const MAGIC: &[u8; 4] = b"JIXB";
-const VERSION: u32 = 5;
+/// L1.5 persistent bytecode binary codec version.
+///
+/// L1.5 cache entries for `/nix/store/` paths are keyed strictly on store path + this
+/// codec version (not `jix` patch versions or local repo edits), so compiled `nixpkgs`
+/// bytecode remains shareable across patch releases and CI runners.
+pub const BYTECODE_CODEC_VERSION: u32 = 5;
+const VERSION: u32 = BYTECODE_CODEC_VERSION;
 
 #[inline]
 fn zigzag_encode_i32(v: i32) -> u32 {

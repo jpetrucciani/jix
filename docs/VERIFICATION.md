@@ -17,6 +17,8 @@ Two rounds of implicit state-machine audits identified seven concurrency / corre
 |  5  | **Nix-less Locked-Flake Virtual Store Cache & L2 Validation**      | [`crates/jix-vm/src/flake.rs`](../crates/jix-vm/src/flake.rs), `jix-cache`            | **High** (corrupt/partial tarball visible to concurrent runners; stale L2 hit after eviction) | Verified NAR-hash-before-atomic-rename & virtual-store L2 existence checks in [`tla/FlakeSourceCache.tla`](../tla/FlakeSourceCache.tla).                                                                                |
 |  6  | **Resident `jix daemon` (`jixd`) Session Isolation**               | [`crates/jix-vm/src/vm.rs`](../crates/jix-vm/src/vm.rs), `flake.rs`, `eval_daemon.rs` | **High** (cross-request `-I`/`--option`/`--override-input` leak; `DevEnv --impure` dropped)   | **Found 3 real isolation bugs**, fixed via `base_config`/`base_nix_path` snapshot restore, `flake_cache` override bypass, and `DevEnv` `allow_impure`, verified in [`tla/DaemonSession.tla`](../tla/DaemonSession.tla). |
 |  7  | **Live `nix-daemon` `BuildProgressRenderer` State Machine**        | [`crates/jix-vm/src/daemon.rs`](../crates/jix-vm/src/daemon.rs)                       | **Medium** (failed `--keep-going` builds counted as `✓ built`; stale TUI rows on error)       | **Found 3 real accounting bugs**, fixed failed-build detection, `left` subtraction, duplicate-ID guard, and `on_finish` cleanup, verified in [`tla/BuildProgress.tla`](../tla/BuildProgress.tla).                       |
+|  8  | **Concurrent `JIX_L15_CACHE_URL` Remote Bootstrap**                | [`crates/jix-vm/src/vm.rs`](../crates/jix-vm/src/vm.rs), `jix-cache`                  | **High** (concurrent `redb` write lock races; marker written before valid DB commit)          | **Found concurrent bootstrap race**, fixed with exclusive `O_CREAT                                                                                                                                                      | O_EXCL` lockfile + commit-before-marker ordering, verified in [`tla/L15CacheBootstrap.tla`](../tla/L15CacheBootstrap.tla). |
+|  9  | **`PushProgressTracker` Concurrent Upload State Machine**          | [`crates/jix-cli/src/push.rs`](../crates/jix-cli/src/push.rs)                         | **Medium** (failed worker upload left ghost active row in TTY bar & missed `path_failed`)     | **Found active-upload leak on error**, fixed with RAII `ActiveUploadGuard` + `on_path_failed`, verified in [`tla/PushProgress.tla`](../tla/PushProgress.tla).                                                           |
 
 ---
 
@@ -187,7 +189,18 @@ Trace conforms: 7 observations matched; the recorded run is a behaviour of EvalC
 
 ---
 
-## 8. Assumptions, Bounds, and Scope
+## 8. Models 7 & 8: `tla/L15CacheBootstrap.tla` & `tla/PushProgress.tla`
+
+| Configuration                                                           | Bounds             | Flags                                               |  Exit  | States Generated | Distinct States | Depth | Verdict                                                                                     |
+| :---------------------------------------------------------------------- | :----------------- | :-------------------------------------------------- | :----: | ---------------: | --------------: | :---: | :------------------------------------------------------------------------------------------ |
+| [`tla/L15CacheBootstrap.cfg`](../tla/L15CacheBootstrap.cfg)             | 2 concurrent procs | `UseLockfile=TRUE`, `WriteMarkerAfterCommit=TRUE`   | **0**  |               60 |              38 |   8   | **PASS (`SingleWriterImport`, `MarkerImpliesValidDb`, `NoCorruptDb`, `LockReleasedAtEnd`)** |
+| [`tla/L15CacheBootstrapBroken.cfg`](../tla/L15CacheBootstrapBroken.cfg) | 2 concurrent procs | `UseLockfile=FALSE`, `WriteMarkerAfterCommit=FALSE` | **12** |               10 |               9 |   4   | **CAUGHT BUG: `MarkerImpliesValidDb` / `SingleWriterImport` violated**                      |
+| [`tla/PushProgress.cfg`](../tla/PushProgress.cfg)                       | 2 concurrent paths | `ClearActiveOnFail=TRUE` (RAII `ActiveUploadGuard`) | **0**  |               59 |              34 |   6   | **PASS (`ActiveClearedOnExit`, `AccountingSound`, `CleanAfterFinish`)**                     |
+| [`tla/PushProgressBroken.cfg`](../tla/PushProgressBroken.cfg)           | 2 concurrent paths | `ClearActiveOnFail=FALSE` (pre-guard leak)          | **12** |                9 |               9 |   3   | **CAUGHT BUG: `ActiveClearedOnExit` violated** (failed upload stays stuck in `active`)      |
+
+---
+
+## 9. Assumptions, Bounds, and Scope
 
 - **Finite bounds:** `ThunkForce` was exhaustively verified up to 3 threads × 3 thunks × 1 catchable reset (3,024 distinct states); `EvalCache` up to 2 files × 2 versions (87 distinct states); `BinaryCachePush` up to 2 concurrent shards × 1 retry (1,273 distinct states); `FlakeSourceCache` up to 2 concurrent fetchers (157 distinct states); `DaemonSession` across all Eval/DevEnv flag combinations (312 distinct states); `BuildProgress` up to 2 concurrent builds + nested substitute/copy (59 distinct states).
 - **Store path immutability assumption:** `EvalCache::lookup` assumes files under `/nix/store/` (and verified `<cache_dir>/flake-sources/<hash>-source` virtual mounts) are immutable once created (verified via existence check); all workspace files outside `/nix/store/` are re-hashed with SHA-256 on lookup.
@@ -211,6 +224,10 @@ everystate tla/DaemonSession.tla
 everystate -config tla/DaemonSessionBroken.cfg tla/DaemonSession.tla          # expected exit 12
 everystate tla/BuildProgress.tla
 everystate -config tla/BuildProgressBroken.cfg tla/BuildProgress.tla          # expected exit 12
+everystate tla/L15CacheBootstrap.tla
+everystate -config tla/L15CacheBootstrapBroken.cfg tla/L15CacheBootstrap.tla  # expected exit 12
+everystate tla/PushProgress.tla
+everystate -config tla/PushProgressBroken.cfg tla/PushProgress.tla            # expected exit 12
 cargo test -p jix-value -p jix-cache -p jix-vm -p jix-cli
 everystate conform -trace tla/thunk_trace.jsonl tla/ThunkForce.tla
 everystate conform -trace tla/cache_trace.jsonl tla/EvalCache.tla

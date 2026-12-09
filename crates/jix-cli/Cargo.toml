@@ -23,6 +23,7 @@ jix-syntax = { path = "../jix-syntax" }
 jix-value = { path = "../jix-value" }
 jix-vm = { path = "../jix-vm" }
 mimalloc.workspace = true
+parking_lot.workspace = true
 rayon.workspace = true
 redb.workspace = true
 rustyline.workspace = true
