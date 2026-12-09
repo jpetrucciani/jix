@@ -6,13 +6,17 @@ This document records the implicit state machine audit, TLA+ models, broken-muta
 
 ## 1. Audited State Machines
 
-An audit of the codebase identified three stateful concurrency / correctness-critical protocols:
+Two rounds of implicit state-machine audits identified seven concurrency / correctness-critical protocols across the evaluator, daemon, caches, and CLI:
 
-|  #  | State Machine                                                      | Crate / File                                                        | Risk                                                                                          | Outcome                                                                                                                                                                      |
-| :-: | :----------------------------------------------------------------- | :------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-|  1  | **Lock-Free Parallel `Thunk` Lifecycle & Cross-Thread Wait Graph** | [`crates/jix-value/src/thunk.rs`](../crates/jix-value/src/thunk.rs) | **Critical** (data races, torn state/owner reads, cross-thread deadlock)                      | **Found 2 real design bugs**, fixed via single-word packed `AtomicU64` + `ThunkWaitGraph`, verified in [`tla/ThunkForce.tla`](../tla/ThunkForce.tla) + `everystate conform`. |
-|  2  | **VFS-Traced Persistent Evaluation Cache (`redb`)**                | [`crates/jix-cache/src/lib.rs`](../crates/jix-cache/src/lib.rs)     | **High** (stale cache poisoning on mid-evaluation file edits)                                 | Designed & verified `HashAtRead = TRUE` protocol in [`tla/EvalCache.tla`](../tla/EvalCache.tla) before implementation + `everystate conform`.                                |
-|  3  | **Lexical `with_stack` Frame Isolation**                           | [`crates/jix-vm/src/vm.rs`](../crates/jix-vm/src/vm.rs)             | **High** (discovered during `nixpkgs` stress test: caller `with` leak caused $O(2^N)$ blowup) | Fixed with per-frame `with_base` isolation + added differential regression test in [`crates/jix-cli/tests/differential.rs`](../crates/jix-cli/tests/differential.rs).        |
+|  #  | State Machine                                                      | Crate / File                                                                          | Risk                                                                                          | Outcome                                                                                                                                                                                                                 |
+| :-: | :----------------------------------------------------------------- | :------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  1  | **Lock-Free Parallel `Thunk` Lifecycle & Cross-Thread Wait Graph** | [`crates/jix-value/src/thunk.rs`](../crates/jix-value/src/thunk.rs)                   | **Critical** (data races, torn state/owner reads, cross-thread deadlock)                      | **Found 2 real design bugs**, fixed via single-word packed `AtomicU64` + `ThunkWaitGraph`, verified in [`tla/ThunkForce.tla`](../tla/ThunkForce.tla) + `everystate conform`.                                            |
+|  2  | **VFS-Traced Persistent Evaluation Cache (`redb`)**                | [`crates/jix-cache/src/lib.rs`](../crates/jix-cache/src/lib.rs)                       | **High** (stale cache poisoning on mid-evaluation file edits)                                 | Designed & verified `HashAtRead = TRUE` protocol in [`tla/EvalCache.tla`](../tla/EvalCache.tla) before implementation + `everystate conform`.                                                                           |
+|  3  | **Lexical `with_stack` Frame Isolation**                           | [`crates/jix-vm/src/vm.rs`](../crates/jix-vm/src/vm.rs)                               | **High** (discovered during `nixpkgs` stress test: caller `with` leak caused $O(2^N)$ blowup) | Fixed with per-frame `with_base` isolation + added differential regression test in [`crates/jix-cli/tests/differential.rs`](../crates/jix-cli/tests/differential.rs).                                                   |
+|  4  | **Concurrent S3/R2 Binary Cache Push & Bounded OS Pipe I/O**       | [`crates/jix-cli/src/push.rs`](../crates/jix-cli/src/push.rs)                         | **Critical** (64 KiB pipe buffer deadlock hanging CI shards; dangling `.narinfo` pointers)    | **Confirmed pipe deadlock + verified NAR-before-narinfo ordering**, fixed via `pipe_stdin_and_wait` + streaming `curl -T -` + retries, verified in [`tla/BinaryCachePush.tla`](../tla/BinaryCachePush.tla).             |
+|  5  | **Nix-less Locked-Flake Virtual Store Cache & L2 Validation**      | [`crates/jix-vm/src/flake.rs`](../crates/jix-vm/src/flake.rs), `jix-cache`            | **High** (corrupt/partial tarball visible to concurrent runners; stale L2 hit after eviction) | Verified NAR-hash-before-atomic-rename & virtual-store L2 existence checks in [`tla/FlakeSourceCache.tla`](../tla/FlakeSourceCache.tla).                                                                                |
+|  6  | **Resident `jix daemon` (`jixd`) Session Isolation**               | [`crates/jix-vm/src/vm.rs`](../crates/jix-vm/src/vm.rs), `flake.rs`, `eval_daemon.rs` | **High** (cross-request `-I`/`--option`/`--override-input` leak; `DevEnv --impure` dropped)   | **Found 3 real isolation bugs**, fixed via `base_config`/`base_nix_path` snapshot restore, `flake_cache` override bypass, and `DevEnv` `allow_impure`, verified in [`tla/DaemonSession.tla`](../tla/DaemonSession.tla). |
+|  7  | **Live `nix-daemon` `BuildProgressRenderer` State Machine**        | [`crates/jix-vm/src/daemon.rs`](../crates/jix-vm/src/daemon.rs)                       | **Medium** (failed `--keep-going` builds counted as `✓ built`; stale TUI rows on error)       | **Found 3 real accounting bugs**, fixed failed-build detection, `left` subtraction, duplicate-ID guard, and `on_finish` cleanup, verified in [`tla/BuildProgress.tla`](../tla/BuildProgress.tla).                       |
 
 ---
 
@@ -90,22 +94,124 @@ Trace conforms: 7 observations matched; the recorded run is a behaviour of EvalC
 
 ---
 
-## 4. Assumptions, Bounds, and Scope
+## 4. Model 3: `tla/BinaryCachePush.tla` (`jix push` Concurrent S3/R2 Uploads & Bounded Pipes)
 
-- **Finite bounds:** `ThunkForce` was exhaustively verified up to 3 threads × 3 thunks × 1 catchable reset (3,024 distinct states); `EvalCache` up to 2 files × 2 versions (87 distinct states).
-- **Store path immutability assumption:** `EvalCache::lookup` assumes files under `/nix/store/` are immutable once created (verified via existence check); all workspace files outside `/nix/store/` are re-hashed with SHA-256 on lookup.
+### Code Mapping
+
+- `HeadHit(w)` / `HeadMiss(w)` → `s3_head_exists` checking `<hash>.narinfo` before uploading
+- `PipeWriteStdin(w)` / `PipeChildProcess(w)` / `PipeReadStdout(w)` → `compress_nar_bytes` & `s3_put_object` (`pipe_stdin_and_wait` concurrent scoped thread vs pre-v0.2.5 sequential `stdin.write_all` + `wait_with_output`)
+- `PutFirstOk(w)` / `PutSecondOk(w)` → NAR upload (`nar/<file_hash>.nar.zst`) followed strictly by `.narinfo` upload (`<hash>.narinfo`) with bounded retries
+
+### Properties Checked
+
+- **`NoDanglingNarInfo`** — No external reader ever observes a `.narinfo` referencing a NAR object missing from the bucket, even under concurrent CI shards and retries.
+- **`NoPipeDeadlock`** — Bounded OS pipe buffers never deadlock (`~(pipeInFull[w] /\ pipeOutFull[w] /\ ~ConcurrentPipe)`).
+
+### Model-Checking & Mutation-Kill Results
+
+| Configuration                                                               | Bounds                      | Flags                                         |  Exit  | States Generated | Distinct States | Depth | Verdict                                                                                                             |
+| :-------------------------------------------------------------------------- | :-------------------------- | :-------------------------------------------- | :----: | ---------------: | --------------: | :---: | :------------------------------------------------------------------------------------------------------------------ |
+| [`tla/BinaryCachePush.cfg`](../tla/BinaryCachePush.cfg)                     | 2 workers, `MaxRetries = 1` | `UploadNarFirst=TRUE`, `ConcurrentPipe=TRUE`  | **0**  |            3,465 |           1,273 |  19   | **PASS (`NoDanglingNarInfo` + `NoPipeDeadlock`)**                                                                   |
+| [`tla/BinaryCachePushBroken.cfg`](../tla/BinaryCachePushBroken.cfg)         | 2 workers, `MaxRetries = 1` | `UploadNarFirst=FALSE`, `ConcurrentPipe=TRUE` | **12** |               26 |              20 |   6   | **CAUGHT BUG: `NoDanglingNarInfo` violated** (reader fetches `.narinfo` before `nar/<hash>` exists in bucket)       |
+| [`tla/BinaryCachePushBrokenPipe.cfg`](../tla/BinaryCachePushBrokenPipe.cfg) | 2 workers, `MaxRetries = 1` | `UploadNarFirst=TRUE`, `ConcurrentPipe=FALSE` | **12** |                5 |               5 |   5   | **CAUGHT BUG: `NoPipeDeadlock` violated** (parent blocks writing `stdin` while `zstd` blocks on full `stdout` pipe) |
+
+---
+
+## 5. Model 4: `tla/FlakeSourceCache.tla` (Nix-less Virtual Store & L2 Cache Validation)
+
+### Code Mapping
+
+- `DownloadValid(p)` / `DownloadCorrupt(p)` → parallel `curl` + `tar` extraction into private `.tmp-<pid>-<seq>` staging dir
+- `VerifyOk(p)` / `VerifyMismatch(p)` → SHA-256 NAR verification against `flake.lock`'s `locked.narHash` before atomic `rename` into `<cache_dir>/flake-sources/<hash>-source`
+- `EvictFlakeCache` / `LookupL2` → `EvalCache::lookup` calling `path_exists_with_virtual_store` across `/nix/store` and `<cache_dir>/flake-sources/`
+
+### Properties Checked
+
+- **`NoCorruptVisibleSource`** — `<cache_dir>/flake-sources/<hash>-source` is never visible with corrupt or unverified bytes.
+- **`NoStaleL2OnEviction`** — L2 lookup never returns a hit if the referenced store root has been evicted from both `/nix/store` and `<cache_dir>/flake-sources/`.
+
+### Model-Checking & Mutation-Kill Results
+
+| Configuration                                                         | Bounds      | Flags                                                         |  Exit  | States Generated | Distinct States | Depth | Verdict                                                                                             |
+| :-------------------------------------------------------------------- | :---------- | :------------------------------------------------------------ | :----: | ---------------: | --------------: | :---: | :-------------------------------------------------------------------------------------------------- |
+| [`tla/FlakeSourceCache.cfg`](../tla/FlakeSourceCache.cfg)             | 2 processes | `VerifyBeforeRename=TRUE`, `CheckVirtualStoreOnLookup=TRUE`   | **0**  |              509 |             157 |  13   | **PASS (`NoCorruptVisibleSource` + `NoStaleL2OnEviction`)**                                         |
+| [`tla/FlakeSourceCacheBroken.cfg`](../tla/FlakeSourceCacheBroken.cfg) | 2 processes | `VerifyBeforeRename=FALSE`, `CheckVirtualStoreOnLookup=FALSE` | **12** |                9 |               9 |   3   | **CAUGHT BUG: `NoCorruptVisibleSource` violated** (concurrent reader mounts corrupt staging rename) |
+
+---
+
+## 6. Model 5: `tla/DaemonSession.tla` (Resident `jix daemon` Request Isolation)
+
+### Code Mapping
+
+- `AcceptRequest` → `Vm::reset_for_next_request` restoring snapshotted `base_config` + `base_nix_path` and clearing `pending_drvs` / `pending_store_paths` / `pending_text_files`
+- `EvalFlake` → `eval_flake_dir_with_inputs` bypassing `vm.flake_cache` whenever `flake_input_overrides` is non-empty
+- `EvalDevEnv` → `DaemonRequest::DevEnv` setting `vm.allow_impure = impure` and never caching failed dev-env evaluations
+
+### Properties Checked
+
+- **`NoCrossRequestLeak`** — Clean requests never observe `-I` or `--option` mutations from earlier requests.
+- **`NoOverriddenFlakePoison`** — Clean requests never receive an overridden flake cached by an earlier `--override-input` request.
+- **`ImpureMatchesRequest`** — `DevEnv` evaluations always execute with `vm.allow_impure == req.impure`.
+- **`NoErrorDevEnvCached`** — Failed `DevEnv` evaluations never commit to the dev-env cache.
+
+### Model-Checking & Mutation-Kill Results
+
+| Configuration                                                   | Bounds                        | Flags                                                                              |  Exit  | States Generated | Distinct States | Depth | Verdict                                                                                                            |
+| :-------------------------------------------------------------- | :---------------------------- | :--------------------------------------------------------------------------------- | :----: | ---------------: | --------------: | :---: | :----------------------------------------------------------------------------------------------------------------- |
+| [`tla/DaemonSession.cfg`](../tla/DaemonSession.cfg)             | All request flag combinations | `ResetNixPathAndConfig=TRUE`, `SkipCacheOnOverride=TRUE`, `ApplyDevEnvImpure=TRUE` | **0**  |            6,329 |             312 |   6   | **PASS (all 4 isolation invariants)**                                                                              |
+| [`tla/DaemonSessionBroken.cfg`](../tla/DaemonSessionBroken.cfg) | Pre-v0.2.5 bug model          | All 3 flags `FALSE`                                                                | **12** |               69 |              67 |   3   | **CAUGHT 3 REAL BUGS** (`ImpureMatchesRequest`, `NoCrossRequestLeak`, `NoOverriddenFlakePoison` — fixed in v0.2.5) |
+
+---
+
+## 7. Model 6: `tla/BuildProgress.tla` (`BuildProgressRenderer` State Machine)
+
+### Code Mapping
+
+- `StartBuild` / `FinishBuildOk` / `FinishBuildFail` → `BuildProgressRenderer::on_start_activity`, `on_result` (`RES_PROGRESS`), and `on_stop_activity` (`seen_build_failed` / `seen_fetch_failed` tracking)
+- `StartSub` / `StartNestedCopy` → deduplicating nested `ACT_COPY_PATH` rows under active `ACT_SUBSTITUTE`
+- `FinishAll` → `BuildProgressRenderer::on_finish` clearing `active` and `file_transfers`
+
+### Properties Checked
+
+- **`NoDuplicateCopyRow`** — Nested `ACT_COPY_PATH` never double-counts active fetches.
+- **`FailedNeverCountedBuilt`** — Failed builds under `--keep-going` never increment `builtCount` or print `✓ built`.
+- **`ProgressBoundsSound`** — `builtDone + builtFailed <= builtTotal` and `left == 0` when all builds conclude.
+- **`CleanAfterFinish`** — `activeBuilds`, `activeFetches`, and `renderedLines` are all empty/zero after `on_finish(is_error)`.
+
+### Model-Checking & Mutation-Kill Results
+
+| Configuration                                                   | Bounds               | Flags                                                                             |  Exit  | States Generated | Distinct States | Depth | Verdict                                                                                                         |
+| :-------------------------------------------------------------- | :------------------- | :-------------------------------------------------------------------------------- | :----: | ---------------: | --------------: | :---: | :-------------------------------------------------------------------------------------------------------------- |
+| [`tla/BuildProgress.cfg`](../tla/BuildProgress.cfg)             | 2 builds             | `CheckFailedOnStop=TRUE`, `SubtractFailedInLeft=TRUE`, `ClearActiveOnFinish=TRUE` | **0**  |              158 |              59 |   7   | **PASS (all 4 accounting & teardown invariants)**                                                               |
+| [`tla/BuildProgressBroken.cfg`](../tla/BuildProgressBroken.cfg) | Pre-v0.2.5 bug model | All 3 flags `FALSE`                                                               | **12** |                6 |               6 |   3   | **CAUGHT 3 REAL BUGS** (`FailedNeverCountedBuilt`, `ProgressBoundsSound`, `CleanAfterFinish` — fixed in v0.2.5) |
+
+---
+
+## 8. Assumptions, Bounds, and Scope
+
+- **Finite bounds:** `ThunkForce` was exhaustively verified up to 3 threads × 3 thunks × 1 catchable reset (3,024 distinct states); `EvalCache` up to 2 files × 2 versions (87 distinct states); `BinaryCachePush` up to 2 concurrent shards × 1 retry (1,273 distinct states); `FlakeSourceCache` up to 2 concurrent fetchers (157 distinct states); `DaemonSession` across all Eval/DevEnv flag combinations (312 distinct states); `BuildProgress` up to 2 concurrent builds + nested substitute/copy (59 distinct states).
+- **Store path immutability assumption:** `EvalCache::lookup` assumes files under `/nix/store/` (and verified `<cache_dir>/flake-sources/<hash>-source` virtual mounts) are immutable once created (verified via existence check); all workspace files outside `/nix/store/` are re-hashed with SHA-256 on lookup.
 - **Not modeled in TLA+:** Weak memory reordering below C++11/Rust Acquire/Release (relied on Rust's `Ordering::AcqRel`/`Acquire`/`Release` memory model) and Cranelift JIT codegen correctness (covered by differential testing against `nix-instantiate` with `--features jit`).
 
-## 5. Rerun All Verification Checks
+## 9. Rerun All Verification Checks
 
 ```bash
 everystate tla/ThunkForce.tla
 everystate -workers auto -config tla/ThunkForce3x3.cfg tla/ThunkForce.tla
-everystate -config tla/ThunkForceBrokenTwoStep.cfg tla/ThunkForce.tla   # expected exit 12
-everystate -config tla/ThunkForceBrokenDeadlock.cfg tla/ThunkForce.tla  # expected exit 12
+everystate -config tla/ThunkForceBrokenTwoStep.cfg tla/ThunkForce.tla     # expected exit 12
+everystate -config tla/ThunkForceBrokenDeadlock.cfg tla/ThunkForce.tla    # expected exit 12
 everystate tla/EvalCache.tla
-everystate -config tla/EvalCacheBroken.cfg tla/EvalCache.tla            # expected exit 12
-cargo test -p jix-value -p jix-cache
+everystate -config tla/EvalCacheBroken.cfg tla/EvalCache.tla              # expected exit 12
+everystate tla/BinaryCachePush.tla
+everystate -config tla/BinaryCachePushBroken.cfg tla/BinaryCachePush.tla      # expected exit 12
+everystate -config tla/BinaryCachePushBrokenPipe.cfg tla/BinaryCachePush.tla  # expected exit 12
+everystate tla/FlakeSourceCache.tla
+everystate -config tla/FlakeSourceCacheBroken.cfg tla/FlakeSourceCache.tla    # expected exit 12
+everystate tla/DaemonSession.tla
+everystate -config tla/DaemonSessionBroken.cfg tla/DaemonSession.tla          # expected exit 12
+everystate tla/BuildProgress.tla
+everystate -config tla/BuildProgressBroken.cfg tla/BuildProgress.tla          # expected exit 12
+cargo test -p jix-value -p jix-cache -p jix-vm -p jix-cli
 everystate conform -trace tla/thunk_trace.jsonl tla/ThunkForce.tla
 everystate conform -trace tla/cache_trace.jsonl tla/EvalCache.tla
 ```

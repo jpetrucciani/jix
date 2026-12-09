@@ -1639,6 +1639,7 @@ fn eval_flake_dir_with_inputs(
         vm.allowed_pure_roots.push(info.path.clone());
     }
     if explicit_inputs.is_none()
+        && vm.flake_input_overrides.is_empty()
         && let Some(&cached) = vm.flake_cache.get(&info.path)
     {
         return Ok(cached);
@@ -1784,7 +1785,9 @@ fn eval_flake_dir_with_inputs(
     let final_self = Value::attrset(merged_aid);
     vm.heap.finish_thunk(self_thunk, final_self);
 
-    vm.flake_cache.insert(info.path.clone(), final_self);
+    if vm.flake_input_overrides.is_empty() {
+        vm.flake_cache.insert(info.path.clone(), final_self);
+    }
     Ok(final_self)
 }
 

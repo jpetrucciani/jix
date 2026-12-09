@@ -993,6 +993,8 @@ struct BuildProgressRenderer<W: Write> {
     active: Vec<ActiveTask>,
     built_count: usize,
     fetched_count: usize,
+    seen_build_failed: u64,
+    seen_fetch_failed: u64,
     realise_act_id: Option<u64>,
     builds_act_id: Option<u64>,
     fetches_act_id: Option<u64>,
@@ -1018,6 +1020,8 @@ impl<W: Write> BuildProgressRenderer<W> {
             active: Vec::new(),
             built_count: 0,
             fetched_count: 0,
+            seen_build_failed: 0,
+            seen_fetch_failed: 0,
             realise_act_id: None,
             builds_act_id: None,
             fetches_act_id: None,
@@ -1049,6 +1053,7 @@ impl<W: Write> BuildProgressRenderer<W> {
         Option<usize>,
         u64,
     ) {
+        let built_failed = self.builds_progress.map(|p| p.failed).unwrap_or(0);
         let built_done = self
             .builds_progress
             .map(|p| p.done as usize)
@@ -1057,8 +1062,9 @@ impl<W: Write> BuildProgressRenderer<W> {
         let built_total = self
             .builds_progress
             .filter(|p| p.expected > 0)
-            .map(|p| (p.expected as usize).max(built_done));
+            .map(|p| (p.expected as usize).max(built_done + built_failed as usize));
 
+        let fetched_failed = self.fetches_progress.map(|p| p.failed).unwrap_or(0);
         let fetched_done = self
             .fetches_progress
             .map(|p| p.done as usize)
@@ -1067,22 +1073,21 @@ impl<W: Write> BuildProgressRenderer<W> {
         let fetched_total = self
             .fetches_progress
             .filter(|p| p.expected > 0)
-            .map(|p| (p.expected as usize).max(fetched_done));
+            .map(|p| (p.expected as usize).max(fetched_done + fetched_failed as usize));
 
         let left_opt = if built_total.is_some() || fetched_total.is_some() {
             let b_left = built_total
-                .map(|t| t.saturating_sub(built_done))
+                .map(|t| t.saturating_sub(built_done + built_failed as usize))
                 .unwrap_or(0);
             let f_left = fetched_total
-                .map(|t| t.saturating_sub(fetched_done))
+                .map(|t| t.saturating_sub(fetched_done + fetched_failed as usize))
                 .unwrap_or(0);
             Some(b_left + f_left)
         } else {
             None
         };
 
-        let failed_total = self.builds_progress.map(|p| p.failed).unwrap_or(0)
-            + self.fetches_progress.map(|p| p.failed).unwrap_or(0);
+        let failed_total = built_failed + fetched_failed;
 
         (
             built_done,
@@ -1251,6 +1256,9 @@ impl<W: Write> BuildProgressRenderer<W> {
         };
         match typ {
             ACT_BUILD => {
+                if self.active.iter().any(|t| t.id == id) {
+                    return;
+                }
                 let short = shorten_drv_label(raw_label);
                 if short.is_empty() {
                     return;
@@ -1271,6 +1279,9 @@ impl<W: Write> BuildProgressRenderer<W> {
                 }
             }
             ACT_SUBSTITUTE | ACT_COPY_PATH => {
+                if self.active.iter().any(|t| t.id == id) {
+                    return;
+                }
                 // `actCopyPath (100)` nested under an active `actSubstitute (108)` is the same
                 // substitution transfer; avoid showing duplicate rows or double-counting fetches.
                 if typ == ACT_COPY_PATH && parent != 0 && self.active.iter().any(|t| t.id == parent)
@@ -1356,47 +1367,86 @@ impl<W: Write> BuildProgressRenderer<W> {
         let secs = task.started.elapsed().as_secs_f64();
         match task.kind {
             ActivityKind::Build => {
-                self.built_count += 1;
-                if self.is_tty {
-                    self.clear_dashboard();
-                    let _ = writeln!(
-                        self.writer,
-                        "\x1b[32m✓\x1b[0m built {} \x1b[2m({secs:.2}s)\x1b[0m",
-                        task.label
-                    );
-                    self.render_dashboard();
+                let cur_failed = self.builds_progress.map(|p| p.failed).unwrap_or(0);
+                if cur_failed > self.seen_build_failed {
+                    self.seen_build_failed += 1;
+                    if self.is_tty {
+                        self.clear_dashboard();
+                        let _ = writeln!(
+                            self.writer,
+                            "\x1b[31m✗\x1b[0m failed {} \x1b[2m({secs:.2}s)\x1b[0m",
+                            task.label
+                        );
+                        self.render_dashboard();
+                    } else {
+                        let _ = writeln!(self.writer, "  ✗ failed {} ({secs:.2}s)", task.label);
+                    }
                 } else {
-                    let (done, total, _, _, _, _) = self.progress_totals();
-                    let progress_tag = total
-                        .map(|tot| format!(" [{done}/{tot}, {} left]", tot.saturating_sub(done)))
-                        .unwrap_or_default();
-                    let _ = writeln!(
-                        self.writer,
-                        "  ✓ built {} ({secs:.2}s){progress_tag}",
-                        task.label
-                    );
+                    self.built_count += 1;
+                    if self.is_tty {
+                        self.clear_dashboard();
+                        let _ = writeln!(
+                            self.writer,
+                            "\x1b[32m✓\x1b[0m built {} \x1b[2m({secs:.2}s)\x1b[0m",
+                            task.label
+                        );
+                        self.render_dashboard();
+                    } else {
+                        let (done, total, _, _, left, _) = self.progress_totals();
+                        let progress_tag = total
+                            .map(|tot| {
+                                let rem = left.unwrap_or_else(|| tot.saturating_sub(done));
+                                format!(" [{done}/{tot}, {rem} left]")
+                            })
+                            .unwrap_or_default();
+                        let _ = writeln!(
+                            self.writer,
+                            "  ✓ built {} ({secs:.2}s){progress_tag}",
+                            task.label
+                        );
+                    }
                 }
             }
             ActivityKind::Fetch => {
-                self.fetched_count += 1;
-                if self.is_tty {
-                    self.clear_dashboard();
-                    let _ = writeln!(
-                        self.writer,
-                        "\x1b[36m✓\x1b[0m fetched {} \x1b[2m({secs:.2}s)\x1b[0m",
-                        task.label
-                    );
-                    self.render_dashboard();
+                let cur_failed = self.fetches_progress.map(|p| p.failed).unwrap_or(0);
+                if cur_failed > self.seen_fetch_failed {
+                    self.seen_fetch_failed += 1;
+                    if self.is_tty {
+                        self.clear_dashboard();
+                        let _ = writeln!(
+                            self.writer,
+                            "\x1b[31m✗\x1b[0m failed fetch {} \x1b[2m({secs:.2}s)\x1b[0m",
+                            task.label
+                        );
+                        self.render_dashboard();
+                    } else {
+                        let _ =
+                            writeln!(self.writer, "  ✗ failed fetch {} ({secs:.2}s)", task.label);
+                    }
                 } else {
-                    let (_, _, done, total, _, _) = self.progress_totals();
-                    let progress_tag = total
-                        .map(|tot| format!(" [{done}/{tot}, {} left]", tot.saturating_sub(done)))
-                        .unwrap_or_default();
-                    let _ = writeln!(
-                        self.writer,
-                        "  ✓ fetched {} ({secs:.2}s){progress_tag}",
-                        task.label
-                    );
+                    self.fetched_count += 1;
+                    if self.is_tty {
+                        self.clear_dashboard();
+                        let _ = writeln!(
+                            self.writer,
+                            "\x1b[36m✓\x1b[0m fetched {} \x1b[2m({secs:.2}s)\x1b[0m",
+                            task.label
+                        );
+                        self.render_dashboard();
+                    } else {
+                        let (_, _, done, total, left, _) = self.progress_totals();
+                        let progress_tag = total
+                            .map(|tot| {
+                                let rem = left.unwrap_or_else(|| tot.saturating_sub(done));
+                                format!(" [{done}/{tot}, {rem} left]")
+                            })
+                            .unwrap_or_default();
+                        let _ = writeln!(
+                            self.writer,
+                            "  ✓ fetched {} ({secs:.2}s){progress_tag}",
+                            task.label
+                        );
+                    }
                 }
             }
         }
@@ -1531,6 +1581,8 @@ impl<W: Write> BuildProgressRenderer<W> {
             return;
         }
         self.clear_dashboard();
+        self.active.clear();
+        self.file_transfers.clear();
         if !is_error && (self.had_activity || self.built_count > 0 || self.fetched_count > 0) {
             let secs = self.started_at.elapsed().as_secs_f64();
             if self.is_tty {
@@ -2553,5 +2605,80 @@ mod tests {
         let req_bytes = &sent_bytes[hs_len..];
         let opcode = u64::from_le_bytes(req_bytes[..8].try_into().unwrap());
         assert_eq!(opcode, WOP_QUERY_MISSING);
+    }
+
+    #[test]
+    fn renderer_does_not_count_failed_build_as_built_and_clears_active_on_error() {
+        let mut r = BuildProgressRenderer::new(Vec::<u8>::new(), true, false, 100);
+        r.on_start_activity(10, 0, ACT_BUILDS, "", &[]);
+        r.on_result(
+            10,
+            RES_PROGRESS,
+            &["0".into(), "2".into(), "1".into(), "0".into()],
+        );
+        r.on_start_activity(
+            11,
+            10,
+            ACT_BUILD,
+            "building '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-broken-1.0.drv'",
+            &[],
+        );
+        // Simulate `--keep-going` build failure: daemon increments `failed` before STOP_ACTIVITY.
+        r.on_result(
+            10,
+            RES_PROGRESS,
+            &["0".into(), "2".into(), "0".into(), "1".into()],
+        );
+        r.on_stop_activity(11);
+
+        assert_eq!(
+            r.built_count, 0,
+            "failed build must NEVER be counted as succeeded (`tla/BuildProgress.tla`)"
+        );
+        assert_eq!(r.seen_build_failed, 1);
+        let (done, total, _, _, left, failed) = r.progress_totals();
+        assert_eq!(done, 0);
+        assert_eq!(total, Some(2));
+        assert_eq!(failed, 1);
+        assert_eq!(left, Some(1));
+
+        // Second build succeeds -> 0 left!
+        r.on_start_activity(
+            12,
+            10,
+            ACT_BUILD,
+            "building '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-ok-1.0.drv'",
+            &[],
+        );
+        r.on_result(
+            10,
+            RES_PROGRESS,
+            &["1".into(), "2".into(), "0".into(), "1".into()],
+        );
+        r.on_stop_activity(12);
+        let (done2, total2, _, _, left2, failed2) = r.progress_totals();
+        assert_eq!(done2, 1);
+        assert_eq!(total2, Some(2));
+        assert_eq!(failed2, 1);
+        assert_eq!(left2, Some(0));
+
+        // Error finish with an active task clears `active` & `file_transfers` cleanly.
+        r.on_start_activity(
+            13,
+            10,
+            ACT_BUILD,
+            "building '/nix/store/cccccccccccccccccccccccccccccccc-aborted-1.0.drv'",
+            &[],
+        );
+        r.on_start_activity(14, 0, ACT_FILE_TRANSFER, "", &[]);
+        r.on_finish(true);
+        assert!(r.active.is_empty());
+        assert!(r.file_transfers.is_empty());
+        assert_eq!(r.rendered_lines, 0);
+
+        let text = String::from_utf8(r.writer).unwrap();
+        assert!(text.contains("✗ failed broken-1.0"), "got:\n{text}");
+        assert!(text.contains("✓ built ok-1.0"), "got:\n{text}");
+        assert!(!text.contains("✓ built broken-1.0"), "got:\n{text}");
     }
 }

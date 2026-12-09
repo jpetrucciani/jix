@@ -8,31 +8,42 @@
 
 ## Highlights & Real-World Performance
 
-Benchmarked on `x86_64-linux` against **upstream Nix 2.34.9** evaluating real-world `nixpkgs` + 17-input flake targets from `github:jpetrucciani/nix` (104 `pog` scripts, `calibre`, `nixpkgs` overlays, all verified **21/21 bit-for-bit identical `outPath`** across cold, `--daemon`, and `--cache`):
+Benchmarked with **`jix 0.2.5`** (`--release --features jit`) on `x86_64-linux` against **upstream Nix 2.34.9** evaluating real-world `github:jpetrucciani/nix` flake targets (`uv2nix`, `nixpkgs` overlays, `overlayDelta`, full `nix-darwin` & NixOS systems — all **8/8 verified bit-for-bit identical** across cold, warm L1.5, `--daemon`, `--cache`, and Nix-less `JIX_NO_NIX=1`):
 
-| Workload                                              |  Nix 2.34.9 |                       `jix` (cold) | `jix --daemon` _(first uncached expr!)_ | `jix --cache` _(warm L2)_ |
-| ----------------------------------------------------- | ----------: | ---------------------------------: | --------------------------------------: | ------------------------: |
-| `getFlake` (17 locked inputs)                         |     56.0 ms |               **5.6 ms** _(10.0×)_ |                   **1.82 ms** _(30.8×)_ |     **1.20 ms** _(46.6×)_ |
-| `pkgs.hello.outPath`                                  |    676.0 ms |             **145.6 ms** _(4.64×)_ |                     **3.0 ms** _(225×)_ |      **1.78 ms** _(380×)_ |
-| `pkgs.nix_hash`                                       |  2,901.6 ms |           **1,034.8 ms** _(2.80×)_ |                   **2.9 ms** _(1,007×)_ |    **1.19 ms** _(2,431×)_ |
-| `ssh_pog_scripts`                                     |  2,405.0 ms |           **1,128.4 ms** _(2.13×)_ |                     **5.4 ms** _(442×)_ |    **1.45 ms** _(1,654×)_ |
-| `nix_pog_scripts` (14 scripts, `${pkgs.path}`)        |  3,450.1 ms |           **1,372.8 ms** _(2.51×)_ |                   **75.6 ms** _(45.7×)_ |    **2.00 ms** _(1,722×)_ |
-| `ALL 104 pog scripts`                                 |  3,884.4 ms |           **1,268.4 ms** _(3.06×)_ |                    **32.4 ms** _(120×)_ |    **1.89 ms** _(2,055×)_ |
-| `pkgs.ebook_fixup` (`calibre` closure)                |  4,953.9 ms |           **1,793.1 ms** _(2.76×)_ |                  **300.8 ms** _(16.5×)_ |    **1.34 ms** _(3,696×)_ |
-| Full NixOS `voyager` `toplevel.drvPath` (18,425 drvs) | 10,156.6 ms |           **4,258.3 ms** _(2.39×)_ |                                       — |    **1.28 ms** _(7,935×)_ |
-| Dev-env (`default.nix` vs `nix-shell`)                |  6,185.0 ms |           **4,190.9 ms** _(1.48×)_ |                **1,289.3 ms** _(4.80×)_ |    **1.40 ms** _(4,418×)_ |
-| `jix cache-status hello` (792 outputs, HTTP/2)        |           — | **3.47 s** _(724 remote narinfos)_ |                                       — |                         — |
-| `jix diff-closures /run/current-system` (1,552 paths) |           — |     **0.38–0.50 s** _(native BFS)_ |                                       — |                         — |
-| `jix __complete-attr` (live flake `.#<Tab>`)          |           — |                                  — |        **3.1–5.6 ms** _(via warm jixd)_ |                         — |
-| `jix flake check --no-build -j 4` (22 checks)         |      ~80+ s | **19.5 s** _(warm per-worker VMs)_ |                                       — |                         — |
+| Workload                                              |  Nix 2.34.9 |                `jix` (cold) |               `jix` (warm L1.5) | `jix --cache` _(warm L2)_ |
+| ----------------------------------------------------- | ----------: | --------------------------: | ------------------------------: | ------------------------: |
+| `getFlake` (locked inputs)                            |    695.3 ms |         **4.3 ms** _(162×)_ |             **4.0 ms** _(174×)_ |      **2.28 ms** _(305×)_ |
+| `pkgs.hello.outPath`                                  |  1,276.5 ms |      **158.5 ms** _(8.05×)_ |          **159.6 ms** _(8.00×)_ |      **2.67 ms** _(478×)_ |
+| `pkgs.zaddy.zaddyPlugins`                             |    872.2 ms |       **99.1 ms** _(8.80×)_ |          **110.8 ms** _(7.87×)_ |      **3.12 ms** _(280×)_ |
+| `lib.overlayDelta.x86_64-linux` (`unsafeGetAttrPos`)  |    922.6 ms |      **118.5 ms** _(7.79×)_ |          **116.9 ms** _(7.89×)_ |      **2.75 ms** _(335×)_ |
+| `pkgs.vllm.drvPath` (`uv2nix`)                        |  4,446.5 ms |      **786.5 ms** _(5.65×)_ |          **825.9 ms** _(5.38×)_ |    **3.69 ms** _(1,205×)_ |
+| `lib.customPackageDrvPaths` (all custom packages)     | 11,791.1 ms |    **3,667.5 ms** _(3.21×)_ |        **2,886.3 ms** _(4.09×)_ |    **4.28 ms** _(2,755×)_ |
+| macOS `nix-darwin` `pluto` `system.drvPath`           |  9,876.4 ms |    **3,238.0 ms** _(3.05×)_ |        **3,387.8 ms** _(2.92×)_ |    **3.80 ms** _(2,599×)_ |
+| Full NixOS `voyager` `toplevel.drvPath`               | 13,168.0 ms |    **4,808.2 ms** _(2.74×)_ |        **4,421.2 ms** _(2.98×)_ |    **3.68 ms** _(3,578×)_ |
+| Nix-less `JIX_NO_NIX=1` (`cfg#hello.outPath`)         |  1,276.5 ms |                           — | **156.2 ms** _(8.17×, no Nix!)_ |                         — |
+| Dev-env (`default.nix` vs `nix-shell`)                |  6,503.8 ms |    **4,093.3 ms** _(1.59×)_ |                               — |    **2.53 ms** _(2,566×)_ |
+| `jix diff-closures /run/current-system`               |           — | **425.7 ms** _(native BFS)_ |                               — |                         — |
+| `jix which jq` (`nix-index-database` + `comma-flake`) |           — |  **9.92 ms** _(redb index)_ |                               — |                         — |
+| `jix lint` (`flake.nix`, `default.nix`, `nix/`)       |           — |    **3.00 ms** _(AST lint)_ |                               — |                         — |
 
-- **Binary cache parity**: 100% identical `drvPath` & `outPath` hashes — your builds share `/nix/store`, `cache.nixos.org`, and Cachix seamlessly with upstream Nix users.
-- **Conformance**: **498 / 498** upstream Lix (`functional2/lang`) + Snix/Tvix (`nix_tests`, `snix_tests`) language conformance tests passing in `0.18s`, plus differential tests against `nix-instantiate`.
+- **Binary cache parity**: 100% identical `drvPath` & `outPath` hashes — your builds share `/nix/store`, `cache.nixos.org`, R2/S3, and Cachix seamlessly with upstream Nix users.
+- **Conformance & formal verification**: **498 / 498** upstream Lix (`functional2/lang`) + Snix/Tvix (`nix_tests`, `snix_tests`) language conformance tests passing in `0.22s`, differential tests against `nix-instantiate`, and **6 exhaustively model-checked TLA+ specs** (`everystate`).
 - **Zero-write L2 cache**: Lock-free atomic L2 cache hits perform **zero disk writes, zero `fsync`s, and zero exclusive locks** (safe for parallel invocations and immune to disk I/O stalls).
 
 ---
 
 ## Installing
+
+### Standalone Pre-Built Binaries (Zero Nix Closure — Fast CI & Linux/macOS)
+
+PGO-optimized, fully static `musl` Linux binaries (`x86_64-linux`, `aarch64-linux` — zero dynamic library dependencies) and `aarch64-darwin` binaries are published on every tag to **[GitHub Releases](https://github.com/jpetrucciani/jix/releases)** and Cloudflare R2 (`static.g7c.us`):
+
+```bash
+# Linux x86_64 (static musl, ~200 ms download, zero Nix required!)
+VER=$(curl -fsSL https://static.g7c.us/jix/latest)
+curl -fsSL "https://static.g7c.us/jix/${VER}/bin/x86_64-linux/jix" -o ~/.local/bin/jix
+chmod +x ~/.local/bin/jix
+```
 
 ### From this flake (`github:jpetrucciani/jix`)
 
@@ -44,11 +55,11 @@ nix run github:jpetrucciani/jix -- --help
 nix profile install github:jpetrucciani/jix
 ```
 
-Or add it as a flake input (`inputs.jix.url = "github:jpetrucciani/jix";`) and use `jix.packages.${system}.default` (or `jix.packages.${system}.jix-pgo` for Profile-Guided Optimized builds), `jix.overlays.default`, **`jix.nixosModules.default`**, or **`jix.homeManagerModules.default`** (which install `jix` + `jix-lsp`, hook `use jix` into `direnv`, and optionally run an always-warm `jixd` user service via systemd / launchd!).
+Or add it as a flake input (`inputs.jix.url = "github:jpetrucciani/jix";`) and use `jix.packages.${system}.default` (or `jix.packages.${system}.jix-pgo` for Profile-Guided Optimized builds), `jix.overlays.default`, **`jix.nixosModules.default`**, or **`jix.homeManagerModules.default`** (which install `jix` + `jix-lsp` + `jix-comma`, hook `use jix` into `direnv`, optionally install `,` via `programs.jix.comma.enable = true;`, and optionally run an always-warm `jixd` user service via systemd / launchd!).
 
 ### From [`jpetrucciani/nix`](https://github.com/jpetrucciani/nix)
 
-`jix` is also packaged live in [`github:jpetrucciani/nix`](https://github.com/jpetrucciani/nix):
+`jix` (and pre-built `jix-static`) are packaged live in [`github:jpetrucciani/nix`](https://github.com/jpetrucciani/nix):
 
 ```bash
 nix run github:jpetrucciani/nix#jix -- --help
@@ -115,11 +126,13 @@ export JIX_OVERRIDE_DIRENV=1
 
 With `JIX_OVERRIDE_DIRENV=1`, `use nix` and `use flake` transparently delegate to `jix print-dev-env --cache` with automatic `watch_file` tracking for `flake.nix`, `flake.lock`, `shell.nix`, `default.nix`, and GC-safe validation of all realized `/nix/store/` paths.
 
-You can also enter shells directly from the CLI:
+You can also enter shells directly from the CLI, or realize/push an entire devShell closure for CI binary caching in one command:
 
 ```bash
 jix develop --cache                 # auto-detects shell.nix / flake.nix / default.nix
 jix develop --cache -c cargo test   # run a command inside the cached devShell
+jix build --dev                     # realize full devShell closure into ./result (<1 ms manifest)
+jix push --dev --to s3://my-cache   # realize & push full devShell closure to S3/R2/Cachix/ssh-ng
 ```
 
 ---
@@ -226,7 +239,7 @@ jix eval-jobs -j 8 .#packages.x86_64-linux
 ### 8. Interactive `jix repl` & Integrated `jix lsp` (with Live Evaluated Hover!)
 
 - **`jix repl` & `jix eval --debugger`**: Persistent warm VM REPL with **Tab completion** (commands, file paths, builtins, keywords, local bindings, and live dotted attrsets like `pkgs.lib.<Tab>`), persistent history, `x = expr` bindings, `:l <nixpkgs>`, `:lf .`, `:b`, and `:diff a | b`; plus **`jix eval --debugger`** to drop straight into an interactive frame-inspector (`:bt`, `:up`, `:down`, `:locals`, `:p <expr>`) on any runtime error or infinite recursion (zero overhead when off).
-- **`jix lsp` (also installed as `jix-lsp`)**: Built-in JSON-RPC 2.0 Nix Language Server over stdio powered by `jix-syntax`, `jix-ir`, and warm `jixd` (with a 15s TTL cache & `$/cancelRequest`) — providing real-time parse, compile, **`jix lint`**, and **missing/unexpected/misspelled call-argument diagnostics with one-click `codeAction` quick-fixes**, **120+ Nix builtin docs**, **live NixOS & Home-Manager option autocomplete/hover**, **flake DSL & `jpetrucciani/hex` spell support** (auto-resolving `{ hex, ... }:` via flake inputs + `.jix-lsp.toml` overrides, chasing local `let` aliases, completing call-site `{ ... }` function args via `builtins.functionArgs`, jumping to definitions via `unsafeGetAttrPos`, and **live Kubernetes YAML hover previews** on `hex` `.build { ... }` / `toYAMLDoc` calls!), **full semantic tokens (`semanticTokens/full`)**, **workspace-wide cross-file `references` & `rename`** (with safe `inherit` expansion), `inlayHint`, flake input go-to-definition (`flake.nix` ↔ `flake.lock`), document formatting, workspace symbols, and **live evaluated hover**. Nix packages bundle a `jix-lsp` symlink for zero-wrapper VS Code (`"nix.serverPath": "jix-lsp"`) and Zed integration — see [docs/FEATURES.md](docs/FEATURES.md).
+- **`jix lsp` (also installed as `jix-lsp`)**: Built-in JSON-RPC 2.0 Nix Language Server over stdio powered by `jix-syntax`, `jix-ir`, and warm `jixd` (with a 15s TTL cache & `$/cancelRequest`) — providing real-time parse, compile, **`jix lint`**, and **missing/unexpected/misspelled call-argument diagnostics with one-click `codeAction` quick-fixes**, **120+ Nix builtin docs**, **live NixOS & Home-Manager option autocomplete/hover**, **flake DSL & `jpetrucciani/hex` spell support** (auto-resolving `{ hex, ... }:` via flake inputs + `.jix-lsp.toml` overrides, chasing local `let` aliases, completing call-site `{ ... }` function args via `builtins.functionArgs`, jumping to definitions via `unsafeGetAttrPos`, and **live Kubernetes YAML hover previews** on `hex` `.build { ... }` / `toYAMLDoc` calls!), **full semantic tokens (`semanticTokens/full`)** (preserving sub-language syntax injections inside `'' ... ''` indented strings while highlighting `${ ... }` Nix interpolations), **workspace-wide cross-file `references` & `rename`** (with safe `inherit` expansion), `inlayHint`, flake input go-to-definition (`flake.nix` ↔ `flake.lock`), document formatting, workspace symbols, and **live evaluated hover**. Nix packages bundle a `jix-lsp` symlink for zero-wrapper VS Code (`"nix.serverPath": "jix-lsp"`) and Zed integration — see [docs/FEATURES.md](docs/FEATURES.md).
 
 ---
 
@@ -269,9 +282,10 @@ Built-in rules: `unused-let-binding`, `unused-lambda-param`, `redundant-rec`, `u
 
 ---
 
-### 12. Daily-Driver NixOS & Store Superpowers (`rebuild`, `diff-closures`, `gc`, `search`, `log`, `edit`, Live `nom` TUI)
+### 12. Daily-Driver NixOS, CI & Store Superpowers (`rebuild`, `diff-closures`, `gc`, `search`, `log`, `edit`, `jix-comma`, Nix-less Eval, Live `nom` TUI)
 
-- **Multi-target `jix build .#a .#b .#c`**: Evaluates all targets in a single shared VM, deduplicates `.drv` uploads, builds in parallel inside one unified live `nom` TUI (with smooth 125ms ticking spinner during silent LTO/link phases), and writes `result`, `result-1`, `result-2`... symlinks.
+- **Nix-less Locked-Flake Pure Evaluation (`JIX_NO_NIX=1`)**: Evaluates locked flakes (`flake.lock`) and `builtins.fetchTarball` / `builtins.fetchurl` on bare CI runners with **zero Nix installation** — wrapping unused inputs in lazy thunks, fetching & NAR-verifying sources into `<cache_dir>/flake-sources/`, and mounting them virtually at `/nix/store/<hash>-source` with 100% bit-for-bit `.drv` hash parity.
+- **Multi-target & Classic `jix build`**: Evaluates `.#a .#b .#c`, `-f <file> <attr...>` (automatically unpacking lists/attrsets), or `--dev` in a single shared VM, deduplicates `.drv` uploads, builds in parallel inside one unified live `nom` TUI (`done/total`, `N left`, live `[buildPhase]` badges, `--keep-going` failure tracking, `-L`/`--print-build-logs`, `--dry-run`), and writes `result`, `result-1`, `result-2`... symlinks.
 - **`jix rebuild [switch|boot|test|build|dry-build] --flake .#<host> [--target-host user@host] [--darwin] [--plan]`**: Full local or remote NixOS & macOS `nix-darwin` rebuild workflow with 100% bit-for-bit `toplevel` hash parity, unified pre-flight `--plan` (`cache-status` + `diff-closures`), live `nom` TUI build, automatic failure log extraction, parallel `ssh-ng://` remote closure push, post-build `diff-closures`, and `switch-to-configuration` / `darwin-rebuild`.
 - **`jix diff-closures [old] <new>`**: `nvd`/`dix`-style closure package version diff (`[A]`/`[R]`/`[U]`/`[D]`/`[C]` + unpacked size delta) walked natively via `nix-daemon`.
 - **`jix log <target>` + Automatic Failure Diagnosis**: Reads local `/nix/var/log/nix/drvs/` logs (plain/`.bz2`/`.gz`, `nix log` fallback) with `--tail N`, and automatically prints the failing Nix phase + highlighted root error lines when a build fails.
@@ -280,8 +294,8 @@ Built-in rules: `unused-let-binding`, `unused-lambda-param`, `redundant-rec`, `u
 - **`jix edit <installable>`**: Jumps straight to a package or flake attribute's exact file & line in `$EDITOR` via `meta.position` / `unsafeGetAttrPos` (`--print` for scripting).
 - **`jix deploy` (Multi-Host Fleet Deploy)**: Evaluates multiple NixOS / `nix-darwin` hosts in a single shared VM, displays a unified fleet `diff-closures` matrix, pushes closures in parallel over `ssh-ng://`, and activates with `--health-cmd` checks and automatic `--rollback-on-fail`.
 - **`jix generations [list|diff|rollback]`**: Inspects system/user profile generations, diffs any two generations natively via `diff-closures`, and rolls back cleanly.
-- **`jix which <cmd>` & `jix , <cmd>`**: Instant (`~2.9 ms` warm) `comma`/`nix-index`-style lookup and one-shot execution of binaries from `nixpkgs` without installing.
-- **Native Parallel `jix flake lock` / `jix flake update`** & **`jix push <target> --to <ssh-ng://|s3://|cachix://>`**: Parallel GitHub/GitLab/SourceHut/tarball input locking with rev/age diff tables & `--why-changed`, plus native `ssh-ng://`, S3/R2/MinIO (with **pure-Rust RFC 8032 Ed25519 `.narinfo` signing** — zero `nix` subprocesses), and `cachix://` pushes.
+- **`jix which <cmd>` & `jix , <cmd>` (`jix-comma` / `,`)**: Native `comma` powered by `nix-index-database` + custom `comma-flake` (default `github:jpetrucciani/nix`) in a compiled `<1 ms` `redb` B-tree (~56k+ commands), with **zero-eval direct binary-cache substitution** via `wopEnsurePath` and a built-in interactive `-c`/`--choose` picker with sticky choices.
+- **Native Parallel `jix flake lock` / `jix flake update`** & **`jix push <target> --to <ssh-ng://|s3://|cachix://>`**: Parallel GitHub/GitLab/SourceHut/tarball input locking with rev/age diff tables & `--why-changed`, plus streaming deadlock-free `ssh-ng://`, S3/R2/MinIO (full `s3://` query param & `$POG_URI` / `nixcache` parity, connect/stall timeouts, exponential-backoff retries, **pure-Rust RFC 8032 Ed25519 `.narinfo` signing**), and `cachix://` pushes (including `./result*`, `/nix/store/...`, and `--dev`).
 
 ---
 
@@ -289,11 +303,11 @@ Built-in rules: `unused-let-binding`, `unused-lambda-param`, `redundant-rec`, `u
 
 `jix` supports standard Nix CLI flags and configuration files out of the box:
 
-- **Commands**: `jix eval` (with `--debugger`), `jix build` (multi-target), `jix run`, `jix shell`, `jix develop`, `jix print-dev-env`, `jix rebuild` (with `--target-host`, `--darwin`, `--plan`), `jix deploy`, `jix generations`, `jix which` / `jix ,`, `jix diff-closures`, `jix log`, `jix search`, `jix gc` (native `wopCollectGarbage` + `--analyze` / `--tui`) / `jix store roots`, `jix edit`, `jix flake show|metadata|check|lock|update`, `jix repl`, `jix lsp` (`jix-lsp`), `jix watch`, `jix lint`, `jix size` / `bloat`, `jix why-depends`, `jix push` / `copy`, `jix eval-jobs`, `jix drv-diff` / `why-changed`, `jix cache-status`, `jix daemon`, `jix direnv-rc`, `jix completions` (with dynamic `.#<Tab>` flake attribute completion).
-- **Standard flags**: `--impure`, `--arg NAME EXPR`, `--argstr NAME VAL`, `--option KEY VAL`, `--override-input INPUT REF`, `--store URI`, `--show-trace`, `-I prefix=path`, `--strict`, `--json`, `--raw`, `--stats`.
+- **Commands**: `jix eval` (with `--debugger`, `--apply`), `jix build` (multi-target, `-f`, `--dev`, `-k`, `--dry-run`, `-L`), `jix run`, `jix shell`, `jix develop`, `jix print-dev-env`, `jix rebuild` (with `--target-host`, `--darwin`, `--plan`), `jix deploy`, `jix generations`, `jix which` / `jix ,` (`jix-comma`), `jix diff-closures`, `jix log`, `jix search`, `jix gc` (native `wopCollectGarbage` + `--analyze` / `--tui`) / `jix store roots`, `jix edit`, `jix flake show|metadata|check|lock|update`, `jix repl`, `jix lsp` (`jix-lsp`), `jix watch`, `jix lint`, `jix size` / `bloat`, `jix why-depends`, `jix push` / `copy` (with `--dev`), `jix eval-jobs`, `jix drv-diff` / `why-changed`, `jix cache-status`, `jix daemon`, `jix direnv-rc`, `jix completions` (with dynamic `.#<Tab>` flake attribute completion).
+- **Standard flags**: `--impure`, `--apply EXPR`, `--no-write-lock-file`, `-k`/`--keep-going`, `--dry-run`, `-L`/`--print-build-logs`, `-f`/`--file`, `--arg NAME EXPR`, `--argstr NAME VAL`, `--option KEY VAL`, `--override-input INPUT REF`, `--store URI`, `--show-trace`, `-I prefix=path`, `--strict`, `--json`, `--raw`, `--stats`.
 - **Remote Nix daemons**: Speaks native Nix worker protocol 1.35 (`0x0123`) over local Unix sockets (`daemon`, `unix:///...`) AND remote SSH (`--store ssh-ng://user@host[:port]`, `NIX_REMOTE=ssh-ng://...`).
-- **Fast daemon-backed store path lookups**: Uses `wopQueryPathInfo (26)` to look up NAR hashes of existing `/nix/store/` paths (e.g. `${pkgs.path}`) in ~0.2 ms instead of re-walking 200+ MB on disk, and direct `flake.lock` / pinned `fetchTarball` store-path resolution with zero subprocess spawns when already in `/nix/store`.
-- **Configuration precedence**: `/etc/nix/nix.conf` → `~/.config/nix/nix.conf` → `NIX_CONFIG` → `/etc/nix/jix.conf` → `~/.config/jix/jix.conf` → `NIX_REMOTE` / `JIX_CACHE_DIR`.
+- **Fast daemon-backed store path lookups**: Uses `wopQueryPathInfo (26)` to look up NAR hashes of existing `/nix/store/` paths (e.g. `${pkgs.path}`) in ~0.2 ms instead of re-walking 200+ MB on disk, and direct `flake.lock` / pinned `fetchTarball` / `fetchurl` resolution with zero subprocess spawns when already in `/nix/store` or `<cache_dir>/flake-sources/`.
+- **Configuration precedence**: `/etc/nix/nix.conf` → `~/.config/nix/nix.conf` → `NIX_CONFIG` → `/etc/nix/jix.conf` → `~/.config/jix/jix.conf` → `NIX_REMOTE` / `JIX_CACHE_DIR` / `JIX_NO_NIX` / `JIX_COMMA_FLAKE` / `JIX_PUSH_URI` / `POG_URI`.
 
 Example `~/.config/jix/jix.conf`:
 
@@ -301,25 +315,26 @@ Example `~/.config/jix/jix.conf`:
 cache = true
 l15-cache = true
 use-daemon = false
+# comma-flake = github:jpetrucciani/nix
 # default-nixpkgs = /nix/store/...-source
 ```
 
 ---
 
-## Architecture
+## Architecture & Formal Verification
 
-| Crate                             | Purpose                                                                                                      | Safety                    |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------- |
-| [`jix-arena`](crates/jix-arena)   | Cache-friendly bump allocator & multi-threaded string interner                                               | Audited `unsafe`          |
-| [`jix-value`](crates/jix-value)   | 8-byte NaN-boxed `Value`, SoA `AttrSet`, single-word atomic lock-free `Thunk` (`tla/ThunkForce.tla`)         | Audited `unsafe`          |
-| [`jix-syntax`](crates/jix-syntax) | Zero-copy flat-arena Nix lexer & recursive-descent parser                                                    | `#![forbid(unsafe_code)]` |
-| [`jix-ir`](crates/jix-ir)         | Register bytecode compiler, superinstructions, strictness analysis, compact v5 varint/delta-span L1.5 codec  | `#![forbid(unsafe_code)]` |
-| [`jix-cache`](crates/jix-cache)   | Formally verified `HashAtRead` VFS tracer (`tla/EvalCache.tla`), lock-free L2 cache & lazy `redb` L1.5 store | `#![forbid(unsafe_code)]` |
-| [`jix-jit`](crates/jix-jit)       | Optional Tier 1 Cranelift native JIT compiler (`--features jit`)                                             | Audited `unsafe`          |
-| [`jix-vm`](crates/jix-vm)         | Register VM, 100+ builtins, flakes, native `nix-daemon` client, ATerm differ, profiler                       | `#![forbid(unsafe_code)]` |
-| [`jix-cli`](crates/jix-cli)       | Flake-native CLI, `direnv`/`print-dev-env`, `jixd` daemon, `cache-status`, `eval-jobs`, `repl`, `lsp`        | `#![forbid(unsafe_code)]` |
+| Crate                             | Purpose                                                                                                                             | Safety                    |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| [`jix-arena`](crates/jix-arena)   | Cache-friendly bump allocator & multi-threaded `FxHash` string interner                                                             | Audited `unsafe`          |
+| [`jix-value`](crates/jix-value)   | 8-byte NaN-boxed `Value`, SoA `AttrSet`, single-word atomic lock-free `Thunk` (`tla/ThunkForce.tla`)                                | Audited `unsafe`          |
+| [`jix-syntax`](crates/jix-syntax) | Zero-copy flat-arena Nix lexer & recursive-descent parser                                                                           | `#![forbid(unsafe_code)]` |
+| [`jix-ir`](crates/jix-ir)         | Register bytecode compiler, 13 superinstructions, strictness analysis, compact v5 varint/delta-span L1.5 codec                      | `#![forbid(unsafe_code)]` |
+| [`jix-cache`](crates/jix-cache)   | Formally verified `HashAtRead` VFS tracer (`tla/EvalCache.tla`), lock-free zero-write L2 cache & lazy `redb` L1.5 store             | `#![forbid(unsafe_code)]` |
+| [`jix-jit`](crates/jix-jit)       | Optional Tier 1 Cranelift native JIT compiler (`--features jit`)                                                                    | Audited `unsafe`          |
+| [`jix-vm`](crates/jix-vm)         | Register VM, 120+ builtins, lazy flakes, virtual store (`tla/FlakeSourceCache.tla`), `nix-daemon` 1.35 (`tla/BuildProgress.tla`)    | `#![forbid(unsafe_code)]` |
+| [`jix-cli`](crates/jix-cli)       | Flake CLI, `direnv`/`print-dev-env`, `jixd` (`tla/DaemonSession.tla`), streaming `push` (`tla/BinaryCachePush.tla`), `comma`, `lsp` | `#![forbid(unsafe_code)]` |
 
-See [CHANGELOG.md](CHANGELOG.md), [docs/FEATURES.md](docs/FEATURES.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and [docs/VERIFICATION.md](docs/VERIFICATION.md) for release notes, hands-on guides, deep technical details, and TLA+ model-checking proofs.
+Six concurrency and protocol state machines are exhaustively model-checked with [`everystate`](docs/VERIFICATION.md) (TLA+) — see [CHANGELOG.md](CHANGELOG.md), [docs/FEATURES.md](docs/FEATURES.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and [docs/VERIFICATION.md](docs/VERIFICATION.md) for release notes, hands-on guides, deep technical details, and TLA+ proofs.
 
 ## License
 

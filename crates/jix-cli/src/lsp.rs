@@ -2564,13 +2564,22 @@ fn try_external_formatters(text: &str, formatters: &[(&str, &[&str])]) -> Option
             Ok(c) => c,
             Err(_) => continue,
         };
-        if let Some(mut stdin) = child.stdin.take()
-            && stdin.write_all(text.as_bytes()).is_err()
-        {
+        let Some(mut stdin) = child.stdin.take() else {
             let _ = child.wait();
             continue;
-        }
-        if let Ok(output) = child.wait_with_output()
+        };
+        let bytes = text.as_bytes();
+        let output = std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                let res = stdin.write_all(bytes);
+                drop(stdin);
+                res
+            });
+            let out = child.wait_with_output();
+            let write_ok = writer.join().ok().and_then(Result::ok).is_some();
+            if write_ok { out.ok() } else { None }
+        });
+        if let Some(output) = output
             && output.status.success()
             && let Ok(formatted) = String::from_utf8(output.stdout)
         {

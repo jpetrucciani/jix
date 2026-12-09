@@ -688,6 +688,30 @@ pub fn sha256_hex(data: &[u8]) -> String {
     bytes_to_hex(&sha256_bytes(data))
 }
 
+/// Feed `input` to `child`'s stdin on a scoped thread while draining stdout/stderr concurrently,
+/// preventing OS pipe buffer deadlocks (64 KiB on Linux / 16–64 KiB on macOS) on large payloads.
+fn pipe_stdin_and_wait(
+    mut child: std::process::Child,
+    input: &[u8],
+) -> io::Result<(io::Result<()>, std::process::Output)> {
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "missing child stdin pipe"))?;
+    std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            let res = stdin.write_all(input);
+            drop(stdin);
+            res
+        });
+        let out = child.wait_with_output();
+        let write_res = writer
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stdin writer thread panicked")));
+        out.map(|o| (write_res, o))
+    })
+}
+
 /// Compress NAR bytes via `zstd` or `xz` CLI, falling back gracefully to uncompressed `none`
 /// if the external compressor binary is unavailable.
 pub fn compress_nar_bytes(
@@ -696,11 +720,12 @@ pub fn compress_nar_bytes(
 ) -> Result<(Vec<u8>, PushCompression), String> {
     let (prog, args): (&str, &[&str]) = match requested {
         PushCompression::None => return Ok((nar_bytes.to_vec(), PushCompression::None)),
-        PushCompression::Zstd => ("zstd", &["-c", "-q", "-T0"]),
+        // Cap per-process zstd threads to 2 so 4 parallel upload workers don't oversubscribe CI CPUs.
+        PushCompression::Zstd => ("zstd", &["-c", "-q", "-T2"]),
         PushCompression::Xz => ("xz", &["-c", "-q"]),
     };
 
-    let mut child = match Command::new(prog)
+    let child = match Command::new(prog)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -717,17 +742,14 @@ pub fn compress_nar_bytes(
         Err(e) => return Err(format!("failed spawning '{prog}': {e}")),
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(nar_bytes)
-            .map_err(|e| format!("failed writing NAR to '{prog}': {e}"))?;
-    }
-    let output = child
-        .wait_with_output()
+    let (write_res, output) = pipe_stdin_and_wait(child, nar_bytes)
         .map_err(|e| format!("failed waiting for '{prog}': {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("'{prog}' compression failed: {}", stderr.trim()));
+    }
+    if let Err(e) = write_res {
+        return Err(format!("failed writing NAR to '{prog}': {e}"));
     }
     Ok((output.stdout, requested))
 }
@@ -858,6 +880,7 @@ fn prepare_store_artifact(
     let nar_hash_nix32 = encode_nix_base32(&sha256_bytes(&nar_bytes));
 
     let (compressed_nar, actual_comp) = compress_nar_bytes(&nar_bytes, compression)?;
+    drop(nar_bytes);
     let file_size = compressed_nar.len() as u64;
     let file_hash_nix32 = encode_nix_base32(&sha256_bytes(&compressed_nar));
     let url = format!("nar/{file_hash_nix32}.{}", actual_comp.file_ext());
@@ -1246,25 +1269,46 @@ fn current_amz_date() -> String {
     format_amz_date_utc(secs).0
 }
 
+fn is_retryable_http_status(code: &str) -> bool {
+    matches!(code, "408" | "429" | "500" | "502" | "503" | "504")
+}
+
 fn s3_head_exists(s3: &S3Target, creds: &AwsCredentials, rel_key: &str) -> Result<bool, String> {
     let key = s3.object_key(rel_key);
     let (url, host, canonical_uri) = s3.object_url_parts(&key)?;
     let empty_sha = sha256_hex(&[]);
-    let amz_date = current_amz_date();
-    let sig = sign_aws_sigv4(
-        "HEAD",
-        &host,
-        &canonical_uri,
-        "",
-        &s3.region,
-        "s3",
-        creds,
-        &amz_date,
-        &empty_sha,
-    );
+    let mut last_err = String::new();
 
-    let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "-I", "-o", "/dev/null", "-w", "%{http_code}"])
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500 * (1u64 << attempt)));
+        }
+        let amz_date = current_amz_date();
+        let sig = sign_aws_sigv4(
+            "HEAD",
+            &host,
+            &canonical_uri,
+            "",
+            &s3.region,
+            "s3",
+            creds,
+            &amz_date,
+            &empty_sha,
+        );
+
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-sS",
+            "-I",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+        ])
         .args(["-H", &format!("Host: {host}")])
         .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
         .args([
@@ -1272,24 +1316,35 @@ fn s3_head_exists(s3: &S3Target, creds: &AwsCredentials, rel_key: &str) -> Resul
             &format!("x-amz-content-sha256: {}", sig.payload_sha256),
         ])
         .args(["-H", &format!("Authorization: {}", sig.authorization)]);
-    if let Some(ref tok) = creds.session_token {
-        cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
-    }
-    cmd.arg(&url);
+        if let Some(ref tok) = creds.session_token {
+            cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
+        }
+        cmd.arg(&url);
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed running `curl` for S3 HEAD '{url}': {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("S3 HEAD '{url}' failed: {}", stderr.trim()));
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                match code.as_str() {
+                    "200" => return Ok(true),
+                    "404" => return Ok(false),
+                    other if is_retryable_http_status(other) => {
+                        last_err = format!("S3 HEAD '{url}' returned transient HTTP {other}");
+                    }
+                    other => {
+                        return Err(format!("S3 HEAD '{url}' returned unexpected HTTP {other}"));
+                    }
+                }
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                last_err = format!("S3 HEAD '{url}' failed: {}", stderr.trim());
+            }
+            Err(e) => {
+                return Err(format!("failed running `curl` for S3 HEAD '{url}': {e}"));
+            }
+        }
     }
-    let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    match code.as_str() {
-        "200" => Ok(true),
-        "404" => Ok(false),
-        other => Err(format!("S3 HEAD '{url}' returned unexpected HTTP {other}")),
-    }
+    Err(last_err)
 }
 
 fn s3_put_object(
@@ -1302,67 +1357,89 @@ fn s3_put_object(
     let key = s3.object_key(rel_key);
     let (url, host, canonical_uri) = s3.object_url_parts(&key)?;
     let payload_sha = sha256_hex(body);
-    let amz_date = current_amz_date();
-    let sig = sign_aws_sigv4(
-        "PUT",
-        &host,
-        &canonical_uri,
-        "",
-        &s3.region,
-        "s3",
-        creds,
-        &amz_date,
-        &payload_sha,
-    );
+    let content_len = body.len().to_string();
+    let mut last_err = String::new();
 
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sS",
-        "-X",
-        "PUT",
-        "--data-binary",
-        "@-",
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{http_code}",
-    ])
-    .args(["-H", &format!("Host: {host}")])
-    .args(["-H", &format!("Content-Type: {content_type}")])
-    .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
-    .args([
-        "-H",
-        &format!("x-amz-content-sha256: {}", sig.payload_sha256),
-    ])
-    .args(["-H", &format!("Authorization: {}", sig.authorization)]);
-    if let Some(ref tok) = creds.session_token {
-        cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
-    }
-    cmd.arg(&url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500 * (1u64 << attempt)));
+        }
+        let amz_date = current_amz_date();
+        let sig = sign_aws_sigv4(
+            "PUT",
+            &host,
+            &canonical_uri,
+            "",
+            &s3.region,
+            "s3",
+            creds,
+            &amz_date,
+            &payload_sha,
+        );
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed spawning `curl` for S3 PUT '{url}': {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(body)
-            .map_err(|e| format!("failed streaming body to `curl` for '{url}': {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for `curl` on '{url}': {e}"))?;
-    let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if !out.status.success() || !code.starts_with('2') {
+        let mut cmd = Command::new("curl");
+        // Stream directly via `-T -` with explicit Content-Length & disabled `Expect: 100-continue`
+        // so large NARs never double-buffer inside curl or stall on R2/S3, and enforce connect +
+        // low-speed stall timeouts so hung connections fail fast and retry.
+        cmd.args([
+            "-sS",
+            "-X",
+            "PUT",
+            "-T",
+            "-",
+            "--connect-timeout",
+            "15",
+            "--speed-time",
+            "60",
+            "--speed-limit",
+            "1024",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+        ])
+        .args(["-H", &format!("Host: {host}")])
+        .args(["-H", &format!("Content-Type: {content_type}")])
+        .args(["-H", &format!("Content-Length: {content_len}")])
+        .args(["-H", "Expect:"])
+        .args(["-H", &format!("x-amz-date: {}", sig.amz_date)])
+        .args([
+            "-H",
+            &format!("x-amz-content-sha256: {}", sig.payload_sha256),
+        ])
+        .args(["-H", &format!("Authorization: {}", sig.authorization)]);
+        if let Some(ref tok) = creds.session_token {
+            cmd.args(["-H", &format!("x-amz-security-token: {tok}")]);
+        }
+        cmd.arg(&url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed spawning `curl` for S3 PUT '{url}': {e}"))?;
+        let (write_res, out) = pipe_stdin_and_wait(child, body)
+            .map_err(|e| format!("failed waiting for `curl` on '{url}': {e}"))?;
+        let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if out.status.success() && code.starts_with('2') && write_res.is_ok() {
+            return Ok(());
+        }
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "S3 PUT '{url}' failed (HTTP {code}): {}",
-            stderr.trim()
-        ));
+        let msg = if let Err(ref we) = write_res
+            && stderr.trim().is_empty()
+        {
+            format!("S3 PUT '{url}' failed (HTTP {code}): stdin write error: {we}")
+        } else {
+            format!("S3 PUT '{url}' failed (HTTP {code}): {}", stderr.trim())
+        };
+        if !out.status.success() || is_retryable_http_status(&code) || code.is_empty() {
+            last_err = msg;
+            continue;
+        }
+        return Err(msg);
     }
-    Ok(())
+    Err(last_err)
 }
 
 fn query_local_path_infos(paths: &[String], cfg: &JixConfig) -> HashMap<String, PathInfo> {
@@ -1552,15 +1629,21 @@ fn cachix_query_missing_hashes(
     let body = serde_json::to_string(hashes)
         .map_err(|e| format!("failed serializing Cachix query body: {e}"))?;
 
-    let mut child = Command::new("curl")
+    let child = Command::new("curl")
         .args([
             "-sS",
             "-X",
             "POST",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "60",
             "-H",
             "Content-Type: application/json",
             "-H",
             &format!("Authorization: Bearer {token}"),
+            "-H",
+            "Expect:",
             "--data-binary",
             "@-",
             "-w",
@@ -1573,19 +1656,13 @@ fn cachix_query_missing_hashes(
         .spawn()
         .map_err(|e| format!("failed spawning `curl` for Cachix query: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(body.as_bytes())
-            .map_err(|e| format!("failed writing Cachix query payload: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
+    let (write_res, out) = pipe_stdin_and_wait(child, body.as_bytes())
         .map_err(|e| format!("failed waiting for Cachix query: {e}"))?;
     let stdout_str = String::from_utf8_lossy(&out.stdout);
     let (resp_body, code) = stdout_str
         .rsplit_once('\n')
         .unwrap_or(("", stdout_str.trim()));
-    if !out.status.success() || !code.starts_with('2') {
+    if !out.status.success() || !code.starts_with('2') || write_res.is_err() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
             "Cachix existence check failed (HTTP {code}): {} {}",
@@ -1612,15 +1689,23 @@ fn cachix_upload_artifact(
         cachix.cache_name,
         artifact.nar_info.compression.as_narinfo_str()
     );
-    let mut nar_child = Command::new("curl")
+    let nar_child = Command::new("curl")
         .args([
             "-sS",
             "-X",
             "POST",
+            "--connect-timeout",
+            "15",
+            "--speed-time",
+            "60",
+            "--speed-limit",
+            "1024",
             "-H",
             "Content-Type: application/octet-stream",
             "-H",
             &format!("Authorization: Bearer {token}"),
+            "-H",
+            "Expect:",
             "--data-binary",
             "@-",
             "-o",
@@ -1635,16 +1720,10 @@ fn cachix_upload_artifact(
         .spawn()
         .map_err(|e| format!("failed spawning `curl` for Cachix NAR upload: {e}"))?;
 
-    if let Some(mut stdin) = nar_child.stdin.take() {
-        stdin
-            .write_all(&artifact.compressed_nar)
-            .map_err(|e| format!("failed writing NAR to Cachix upload: {e}"))?;
-    }
-    let nar_out = nar_child
-        .wait_with_output()
+    let (nar_write_res, nar_out) = pipe_stdin_and_wait(nar_child, &artifact.compressed_nar)
         .map_err(|e| format!("failed waiting for Cachix NAR upload: {e}"))?;
     let nar_code = String::from_utf8_lossy(&nar_out.stdout).trim().to_owned();
-    if !nar_out.status.success() || !nar_code.starts_with('2') {
+    if !nar_out.status.success() || !nar_code.starts_with('2') || nar_write_res.is_err() {
         let stderr = String::from_utf8_lossy(&nar_out.stderr);
         return Err(format!(
             "Cachix NAR upload failed for '{}' (HTTP {nar_code}): {}",
@@ -1679,15 +1758,21 @@ fn cachix_upload_artifact(
         "{}/api/v1/cache/{}/{}.narinfo",
         cachix.api_base, cachix.cache_name, artifact.store_hash
     );
-    let mut info_child = Command::new("curl")
+    let info_child = Command::new("curl")
         .args([
             "-sS",
             "-X",
             "POST",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
             "-H",
             "Content-Type: application/json",
             "-H",
             &format!("Authorization: Bearer {token}"),
+            "-H",
+            "Expect:",
             "--data-binary",
             "@-",
             "-o",
@@ -1702,16 +1787,10 @@ fn cachix_upload_artifact(
         .spawn()
         .map_err(|e| format!("failed spawning `curl` for Cachix narinfo upload: {e}"))?;
 
-    if let Some(mut stdin) = info_child.stdin.take() {
-        stdin
-            .write_all(payload_str.as_bytes())
-            .map_err(|e| format!("failed writing Cachix narinfo payload: {e}"))?;
-    }
-    let info_out = info_child
-        .wait_with_output()
+    let (info_write_res, info_out) = pipe_stdin_and_wait(info_child, payload_str.as_bytes())
         .map_err(|e| format!("failed waiting for Cachix narinfo upload: {e}"))?;
     let info_code = String::from_utf8_lossy(&info_out.stdout).trim().to_owned();
-    if !info_out.status.success() || !info_code.starts_with('2') {
+    if !info_out.status.success() || !info_code.starts_with('2') || info_write_res.is_err() {
         let stderr = String::from_utf8_lossy(&info_out.stderr);
         return Err(format!(
             "Cachix narinfo upload failed for '{}' (HTTP {info_code}): {}",
@@ -2315,5 +2394,31 @@ Sig: mycache.example.org-1:AAAA==
         assert!(s3_dry.contains("signing_key:     jix-test-1"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compress_nar_bytes_handles_large_payload_exceeding_os_pipe_buffer() {
+        // Generate 2 MiB of high-entropy pseudo-random bytes so the compressed output (~2 MiB)
+        // vastly exceeds Linux (64 KiB) and macOS (16–64 KiB) OS pipe buffers; sequential
+        // stdin-write-then-wait deadlocks permanently on this input.
+        let mut payload = Vec::with_capacity(2 * 1024 * 1024);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..(2 * 1024 * 1024 / 8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            payload.extend_from_slice(&state.to_le_bytes());
+        }
+
+        let (compressed, used) = compress_nar_bytes(&payload, PushCompression::Zstd).unwrap();
+        assert!(
+            compressed.len() > 256 * 1024,
+            "expected >256 KiB output to exercise concurrent stdin/stdout draining, got {}",
+            compressed.len()
+        );
+        if used == PushCompression::Zstd {
+            // Verify zstd frame magic header (`28 B5 2F FD`)
+            assert_eq!(&compressed[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+        }
     }
 }

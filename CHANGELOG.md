@@ -4,6 +4,25 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2026-12-09
+
+### Added
+
+- **Formal TLA+ Verification Suite (`everystate`)** (`tla/BinaryCachePush.tla`, `tla/FlakeSourceCache.tla`, `tla/DaemonSession.tla`, `tla/BuildProgress.tla`):
+  - Exhaustively model-checked 4 new specs (plus broken-mutation `.cfg`s confirming counterexamples) covering concurrent S3/R2 binary cache pushes + bounded OS pipes, concurrent Nix-less `flake-sources` atomic commits + L2 eviction, resident `jix daemon` request isolation, and `BuildProgressRenderer` failure/error state transitions.
+
+### Fixed
+
+- **`jix push` Hang on Large S3/R2/Cachix Closures & Streaming Hardening** (`crates/jix-cli/src/push.rs`, `crates/jix-cli/src/lsp.rs`):
+  - Fixed a deterministic OS pipe buffer deadlock in `compress_nar_bytes`, `s3_put_object`, `cachix_*`, and external LSP formatting where writing >64 KiB to `zstd` / `curl` `stdin` before draining `stdout`/`stderr` blocked indefinitely on large derivations (e.g. Python closures, `hermes-agent`, `jet-terminal`); stdin is now written concurrently via `std::thread::scope` (`pipe_stdin_and_wait`).
+  - Switched `s3_put_object` to streaming `curl -T -` with explicit `Content-Length` and disabled `Expect: 100-continue` (eliminating double-buffering inside `curl` and R2 `100-continue` stalls), added connect/low-speed stall timeouts (`--connect-timeout 15`, `--speed-time 60 --speed-limit 1024`, `--max-time 30` on HEAD), added 3-attempt exponential backoff retries on transient HTTP `408`/`429`/`5xx` and network errors with fresh SigV4 timestamps, and capped per-worker `zstd` threads to `-T2`.
+- **Resident `jix daemon` Isolation & `DevEnv --impure` Propagation** (`crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/flake.rs`, `crates/jix-cli/src/eval_daemon.rs` — discovered via `tla/DaemonSession.tla`):
+  - Snapshotted `base_config` and `base_nix_path` at `Vm::new()` and restored both (plus cleared per-request `pending_drvs` / `pending_store_paths` / `pending_text_files`) inside `Vm::reset_for_next_request` so `-I` and `--option` overrides never leak across daemon requests.
+  - Bypassed `vm.flake_cache` reads/writes whenever `flake_input_overrides` (`--override-input`) is non-empty so overridden flakes never poison subsequent clean requests.
+  - Applied `vm.allow_impure = impure` in `DaemonRequest::DevEnv` (previously only hashed into the cache key).
+- **Accurate Failed-Build Progress & Clean Error Teardown** (`crates/jix-vm/src/daemon.rs` — discovered via `tla/BuildProgress.tla`):
+  - Tracked failed builds/fetches in `BuildProgressRenderer::on_stop_activity` so builds failing under `--keep-going` render `✗ failed <pkg>` instead of incrementing `built_count` / printing `✓ built`, subtracted failed counts from remaining (`left`) totals, guarded against duplicate activity IDs, and cleared `active` + `file_transfers` in `on_finish`.
+
 ## [0.2.4] - 2026-12-08
 
 ### Added

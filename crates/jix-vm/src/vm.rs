@@ -281,6 +281,8 @@ pub struct Vm {
     empty_attrset: Value,
     pub profile: VmProfile,
     pub config: JixConfig,
+    /// Snapshot of initial `JixConfig` restored by `reset_for_next_request` (`tla/DaemonSession.tla`).
+    base_config: JixConfig,
     pub(crate) syms: WellKnownSyms,
     /// Single flat 2-entry polymorphic inline-cache array indexed by `chunk_ic_base[chunk_id] + ic_slot`
     /// (4 bytes/slot, zero per-chunk Vec allocations).
@@ -301,6 +303,8 @@ pub struct Vm {
     /// `with pkgs; { ... }` share ONE `ArenaSlice<Value>` with zero arena copying!
     with_slice_cache: Option<ArenaSlice<Value>>,
     nix_path: Vec<(String, PathBuf)>,
+    /// Snapshot of initial `nix_path` restored by `reset_for_next_request` (`tla/DaemonSession.tla`).
+    base_nix_path: Vec<(String, PathBuf)>,
     base_dir: PathBuf,
     pub(crate) thread_id: u64,
     /// Cached chunks for synthetic helper thunks (e.g. lazy `map` / `mapAttrs` call thunks).
@@ -401,6 +405,8 @@ impl Vm {
                 nix_path.push((String::new(), PathBuf::from(entry)));
             }
         }
+        let base_config = config.clone();
+        let base_nix_path = nix_path.clone();
         let mut heap = ValueHeap::new();
         let empty_list = Value::list(heap.alloc_list(&[]));
         let empty_attrset = Value::attrset(heap.alloc_attrset_sorted(&[]));
@@ -417,6 +423,7 @@ impl Vm {
             empty_attrset,
             profile: VmProfile::default(),
             config,
+            base_config,
             syms,
             ic_table: Vec::new(),
             chunk_ic_base: Vec::new(),
@@ -430,6 +437,7 @@ impl Vm {
             with_base: 0,
             with_slice_cache: None,
             nix_path,
+            base_nix_path,
             base_dir,
             thread_id: 1,
             call1_thunk_chunk: 0,
@@ -573,6 +581,8 @@ impl Vm {
     /// and compiled chunks hot in RAM while evicting mutable workspace entries.
     pub fn reset_for_next_request(&mut self, cwd: PathBuf) {
         self.base_dir = cwd;
+        self.config = self.base_config.clone();
+        self.nix_path = self.base_nix_path.clone();
         self.reg_stack.clear();
         self.with_stack.clear();
         self.with_base = 0;
@@ -581,6 +591,9 @@ impl Vm {
         self.pure_eval = false;
         self.allow_impure = false;
         self.allowed_pure_roots.clear();
+        self.pending_drvs.clear();
+        self.pending_text_files.clear();
+        self.pending_store_paths.clear();
         self.vfs_trace = None;
         self.profiler = None;
         self.debug_frames.clear();
@@ -5521,5 +5534,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_for_next_request_isolates_config_nix_path_and_pending_state() {
+        let mut vm = Vm::new();
+        let initial_ifd = vm.config.allow_import_from_derivation;
+        let initial_nix_path_len = vm.nix_path.len();
+
+        // Request 1 mutates config, nix_path, flake_input_overrides, and pending_text_files.
+        vm.config.apply_option(
+            "allow-import-from-derivation",
+            if initial_ifd { "false" } else { "true" },
+        );
+        vm.add_search_path("ephemeral".to_owned(), PathBuf::from("/tmp/req1-only"));
+        vm.flake_input_overrides
+            .insert("nixpkgs".to_owned(), "path:/tmp/custom".to_owned());
+        vm.allow_impure = true;
+
+        // Request 2 calls reset_for_next_request: MUST restore clean baseline (`tla/DaemonSession.tla`).
+        vm.reset_for_next_request(PathBuf::from("/tmp"));
+        assert_eq!(vm.config.allow_import_from_derivation, initial_ifd);
+        assert_eq!(vm.nix_path.len(), initial_nix_path_len);
+        assert!(vm.flake_input_overrides.is_empty());
+        assert!(!vm.allow_impure);
+        assert!(vm.pending_drvs.is_empty());
+        assert!(vm.pending_store_paths.is_empty());
+        assert!(vm.pending_text_files.is_empty());
     }
 }

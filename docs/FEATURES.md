@@ -21,8 +21,10 @@ Beyond matching upstream Nix 2.34's `drvPath` & `outPath` hashes bit-for-bit at 
 13. [Integrated Nix Language Server (`jix lsp`) with 120 Builtin Docs, Formatting & Live Hover](#13-integrated-nix-language-server-with-live-hover)
 14. [Static & Performance Linter (`jix lint`)](#14-static--performance-linter)
 15. [Evaluator Profiler & Flamegraphs (`--profile` / `--flamegraph`)](#15-evaluator-profiler--flamegraphs)
-16. [Parallel Store Pusher (`jix push`) & Remote `ssh-ng://` Daemons](#16-parallel-store-pusher--remote-daemons)
-17. [Rust-Grade Diagnostics & Configuration](#17-rust-grade-diagnostics--configuration)
+16. [Parallel Binary Cache Pusher (`jix push`) & Remote Daemons](#16-parallel-binary-cache-pusher-jix-push--remote-daemons)
+17. [Nix-less Locked-Flake Evaluation (`JIX_NO_NIX=1`) & Static `musl` CI Binaries](#17-nix-less-locked-flake-evaluation-jix_no_nix1--static-musl-ci-binaries)
+18. [Daily-Driver Commands (`deploy`, `generations`, `which`/`,`/`jix-comma`, `log`, `search`, `gc`, `edit`, `eval --debugger`)](#18-daily-driver-commands-deploy-generations-whichjix-comma-log-search-gc-edit-eval---debugger-remote-rebuild)
+19. [Rust-Grade Diagnostics & Configuration](#19-rust-grade-diagnostics--configuration)
 
 ---
 
@@ -66,26 +68,37 @@ Export `JIX_OVERRIDE_DIRENV=1` in your shell environment to make existing `.envr
 export JIX_OVERRIDE_DIRENV=1
 ```
 
-You can also enter cached shells directly without `direnv`:
+You can also enter cached shells directly without `direnv`, or build/push an entire devShell closure for CI & binary caching in one command:
 
 ```bash
 jix develop --cache
 jix develop --cache -c cargo test
+
+# Realize the full devShell closure (buildInputs, paths, shellHook & env refs)
+# into a <1ms store manifest symlinked at ./result:
+jix build --dev
+
+# Realize and push the entire devShell runtime closure straight to S3/R2/Cachix/ssh-ng:
+jix push --dev --to s3://my-nix-cache
 ```
+
+Evaluation errors inside `buildInputs`, `paths`, `shellHook`, or `env` fail immediately with full `file:line` stack traces rather than caching partial environments, allowing `use jix || use nix` to fall back cleanly.
 
 ---
 
 ## 2. Live `nom`-Style Build Progress
 
-`jix build` (and `:b` inside `jix repl`, plus `jix rebuild`) speaks Nix worker protocol 1.35 directly to `nix-daemon` and decodes structured daemon activity events (`STDERR_START_ACTIVITY`, `STDERR_STOP_ACTIVITY`, `STDERR_RESULT` `SetPhase` & `BuildLogLine`) into an **in-place multi-line ANSI TUI dashboard** on TTY `stderr` (animated spinner, elapsed time, active builds/fetches tree, live phase & width-truncated log tail, with completed lines scrolling cleanly above the dashboard), and automatically falls back to clean zero-ANSI plain lines when piped.
+`jix build` (and `:b` inside `jix repl`, plus `jix rebuild`) speaks Nix worker protocol 1.35 directly to `nix-daemon` and decodes structured daemon activity events (`STDERR_START_ACTIVITY`, `STDERR_STOP_ACTIVITY`, `STDERR_RESULT` `SetPhase`, `ResProgress`, `ResSetExpected`, and `BuildLogLine`) into an **in-place multi-line ANSI TUI dashboard** on TTY `stderr` (animated spinner, elapsed time, `done/total` and `N left` progress counters, live `[configurePhase]` / `[buildPhase]` / `[installPhase]` badges, failure tracking under `--keep-going`, and width-truncated log tails), and automatically falls back to clean zero-ANSI plain lines when piped.
+
+Supports multi-target batches in a single shared VM (`jix build .#a .#b .#c`), classic `-f <file> <attr...>` (automatically unpacking lists/attrsets of derivations like `jix build -f . buildInputs`), `--dev`, `-k`/`--keep-going`, `--dry-run` (via native `wopQueryMissing`), `-L`/`--print-build-logs`, and `--no-write-lock-file`.
 
 ### What It Looks Like
 
 ```text
   ✓ fetched bash-5.2p37 (0.41s)
-  ⠋ 00:02  ⚙ active 1 · ✓ built 0 · ↓ fetched 1
-  ├─ ⚙ my-app-0.1.0 [buildPhase] (1.8s)
-  │    Compiling my-app v0.1.0
+  ⠋ jix build [00:02] · ⚙ active 1 · ✓ built 0/2 · ↓ fetched 1/1 · 2 left
+  └─ ⚙ my-app-0.1.0 [buildPhase] (1.8s)
+     ↳ Compiling my-app v0.1.0
 ```
 
 > **Note:** If the target's output path is already valid in `/nix/store`, `jix build` takes an instant fast path (`wopIsValidPath`) and skips calling the daemon, so you won't see build progress lines for already-cached derivations.
@@ -316,7 +329,7 @@ jix watch --interval-ms 150 eval -E 'import ./expr.nix'
 `jix lsp` runs a JSON-RPC 2.0 Nix Language Server over `stdio` powered by `jix-syntax` and `jix-ir`:
 
 - **Real-time parse, compile, `jix lint` & call-argument diagnostics** with exact spans and **one-click `textDocument/codeAction` quick-fixes** (`redundant-rec`, `unused-let-binding`, `empty-let`, `unused-lambda-param`, plus live missing required args & fuzzy misspelled-arg fixes for local lambdas and `hex`/flake callees!)
-- **IDE refactoring, semantic highlighting & inlay hints**: `textDocument/semanticTokens/full`, workspace-wide cross-file `textDocument/references` & `textDocument/rename` (following `import` edges with shadowing awareness & safe `inherit` expansion), `textDocument/inlayHint` (`let` type hints), and a 15s TTL `jixd` cache with `$/cancelRequest` support
+- **IDE refactoring, semantic highlighting & inlay hints**: `textDocument/semanticTokens/full` (preserving sub-language syntax injections like bash/yaml/python inside `'' ... ''` indented strings while still highlighting `${ ... }` Nix interpolations), workspace-wide cross-file `textDocument/references` & `textDocument/rename` (following `import` edges with shadowing awareness & safe `inherit` expansion), `textDocument/inlayHint` (`let` type hints), and a 15s TTL `jixd` cache with `$/cancelRequest` support
 - **120+ Builtin hover & completion docs**: Nix type signatures, concise descriptions, and examples for `builtins.<name>` and top-level builtins (`import`, `map`, `derivation`, `fetchTarball`, etc.)
 - **Live NixOS & Home-Manager option autocomplete, hover & declaration jumps**: queries `nixosConfigurations.<host>.options` & `homeConfigurations` via warm `jixd` across dotted paths, nested attrsets, `lib.mkIf`/`lib.mkMerge`, and `home-manager.users.<user>`
 - **Flake DSL & `jpetrucciani/hex` spell support (with Live K8s YAML Hover Preview!)**: detects top-level `{ hex, pkgs, lib, config, ... }:` params, resolves `hex` automatically via `packages.<sys>.deps.hex` or `inputs.hex.packages.<sys>.deps.hex`, chases local `let`/`inherit` aliases (`let g = hex.k8s.gateway-api; in g.http.<Tab>`), completes call-site `{ ... }` function arguments via `builtins.functionArgs`, jumps to definitions via `unsafeGetAttrPos`, and **renders live Kubernetes YAML manifests in hover** when hovering `(g.http.build { ... })`, `(e.envoy_proxy.build { ... })`, `(hex.toYAMLDoc { ... })`, or local `hex` wrappers!
@@ -407,21 +420,40 @@ jix eval --flamegraph eval.json .#myPackage.outPath
 
 ---
 
-## 16. Parallel Store Pusher & Remote Daemons
+## 16. Parallel Binary Cache Pusher (`jix push`) & Remote Daemons
 
-Push closures directly to remote stores over native worker protocol 1.35 (`wopIsValidPath` + parallel `wopAddToStore`):
+Push closures directly to S3, Cloudflare R2, MinIO, Cachix, or remote `ssh-ng://` stores with **pure-Rust RFC 8032 Ed25519 `.narinfo` signing** (zero `nix` subprocesses), streaming compression/upload (deadlock-free on multi-gigabyte closures), connect/stall timeouts, and exponential-backoff retries with fresh SigV4 timestamps:
 
 ```bash
-# Alias: `jix copy`
+# Alias: `jix copy` — accepts flake targets, ./result* symlinks, /nix/store/... paths, -f <file>, or --dev
 jix push .#myPackage --to ssh-ng://builder@host
-jix push .#myPackage --no-deps --to unix:///nix/var/nix/daemon-socket/socket
+jix push ./result --to "s3://my-nix-cache?profile=cloudflare&endpoint=https://acct.r2.cloudflarestorage.com&compression=zstd&secret-key=/path/to/cache.sec"
+jix push --dev --to cachix://my-cache
+
+# When --to is omitted, automatically reads $JIX_PUSH_URI or $POG_URI (drop-in `nixcache` compatibility):
+jix push ./result
 ```
 
 Any command (`eval`, `build`, `develop`, `repl`, `cache-status`) also accepts `--store ssh-ng://user@host[:port]` or `NIX_REMOTE=ssh-ng://...`.
 
 ---
 
-## 17. Daily-Driver Commands (`deploy`, `generations`, `which`/`,`, `log`, `search`, `gc`, `edit`, `eval --debugger`, Remote `rebuild`)
+## 17. Nix-less Locked-Flake Evaluation (`JIX_NO_NIX=1`) & Static `musl` CI Binaries
+
+On bare Linux/macOS CI runners with **no Nix installation** (no `nix` binary, no `/nix/store`, no `nix-daemon` — or explicitly forced via `JIX_NO_NIX=1`), `jix` can evaluate locked flakes (`flake.lock`) and `builtins.fetchTarball` / `builtins.fetchurl` purely in userspace:
+
+- **Lazy `flake.lock` inputs**: unused flake inputs are wrapped in lazy thunks and never fetched or evaluated.
+- **Verified virtual store mounts**: fetches locked `github`, `gitlab`, `sourcehut`, `tarball`, and `git` inputs directly via `curl` + `tar`/`unzip`/`git` (honoring `access-tokens` / `GITHUB_TOKEN` / `GITLAB_TOKEN`), cryptographically verifies SHA-256 NAR hashes before atomic commit into `<cache_dir>/flake-sources/<hash>-source`, and mounts them transparently at `/nix/store/<hash>-source` so every `.drv` hash matches upstream Nix bit-for-bit.
+- **Drop-in CI flags**: `jix eval --apply <EXPR>`, `--no-write-lock-file`, and static `musl` Linux binaries (`x86_64-linux`, `aarch64-linux`) + `aarch64-darwin` published on GitHub Releases and `https://static.g7c.us/jix/latest` boot in ~200 ms with zero Nix closure.
+
+```bash
+# Pure evaluation on a runner with zero Nix installed:
+JIX_NO_NIX=1 jix eval --json .#lib.customPackageDrvPaths.x86_64-linux
+```
+
+---
+
+## 18. Daily-Driver Commands (`deploy`, `generations`, `which`/`,`/`jix-comma`, `log`, `search`, `gc`, `edit`, `eval --debugger`, Remote `rebuild`)
 
 ```bash
 # Multi-target parallel build in one shared VM + unified live nom TUI
@@ -436,9 +468,12 @@ jix generations list
 jix generations diff 41 42
 jix generations rollback --dry-run
 
-# Instant comma / nix-index style binary lookup & one-shot execution (~2.9 ms warm)
+# Native comma / nix-index-database + custom flake (`comma-flake`, default `github:jpetrucciani/nix`)
+# Zero-eval binary-cache substitution via wopEnsurePath, interactive `-c` chooser, `<1 ms` redb index
 jix which jq
-jix , jq --version
+jix which -u ripgrep             # refresh index from nix-index-database + comma-flake
+jix , jq --version               # or `jix-comma jq --version` / `, jq --version`
+jix , -c rg --version            # interactive package picker (remembers sticky choice)
 
 # Build logs & automatic failure phase/error extraction
 jix log nixpkgs#hello --tail 50
@@ -454,10 +489,6 @@ jix size --tui nixpkgs#hello
 jix store roots --json
 jix gc --keep-generations 5 --older-than 14d --dry-run
 
-# Direct S3 / Cloudflare R2 / MinIO (pure-Rust RFC 8032 Ed25519 signing) & Cachix binary cache push
-jix push .#default --to s3://my-nix-cache --endpoint https://account.r2.cloudflarestorage.com --secret-key-file ./cache.sec --compression zstd
-jix push .#default --to cachix://my-cache --dry-run
-
 # Open exact source file & line in $EDITOR
 jix edit nixpkgs#hello
 jix edit --print .#default
@@ -467,9 +498,14 @@ jix rebuild switch --flake .#server --target-host root@server
 jix rebuild switch --flake .#macbook --darwin
 jix rebuild switch --flake .#voyager --plan
 
-# NixOS / Home-Manager module (auto-starts warm jixd + direnv + jix-lsp)
+# NixOS / Home-Manager module (auto-starts warm jixd + direnv + jix-lsp + optional `,`)
 # In flake.nix: inputs.jix.nixosModules.default  or  inputs.jix.homeManagerModules.default
-# programs.jix = { enable = true; overrideDirenv = true; daemon.enable = true; };
+# programs.jix = {
+#   enable = true;
+#   overrideDirenv = true;
+#   daemon.enable = true;
+#   comma = { enable = true; flake = "github:jpetrucciani/nix"; };
+# };
 
 # Interactive stack-frame debugger on evaluation errors
 jix eval --debugger .#brokenAttr
@@ -478,12 +514,12 @@ jix eval --debugger .#brokenAttr
 
 ---
 
-## 18. Rust-Grade Diagnostics & Configuration
+## 19. Rust-Grade Diagnostics & Configuration
 
 - **Fuzzy suggestions**: `attribute 'helo' missing` → `Help: did you mean 'hello'?`
 - **Cycle visualizer**: infinite recursion errors render the unwound cycle ring (`┌─▶ ... └─▶ ...`) with file & line spans.
 - **Smart trace filtering**: collapses noisy `/nix/store/.../lib/` frames by default; pass `--show-trace` for full traces.
-- **Config precedence**: `/etc/nix/nix.conf` → `~/.config/nix/nix.conf` → `NIX_CONFIG` → `/etc/nix/jix.conf` → `~/.config/jix/jix.conf` → env vars (`NIX_REMOTE`, `JIX_CACHE_DIR`).
+- **Config precedence**: `/etc/nix/nix.conf` → `~/.config/nix/nix.conf` → `NIX_CONFIG` → `/etc/nix/jix.conf` → `~/.config/jix/jix.conf` → env vars (`NIX_REMOTE`, `JIX_CACHE_DIR`, `JIX_NO_NIX`, `JIX_COMMA_FLAKE`, `JIX_PUSH_URI`, `POG_URI`).
 
 Example `~/.config/jix/jix.conf`:
 
@@ -491,5 +527,6 @@ Example `~/.config/jix/jix.conf`:
 cache = true
 l15-cache = true
 use-daemon = false
+# comma-flake = github:jpetrucciani/nix
 # default-nixpkgs = /nix/store/...-source
 ```

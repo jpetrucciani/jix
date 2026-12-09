@@ -395,6 +395,7 @@ pub mod unix {
                         &override_inputs,
                     );
                     apply_includes_fn(&mut vm, include.clone());
+                    vm.allow_impure = impure;
                     vm.enable_vfs_tracing();
 
                     let resp = match crate::devenv::compute_dev_env_in_vm(
