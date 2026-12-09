@@ -4,6 +4,19 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.9] - 2026-12-09
+
+### Fixed
+
+- **Exact `builtins.toXML` Empty-Tag Parity (GRUB / NixOS `.drv` Parity)** (`crates/jix-vm/src/format.rs`, `crates/jix-cli/tests/differential.rs`):
+  - Changed empty `<list>` and `<attrs>` in `builtins.toXML` from self-closing `<list />` / `<attrs />` to upstream Nix's `<list>\n  </list>` and `<attrs>\n  </attrs>` format, fixing the 27-byte `grub-config.xml.drv` difference for 100% byte-for-byte NixOS GRUB host `.drv` parity.
+
+### Changed
+
+- **Single-Pass Streaming NAR Serialization & Multi-Threaded Compression in `jix push` / `jix flake archive`** (`crates/jix-cli/src/push.rs`):
+  - Replaced the 2-pass full-NAR `Vec<u8>` buffer + per-file `std::fs::read` allocation pipeline with `stream_serialize_and_compress_nar`: streams file contents via a reusable 64 KiB buffer directly into `HashingWriter<BufWriter<ChildStdin>>` so SHA-256 hashing and compression run concurrently with zero full-NAR RAM buffering.
+  - Updated `zstd` to explicit level 3 with 4 threads (`-3 -T4`) and `xz` to multi-threaded (`-T0`) for faster cold `file://` and S3/R2 archives.
+
 ## [0.2.8] - 2026-12-09
 
 ### Added

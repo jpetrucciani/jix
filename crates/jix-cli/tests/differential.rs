@@ -194,6 +194,7 @@ fn differential_builtins() {
         "builtins.placeholder \"out\"",
         "builtins.toJSON { b = [ 1 true null \"hi\" ]; a = 42; }",
         "builtins.fromJSON (builtins.toJSON { b = [ 1 true null \"hi\" ]; a = 42; })",
+        "builtins.toXML { a = []; b = {}; c = [ [] {} ]; d = { x = {}; y = []; z = 42; }; }",
         "builtins.tryEval (throw \"catch me\")",
         "builtins.tryEval (assert false; 1)",
         "builtins.tryEval 42",

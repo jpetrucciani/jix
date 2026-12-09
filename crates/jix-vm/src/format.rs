@@ -285,18 +285,14 @@ fn write_xml_value(
         ValueTag::List => {
             let lid = val.as_list().unwrap();
             let items: Vec<Value> = vm.heap.list(lid).to_vec();
-            if items.is_empty() {
-                out.push_str("<list />\n");
-            } else {
-                out.push_str("<list>\n");
-                for item in items {
-                    write_xml_value(vm, item, indent + 1, ctx, out)?;
-                }
-                for _ in 0..(indent * 2) {
-                    out.push(' ');
-                }
-                out.push_str("</list>\n");
+            out.push_str("<list>\n");
+            for item in items {
+                write_xml_value(vm, item, indent + 1, ctx, out)?;
             }
+            for _ in 0..(indent * 2) {
+                out.push(' ');
+            }
+            out.push_str("</list>\n");
         }
         ValueTag::AttrSet => {
             let aid = val.as_attrset().unwrap();
@@ -308,28 +304,24 @@ fn write_xml_value(
                 .map(|(&k, &v)| (vm.interner.resolve(k).to_owned(), v))
                 .collect();
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
-            if pairs.is_empty() {
-                out.push_str("<attrs />\n");
-            } else {
-                out.push_str("<attrs>\n");
-                for (k, v) in pairs {
-                    for _ in 0..((indent + 1) * 2) {
-                        out.push(' ');
-                    }
-                    out.push_str("<attr name=\"");
-                    xml_escape_attr(&k, out);
-                    out.push_str("\">\n");
-                    write_xml_value(vm, v, indent + 2, ctx, out)?;
-                    for _ in 0..((indent + 1) * 2) {
-                        out.push(' ');
-                    }
-                    out.push_str("</attr>\n");
-                }
-                for _ in 0..(indent * 2) {
+            out.push_str("<attrs>\n");
+            for (k, v) in pairs {
+                for _ in 0..((indent + 1) * 2) {
                     out.push(' ');
                 }
-                out.push_str("</attrs>\n");
+                out.push_str("<attr name=\"");
+                xml_escape_attr(&k, out);
+                out.push_str("\">\n");
+                write_xml_value(vm, v, indent + 2, ctx, out)?;
+                for _ in 0..((indent + 1) * 2) {
+                    out.push(' ');
+                }
+                out.push_str("</attr>\n");
             }
+            for _ in 0..(indent * 2) {
+                out.push(' ');
+            }
+            out.push_str("</attrs>\n");
         }
         ValueTag::Closure | ValueTag::Builtin => out.push_str("<unevaluated />\n"),
         ValueTag::Thunk => unreachable!("forced above"),

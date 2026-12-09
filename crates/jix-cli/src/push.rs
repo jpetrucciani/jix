@@ -1234,7 +1234,7 @@ fn is_executable(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
-fn dump_nar_node<W: Write>(w: &mut W, path: &Path) -> io::Result<()> {
+fn dump_nar_node<W: Write>(w: &mut W, path: &Path, file_buf: &mut [u8]) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     let ft = meta.file_type();
 
@@ -1261,8 +1261,30 @@ fn dump_nar_node<W: Write>(w: &mut W, path: &Path) -> io::Result<()> {
             write_nar_str(w, "")?;
         }
         write_nar_str(w, "contents")?;
-        let data = std::fs::read(path)?;
-        write_nar_bytes(w, &data)?;
+        let file_len = meta.len();
+        w.write_all(&file_len.to_le_bytes())?;
+        if file_len > 0 {
+            use std::io::Read as _;
+            let mut f = std::fs::File::open(path)?;
+            let mut remaining = file_len;
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(file_buf.len());
+                let n = f.read(&mut file_buf[..to_read])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("unexpected EOF while reading '{}'", path.display()),
+                    ));
+                }
+                w.write_all(&file_buf[..n])?;
+                remaining -= n as u64;
+            }
+            let pad = (8 - ((file_len % 8) as usize)) % 8;
+            if pad > 0 {
+                let zeros = [0u8; 8];
+                w.write_all(&zeros[..pad])?;
+            }
+        }
     } else if ft.is_dir() {
         write_nar_str(w, "directory")?;
         let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
@@ -1285,7 +1307,7 @@ fn dump_nar_node<W: Write>(w: &mut W, path: &Path) -> io::Result<()> {
             write_nar_str(w, "name")?;
             write_nar_bytes(w, &name_bytes)?;
             write_nar_str(w, "node")?;
-            dump_nar_node(w, &child_path)?;
+            dump_nar_node(w, &child_path, file_buf)?;
             write_nar_str(w, ")")?;
         }
     } else {
@@ -1299,12 +1321,56 @@ fn dump_nar_node<W: Write>(w: &mut W, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Stream a filesystem path as canonical Nix Archive (NAR) bytes into any `Write` sink.
+fn serialize_nar_to_writer<W: Write>(path: &Path, w: &mut W) -> io::Result<()> {
+    let mut file_buf = vec![0u8; 64 * 1024];
+    write_nar_str(w, "nix-archive-1")?;
+    dump_nar_node(w, path, &mut file_buf)
+}
+
 /// Serialize a filesystem path to canonical Nix Archive (NAR) bytes in pure safe Rust.
+#[cfg(test)]
 pub fn serialize_nar(path: &Path) -> io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(4096);
-    write_nar_str(&mut buf, "nix-archive-1")?;
-    dump_nar_node(&mut buf, path)?;
+    serialize_nar_to_writer(path, &mut buf)?;
     Ok(buf)
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    bytes_written: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_written: 0,
+        }
+    }
+
+    fn finish(mut self) -> io::Result<(W, [u8; 32], u64)> {
+        self.inner.flush()?;
+        let digest = self.hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        Ok((self.inner, out, self.bytes_written))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes_written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Encode raw hash bytes in Nix's reversed-order base32 alphabet (`0-9a-df-np-sv-z`).
@@ -1347,6 +1413,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Feed `input` to `child`'s stdin on a scoped thread while draining stdout/stderr concurrently,
 /// preventing OS pipe buffer deadlocks (64 KiB on Linux / 16–64 KiB on macOS) on large payloads.
+#[cfg(test)]
 fn pipe_stdin_and_wait(
     mut child: std::process::Child,
     input: &[u8],
@@ -1371,15 +1438,15 @@ fn pipe_stdin_and_wait(
 
 /// Compress NAR bytes via `zstd` or `xz` CLI, falling back gracefully to uncompressed `none`
 /// if the external compressor binary is unavailable.
+#[cfg(test)]
 pub fn compress_nar_bytes(
     nar_bytes: &[u8],
     requested: PushCompression,
 ) -> Result<(Vec<u8>, PushCompression), String> {
     let (prog, args): (&str, &[&str]) = match requested {
         PushCompression::None => return Ok((nar_bytes.to_vec(), PushCompression::None)),
-        // Cap per-process zstd threads to 2 so 4 parallel upload workers don't oversubscribe CI CPUs.
-        PushCompression::Zstd => ("zstd", &["-c", "-q", "-T2"]),
-        PushCompression::Xz => ("xz", &["-c", "-q"]),
+        PushCompression::Zstd => ("zstd", &["-c", "-q", "-3", "-T4"]),
+        PushCompression::Xz => ("xz", &["-c", "-q", "-T0"]),
     };
 
     let child = match Command::new(prog)
@@ -1521,6 +1588,87 @@ struct PreparedArtifact {
     compressed_nar: Vec<u8>,
 }
 
+/// Stream NAR serialization directly into `zstd` / `xz` stdin while computing the uncompressed
+/// NAR SHA-256 and byte length in a single pass — zero full-NAR RAM buffer and zero per-file
+/// `Vec` allocations.
+fn stream_serialize_and_compress_nar(
+    store_path: &Path,
+    estimated_nar_size: Option<u64>,
+    requested: PushCompression,
+) -> Result<(Vec<u8>, u64, [u8; 32], PushCompression), String> {
+    let (prog, args): (&str, &[&str]) = match requested {
+        PushCompression::None => {
+            let cap = estimated_nar_size
+                .map(|s| (s as usize).min(256 * 1024 * 1024))
+                .unwrap_or(4096);
+            let mut hw = HashingWriter::new(Vec::with_capacity(cap));
+            serialize_nar_to_writer(store_path, &mut hw).map_err(|e| {
+                format!("failed serializing NAR for '{}': {e}", store_path.display())
+            })?;
+            let (nar_bytes, hash, nar_size) = hw.finish().map_err(|e| {
+                format!("failed finalizing NAR for '{}': {e}", store_path.display())
+            })?;
+            return Ok((nar_bytes, nar_size, hash, PushCompression::None));
+        }
+        PushCompression::Zstd => ("zstd", &["-c", "-q", "-3", "-T4"]),
+        PushCompression::Xz => ("xz", &["-c", "-q", "-T0"]),
+    };
+
+    let mut child = match Command::new(prog)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            eprintln!(
+                "warning: '{prog}' not found on PATH; falling back to uncompressed NAR upload"
+            );
+            return stream_serialize_and_compress_nar(
+                store_path,
+                estimated_nar_size,
+                PushCompression::None,
+            );
+        }
+        Err(e) => return Err(format!("failed spawning '{prog}': {e}")),
+    };
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("missing stdin pipe for '{prog}'"))?;
+
+    let (write_res, output) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> io::Result<([u8; 32], u64)> {
+            let mut hw = HashingWriter::new(io::BufWriter::with_capacity(256 * 1024, stdin));
+            serialize_nar_to_writer(store_path, &mut hw)?;
+            let (buf_w, hash, nar_size) = hw.finish()?;
+            drop(buf_w);
+            Ok((hash, nar_size))
+        });
+        let out = child.wait_with_output();
+        let wres = writer
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("NAR writer thread panicked")));
+        (wres, out)
+    });
+
+    let output = output.map_err(|e| format!("failed waiting for '{prog}': {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("'{prog}' compression failed: {}", stderr.trim()));
+    }
+    let (nar_hash, nar_size) = write_res.map_err(|e| {
+        format!(
+            "failed streaming NAR for '{}' into '{prog}': {e}",
+            store_path.display()
+        )
+    })?;
+    Ok((output.stdout, nar_size, nar_hash, requested))
+}
+
 fn prepare_store_artifact(
     store_path: &str,
     path_info: Option<&PathInfo>,
@@ -1531,13 +1679,13 @@ fn prepare_store_artifact(
         .ok_or_else(|| format!("invalid /nix/store path '{store_path}'"))?
         .to_owned();
 
-    let nar_bytes = serialize_nar(Path::new(store_path))
-        .map_err(|e| format!("failed serializing NAR for '{store_path}': {e}"))?;
-    let nar_size = nar_bytes.len() as u64;
-    let nar_hash_nix32 = encode_nix_base32(&sha256_bytes(&nar_bytes));
-
-    let (compressed_nar, actual_comp) = compress_nar_bytes(&nar_bytes, compression)?;
-    drop(nar_bytes);
+    let (compressed_nar, nar_size, nar_hash_bytes, actual_comp) =
+        stream_serialize_and_compress_nar(
+            Path::new(store_path),
+            path_info.map(|pi| pi.nar_size),
+            compression,
+        )?;
+    let nar_hash_nix32 = encode_nix_base32(&nar_hash_bytes);
     let file_size = compressed_nar.len() as u64;
     let file_hash_nix32 = encode_nix_base32(&sha256_bytes(&compressed_nar));
     let url = format!("nar/{file_hash_nix32}.{}", actual_comp.file_ext());
