@@ -1232,7 +1232,7 @@ pub fn resolve_flake_source(
     {
         return Ok(info);
     }
-    match prefetch_flake_url(raw_ref, span, source_id) {
+    match prefetch_flake_url(vm, raw_ref, span, source_id) {
         Ok(info) => Ok(info),
         Err(nix_err) => {
             if let Some(spec) = parse_direct_remote_ref_for_nixless(trimmed)
@@ -1319,11 +1319,156 @@ struct PrefetchOutput {
     locked: Option<LockedSpec>,
 }
 
+#[derive(serde::Serialize, Deserialize)]
+struct CachedPrefetchEntry {
+    url: String,
+    store_path: String,
+    rev: Option<String>,
+    nar_hash: Option<String>,
+    last_modified: i64,
+}
+
+static PREFETCH_MEM_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, FlakeSourceInfo>>,
+> = std::sync::OnceLock::new();
+
+fn is_hex_git_rev(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns true iff `url` unambiguously pins an immutable revision or content hash
+/// (e.g., `git+https://...?rev=<40-hex>`, `github:owner/repo/<40-hex>`, or `?narHash=sha256-...`),
+/// so its `/nix/store/<hash>-source` resolution can be safely cached across evaluations as long
+/// as that store path still exists on disk.
+fn is_immutable_prefetch_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if let Some((_, query)) = trimmed.split_once('?') {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "rev" && is_hex_git_rev(v) {
+                    return true;
+                }
+                if k == "narHash" && v.starts_with("sha256-") && v.len() >= 50 {
+                    return true;
+                }
+            }
+        }
+    }
+    for prefix in ["github:", "gitlab:", "sourcehut:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let path_part = rest.split_once('?').map(|(p, _)| p).unwrap_or(rest);
+            let mut segs = path_part.split('/');
+            let _owner = segs.next();
+            let _repo = segs.next();
+            if let Some(rev) = segs.next()
+                && segs.next().is_none()
+                && is_hex_git_rev(rev)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prefetch_cache_file(vm: &Vm, url: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(url.as_bytes());
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    let sources_dir = vm.config.flake_sources_dir();
+    let base = sources_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or(sources_dir);
+    base.join("prefetch").join(format!("{hex}.json"))
+}
+
+fn try_load_cached_prefetch(vm: &Vm, url: &str) -> Option<FlakeSourceInfo> {
+    if !is_immutable_prefetch_url(url) {
+        return None;
+    }
+    // 1. In-process memo (zero syscalls beyond `.exists()` across workers/repeated calls)
+    let mem = PREFETCH_MEM_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Ok(guard) = mem.lock()
+        && let Some(info) = guard.get(url).cloned()
+        && info.path.exists()
+    {
+        return Some(info);
+    }
+    // 2. Persistent lock-free per-URL JSON entry in `<cache_dir>/prefetch/<hash>.json`
+    let cache_path = prefetch_cache_file(vm, url);
+    let bytes = std::fs::read(&cache_path).ok()?;
+    let entry: CachedPrefetchEntry = serde_json::from_slice(&bytes).ok()?;
+    if entry.url != url {
+        return None;
+    }
+    let store_path = PathBuf::from(&entry.store_path);
+    if !store_path.exists() {
+        let _ = std::fs::remove_file(&cache_path);
+        return None;
+    }
+    let info = FlakeSourceInfo {
+        path: store_path,
+        original_ref: url.to_owned(),
+        rev: entry.rev,
+        nar_hash: entry.nar_hash,
+        last_modified: entry.last_modified,
+    };
+    if let Ok(mut guard) = mem.lock() {
+        guard.insert(url.to_owned(), info.clone());
+    }
+    Some(info)
+}
+
+fn store_cached_prefetch(vm: &Vm, url: &str, info: &FlakeSourceInfo) {
+    if !is_immutable_prefetch_url(url) || !info.path.exists() {
+        return;
+    }
+    let mem = PREFETCH_MEM_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Ok(mut guard) = mem.lock() {
+        guard.insert(url.to_owned(), info.clone());
+    }
+
+    let cache_path = prefetch_cache_file(vm, url);
+    if let Some(parent) = cache_path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let entry = CachedPrefetchEntry {
+        url: url.to_owned(),
+        store_path: info.path.to_string_lossy().into_owned(),
+        rev: info.rev.clone(),
+        nar_hash: info.nar_hash.clone(),
+        last_modified: info.last_modified,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let seq = NIXLESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = cache_path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_ok()
+            && std::fs::rename(&tmp, &cache_path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 fn prefetch_flake_url(
+    vm: &Vm,
     url: &str,
     span: Span,
     source_id: SourceId,
 ) -> Result<FlakeSourceInfo, EvalError> {
+    if let Some(cached) = try_load_cached_prefetch(vm, url) {
+        return Ok(cached);
+    }
+
     let out = Command::new("nix")
         .args([
             "--extra-experimental-features",
@@ -1368,13 +1513,15 @@ fn prefetch_flake_url(
     let nar_hash = parsed
         .hash
         .or_else(|| parsed.locked.and_then(|l| l.nar_hash));
-    Ok(FlakeSourceInfo {
+    let info = FlakeSourceInfo {
         path: PathBuf::from(parsed.store_path),
         original_ref: url.to_owned(),
         rev,
         nar_hash,
         last_modified,
-    })
+    };
+    store_cached_prefetch(vm, url, &info);
+    Ok(info)
 }
 
 fn format_last_modified_date(secs: i64) -> String {
@@ -1777,9 +1924,17 @@ fn ensure_dir_in_local_store(
         let host_clone = mount.host_root.clone();
         if let Ok(mut daemon) =
             crate::daemon::NixDaemonClient::connect_configured(store_override, &vm.config)
-            && let Ok(added) = daemon.add_path_to_store("source", &host_clone, None, true)
         {
-            return Ok(added);
+            if let Ok(expected) =
+                crate::nar::compute_nar_store_path_filtered(&host_clone, Some("source"), None)
+                && Path::new(&expected).exists()
+                && daemon.is_valid_path(&expected).unwrap_or(false)
+            {
+                return Ok(expected);
+            }
+            if let Ok(added) = daemon.add_path_to_store("source", &host_clone, None, true) {
+                return Ok(added);
+            }
         }
         return Ok(host_clone.to_string_lossy().into_owned());
     }
@@ -1790,9 +1945,20 @@ fn ensure_dir_in_local_store(
     };
     if let Ok(mut daemon) =
         crate::daemon::NixDaemonClient::connect_configured(store_override, &vm.config)
-        && let Ok(added) = daemon.add_path_to_store("source", dir, allowed.as_ref(), true)
     {
-        return Ok(added);
+        // Fast path: hash the tree in streaming pure Rust first and check `is_valid_path`
+        // so already-registered `path:` roots skip buffering & streaming 100+ MB over the
+        // `nix-daemon` Unix socket on every run.
+        if let Ok(expected) =
+            crate::nar::compute_nar_store_path_filtered(dir, Some("source"), allowed.as_ref())
+            && Path::new(&expected).exists()
+            && daemon.is_valid_path(&expected).unwrap_or(false)
+        {
+            return Ok(expected);
+        }
+        if let Ok(added) = daemon.add_path_to_store("source", dir, allowed.as_ref(), true) {
+            return Ok(added);
+        }
     }
     // Fallback when nix-daemon is unavailable: compute store path or use directory directly
     Ok(dir_str.into_owned())
@@ -2391,5 +2557,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn is_immutable_prefetch_url_only_accepts_pinned_revs_or_hashes() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert!(is_immutable_prefetch_url(&format!(
+            "git+https://github.com/MinishLab/semble?rev={sha}"
+        )));
+        assert!(is_immutable_prefetch_url(&format!(
+            "github:NixOS/nixpkgs/{sha}"
+        )));
+        assert!(is_immutable_prefetch_url(
+            "https://example.com/src.tar.gz?narHash=sha256-vDHt8+8+SWxE2IIL/ZWqsbqk1v6wcEED9KhHfwxzmR8="
+        ));
+        assert!(!is_immutable_prefetch_url(
+            "git+https://github.com/MinishLab/semble"
+        ));
+        assert!(!is_immutable_prefetch_url("github:NixOS/nixpkgs/nixos-unstable"));
+        assert!(!is_immutable_prefetch_url("git+https://example.com/repo?rev=main"));
     }
 }

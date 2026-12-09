@@ -4,6 +4,23 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.10] - 2026-12-09
+
+### Changed
+
+- **Zero-Buffer Streaming `file://` Archive Push & Single-Pass Compressed Hashing** (`crates/jix-cli/src/push.rs`):
+  - Generalized `stream_serialize_and_compress_nar_into` to compute both `NarHash`/`NarSize` and `FileHash`/`FileSize` on the fly during compression (eliminating the serial post-compression SHA-256 pass on `s3://`, `cachix://`, and `file://` pushes).
+  - `push_via_file_cache` now streams compressed NAR payloads directly into `nar/.nar.<pid>.<seq>.tmp` (with RAII cleanup on error) and atomically renames before committing `.narinfo`, cutting cold `file://` archive peak RAM by ~5× (`393 MB → 78 MB`) and speeding up cold `path:` archives by ~1.6× (`1.60s → 1.00s`).
+- **Skip Redundant `nix-daemon` Uploads for Already-Valid `path:` Flake Roots & Streaming `nar.rs`** (`crates/jix-vm/src/flake.rs`, `crates/jix-vm/src/nar.rs`):
+  - Streamed regular files through a reusable 64 KiB buffer in `crates/jix-vm/src/nar.rs` instead of `std::fs::read` per file.
+  - `ensure_dir_in_local_store` now computes the store path via `compute_nar_store_path_filtered` and checks `is_valid_path` before streaming to `nix-daemon`, making warm `path:` `jix flake archive` runs **5.6× faster** (`0.63s → 0.11s`) with **16× less RAM** (`335 MB → 21 MB`).
+- **Persistent Cache for Immutable `rev`/`narHash`-Pinned `builtins.fetchGit` / `prefetch_flake_url`** (`crates/jix-vm/src/flake.rs`):
+  - Added in-process memoization and lock-free atomic per-URL JSON caching under `<cache_dir>/prefetch/` for 40/64-hex `rev`-pinned and `narHash`-pinned prefetch URLs (verified against `store_path.exists()`), eliminating repeated `nix flake prefetch` subprocess spawns (~2× faster on `fetchGit`-backed `uv2nix` derivations).
+- **Priority-Scheduled & Shared-`pkgs` Batched `jix flake check`** (`crates/jix-cli/src/ci_jobs.rs`):
+  - Schedules isolated `nixosConfigurations` first at `t = 0`, spreads `checks.*` across up to 4 round-robin batches, coalesces light shared-`pkgs` outputs (`packages`, `devShells`, `formatter`, `apps`, etc.) into warm-VM batches, caps default workers cleanly, persists L1.5 bytecode from the first finished worker, and reclaims each NixOS host's `Vm` immediately after evaluation to keep `-j 4` CI runner memory bounded (~1.3×–1.5× faster end-to-end).
+- **`x86-64-v3` Vectorization for Static Linux Releases** (`.github/workflows/release.yml`):
+  - Enabled `-C target-cpu=x86-64-v3` (AVX2/BMI2) across both PGO stages for `x86_64-unknown-linux-musl` release binaries.
+
 ## [0.2.9] - 2026-12-09
 
 ### Fixed

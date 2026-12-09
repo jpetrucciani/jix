@@ -63,6 +63,7 @@ fn dump_nar_node<W: Write>(
     w: &mut W,
     path: &Path,
     allowed: Option<&BTreeSet<PathBuf>>,
+    file_buf: &mut [u8],
 ) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     let ft = meta.file_type();
@@ -90,8 +91,30 @@ fn dump_nar_node<W: Write>(
             write_nar_str(w, "")?;
         }
         write_nar_str(w, "contents")?;
-        let data = std::fs::read(path)?;
-        write_nar_bytes(w, &data)?;
+        let file_len = meta.len();
+        w.write_all(&file_len.to_le_bytes())?;
+        if file_len > 0 {
+            use std::io::Read as _;
+            let mut f = std::fs::File::open(path)?;
+            let mut remaining = file_len;
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(file_buf.len());
+                let n = f.read(&mut file_buf[..to_read])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("unexpected EOF while reading '{}'", path.display()),
+                    ));
+                }
+                w.write_all(&file_buf[..n])?;
+                remaining -= n as u64;
+            }
+            let pad = (8 - ((file_len % 8) as usize)) % 8;
+            if pad > 0 {
+                let zeros = [0u8; 8];
+                w.write_all(&zeros[..pad])?;
+            }
+        }
     } else if ft.is_dir() {
         write_nar_str(w, "directory")?;
         let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
@@ -120,7 +143,7 @@ fn dump_nar_node<W: Write>(
             write_nar_str(w, "name")?;
             write_nar_bytes(w, &name_bytes)?;
             write_nar_str(w, "node")?;
-            dump_nar_node(w, &child_path, allowed)?;
+            dump_nar_node(w, &child_path, allowed, file_buf)?;
             write_nar_str(w, ")")?;
         }
     } else {
@@ -140,8 +163,9 @@ pub fn write_nar_filtered<W: Write>(
     path: &Path,
     allowed: Option<&BTreeSet<PathBuf>>,
 ) -> io::Result<()> {
+    let mut file_buf = vec![0u8; 64 * 1024];
     write_nar_str(w, "nix-archive-1")?;
-    dump_nar_node(w, path, allowed)
+    dump_nar_node(w, path, allowed, &mut file_buf)
 }
 
 /// Compute the lowercase hex SHA-256 digest of the canonical NAR serialization of `path`.

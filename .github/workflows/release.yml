@@ -101,6 +101,9 @@ jobs:
           if [[ "${IS_MUSL}" == "true" ]]; then
             EXTRA_FLAGS="-C target-feature=+crt-static"
           fi
+          if [[ "${TARGET}" == "x86_64-unknown-linux-musl" ]]; then
+            EXTRA_FLAGS="${EXTRA_FLAGS} -C target-cpu=x86-64-v3"
+          fi
           RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-generate=${PGO_DIR}" \
             cargo build --release --locked --target "${TARGET}" -p jix-cli --features jit
 
@@ -160,6 +163,9 @@ jobs:
           EXTRA_FLAGS=""
           if [[ "${IS_MUSL}" == "true" ]]; then
             EXTRA_FLAGS="-C target-feature=+crt-static"
+          fi
+          if [[ "${TARGET}" == "x86_64-unknown-linux-musl" ]]; then
+            EXTRA_FLAGS="${EXTRA_FLAGS} -C target-cpu=x86-64-v3"
           fi
           RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-use=${PGO_DIR}/merged.profdata" \
             cargo build --release --locked --target "${TARGET}" -p jix-cli --features jit

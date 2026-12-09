@@ -567,6 +567,69 @@ impl CheckProgress {
     }
 }
 
+/// Partition discovered flake check tasks into priority-ordered work units so:
+/// 1. Heavy isolated targets (`nixosConfigurations`) always launch first at `t = 0` (1 per unit,
+///    preventing 2-wave tail stalls).
+/// 2. `checks.*` spread across up to 4 round-robin batches for parallelism on heavier check drvs.
+/// 3. Light shared-`pkgs` outputs (`packages`, `devShells`, `formatter`, `apps`, `overlays`,
+///    `modules`, `templates`) coalesce into 1–2 (or up to 4 when >200) warm-VM batches so
+///    `nixpkgs` + overlays are only instantiated once/twice instead of once per core.
+fn build_flake_check_work_units(
+    tasks: Vec<FlakeCheckTask>,
+    avail_workers: usize,
+) -> (Vec<Vec<(usize, FlakeCheckTask)>>, usize) {
+    let mut heavy: Vec<(usize, FlakeCheckTask)> = Vec::new();
+    let mut checks: Vec<(usize, FlakeCheckTask)> = Vec::new();
+    let mut light: Vec<(usize, FlakeCheckTask)> = Vec::new();
+
+    for (idx, task) in tasks.into_iter().enumerate() {
+        match task.kind {
+            CheckKind::NixosConfiguration => heavy.push((idx, task)),
+            CheckKind::Check => checks.push((idx, task)),
+            _ => light.push((idx, task)),
+        }
+    }
+
+    let heavy_count = heavy.len();
+    let mut units: Vec<Vec<(usize, FlakeCheckTask)>> = Vec::new();
+
+    // Priority 0: every NixOS configuration gets its own unit at the front of the queue.
+    for item in heavy {
+        units.push(vec![item]);
+    }
+
+    // Priority 1: `checks.*` distributed round-robin across up to 4 batches.
+    if !checks.is_empty() {
+        let n_batches = checks.len().min(avail_workers.clamp(1, 4));
+        let mut batches: Vec<Vec<(usize, FlakeCheckTask)>> =
+            (0..n_batches).map(|_| Vec::new()).collect();
+        for (i, item) in checks.into_iter().enumerate() {
+            batches[i % n_batches].push(item);
+        }
+        units.extend(batches.into_iter().filter(|b| !b.is_empty()));
+    }
+
+    // Priority 2: light shared-`pkgs` outputs coalesced into warm-VM batches.
+    if !light.is_empty() {
+        let max_light_batches = if !units.is_empty() {
+            if light.len() > 200 { 4 } else { 2 }
+        } else if light.len() <= 20 {
+            2
+        } else {
+            4
+        };
+        let n_batches = light.len().min(avail_workers.clamp(1, max_light_batches));
+        let mut batches: Vec<Vec<(usize, FlakeCheckTask)>> =
+            (0..n_batches).map(|_| Vec::new()).collect();
+        for (i, item) in light.into_iter().enumerate() {
+            batches[i % n_batches].push(item);
+        }
+        units.extend(batches.into_iter().filter(|b| !b.is_empty()));
+    }
+
+    (units, heavy_count)
+}
+
 /// Evaluate (and optionally build) flake outputs & checks in parallel with full upstream schema parity!
 pub fn run_flake_check(
     flake_ref: &str,
@@ -626,19 +689,23 @@ pub fn run_flake_check(
         return ExitCode::SUCCESS;
     }
 
+    let total_tasks = tasks.len();
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let requested_workers = opts.jobs.unwrap_or(avail).max(1);
+    let (work_units, heavy_count) = build_flake_check_work_units(tasks, requested_workers);
+    let default_cap = (heavy_count + 6).clamp(4, 16);
     let num_threads = opts
         .jobs
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-        })
-        .min(tasks.len().max(1));
+        .unwrap_or_else(|| avail.min(default_cap))
+        .max(1)
+        .min(work_units.len().max(1));
 
     if !opts.json {
         eprintln!(
             "jix flake check: checking {} flake output(s) for {} ({} worker(s){})...",
-            tasks.len(),
+            total_tasks,
             if opts.all_systems {
                 "all systems"
             } else {
@@ -661,82 +728,134 @@ pub fn run_flake_check(
         }
     };
 
-    let progress = CheckProgress::new(!opts.json, tasks.len());
+    let progress = CheckProgress::new(!opts.json, total_tasks);
     let cancel = std::sync::atomic::AtomicBool::new(false);
+    let flushed_l15 = std::sync::atomic::AtomicBool::new(false);
+    let next_unit = std::sync::atomic::AtomicUsize::new(0);
     let keep_going = opts.keep_going;
 
-    // Warm per-worker VM pool: each worker shares the lock-free read-only L1.5 cache AND
-    // evaluates `flake_ref` ONCE in `map_init`, keeping `fl`, `packageSets`, `nixpkgs`, and
-    // all forced thunks hot in RAM across every output assigned to it!
-    let reports: Vec<FlakeCheckReportItem> = pool.install(|| {
-        tasks
-            .par_iter()
-            .map_init(
-                || {
-                    let mut wvm = Vm::new();
-                    apply_cli_opts_simple(
-                        &mut wvm,
-                        store_override,
-                        cli_options,
-                        cli_override_inputs,
-                    );
-                    if let Some(ref c) = shared_cache {
-                        wvm.attach_l15_cache(c);
-                    }
-                    let fl_res = eval_flake(&mut wvm, flake_ref, jix_syntax::Span::default(), 0)
-                        .map_err(|e| e.to_string());
-                    (wvm, fl_res)
-                },
-                |(wvm, fl_res), task| {
-                    if !keep_going && cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        return FlakeCheckReportItem {
-                            attr: task.attr_path.clone(),
-                            kind: task.kind,
-                            ok: false,
-                            detail: None,
-                            error: Some("skipped after earlier failure".to_owned()),
-                            eval_ms: 0.0,
-                        };
-                    }
-                    let wt = Instant::now();
-                    progress.on_start(&task.attr_path);
-                    wvm.clear_exec_stacks();
-                    let res = match fl_res {
-                        Ok(fl_val) => select_attr_segments(wvm, *fl_val, &task.attr_segs)
-                            .and_then(|val| validate_task_value(wvm, task, val, store_override)),
-                        Err(e) => Err(e.clone()),
+    // Strict priority-ordered worker pool: each worker thread initializes ONE warm `Vm`
+    // (sharing the lock-free read-only L1.5 cache), evaluates `flake_ref` once, and pulls
+    // priority-ordered work units (heavy hosts first, then batched `checks` and shared-`pkgs`
+    // `packages`). Reuses all forced `nixpkgs`/overlay thunks across every output in a unit.
+    let collected: Mutex<Vec<(usize, FlakeCheckReportItem)>> =
+        Mutex::new(Vec::with_capacity(total_tasks));
+    pool.scope(|s| {
+        for _ in 0..num_threads {
+            s.spawn(|_| {
+                let mut wvm: Option<(Vm, Result<Value, String>)> = None;
+                let mut local_results: Vec<(usize, FlakeCheckReportItem)> = Vec::new();
+                loop {
+                    let uidx = next_unit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(unit) = work_units.get(uidx) else {
+                        break;
                     };
-                    let eval_ms = wt.elapsed().as_secs_f64() * 1000.0;
-                    let item = match res {
-                        Ok(detail) => FlakeCheckReportItem {
-                            attr: task.attr_path.clone(),
-                            kind: task.kind,
-                            ok: true,
-                            detail: Some(detail),
-                            error: None,
-                            eval_ms: (eval_ms * 10.0).round() / 10.0,
-                        },
-                        Err(err) => {
-                            if !keep_going {
-                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            FlakeCheckReportItem {
+
+                    if wvm.is_none()
+                        && (keep_going || !cancel.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let mut vm_inst = Vm::new();
+                        apply_cli_opts_simple(
+                            &mut vm_inst,
+                            store_override,
+                            cli_options,
+                            cli_override_inputs,
+                        );
+                        if let Some(ref c) = shared_cache {
+                            vm_inst.attach_l15_cache(c);
+                        }
+                        let fl_res =
+                            eval_flake(&mut vm_inst, flake_ref, jix_syntax::Span::default(), 0)
+                                .map_err(|e| e.to_string());
+                        wvm = Some((vm_inst, fl_res));
+                    }
+
+                    let is_heavy_host_unit = unit.len() == 1
+                        && matches!(unit[0].1.kind, CheckKind::NixosConfiguration);
+
+                    for (orig_idx, task) in unit {
+                        if !keep_going && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            let item = FlakeCheckReportItem {
                                 attr: task.attr_path.clone(),
                                 kind: task.kind,
                                 ok: false,
                                 detail: None,
-                                error: Some(err),
-                                eval_ms: (eval_ms * 10.0).round() / 10.0,
-                            }
+                                error: Some("skipped after earlier failure".to_owned()),
+                                eval_ms: 0.0,
+                            };
+                            local_results.push((*orig_idx, item));
+                            continue;
                         }
-                    };
-                    progress.on_done(&item);
-                    item
-                },
-            )
-            .collect()
+                        let wt = Instant::now();
+                        progress.on_start(&task.attr_path);
+                        let res = match wvm.as_mut() {
+                            Some((vm_inst, Ok(fl_val))) => {
+                                vm_inst.clear_exec_stacks();
+                                select_attr_segments(vm_inst, *fl_val, &task.attr_segs).and_then(
+                                    |val| validate_task_value(vm_inst, task, val, store_override),
+                                )
+                            }
+                            Some((_, Err(e))) => Err(e.clone()),
+                            None => Err("worker VM unavailable".to_owned()),
+                        };
+                        let eval_ms = wt.elapsed().as_secs_f64() * 1000.0;
+                        let item = match res {
+                            Ok(detail) => FlakeCheckReportItem {
+                                attr: task.attr_path.clone(),
+                                kind: task.kind,
+                                ok: true,
+                                detail: Some(detail),
+                                error: None,
+                                eval_ms: (eval_ms * 10.0).round() / 10.0,
+                            },
+                            Err(err) => {
+                                if !keep_going {
+                                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                FlakeCheckReportItem {
+                                    attr: task.attr_path.clone(),
+                                    kind: task.kind,
+                                    ok: false,
+                                    detail: None,
+                                    error: Some(err),
+                                    eval_ms: (eval_ms * 10.0).round() / 10.0,
+                                }
+                            }
+                        };
+                        progress.on_done(&item);
+                        local_results.push((*orig_idx, item));
+                    }
+
+                    // Drop the worker VM immediately after an isolated NixOS host evaluation so
+                    // its ~1 GB bump arena is reclaimed instead of accumulating across multiple
+                    // hosts on low-core/memory-constrained CI runners (`-j 4`).
+                    if is_heavy_host_unit
+                        && let Some((mut vm_inst, _)) = wvm.take()
+                        && let Some(c) = shared_cache.as_ref()
+                        && !flushed_l15.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        vm_inst.flush_l15_cache(c);
+                    }
+                }
+
+                // Flush L1.5 bytecode cache from one finished worker so cold runs persist
+                // compiled `nixpkgs`/module bytecode without N-way redb write contention.
+                if let (Some((mut vm_inst, _)), Some(c)) = (wvm, shared_cache.as_ref())
+                    && !flushed_l15.swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    vm_inst.flush_l15_cache(c);
+                }
+                if !local_results.is_empty() {
+                    collected.lock().extend(local_results);
+                }
+            });
+        }
     });
     progress.finish();
+
+    let mut indexed = collected.into_inner();
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let reports: Vec<FlakeCheckReportItem> = indexed.into_iter().map(|(_, item)| item).collect();
 
     let failed = reports.iter().filter(|r| !r.ok).count();
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1130,5 +1249,48 @@ mod tests {
         assert_eq!(only_tasks[0].kind, CheckKind::Check);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_flake_check_work_units_prioritizes_hosts_and_batches_light_tasks() {
+        let mut tasks = Vec::new();
+        for i in 0..100 {
+            tasks.push(make_task(
+                &["packages", "x86_64-linux", &format!("p{i}")],
+                CheckKind::Package,
+                false,
+            ));
+        }
+        for i in 0..12 {
+            tasks.push(make_task(
+                &["checks", "x86_64-linux", &format!("c{i}")],
+                CheckKind::Check,
+                false,
+            ));
+        }
+        for i in 0..4 {
+            tasks.push(make_task(
+                &[
+                    "nixosConfigurations",
+                    &format!("h{i}"),
+                    "config",
+                    "system",
+                    "build",
+                    "toplevel",
+                ],
+                CheckKind::NixosConfiguration,
+                false,
+            ));
+        }
+        let (units, heavy_count) = build_flake_check_work_units(tasks, 48);
+        assert_eq!(heavy_count, 4);
+        // 4 hosts (1 each) + 4 check batches + 2 light batches = 10 units total
+        assert_eq!(units.len(), 10);
+        for u in &units[..4] {
+            assert_eq!(u.len(), 1);
+            assert_eq!(u[0].1.kind, CheckKind::NixosConfiguration);
+        }
+        let total_items: usize = units.iter().map(Vec::len).sum();
+        assert_eq!(total_items, 116);
     }
 }

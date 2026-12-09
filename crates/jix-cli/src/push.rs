@@ -1588,27 +1588,41 @@ struct PreparedArtifact {
     compressed_nar: Vec<u8>,
 }
 
-/// Stream NAR serialization directly into `zstd` / `xz` stdin while computing the uncompressed
-/// NAR SHA-256 and byte length in a single pass — zero full-NAR RAM buffer and zero per-file
-/// `Vec` allocations.
-fn stream_serialize_and_compress_nar(
+struct StreamNarStats {
+    nar_size: u64,
+    nar_hash: [u8; 32],
+    file_size: u64,
+    file_hash: [u8; 32],
+    compression: PushCompression,
+}
+
+/// Stream NAR serialization directly through `zstd` / `xz` into `out_sink` while computing BOTH
+/// the uncompressed NAR SHA-256 (`NarHash`/`NarSize`) AND the compressed output SHA-256
+/// (`FileHash`/`FileSize`) in flight — zero full-NAR RAM buffer, zero post-compression hash pass.
+fn stream_serialize_and_compress_nar_into<W: Write + Send>(
     store_path: &Path,
-    estimated_nar_size: Option<u64>,
     requested: PushCompression,
-) -> Result<(Vec<u8>, u64, [u8; 32], PushCompression), String> {
+    out_sink: W,
+) -> Result<(W, StreamNarStats), String> {
     let (prog, args): (&str, &[&str]) = match requested {
         PushCompression::None => {
-            let cap = estimated_nar_size
-                .map(|s| (s as usize).min(256 * 1024 * 1024))
-                .unwrap_or(4096);
-            let mut hw = HashingWriter::new(Vec::with_capacity(cap));
+            let mut hw = HashingWriter::new(out_sink);
             serialize_nar_to_writer(store_path, &mut hw).map_err(|e| {
                 format!("failed serializing NAR for '{}': {e}", store_path.display())
             })?;
-            let (nar_bytes, hash, nar_size) = hw.finish().map_err(|e| {
+            let (inner, hash, nar_size) = hw.finish().map_err(|e| {
                 format!("failed finalizing NAR for '{}': {e}", store_path.display())
             })?;
-            return Ok((nar_bytes, nar_size, hash, PushCompression::None));
+            return Ok((
+                inner,
+                StreamNarStats {
+                    nar_size,
+                    nar_hash: hash,
+                    file_size: nar_size,
+                    file_hash: hash,
+                    compression: PushCompression::None,
+                },
+            ));
         }
         PushCompression::Zstd => ("zstd", &["-c", "-q", "-3", "-T4"]),
         PushCompression::Xz => ("xz", &["-c", "-q", "-T0"]),
@@ -1626,10 +1640,10 @@ fn stream_serialize_and_compress_nar(
             eprintln!(
                 "warning: '{prog}' not found on PATH; falling back to uncompressed NAR upload"
             );
-            return stream_serialize_and_compress_nar(
+            return stream_serialize_and_compress_nar_into(
                 store_path,
-                estimated_nar_size,
                 PushCompression::None,
+                out_sink,
             );
         }
         Err(e) => return Err(format!("failed spawning '{prog}': {e}")),
@@ -1639,8 +1653,16 @@ fn stream_serialize_and_compress_nar(
         .stdin
         .take()
         .ok_or_else(|| format!("missing stdin pipe for '{prog}'"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("missing stdout pipe for '{prog}'"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("missing stderr pipe for '{prog}'"))?;
 
-    let (write_res, output) = std::thread::scope(|s| {
+    let (write_res, read_res, stderr_bytes) = std::thread::scope(|s| {
         let writer = s.spawn(move || -> io::Result<([u8; 32], u64)> {
             let mut hw = HashingWriter::new(io::BufWriter::with_capacity(256 * 1024, stdin));
             serialize_nar_to_writer(store_path, &mut hw)?;
@@ -1648,17 +1670,40 @@ fn stream_serialize_and_compress_nar(
             drop(buf_w);
             Ok((hash, nar_size))
         });
-        let out = child.wait_with_output();
+        let stderr_reader = s.spawn(move || -> Vec<u8> {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+
+        let mut out_hw = HashingWriter::new(out_sink);
+        let mut copy_buf = vec![0u8; 256 * 1024];
+        let copy_res: io::Result<(W, [u8; 32], u64)> = (|| {
+            use std::io::Read as _;
+            loop {
+                let n = stdout.read(&mut copy_buf)?;
+                if n == 0 {
+                    break;
+                }
+                out_hw.write_all(&copy_buf[..n])?;
+            }
+            out_hw.finish()
+        })();
+
         let wres = writer
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("NAR writer thread panicked")));
-        (wres, out)
+        let err_buf = stderr_reader.join().unwrap_or_default();
+        (wres, copy_res, err_buf)
     });
 
-    let output = output.map_err(|e| format!("failed waiting for '{prog}': {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("'{prog}' compression failed: {}", stderr.trim()));
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting for '{prog}': {e}"))?;
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        return Err(format!("'{prog}' compression failed: {}", stderr_text.trim()));
     }
     let (nar_hash, nar_size) = write_res.map_err(|e| {
         format!(
@@ -1666,7 +1711,57 @@ fn stream_serialize_and_compress_nar(
             store_path.display()
         )
     })?;
-    Ok((output.stdout, nar_size, nar_hash, requested))
+    let (inner, file_hash, file_size) = read_res.map_err(|e| {
+        format!(
+            "failed reading compressed NAR for '{}' from '{prog}': {e}",
+            store_path.display()
+        )
+    })?;
+    Ok((
+        inner,
+        StreamNarStats {
+            nar_size,
+            nar_hash,
+            file_size,
+            file_hash,
+            compression: requested,
+        },
+    ))
+}
+
+fn build_nar_info(
+    store_path: &str,
+    path_info: Option<&PathInfo>,
+    stats: &StreamNarStats,
+    signing_key: Option<&NixSigningKey>,
+) -> NarInfo {
+    let nar_hash_nix32 = encode_nix_base32(&stats.nar_hash);
+    let file_hash_nix32 = encode_nix_base32(&stats.file_hash);
+    let url = format!("nar/{file_hash_nix32}.{}", stats.compression.file_ext());
+
+    let references = path_info
+        .map(|pi| pi.references.clone())
+        .unwrap_or_default();
+    let deriver = path_info
+        .map(|pi| pi.deriver.clone())
+        .filter(|d| !d.is_empty());
+
+    let mut nar_info = NarInfo {
+        store_path: store_path.to_owned(),
+        url,
+        compression: stats.compression,
+        file_hash_nix32,
+        file_size: stats.file_size,
+        nar_hash_nix32,
+        nar_size: stats.nar_size,
+        references,
+        deriver,
+        sig: None,
+    };
+    if let Some(key) = signing_key {
+        nar_info.sig = Some(sign_narinfo(&nar_info, key));
+    }
+    nar_info
 }
 
 fn prepare_store_artifact(
@@ -1679,39 +1774,20 @@ fn prepare_store_artifact(
         .ok_or_else(|| format!("invalid /nix/store path '{store_path}'"))?
         .to_owned();
 
-    let (compressed_nar, nar_size, nar_hash_bytes, actual_comp) =
-        stream_serialize_and_compress_nar(
-            Path::new(store_path),
-            path_info.map(|pi| pi.nar_size),
-            compression,
-        )?;
-    let nar_hash_nix32 = encode_nix_base32(&nar_hash_bytes);
-    let file_size = compressed_nar.len() as u64;
-    let file_hash_nix32 = encode_nix_base32(&sha256_bytes(&compressed_nar));
-    let url = format!("nar/{file_hash_nix32}.{}", actual_comp.file_ext());
-
-    let references = path_info
-        .map(|pi| pi.references.clone())
-        .unwrap_or_default();
-    let deriver = path_info
-        .map(|pi| pi.deriver.clone())
-        .filter(|d| !d.is_empty());
-
-    let mut nar_info = NarInfo {
-        store_path: store_path.to_owned(),
-        url,
-        compression: actual_comp,
-        file_hash_nix32,
-        file_size,
-        nar_hash_nix32,
-        nar_size,
-        references,
-        deriver,
-        sig: None,
+    let cap = match compression {
+        PushCompression::None => path_info
+            .map(|pi| (pi.nar_size as usize).min(256 * 1024 * 1024))
+            .unwrap_or(4096),
+        PushCompression::Zstd | PushCompression::Xz => path_info
+            .map(|pi| ((pi.nar_size / 3) as usize).clamp(4096, 64 * 1024 * 1024))
+            .unwrap_or(4096),
     };
-    if let Some(key) = signing_key {
-        nar_info.sig = Some(sign_narinfo(&nar_info, key));
-    }
+    let (compressed_nar, stats) = stream_serialize_and_compress_nar_into(
+        Path::new(store_path),
+        compression,
+        Vec::with_capacity(cap),
+    )?;
+    let nar_info = build_nar_info(store_path, path_info, &stats, signing_key);
 
     Ok(PreparedArtifact {
         store_hash,
@@ -2554,6 +2630,28 @@ fn atomic_write_file(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+struct TempFileCleanup {
+    path: Option<PathBuf>,
+}
+
+impl TempFileCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 fn push_via_file_cache(
     paths: &[String],
     target: &FileCacheTarget,
@@ -2679,29 +2777,51 @@ fn push_via_file_cache(
         }
     };
 
+    static NAR_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let nar_dir = target.root.join("nar");
     let signing_key_ref = signing_key.as_ref();
     let results: Vec<Result<(), String>> = pool.install(|| {
         missing_items
             .par_iter()
             .map(|(narinfo_dst, store_path)| {
                 let ut = Instant::now();
-                let artifact = prepare_store_artifact(
+                let seq = NAR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_nar = nar_dir.join(format!(".nar.{}.{seq}.tmp", std::process::id()));
+                let mut cleanup = TempFileCleanup::new(tmp_nar.clone());
+                let tmp_file = std::fs::File::create(&tmp_nar).map_err(|e| {
+                    format!("failed creating temp NAR '{}': {e}", tmp_nar.display())
+                })?;
+
+                // Stream NAR -> compressor -> HashingWriter -> `.tmp` file in a single pass
+                // (zero full-NAR RAM buffer, zero post-compression SHA-256 pass).
+                let (mut buf_writer, stats) = stream_serialize_and_compress_nar_into(
+                    Path::new(store_path),
+                    compression,
+                    io::BufWriter::with_capacity(256 * 1024, tmp_file),
+                )?;
+                buf_writer.flush().map_err(|e| {
+                    format!("failed flushing temp NAR '{}': {e}", tmp_nar.display())
+                })?;
+                drop(buf_writer);
+
+                let nar_info = build_nar_info(
                     store_path,
                     path_infos.get(store_path),
-                    compression,
+                    &stats,
                     signing_key_ref,
-                )?;
-                let file_size = artifact.nar_info.file_size;
-                let nar_size = artifact.nar_info.nar_size;
-                let guard = progress.begin_upload(store_path, file_size, nar_size);
+                );
+                let guard = progress.begin_upload(store_path, nar_info.file_size, nar_info.nar_size);
 
-                // Commit NAR strictly before `.narinfo` (atomic write+rename)
-                let nar_dst = target.root.join(&artifact.nar_info.url);
-                if let Err(e) = atomic_write_file(&nar_dst, &artifact.compressed_nar) {
-                    guard.finish_err(&e);
-                    return Err(e);
+                // Commit NAR strictly before `.narinfo` (atomic rename + atomic `.narinfo` write)
+                let nar_dst = target.root.join(&nar_info.url);
+                if let Err(e) = std::fs::rename(&tmp_nar, &nar_dst) {
+                    let msg = format!("failed committing '{}': {e}", nar_dst.display());
+                    guard.finish_err(&msg);
+                    return Err(msg);
                 }
-                let narinfo_body = format_narinfo(&artifact.nar_info);
+                cleanup.disarm();
+
+                let narinfo_body = format_narinfo(&nar_info);
                 if let Err(e) = atomic_write_file(narinfo_dst, narinfo_body.as_bytes()) {
                     guard.finish_err(&e);
                     return Err(e);
