@@ -3763,14 +3763,38 @@ Sig: mycache.example.org-1:AAAA==
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             attempts_srv.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            // Drain the complete HTTP request (headers + Content-Length body) before
+            // closing so macOS/BSD TCP does not emit a TCP RST that wipes out the 400
+            // response in curl's receive buffer.
+            let mut header_buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !header_buf.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).is_err() {
+                    break;
+                }
+                header_buf.push(byte[0]);
+            }
+            let header_str = String::from_utf8_lossy(&header_buf);
+            let mut content_len = 0usize;
+            for line in header_str.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = stream.read_exact(&mut body);
+            }
             let xml = "<Error><Code>InvalidRequest</Code><Message>Rejected by R2</Message></Error>";
             let resp = format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
                 xml.len()
             );
             let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         });
 
         let s3 = S3Target {
