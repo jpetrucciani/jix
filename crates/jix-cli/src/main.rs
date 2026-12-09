@@ -44,7 +44,8 @@ use jix_syntax::parse;
 use jix_value::Value;
 use jix_vm::{
     JixConfig, Vm, build_derivation_with_store, build_derivations_with_store, diff_derivations,
-    eval_installable, format_flake_show, inspect_flake_metadata, parse_installable,
+    dry_run_derivations_with_store, eval_installable, format_flake_show, inspect_flake_metadata,
+    parse_installable,
 };
 
 #[derive(Parser)]
@@ -61,6 +62,10 @@ struct Cli {
     /// Allow impure evaluation (accepted for Nix CLI drop-in compatibility)
     #[arg(long, global = true)]
     impure: bool,
+
+    /// Do not write `flake.lock` (accepted for Nix CLI drop-in compatibility; `jix eval`/`build` never mutate lockfiles)
+    #[arg(long, global = true)]
+    no_write_lock_file: bool,
 
     /// Show full unfiltered Nix evaluation stack traces on errors
     #[arg(long, global = true)]
@@ -96,6 +101,10 @@ enum Commands {
         /// Evaluate an inline Nix expression
         #[arg(short = 'E', long)]
         expr: Option<String>,
+
+        /// Apply a Nix function expression to the evaluated result (e.g. `--apply builtins.attrNames`)
+        #[arg(long, value_name = "EXPR")]
+        apply: Option<String>,
 
         /// Recursively force lists and attribute sets
         #[arg(long)]
@@ -166,6 +175,18 @@ enum Commands {
         /// Print the realized store output path(s) to stdout
         #[arg(long)]
         print_out_paths: bool,
+
+        /// Keep going in case of failed builds (forwards `keepGoing = true` to `nix-daemon`)
+        #[arg(short = 'k', long)]
+        keep_going: bool,
+
+        /// Show what would be built or fetched without actually building anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Print full build logs to stderr while building (like `nix build -L`)
+        #[arg(short = 'L', long)]
+        print_build_logs: bool,
 
         /// Print evaluation & build timing statistics to stderr
         #[arg(long)]
@@ -1643,6 +1664,7 @@ fn main() -> ExitCode {
         Commands::Eval {
             target,
             expr,
+            apply,
             strict,
             json,
             raw,
@@ -1655,14 +1677,20 @@ fn main() -> ExitCode {
             include,
         } => {
             let t0 = std::time::Instant::now();
-            let cfg = JixConfig::load();
+            let mut cfg = JixConfig::load();
+            for [k, v] in cli_options.as_chunks::<2>().0 {
+                cfg.apply_option(k, v);
+            }
             let use_cache = (cache || cfg.enable_cache) && !debugger;
-            let use_daemon =
-                (daemon || cfg.use_daemon) && !profile && flamegraph.is_none() && !debugger;
+            let use_daemon = (daemon || cfg.use_daemon)
+                && apply.is_none()
+                && !profile
+                && flamegraph.is_none()
+                && !debugger;
 
             // Persistent lock-free L2 eval cache (~1 ms, zero writes!)
             let cache_handle = if use_cache {
-                let target_id = if let Some(ref e) = expr {
+                let mut target_id = if let Some(ref e) = expr {
                     format!("expr:{e}")
                 } else if let Some(ref t) = target {
                     if parse_installable(t).is_some() {
@@ -1677,6 +1705,10 @@ fn main() -> ExitCode {
                     let canon = p.canonicalize().unwrap_or(p);
                     format!("file:{}", canon.display())
                 };
+                if let Some(ref ap) = apply {
+                    target_id.push_str("|apply=");
+                    target_id.push_str(ap);
+                }
                 let key = EvalCache::make_key(&target_id, strict, json, raw);
                 if let Ok(db) = EvalCache::open(&cache_db_path(&cfg)) {
                     if let Ok(Some(hit)) = db.lookup(&key) {
@@ -1778,7 +1810,15 @@ fn main() -> ExitCode {
             } else {
                 vm.eval_file(Path::new("default.nix"))
             }
-            .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs));
+            .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
+            .and_then(|v| {
+                if let Some(ref ap) = apply {
+                    let apply_fn = vm.eval_str(ap)?;
+                    vm.apply_value(apply_fn, v)
+                } else {
+                    Ok(v)
+                }
+            });
 
             let val = match val_res {
                 Ok(v) => v,
@@ -1854,12 +1894,21 @@ fn main() -> ExitCode {
             no_link,
             out_link,
             print_out_paths,
+            keep_going,
+            dry_run,
+            print_build_logs,
             stats,
             cache,
             include,
         } => {
             let t0 = std::time::Instant::now();
-            let cfg = JixConfig::load();
+            let mut cfg = JixConfig::load();
+            if keep_going {
+                cfg.keep_going = true;
+            }
+            if print_build_logs {
+                cfg.print_build_logs = true;
+            }
 
             // `jix build --dev [target]`: realize the entire devShell closure (tools, scripts,
             // propagated inputs, shellHook & env-var refs) into a single `<1ms` Nix store closure
@@ -1952,6 +2001,12 @@ fn main() -> ExitCode {
 
             let mut vm = Vm::new();
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
+            if keep_going {
+                vm.config.keep_going = true;
+            }
+            if print_build_logs {
+                vm.config.print_build_logs = true;
+            }
             if let Some(ref d) = db {
                 vm.attach_l15_cache(d);
             }
@@ -2039,6 +2094,29 @@ fn main() -> ExitCode {
                 vm.flush_l15_cache(&d);
             }
             let eval_elapsed = t0.elapsed();
+
+            if dry_run {
+                return match dry_run_derivations_with_store(&vm, &resolved_targets, store_override)
+                {
+                    Ok(missing) => {
+                        eprint!("{}", missing.format_summary(resolved_targets.len()));
+                        if print_out_paths {
+                            for (_, _, out_path) in &resolved_targets {
+                                println!("{out_path}");
+                            }
+                        }
+                        if stats {
+                            print_eval_stats(&vm, t0);
+                        }
+                        std::mem::forget(vm);
+                        ExitCode::SUCCESS
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
 
             match build_derivations_with_store(&vm, &resolved_targets, store_override, true) {
                 Ok(outcomes) => {
@@ -3994,6 +4072,59 @@ mod tests {
                 assert_eq!(targets, vec!["./result", "./result-1"]);
             }
             _ => panic!("expected Push multi-target"),
+        }
+
+        // Nix CLI drop-in flags: `--apply`, `--no-write-lock-file`, `--keep-going`, `--dry-run`, `-L/--print-build-logs`
+        let e_apply = Cli::try_parse_from([
+            "jix",
+            "eval",
+            "--json",
+            "--no-write-lock-file",
+            "--apply",
+            "builtins.attrNames",
+            ".#packages.x86_64-linux",
+        ])
+        .unwrap();
+        assert!(e_apply.no_write_lock_file);
+        match e_apply.command {
+            Commands::Eval {
+                json,
+                apply,
+                target,
+                ..
+            } => {
+                assert!(json);
+                assert_eq!(apply.as_deref(), Some("builtins.attrNames"));
+                assert_eq!(target.as_deref(), Some(".#packages.x86_64-linux"));
+            }
+            _ => panic!("expected Eval --apply"),
+        }
+        let b_flags = Cli::try_parse_from([
+            "jix",
+            "build",
+            "--keep-going",
+            "--dry-run",
+            "-L",
+            "--no-write-lock-file",
+            ".#a",
+            ".#b",
+        ])
+        .unwrap();
+        assert!(b_flags.no_write_lock_file);
+        match b_flags.command {
+            Commands::Build {
+                keep_going,
+                dry_run,
+                print_build_logs,
+                targets,
+                ..
+            } => {
+                assert!(keep_going);
+                assert!(dry_run);
+                assert!(print_build_logs);
+                assert_eq!(targets, vec![".#a", ".#b"]);
+            }
+            _ => panic!("expected Build compat flags"),
         }
 
         // `jix push --to cachix://...`

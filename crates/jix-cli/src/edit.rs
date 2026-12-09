@@ -299,7 +299,7 @@ where
                     }
                 }
             }
-        } else if let Ok(src) = resolve_flake_source(&vm, &inst.flake_ref, Span::default(), 0) {
+        } else if let Ok(src) = resolve_flake_source(&mut vm, &inst.flake_ref, Span::default(), 0) {
             let flake_nix = src.path.join("flake.nix");
             if flake_nix.exists() {
                 std::mem::forget(vm);

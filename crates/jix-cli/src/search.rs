@@ -764,8 +764,8 @@ where
     let resolved_path = if let Some(p) = fast_resolve_flake_path(flake_ref, &cfg) {
         p
     } else {
-        let probe_vm = Vm::new();
-        let res = match resolve_flake_source(&probe_vm, flake_ref, Span::default(), 0) {
+        let mut probe_vm = Vm::new();
+        let res = match resolve_flake_source(&mut probe_vm, flake_ref, Span::default(), 0) {
             Ok(info) => info.path,
             Err(e) => {
                 eprintln!("error: failed to resolve flake '{flake_ref}': {e}");

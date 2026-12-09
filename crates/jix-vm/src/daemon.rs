@@ -31,6 +31,7 @@ const WOP_ADD_INDIRECT_ROOT: u64 = 12;
 const WOP_SET_OPTIONS: u64 = 19;
 const WOP_COLLECT_GARBAGE: u64 = 20;
 const WOP_QUERY_PATH_INFO: u64 = 26;
+const WOP_QUERY_MISSING: u64 = 40;
 
 const STDERR_NEXT: u64 = 0x6f6c_6d67;
 const STDERR_READ: u64 = 0x6461_7461;
@@ -169,12 +170,72 @@ pub struct PathInfo {
     pub nar_size: u64,
 }
 
+/// Metadata returned by `nix-daemon` for `wopQueryMissing (40)` (used by `jix build --dry-run`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MissingPaths {
+    pub will_build: Vec<String>,
+    pub will_substitute: Vec<String>,
+    pub unknown: Vec<String>,
+    pub download_size: u64,
+    pub nar_size: u64,
+}
+
+impl MissingPaths {
+    /// Format an upstream-Nix-compatible `--dry-run` summary.
+    pub fn format_summary(&self, total_targets: usize) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        if self.will_build.is_empty() && self.will_substitute.is_empty() && self.unknown.is_empty()
+        {
+            let _ = writeln!(
+                out,
+                "✓ all {total_targets} target(s) are already in /nix/store"
+            );
+            return out;
+        }
+        if !self.will_build.is_empty() {
+            let _ = writeln!(
+                out,
+                "these {} derivation(s) will be built:",
+                self.will_build.len()
+            );
+            for p in &self.will_build {
+                let _ = writeln!(out, "  {p}");
+            }
+        }
+        if !self.will_substitute.is_empty() {
+            let _ = writeln!(
+                out,
+                "these {} path(s) will be fetched ({} download, {} unpacked):",
+                self.will_substitute.len(),
+                format_bytes(self.download_size),
+                format_bytes(self.nar_size),
+            );
+            for p in &self.will_substitute {
+                let _ = writeln!(out, "  {p}");
+            }
+        }
+        if !self.unknown.is_empty() {
+            let _ = writeln!(
+                out,
+                "don't know how to build these {} path(s):",
+                self.unknown.len()
+            );
+            for p in &self.unknown {
+                let _ = writeln!(out, "  {p}");
+            }
+        }
+        out
+    }
+}
+
 /// Transport-generic Nix daemon worker client (supports local Unix socket AND `ssh-ng://` stdio).
 pub struct NixDaemonClient {
     reader: BufReader<Box<dyn Read>>,
     writer: BufWriter<Box<dyn Write>>,
     child: Option<Child>,
     proto: u64,
+    print_build_logs: bool,
     pub daemon_nix_version: String,
 }
 
@@ -193,6 +254,7 @@ impl NixDaemonClient {
         let raw = override_uri.or(cfg.store.as_deref()).unwrap_or("daemon");
         let uri = StoreUri::parse(raw)?;
         let mut client = Self::connect_uri(&uri)?;
+        client.print_build_logs = cfg.print_build_logs;
         client.apply_config_options(cfg)?;
         Ok(client)
     }
@@ -281,6 +343,7 @@ impl NixDaemonClient {
             writer: BufWriter::new(writer),
             child,
             proto: TARGET_PROTOCOL,
+            print_build_logs: false,
             daemon_nix_version: String::new(),
         };
         client.handshake()?;
@@ -330,7 +393,12 @@ impl NixDaemonClient {
         if let Some(ref builders) = cfg.builders {
             overrides.push(("builders".to_owned(), builders.clone()));
         }
-        if overrides.is_empty() && cfg.max_jobs.is_none() && cfg.cores.is_none() {
+        if overrides.is_empty()
+            && cfg.max_jobs.is_none()
+            && cfg.cores.is_none()
+            && !cfg.keep_going
+            && !cfg.print_build_logs
+        {
             return Ok(());
         }
 
@@ -341,13 +409,13 @@ impl NixDaemonClient {
         // wopSetOptions (19) wire format (protocol >= 1.12)
         self.w_u64(WOP_SET_OPTIONS)?;
         self.w_u64(0)?; // keepFailed
-        self.w_u64(0)?; // keepGoing
+        self.w_u64(u64::from(cfg.keep_going))?; // keepGoing
         self.w_u64(0)?; // tryFallback
         self.w_u64(3)?; // verbosity (lvlInfo — preserves actBuild/actSubstitute progress)
         self.w_u64(cfg.max_jobs.unwrap_or(default_jobs))?; // maxBuildJobs (never 0 unless explicitly requested)
         self.w_u64(0)?; // maxSilentTime
         self.w_u64(1)?; // useBuildHook (obsolete)
-        self.w_u64(0)?; // verboseBuild
+        self.w_u64(u64::from(cfg.print_build_logs))?; // verboseBuild
         self.w_u64(0)?; // logType (obsolete)
         self.w_u64(0)?; // printBuildTrace (obsolete)
         self.w_u64(cfg.cores.unwrap_or(0))?; // buildCores (0 = all cores in Nix)
@@ -540,6 +608,27 @@ impl NixDaemonClient {
         Ok(())
     }
 
+    /// Query which derivations would be built and which store paths would be substituted
+    /// for `derived_paths` without building anything (`wopQueryMissing (40)`).
+    pub fn query_missing(&mut self, derived_paths: &[String]) -> Result<MissingPaths, String> {
+        self.w_u64(WOP_QUERY_MISSING)?;
+        self.w_strings(derived_paths)?;
+        self.flush()?;
+        self.process_stderr(false)?;
+        let will_build = self.r_strings()?;
+        let will_substitute = self.r_strings()?;
+        let unknown = self.r_strings()?;
+        let download_size = self.r_u64()?;
+        let nar_size = self.r_u64()?;
+        Ok(MissingPaths {
+            will_build,
+            will_substitute,
+            unknown,
+            download_size,
+            nar_size,
+        })
+    }
+
     /// Ensure a plain `/nix/store/<hash>-<name>` path is valid locally by substituting it
     /// directly from configured binary caches (`wopEnsurePath (10)` — zero Nix evaluation!).
     pub fn ensure_path(&mut self, store_path: &str, verbose: bool) -> Result<(), String> {
@@ -592,12 +681,13 @@ impl NixDaemonClient {
 
     fn process_stderr(&mut self, print_logs: bool) -> Result<(), String> {
         let is_tty = std::io::stderr().is_terminal();
-        let renderer = BuildProgressRenderer::new(
+        let mut renderer = BuildProgressRenderer::new(
             std::io::stderr(),
             print_logs,
             is_tty,
             detect_terminal_width(),
         );
+        renderer.print_build_logs = self.print_build_logs;
         let shared = std::sync::Mutex::new((renderer, false));
         let cv = std::sync::Condvar::new();
 
@@ -880,6 +970,7 @@ struct BuildProgressRenderer<W: Write> {
     writer: W,
     enabled: bool,
     is_tty: bool,
+    print_build_logs: bool,
     max_width: usize,
     started_at: Instant,
     active: Vec<ActiveTask>,
@@ -904,6 +995,7 @@ impl<W: Write> BuildProgressRenderer<W> {
             writer,
             enabled,
             is_tty,
+            print_build_logs: false,
             max_width: max_width.max(40),
             started_at: Instant::now(),
             active: Vec::new(),
@@ -1370,8 +1462,17 @@ impl<W: Write> BuildProgressRenderer<W> {
                         return;
                     }
                     if let Some(task) = self.active.iter_mut().find(|t| t.id == id) {
+                        let label = task.label.clone();
                         task.last_log = Some(clean.clone());
-                        if self.is_tty {
+                        if self.print_build_logs {
+                            if self.is_tty {
+                                self.clear_dashboard();
+                                let _ = writeln!(self.writer, "\x1b[2m{label}>\x1b[0m {clean}");
+                                self.render_dashboard();
+                            } else {
+                                let _ = writeln!(self.writer, "{label}> {clean}");
+                            }
+                        } else if self.is_tty {
                             self.render_dashboard();
                         } else {
                             let _ = writeln!(self.writer, "    │ {clean}");
@@ -1789,6 +1890,69 @@ pub fn build_derivations_with_store(
     }
 
     Ok(outcomes.into_iter().flatten().collect())
+}
+
+/// Upload any missing `.drv` / `inputSrcs` metadata for `targets` and query `nix-daemon`
+/// (`wopQueryMissing (40)`) for what would be built or substituted without building anything.
+pub fn dry_run_derivations_with_store(
+    vm: &Vm,
+    targets: &[(String, String, String)],
+    store_override: Option<&str>,
+) -> Result<MissingPaths, String> {
+    if targets.is_empty() {
+        return Ok(MissingPaths::default());
+    }
+    let mut client = NixDaemonClient::connect_configured(store_override, &vm.config)?;
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut derived_paths: Vec<String> = Vec::new();
+
+    fn ensure_drv_for_query(
+        vm: &Vm,
+        client: &mut NixDaemonClient,
+        drv_path: &str,
+        visited: &mut HashSet<String>,
+    ) -> Result<String, String> {
+        if !visited.insert(drv_path.to_owned()) {
+            return Ok(drv_path.to_owned());
+        }
+        if client.is_valid_path(drv_path)? {
+            return Ok(drv_path.to_owned());
+        }
+        let Some(pending) = vm.pending_drvs.get(drv_path) else {
+            return Err(format!(
+                "derivation '{drv_path}' is not in /nix/store and was not recorded by evaluator"
+            ));
+        };
+        for r in &pending.refs {
+            if let Some(tf) = vm.pending_text_files.get(r) {
+                if !client.is_valid_path(&tf.store_path)? {
+                    let _ = client.add_text_to_store(&tf.name, &tf.content, &tf.refs)?;
+                }
+            } else if let Some(sp) = vm.pending_store_paths.get(r)
+                && !client.is_valid_path(r)?
+            {
+                let _ =
+                    client.add_path_to_store(&sp.name, &sp.fs_path, sp.allowed_files.as_ref())?;
+            }
+        }
+        for child in &pending.input_drvs {
+            ensure_drv_for_query(vm, client, child, visited)?;
+        }
+        client.add_text_to_store(&pending.suffix, &pending.aterm, &pending.refs)
+    }
+
+    for (dp, out, exp) in targets {
+        if !exp.is_empty() && client.is_valid_path(exp)? {
+            continue;
+        }
+        let actual_drv = ensure_drv_for_query(vm, &mut client, dp, &mut visited)?;
+        derived_paths.push(format!("{actual_drv}!{out}"));
+    }
+
+    if derived_paths.is_empty() {
+        return Ok(MissingPaths::default());
+    }
+    client.query_missing(&derived_paths)
 }
 
 #[cfg(test)]
@@ -2303,5 +2467,72 @@ mod tests {
         drop(sent_bytes);
 
         assert!(client.is_valid_path(target).unwrap());
+    }
+
+    #[test]
+    fn mock_stdio_daemon_query_missing_wire_framing() {
+        use std::sync::{Arc, Mutex};
+
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let target = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-1.0.drv!out";
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&WORKER_MAGIC_2.to_le_bytes());
+        reply.extend_from_slice(&0x0123u64.to_le_bytes());
+        push_wire_str(&mut reply, "2.24.0");
+        reply.extend_from_slice(&1u64.to_le_bytes());
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+
+        // wopQueryMissing reply: STDERR_LAST + will_build + will_substitute + unknown + dl_size + nar_size
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+        reply.extend_from_slice(&1u64.to_le_bytes());
+        push_wire_str(
+            &mut reply,
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-1.0.drv",
+        );
+        reply.extend_from_slice(&1u64.to_le_bytes());
+        push_wire_str(
+            &mut reply,
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep-2.0",
+        );
+        reply.extend_from_slice(&0u64.to_le_bytes());
+        reply.extend_from_slice(&(2 * 1024 * 1024u64).to_le_bytes());
+        reply.extend_from_slice(&(8 * 1024 * 1024u64).to_le_bytes());
+
+        let sent = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut client = NixDaemonClient::from_streams(
+            Box::new(Cursor::new(reply)),
+            Box::new(SharedBuf(Arc::clone(&sent))),
+            None,
+        )
+        .unwrap();
+        let hs_len = sent.lock().unwrap().len();
+
+        let missing = client.query_missing(&[target.to_owned()]).unwrap();
+        assert_eq!(missing.will_build.len(), 1);
+        assert_eq!(missing.will_substitute.len(), 1);
+        assert!(missing.unknown.is_empty());
+        assert_eq!(missing.download_size, 2 * 1024 * 1024);
+        assert_eq!(missing.nar_size, 8 * 1024 * 1024);
+        let summary = missing.format_summary(1);
+        assert!(summary.contains("these 1 derivation(s) will be built:"));
+        assert!(
+            summary
+                .contains("these 1 path(s) will be fetched (2.0 MiB download, 8.0 MiB unpacked):")
+        );
+
+        let sent_bytes = sent.lock().unwrap();
+        let req_bytes = &sent_bytes[hs_len..];
+        let opcode = u64::from_le_bytes(req_bytes[..8].try_into().unwrap());
+        assert_eq!(opcode, WOP_QUERY_MISSING);
     }
 }

@@ -19,9 +19,9 @@ mod vm;
 pub use builtins::BuiltinId;
 pub use config::JixConfig;
 pub use daemon::{
-    BuildOutcome, GcAction, NixDaemonClient, PathInfo, PendingDrv, PendingStorePath,
+    BuildOutcome, GcAction, MissingPaths, NixDaemonClient, PathInfo, PendingDrv, PendingStorePath,
     PendingTextFile, StoreUri, build_derivation_via_daemon, build_derivation_with_store,
-    build_derivations_with_store,
+    build_derivations_with_store, dry_run_derivations_with_store,
 };
 pub use debug::DebugFrame;
 pub use drv_diff::{ParsedDrv, collect_drv_closure, diff_derivations, load_drv, parse_drv_aterm};

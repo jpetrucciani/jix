@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use jix_syntax::Span;
 use jix_value::{AttrEntry, Value, ValueTag};
@@ -19,6 +20,34 @@ use serde::Deserialize;
 use crate::error::{EvalError, RuntimeErrorKind};
 use crate::source::SourceId;
 use crate::vm::{Vm, detect_current_system};
+
+static NIXLESS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` when `JIX_NO_NIX` explicitly disables `/nix/store` lookups and `nix` subprocesses
+/// (useful for CI jobs without Nix installed and for testing Nix-less evaluation on NixOS).
+pub fn no_nix_mode() -> bool {
+    std::env::var("JIX_NO_NIX").is_ok_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn command_in_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(bin).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when a local `/nix/store` and `nix` CLI are available for `nix flake prefetch`.
+pub fn nix_store_usable() -> bool {
+    !no_nix_mode() && Path::new("/nix/store").is_dir() && command_in_path("nix")
+}
 
 /// Parsed Nix installable (`<flake-ref>#<attr-path>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,47 +181,646 @@ enum LockInputRef {
 struct LockedSpec {
     #[serde(rename = "type")]
     kind: String,
+    host: Option<String>,
     path: Option<String>,
     owner: Option<String>,
     repo: Option<String>,
     rev: Option<String>,
     url: Option<String>,
     dir: Option<String>,
+    #[serde(default)]
+    submodules: Option<bool>,
     #[serde(rename = "narHash")]
     nar_hash: Option<String>,
     #[serde(rename = "lastModified")]
     last_modified: Option<i64>,
 }
 
+fn percent_encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn url_looks_like_zip(url: &str, archive_path: &Path) -> bool {
+    let base = url.split('?').next().unwrap_or(url);
+    if base.to_ascii_lowercase().ends_with(".zip") {
+        return true;
+    }
+    if let Ok(mut f) = std::fs::File::open(archive_path) {
+        use std::io::Read;
+        let mut magic = [0u8; 4];
+        if f.read_exact(&mut magic).is_ok() && magic == *b"PK\x03\x04" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find the unpacked tree root inside `extract_dir`: if `extract_dir` contains a single
+/// top-level directory (standard GitHub/GitLab/tarball layout), return that directory;
+/// otherwise return `extract_dir` itself.
+fn find_unpacked_root(extract_dir: &Path) -> std::io::Result<PathBuf> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(extract_dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        if fname == "pax_global_header" {
+            continue;
+        }
+        entries.push(entry);
+    }
+    if entries.len() == 1 && entries[0].file_type()?.is_dir() {
+        Ok(entries[0].path())
+    } else {
+        Ok(extract_dir.to_path_buf())
+    }
+}
+
+/// Download a tarball/zip via `curl`, unpack it, verify its SHA-256 NAR hash (when pinned),
+/// store it atomically in `<cache_dir>/flake-sources/<store_basename>`, and register a
+/// virtual `/nix/store/<store_basename>` mount on `vm`.
+fn fetch_and_unpack_archive_to_virtual_store(
+    vm: &mut Vm,
+    url: &str,
+    auth_header: Option<&str>,
+    store_name: &str,
+    expected_sha256_hex: Option<&str>,
+    span: Span,
+    source_id: SourceId,
+) -> Result<(String, String), EvalError> {
+    let sources_dir = vm.config.flake_sources_dir();
+    std::fs::create_dir_all(&sources_dir).map_err(|e| {
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!(
+                "cannot create flake source cache directory '{}': {e}",
+                sources_dir.display()
+            ),
+            source_id,
+            span,
+        )
+    })?;
+
+    // Fast cache check if expected hash is already known!
+    if let Some(exp_hex) = expected_sha256_hex {
+        let store_path =
+            crate::builtins::make_store_path("/nix/store", "source", exp_hex, store_name);
+        if let Some(base) = store_path.strip_prefix("/nix/store/") {
+            let cached = sources_dir.join(base);
+            if cached.exists() {
+                vm.mount_virtual_store_path(store_path.clone(), cached, Some(exp_hex.to_owned()));
+                return Ok((store_path, exp_hex.to_owned()));
+            }
+        }
+    }
+
+    let seq = NIXLESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = sources_dir.join(format!(".tmp-{}-{seq}", std::process::id()));
+    let extract_dir = tmp_dir.join("extract");
+    let archive_path = tmp_dir.join("archive");
+    std::fs::create_dir_all(&extract_dir).map_err(|e| {
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("cannot create temp dir '{}': {e}", extract_dir.display()),
+            source_id,
+            span,
+        )
+    })?;
+
+    let cleanup = |dir: &Path| {
+        let _ = std::fs::remove_dir_all(dir);
+    };
+
+    let mut curl = Command::new("curl");
+    curl.args([
+        "-fsSL",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "1",
+        "-H",
+        concat!("User-Agent: jix/", env!("CARGO_PKG_VERSION")),
+    ]);
+    if let Some(hdr) = auth_header {
+        curl.arg("-H").arg(hdr);
+    }
+    curl.arg("-o").arg(&archive_path).arg(url);
+
+    let curl_out = curl.output().map_err(|e| {
+        cleanup(&tmp_dir);
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("failed to invoke `curl` to fetch '{url}': {e}"),
+            source_id,
+            span,
+        )
+    })?;
+    if !curl_out.status.success() {
+        let stderr = String::from_utf8_lossy(&curl_out.stderr);
+        cleanup(&tmp_dir);
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("failed to download '{url}': {}", stderr.trim()),
+            source_id,
+            span,
+        ));
+    }
+
+    let unpack_out = if url_looks_like_zip(url, &archive_path) {
+        Command::new("unzip")
+            .arg("-q")
+            .arg(&archive_path)
+            .arg("-d")
+            .arg(&extract_dir)
+            .output()
+    } else {
+        Command::new("tar")
+            .arg("-xf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&extract_dir)
+            .output()
+    }
+    .map_err(|e| {
+        cleanup(&tmp_dir);
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("failed to unpack archive from '{url}': {e}"),
+            source_id,
+            span,
+        )
+    })?;
+    if !unpack_out.status.success() {
+        let stderr = String::from_utf8_lossy(&unpack_out.stderr);
+        cleanup(&tmp_dir);
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("failed to extract archive from '{url}': {}", stderr.trim()),
+            source_id,
+            span,
+        ));
+    }
+
+    let unpacked_root = find_unpacked_root(&extract_dir).map_err(|e| {
+        cleanup(&tmp_dir);
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("failed to inspect unpacked archive from '{url}': {e}"),
+            source_id,
+            span,
+        )
+    })?;
+
+    let actual_hex = crate::nar::nar_sha256_hex_filtered(&unpacked_root, None).map_err(|e| {
+        cleanup(&tmp_dir);
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("failed to hash unpacked source from '{url}': {e}"),
+            source_id,
+            span,
+        )
+    })?;
+
+    if let Some(exp_hex) = expected_sha256_hex
+        && actual_hex != exp_hex
+    {
+        cleanup(&tmp_dir);
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::Other,
+            format!(
+                "NAR hash mismatch for '{url}': expected sha256:{exp_hex}, got sha256:{actual_hex}"
+            ),
+            source_id,
+            span,
+        ));
+    }
+
+    let store_path =
+        crate::builtins::make_store_path("/nix/store", "source", &actual_hex, store_name);
+    let base_name = store_path
+        .strip_prefix("/nix/store/")
+        .unwrap_or(&store_path);
+    let final_dir = sources_dir.join(base_name);
+
+    if !final_dir.exists()
+        && let Err(e) = std::fs::rename(&unpacked_root, &final_dir)
+        && !final_dir.exists()
+    {
+        cleanup(&tmp_dir);
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!(
+                "failed to commit unpacked source to '{}': {e}",
+                final_dir.display()
+            ),
+            source_id,
+            span,
+        ));
+    }
+    cleanup(&tmp_dir);
+
+    vm.mount_virtual_store_path(store_path.clone(), final_dir, Some(actual_hex.clone()));
+    Ok((store_path, actual_hex))
+}
+
+/// Shallow-clone a locked `git` flake input via `git`, strip `.git`, verify its NAR hash,
+/// commit to `<cache_dir>/flake-sources/`, and mount virtually at `/nix/store/<hash>-source`.
+fn fetch_git_to_virtual_store(
+    vm: &mut Vm,
+    url: &str,
+    rev: &str,
+    submodules: bool,
+    expected_sha256_hex: Option<&str>,
+    span: Span,
+    source_id: SourceId,
+) -> Result<(String, String), EvalError> {
+    let sources_dir = vm.config.flake_sources_dir();
+    std::fs::create_dir_all(&sources_dir).map_err(|e| {
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!(
+                "cannot create flake source cache directory '{}': {e}",
+                sources_dir.display()
+            ),
+            source_id,
+            span,
+        )
+    })?;
+
+    let seq = NIXLESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = sources_dir.join(format!(".tmp-git-{}-{seq}", std::process::id()));
+    let repo_dir = tmp_dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).map_err(|e| {
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("cannot create temp git dir '{}': {e}", repo_dir.display()),
+            source_id,
+            span,
+        )
+    })?;
+    let cleanup = |dir: &Path| {
+        let _ = std::fs::remove_dir_all(dir);
+    };
+
+    let run_git = |args: &[&str]| -> Result<(), EvalError> {
+        let out = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .map_err(|e| {
+                EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("failed to invoke `git` for '{url}': {e}"),
+                    source_id,
+                    span,
+                )
+            })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!(
+                    "`git {}` failed for '{url}': {}",
+                    args.join(" "),
+                    stderr.trim()
+                ),
+                source_id,
+                span,
+            ));
+        }
+        Ok(())
+    };
+
+    if let Err(e) = run_git(&["init", "-q"])
+        .and_then(|()| run_git(&["fetch", "-q", "--depth", "1", url, rev]))
+        .and_then(|()| run_git(&["checkout", "-q", "FETCH_HEAD"]))
+        .and_then(|()| {
+            if submodules {
+                run_git(&[
+                    "submodule",
+                    "update",
+                    "--init",
+                    "--recursive",
+                    "--depth",
+                    "1",
+                ])
+            } else {
+                Ok(())
+            }
+        })
+    {
+        cleanup(&tmp_dir);
+        return Err(e);
+    }
+
+    let _ = std::fs::remove_dir_all(repo_dir.join(".git"));
+    let actual_hex = crate::nar::nar_sha256_hex_filtered(&repo_dir, None).map_err(|e| {
+        cleanup(&tmp_dir);
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("failed to hash git checkout from '{url}': {e}"),
+            source_id,
+            span,
+        )
+    })?;
+
+    if let Some(exp_hex) = expected_sha256_hex
+        && actual_hex != exp_hex
+    {
+        cleanup(&tmp_dir);
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::Other,
+            format!(
+                "NAR hash mismatch for git '{url}' ({rev}): expected sha256:{exp_hex}, got sha256:{actual_hex}"
+            ),
+            source_id,
+            span,
+        ));
+    }
+
+    let store_path =
+        crate::builtins::make_store_path("/nix/store", "source", &actual_hex, "source");
+    let base_name = store_path
+        .strip_prefix("/nix/store/")
+        .unwrap_or(&store_path);
+    let final_dir = sources_dir.join(base_name);
+
+    if !final_dir.exists()
+        && let Err(e) = std::fs::rename(&repo_dir, &final_dir)
+        && !final_dir.exists()
+    {
+        cleanup(&tmp_dir);
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!(
+                "failed to commit git checkout to '{}': {e}",
+                final_dir.display()
+            ),
+            source_id,
+            span,
+        ));
+    }
+    cleanup(&tmp_dir);
+
+    vm.mount_virtual_store_path(store_path.clone(), final_dir, Some(actual_hex.clone()));
+    Ok((store_path, actual_hex))
+}
+
+/// Public helper for `builtins.fetchTarball` Nix-less fallback (`exec_builtin.rs`).
+pub(crate) fn fetch_tarball_nixless(
+    vm: &mut Vm,
+    url: &str,
+    name: &str,
+    expected_sha256_hex: Option<&str>,
+    span: Span,
+    source_id: SourceId,
+) -> Result<String, EvalError> {
+    let (store_path, _hex) = fetch_and_unpack_archive_to_virtual_store(
+        vm,
+        url,
+        None,
+        name,
+        expected_sha256_hex,
+        span,
+        source_id,
+    )?;
+    Ok(store_path)
+}
+
 impl LockedSpec {
-    /// Fast zero-subprocess lookup for locked flake inputs already present in `/nix/store`.
-    /// Computes `/nix/store/<nix32-hash>-source` directly from `narHash` (matching Nix's
-    /// content-addressed `"source"` fixed-output store path formula).
-    fn try_resolve_local_store_path(&self) -> Option<FlakeSourceInfo> {
+    fn expected_store_path_and_hex(&self) -> Option<(String, String)> {
         let nar_hash = self.nar_hash.as_deref()?;
         let (algo, hex) = crate::nar::normalize_fod_hash(nar_hash, None).ok()?;
         if algo != "sha256" {
             return None;
         }
         let store_path = crate::builtins::make_store_path("/nix/store", "source", &hex, "source");
-        let base = PathBuf::from(&store_path);
-        if !base.exists() {
-            return None;
-        }
-        let path = match &self.dir {
-            Some(sub) if !sub.is_empty() => base.join(sub),
-            _ => base,
+        Some((store_path, hex))
+    }
+
+    /// Fast zero-subprocess lookup for locked flake inputs already present in `/nix/store`
+    /// or previously fetched into `<cache_dir>/flake-sources/` (Nix-less cache).
+    fn try_resolve_local_or_cached(&self, vm: &mut Vm) -> Option<FlakeSourceInfo> {
+        let (store_path, hex) = self.expected_store_path_and_hex()?;
+        let nar_hash = self.nar_hash.clone();
+        let logical_base = PathBuf::from(&store_path);
+        let logical_path = match &self.dir {
+            Some(sub) if !sub.is_empty() => logical_base.join(sub),
+            _ => logical_base.clone(),
         };
-        if !path.exists() {
-            return None;
+
+        // Tier 0: native `/nix/store/<hash>-source` (unless `JIX_NO_NIX=1` forces Nix-less mode).
+        if !no_nix_mode() && logical_base.exists() && logical_path.exists() {
+            return Some(FlakeSourceInfo {
+                path: logical_path,
+                original_ref: self.to_flake_url().unwrap_or_default(),
+                rev: self.rev.clone(),
+                nar_hash,
+                last_modified: self.last_modified.unwrap_or(0),
+            });
         }
-        Some(FlakeSourceInfo {
-            path,
+
+        // Tier 1: Nix-less `<cache_dir>/flake-sources/<hash>-source` virtual store mount.
+        let base_name = store_path.strip_prefix("/nix/store/")?;
+        let cached_host = vm.config.flake_sources_dir().join(base_name);
+        let host_check = match &self.dir {
+            Some(sub) if !sub.is_empty() => cached_host.join(sub),
+            _ => cached_host.clone(),
+        };
+        if cached_host.exists() && host_check.exists() {
+            vm.mount_virtual_store_path(store_path, cached_host, Some(hex));
+            return Some(FlakeSourceInfo {
+                path: logical_path,
+                original_ref: self.to_flake_url().unwrap_or_default(),
+                rev: self.rev.clone(),
+                nar_hash,
+                last_modified: self.last_modified.unwrap_or(0),
+            });
+        }
+
+        None
+    }
+
+    /// Fetch a locked flake input directly without requiring Nix or `/nix/store`:
+    /// downloads via `curl` + `tar` (or shallow `git`), verifies `locked.narHash` with
+    /// pure-Rust NAR hashing, stores atomically in `<cache_dir>/flake-sources/`, and mounts
+    /// virtually at `/nix/store/<hash>-source` so all `.drv` hashes match Nix bit-for-bit.
+    fn fetch_nixless(
+        &self,
+        vm: &mut Vm,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Option<FlakeSourceInfo>, EvalError> {
+        let expected_hex = self.expected_store_path_and_hex().map(|(_, h)| h);
+        let store_path = match self.kind.as_str() {
+            "github" => {
+                let Some(owner) = self.owner.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(repo) = self.repo.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(rev) = self.rev.as_deref() else {
+                    return Ok(None);
+                };
+                let host = self.host.as_deref().unwrap_or("github.com");
+                let archive_url = format!("https://{host}/{owner}/{repo}/archive/{rev}.tar.gz");
+                if let Some(tok) = vm.config.access_token_for_host(host) {
+                    let api_url = if host.eq_ignore_ascii_case("github.com") {
+                        format!("https://api.github.com/repos/{owner}/{repo}/tarball/{rev}")
+                    } else {
+                        format!("https://{host}/api/v3/repos/{owner}/{repo}/tarball/{rev}")
+                    };
+                    let hdr = format!("Authorization: Bearer {tok}");
+                    match fetch_and_unpack_archive_to_virtual_store(
+                        vm,
+                        &api_url,
+                        Some(&hdr),
+                        "source",
+                        expected_hex.as_deref(),
+                        span,
+                        source_id,
+                    ) {
+                        Ok((sp, _)) => sp,
+                        Err(_) => {
+                            fetch_and_unpack_archive_to_virtual_store(
+                                vm,
+                                &archive_url,
+                                None,
+                                "source",
+                                expected_hex.as_deref(),
+                                span,
+                                source_id,
+                            )?
+                            .0
+                        }
+                    }
+                } else {
+                    fetch_and_unpack_archive_to_virtual_store(
+                        vm,
+                        &archive_url,
+                        None,
+                        "source",
+                        expected_hex.as_deref(),
+                        span,
+                        source_id,
+                    )?
+                    .0
+                }
+            }
+            "gitlab" => {
+                let Some(owner) = self.owner.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(repo) = self.repo.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(rev) = self.rev.as_deref() else {
+                    return Ok(None);
+                };
+                let host = self.host.as_deref().unwrap_or("gitlab.com");
+                let proj = format!(
+                    "{}%2F{}",
+                    percent_encode_path_segment(owner),
+                    percent_encode_path_segment(repo)
+                );
+                let url = format!(
+                    "https://{host}/api/v4/projects/{proj}/repository/archive.tar.gz?sha={rev}"
+                );
+                let hdr = vm
+                    .config
+                    .access_token_for_host(host)
+                    .map(|t| format!("PRIVATE-TOKEN: {t}"));
+                fetch_and_unpack_archive_to_virtual_store(
+                    vm,
+                    &url,
+                    hdr.as_deref(),
+                    "source",
+                    expected_hex.as_deref(),
+                    span,
+                    source_id,
+                )?
+                .0
+            }
+            "sourcehut" => {
+                let Some(owner) = self.owner.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(repo) = self.repo.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(rev) = self.rev.as_deref() else {
+                    return Ok(None);
+                };
+                let host = self.host.as_deref().unwrap_or("git.sr.ht");
+                let url = format!("https://{host}/{owner}/{repo}/archive/{rev}.tar.gz");
+                fetch_and_unpack_archive_to_virtual_store(
+                    vm,
+                    &url,
+                    None,
+                    "source",
+                    expected_hex.as_deref(),
+                    span,
+                    source_id,
+                )?
+                .0
+            }
+            "tarball" => {
+                let Some(url) = self.url.as_deref() else {
+                    return Ok(None);
+                };
+                fetch_and_unpack_archive_to_virtual_store(
+                    vm,
+                    url,
+                    None,
+                    "source",
+                    expected_hex.as_deref(),
+                    span,
+                    source_id,
+                )?
+                .0
+            }
+            "git" => {
+                let Some(url) = self.url.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(rev) = self.rev.as_deref() else {
+                    return Ok(None);
+                };
+                fetch_git_to_virtual_store(
+                    vm,
+                    url,
+                    rev,
+                    self.submodules.unwrap_or(false),
+                    expected_hex.as_deref(),
+                    span,
+                    source_id,
+                )?
+                .0
+            }
+            _ => return Ok(None),
+        };
+
+        let logical_base = PathBuf::from(&store_path);
+        let logical_path = match &self.dir {
+            Some(sub) if !sub.is_empty() => logical_base.join(sub),
+            _ => logical_base,
+        };
+        Ok(Some(FlakeSourceInfo {
+            path: logical_path,
             original_ref: self.to_flake_url().unwrap_or_default(),
             rev: self.rev.clone(),
-            nar_hash: Some(nar_hash.to_owned()),
+            nar_hash: self.nar_hash.clone(),
             last_modified: self.last_modified.unwrap_or(0),
-        })
+        }))
     }
 
     fn to_flake_url(&self) -> Option<String> {
@@ -216,6 +844,15 @@ impl LockedSpec {
                     Some(format!("gitlab:{owner}/{repo}"))
                 }
             }
+            "sourcehut" => {
+                let owner = self.owner.as_deref()?;
+                let repo = self.repo.as_deref()?;
+                if let Some(rev) = &self.rev {
+                    Some(format!("sourcehut:{owner}/{repo}/{rev}"))
+                } else {
+                    Some(format!("sourcehut:{owner}/{repo}"))
+                }
+            }
             "git" => {
                 let url = self.url.as_deref()?;
                 if let Some(rev) = &self.rev {
@@ -230,9 +867,77 @@ impl LockedSpec {
     }
 }
 
+/// Parse a direct remote flake ref (`github:owner/repo/ref`, `gitlab:...`, `sourcehut:...`,
+/// `https://...`) into a synthetic `LockedSpec` so `jix eval github:owner/repo/rev#...`
+/// also works without Nix installed!
+fn parse_direct_remote_ref_for_nixless(raw_ref: &str) -> Option<LockedSpec> {
+    let (base, query) = raw_ref.split_once('?').unwrap_or((raw_ref, ""));
+    let mut dir = None;
+    let mut host = None;
+    let mut rev_q = None;
+    let mut ref_q = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "dir" if !v.is_empty() => dir = Some(v.to_owned()),
+                "host" if !v.is_empty() => host = Some(v.to_owned()),
+                "rev" if !v.is_empty() => rev_q = Some(v.to_owned()),
+                "ref" if !v.is_empty() => ref_q = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+    }
+
+    for kind in ["github", "gitlab", "sourcehut"] {
+        if let Some(rest) = base.strip_prefix(&format!("{kind}:")) {
+            let mut parts = rest.splitn(3, '/');
+            let owner = parts.next()?.to_owned();
+            let repo = parts.next()?.to_owned();
+            let rev = parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(rev_q)
+                .or(ref_q)
+                .unwrap_or_else(|| "HEAD".to_owned());
+            return Some(LockedSpec {
+                kind: kind.to_owned(),
+                host,
+                path: None,
+                owner: Some(owner),
+                repo: Some(repo),
+                rev: Some(rev),
+                url: None,
+                dir,
+                submodules: None,
+                nar_hash: None,
+                last_modified: None,
+            });
+        }
+    }
+
+    if base.starts_with("https://") || base.starts_with("http://") {
+        return Some(LockedSpec {
+            kind: "tarball".to_owned(),
+            host: None,
+            path: None,
+            owner: None,
+            repo: None,
+            rev: None,
+            url: Some(raw_ref.to_owned()),
+            dir,
+            submodules: None,
+            nar_hash: None,
+            last_modified: None,
+        });
+    }
+
+    None
+}
+
 /// Resolve a flake reference string into a local filesystem/store directory.
 pub fn resolve_flake_source(
-    vm: &Vm,
+    vm: &mut Vm,
     raw_ref: &str,
     span: Span,
     source_id: SourceId,
@@ -256,6 +961,7 @@ pub fn resolve_flake_source(
 
     // 2. Default `nixpkgs` resolution via `NIX_PATH`'s `nixpkgs=` entry!
     if base_ref == "nixpkgs"
+        && !no_nix_mode()
         && let Some(np) = vm.default_nixpkgs_path()
         && np.exists()
     {
@@ -277,9 +983,25 @@ pub fn resolve_flake_source(
     }
 
     // 4. Remote flake URL (`github:...`, `git+...`, etc.):
-    //    If it's `github:NixOS/nixpkgs` without a pinned rev and `NIX_PATH` has `nixpkgs=`,
-    //    we can only substitute if explicitly unlocked; otherwise use `nix flake prefetch --json`.
-    prefetch_flake_url(raw_ref, span, source_id)
+    //    If Nix is unavailable (or `JIX_NO_NIX=1`), fetch directly into the virtual store cache;
+    //    otherwise try `nix flake prefetch --json` and fall back to Nix-less fetch on failure.
+    if !nix_store_usable()
+        && let Some(spec) = parse_direct_remote_ref_for_nixless(trimmed)
+        && let Some(info) = spec.fetch_nixless(vm, span, source_id)?
+    {
+        return Ok(info);
+    }
+    match prefetch_flake_url(raw_ref, span, source_id) {
+        Ok(info) => Ok(info),
+        Err(nix_err) => {
+            if let Some(spec) = parse_direct_remote_ref_for_nixless(trimmed)
+                && let Ok(Some(info)) = spec.fetch_nixless(vm, span, source_id)
+            {
+                return Ok(info);
+            }
+            Err(nix_err)
+        }
+    }
 }
 
 fn resolve_local_dir(
@@ -531,9 +1253,34 @@ fn eval_locked_node(
         )
     })?;
 
-    // Fast path: resolve directly from `/nix/store/<narHash>-source` with ZERO subprocesses!
-    let mut info = if let Some(local) = locked.try_resolve_local_store_path() {
+    // Tier 0 & Tier 1: zero-subprocess lookup from `/nix/store/<narHash>-source` or
+    // `<cache_dir>/flake-sources/<narHash>-source` (virtual store mount).
+    let mut info = if let Some(local) = locked.try_resolve_local_or_cached(vm) {
         local
+    } else if locked.kind == "path" {
+        let p = locked.path.as_deref().ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::Other,
+                format!("flake.lock path node '{node_name}' is missing 'path'"),
+                source_id,
+                span,
+            )
+        })?;
+        resolve_local_dir(Path::new(p), &format!("path:{p}"), span, source_id)?
+    } else if !nix_store_usable() {
+        if let Some(fetched) = locked.fetch_nixless(vm, span, source_id)? {
+            fetched
+        } else {
+            return Err(EvalError::runtime(
+                RuntimeErrorKind::Other,
+                format!(
+                    "unsupported flake.lock input type '{}' for Nix-less evaluation of node '{node_name}'",
+                    locked.kind
+                ),
+                source_id,
+                span,
+            ));
+        }
     } else {
         let url = locked.to_flake_url().ok_or_else(|| {
             EvalError::runtime(
@@ -546,7 +1293,13 @@ fn eval_locked_node(
                 span,
             )
         })?;
-        resolve_flake_source(vm, &url, span, source_id)?
+        match resolve_flake_source(vm, &url, span, source_id) {
+            Ok(src) => src,
+            Err(nix_err) => match locked.fetch_nixless(vm, span, source_id) {
+                Ok(Some(src)) => src,
+                _ => return Err(nix_err),
+            },
+        }
     };
     if info.rev.is_none() {
         info.rev = locked.rev.clone();
@@ -608,8 +1361,8 @@ pub fn inspect_flake_metadata(vm: &mut Vm, flake_ref: &str) -> Result<FlakeMetad
 
     let mut inputs = Vec::new();
     let lock_path = info.path.join("flake.lock");
-    if lock_path.exists()
-        && let Ok(text) = std::fs::read_to_string(&lock_path)
+    if vm.vfs_path_exists(&lock_path)
+        && let Ok(text) = vm.vfs_read_to_string(&lock_path)
         && let Ok(lock) = serde_json::from_str::<FlakeLock>(&text)
         && let Some(root_node) = lock.nodes.get(&lock.root)
     {
@@ -618,8 +1371,12 @@ pub fn inspect_flake_metadata(vm: &mut Vm, flake_ref: &str) -> Result<FlakeMetad
                 && let Some(node) = lock.nodes.get(node_name)
                 && let Some(locked) = &node.locked
             {
-                if let Some(local) = locked.try_resolve_local_store_path() {
+                if let Some(local) = locked.try_resolve_local_or_cached(vm) {
                     inputs.push((name.clone(), local.path));
+                } else if !nix_store_usable()
+                    && let Ok(Some(src)) = locked.fetch_nixless(vm, span, 0)
+                {
+                    inputs.push((name.clone(), src.path));
                 } else if let Some(url) = locked.to_flake_url()
                     && let Ok(src) = resolve_flake_source(vm, &url, span, 0)
                 {
@@ -657,7 +1414,7 @@ fn eval_flake_dir_with_inputs(
     }
 
     let flake_nix = info.path.join("flake.nix");
-    if !flake_nix.exists() {
+    if !vm.vfs_path_exists(&flake_nix) {
         return Err(EvalError::runtime(
             RuntimeErrorKind::IoError,
             format!("'{}' does not contain a 'flake.nix'", info.path.display()),
@@ -687,7 +1444,7 @@ fn eval_flake_dir_with_inputs(
         inps
     } else {
         let lock_path = info.path.join("flake.lock");
-        if lock_path.exists() {
+        if vm.vfs_path_exists(&lock_path) {
             let text = vm.vfs_read_to_string(&lock_path).map_err(|e| {
                 EvalError::runtime(
                     RuntimeErrorKind::IoError,

@@ -53,14 +53,28 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
+            nix_system: x86_64-linux
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
+            is_musl: true
+          - target: aarch64-unknown-linux-musl
+            nix_system: aarch64-linux
             os: ubuntu-24.04-arm
+            is_musl: true
           - target: aarch64-apple-darwin
+            nix_system: aarch64-darwin
             os: macos-latest
+            is_musl: false
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        if: matrix.is_musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -75,12 +89,19 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          IS_MUSL: ${{ matrix.is_musl }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
           PGO_DIR="${RUNNER_TEMP}/jix-pgo-${TARGET}"
           rm -rf "${PGO_DIR}"
           mkdir -p "${PGO_DIR}"
-          RUSTFLAGS="-Cprofile-generate=${PGO_DIR}" \
+          EXTRA_FLAGS=""
+          if [[ "${IS_MUSL}" == "true" ]]; then
+            EXTRA_FLAGS="-C target-feature=+crt-static"
+          fi
+          RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-generate=${PGO_DIR}" \
             cargo build --release --locked --target "${TARGET}" -p jix-cli --features jit
 
       - name: Collect and merge PGO profiles (self-contained pure-Nix workload)
@@ -255,10 +276,17 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          IS_MUSL: ${{ matrix.is_musl }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
           PGO_DIR="${RUNNER_TEMP}/jix-pgo-${TARGET}"
-          RUSTFLAGS="-Cprofile-use=${PGO_DIR}/merged.profdata" \
+          EXTRA_FLAGS=""
+          if [[ "${IS_MUSL}" == "true" ]]; then
+            EXTRA_FLAGS="-C target-feature=+crt-static"
+          fi
+          RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-use=${PGO_DIR}/merged.profdata" \
             cargo build --release --locked --target "${TARGET}" -p jix-cli --features jit
 
       - name: Package release archive
@@ -266,6 +294,8 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
+          NIX_SYSTEM: ${{ matrix.nix_system }}
+          IS_MUSL: ${{ matrix.is_musl }}
         run: |
           set -euo pipefail
           BIN="target/${TARGET}/release/jix"
@@ -277,12 +307,22 @@ jobs:
             "${STAGE}/share/jix-direnv" \
             "${STAGE}/share/bash-completion/completions" \
             "${STAGE}/share/fish/vendor_completions.d" \
-            "${STAGE}/share/zsh/site-functions"
+            "${STAGE}/share/zsh/site-functions" \
+            "dist/static/${NIX_SYSTEM}"
 
           cp "${BIN}" "${STAGE}/bin/jix"
           chmod +x "${STAGE}/bin/jix"
           ln -s jix "${STAGE}/bin/jix-lsp"
           ln -s jix "${STAGE}/bin/jix-comma"
+
+          file "${STAGE}/bin/jix"
+          if [[ "${IS_MUSL}" == "true" ]]; then
+            if ldd "${STAGE}/bin/jix" 2>&1 | grep -q '=>'; then
+              echo "error: expected statically linked musl binary, got dynamic dependencies:" >&2
+              ldd "${STAGE}/bin/jix" >&2
+              exit 1
+            fi
+          fi
 
           "${STAGE}/bin/jix" --version
           "${STAGE}/bin/jix" direnv-rc > "${STAGE}/share/jix-direnv/direnvrc"
@@ -299,11 +339,27 @@ jobs:
           tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
           ls -lh "dist/${ARCHIVE}.tar.gz"
 
+          cp "${BIN}" "dist/static/${NIX_SYSTEM}/jix"
+          chmod +x "dist/static/${NIX_SYSTEM}/jix"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "dist/static/${NIX_SYSTEM}" && sha256sum jix > jix.sha256)
+          else
+            (cd "dist/static/${NIX_SYSTEM}" && shasum -a 256 jix > jix.sha256)
+          fi
+          cat "dist/static/${NIX_SYSTEM}/jix.sha256"
+
       - name: Upload release archive
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
           path: dist/jix-*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload static binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-${{ matrix.nix_system }}
+          path: dist/static/${{ matrix.nix_system }}
           if-no-files-found: error
 
   release:
@@ -320,12 +376,23 @@ jobs:
           pattern: release-*
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Download standalone static binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: static
+          pattern: static-*
+
+      - name: Stage standalone binaries and generate SHA256SUMS.txt
         shell: bash
         run: |
           set -euo pipefail
+          for sys in x86_64-linux aarch64-linux aarch64-darwin; do
+            cp "static/static-${sys}/jix" "artifacts/jix-${sys}"
+            chmod +x "artifacts/jix-${sys}"
+          done
           cd artifacts
-          sha256sum jix-*.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum jix-*.tar.gz jix-x86_64-linux jix-aarch64-linux jix-aarch64-darwin \
+            | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
@@ -368,4 +435,73 @@ jobs:
           generate_release_notes: false
           files: |
             artifacts/jix-*.tar.gz
+            artifacts/jix-x86_64-linux
+            artifacts/jix-aarch64-linux
+            artifacts/jix-aarch64-darwin
             artifacts/SHA256SUMS.txt
+
+  publish-static:
+    name: Publish static.g7c.us (R2)
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Download static binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: static
+          pattern: static-*
+
+      - name: Upload binaries and /latest to Cloudflare R2
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL || secrets.JFMT_ENDPOINT_URL }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID || secrets.JFMT_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY || secrets.JFMT_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET || vars.R2_BUCKET || 'gemologic-static' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ENDPOINT_URL}" || -z "${R2_ACCESS_KEY_ID}" || -z "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "Skipping static.g7c.us publish: R2 secrets (R2_ENDPOINT_URL / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY) are not configured."
+            exit 0
+          fi
+
+          export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+          export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+          export AWS_REGION=auto
+          export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+          export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+
+          for sys in x86_64-linux aarch64-linux aarch64-darwin; do
+            bin="static/static-${sys}/jix"
+            sha="static/static-${sys}/jix.sha256"
+            if [[ ! -s "${bin}" || ! -s "${sha}" ]]; then
+              echo "error: missing static binary artifact for ${sys}" >&2
+              ls -laR static >&2
+              exit 1
+            fi
+            echo "Uploading jix/${VERSION}/bin/${sys}/jix ..."
+            aws --endpoint-url "${R2_ENDPOINT_URL}" s3api put-object \
+              --bucket "${R2_BUCKET}" \
+              --key "jix/${VERSION}/bin/${sys}/jix" \
+              --body "${bin}" \
+              --content-type "application/octet-stream" \
+              --cache-control "public, max-age=31536000, immutable"
+            aws --endpoint-url "${R2_ENDPOINT_URL}" s3api put-object \
+              --bucket "${R2_BUCKET}" \
+              --key "jix/${VERSION}/bin/${sys}/jix.sha256" \
+              --body "${sha}" \
+              --content-type "text/plain; charset=utf-8" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+
+          # Flip jix/latest only after all platform binaries are uploaded
+          printf '%s' "${VERSION}" > latest.txt
+          aws --endpoint-url "${R2_ENDPOINT_URL}" s3api put-object \
+            --bucket "${R2_BUCKET}" \
+            --key "jix/latest" \
+            --body "latest.txt" \
+            --content-type "text/plain; charset=utf-8" \
+            --cache-control "public, max-age=60"
+          echo "Published jix ${VERSION} to https://static.g7c.us/jix/${VERSION}/bin/<system>/jix and /latest"

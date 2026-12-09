@@ -4,6 +4,33 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-08
+
+### Added
+
+- **Nix-less Locked-Flake Pure Evaluation** (`crates/jix-vm/src/flake.rs`, `crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-cache/src/lib.rs`, `crates/jix-vm/src/config.rs`):
+  - Evaluates locked flakes (`flake.lock`) and `builtins.fetchTarball` on bare Linux/macOS CI runners with **zero Nix installation** (no `nix` binary, no `/nix/store`, no `nix-daemon`, or explicitly forced via `JIX_NO_NIX=1`).
+  - Fetches locked `github`, `gitlab`, `sourcehut`, `tarball`, and `git` inputs via `curl` + `tar`/`unzip` (or shallow `git`), honoring `nix.conf` `access-tokens` / `GITHUB_TOKEN` / `GITLAB_TOKEN`, cryptographically verifies the unpacked tree's SHA-256 NAR hash against `flake.lock`'s `locked.narHash`, and stores sources atomically under `<cache_dir>/flake-sources/<hash>-source`.
+  - Registers virtual `/nix/store/<hash>-source` mounts in `Vm` so logical store paths, relative imports, `builtins.readDir`, `builtins.filterSource`, `builtins.unsafeGetAttrPos`, L1.5 bytecode/`readDir` caches, L2 validation, and every `.drv` hash remain **100% bit-for-bit identical** to native Nix.
+- **Static `musl` Linux Release Binaries & `static.g7c.us` R2 Publishing** (`.github/workflows/release.yml`):
+  - Builds PGO-optimized, fully statically linked (`+crt-static`, `mimalloc`, `--features jit`) Linux release binaries for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (verified with zero dynamic library dependencies) alongside `aarch64-apple-darwin`.
+  - Publishes raw binaries (`jix/<version>/bin/{x86_64-linux,aarch64-linux,aarch64-darwin}/jix` + `.sha256`) and atomic `jix/latest` pointer to Cloudflare R2 (`static.g7c.us`) when R2 secrets are configured.
+- **Drop-In Nix CLI Flags (`jix eval` & `jix build`)** (`crates/jix-cli/src/main.rs`, `crates/jix-vm/src/daemon.rs`, `crates/jix-vm/src/config.rs`):
+  - `jix eval --apply <EXPR>`: evaluates a Nix function expression and applies it to the evaluated value (included in L2 cache keys).
+  - Global `--no-write-lock-file`: accepted across `eval`, `build`, `develop`, `print-dev-env`, and `flake` subcommands for seamless drop-in compatibility with existing Nix scripts.
+  - `jix build -k` / `--keep-going`: forwards `keepGoing = true` to `nix-daemon` via `wopSetOptions (19)`.
+  - `jix build --dry-run`: implements native `wopQueryMissing (40)` and reports derivations to build and paths/sizes to fetch without building or writing `./result`.
+  - `jix build -L` / `--print-build-logs`: streams full `pkg> <line>` build logs to stderr alongside the live progress dashboard (`verboseBuild = 1`).
+
+### Fixed
+
+- **`builtins.fetchGit` String Context Parity** (`crates/jix-vm/src/exec_builtin.rs`):
+  - Attached `ContextElement::Plain` to `outPath` returned by `builtins.fetchGit` (matching `builtins.fetchTree` and upstream Nix), restoring 100% byte-for-byte `.drv` hash parity on `uv2nix` git-dependency derivations (e.g. `semble`).
+- **`builtins.unsafeGetAttrPos` on `builtins.listToAttrs`** (`crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/exec_builtin.rs`):
+  - Preserves each element's `value` source position on attrsets constructed via `builtins.listToAttrs` (`lib.mapAttrs'`, `lib.genAttrs`, etc.) using zero-alloc uniform provenance for homogeneous lists and a compact side table for mixed-origin lists, matching upstream Nix on `overlayDelta` / `overlay-diff`.
+- **Version-Scoped L2 Eval Cache & `--option enable-cache` Respect** (`crates/jix-cache/src/lib.rs`, `crates/jix-cli/src/main.rs`):
+  - Scoped `EvalCache::make_key` with `CARGO_PKG_VERSION` so upgrading `jix` automatically invalidates stale L2 entries from older evaluator versions, and applied `--option` overrides before checking `cfg.enable_cache` in `jix eval`.
+
 ## [0.2.2] - 2026-12-08
 
 ### Added

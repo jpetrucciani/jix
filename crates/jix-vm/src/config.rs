@@ -19,6 +19,8 @@ pub struct JixConfig {
     pub extra_substituters: Vec<String>,
     pub max_jobs: Option<u64>,
     pub cores: Option<u64>,
+    pub keep_going: bool,
+    pub print_build_logs: bool,
     pub builders: Option<String>,
     pub flake_registry: Option<String>,
     pub allow_import_from_derivation: bool,
@@ -45,6 +47,8 @@ impl Default for JixConfig {
             extra_substituters: Vec::new(),
             max_jobs: None,
             cores: None,
+            keep_going: false,
+            print_build_logs: false,
             builders: None,
             flake_registry: None,
             allow_import_from_derivation: true,
@@ -119,6 +123,8 @@ impl JixConfig {
             "store" => self.store = Some(v.to_owned()),
             "max-jobs" => self.max_jobs = v.parse().ok(),
             "cores" => self.cores = v.parse().ok(),
+            "keep-going" => self.keep_going = matches!(v, "true" | "1" | "yes"),
+            "print-build-logs" => self.print_build_logs = matches!(v, "true" | "1" | "yes"),
             "builders" => self.builders = Some(v.to_owned()),
             "default-nixpkgs" => self.default_nixpkgs = Some(PathBuf::from(v)),
             "comma-flake" => self.comma_flake = v.to_owned(),
@@ -146,6 +152,49 @@ impl JixConfig {
                 self.raw_nix_settings.insert(k.to_owned(), v.to_owned());
             }
         }
+    }
+
+    /// Return the directory where Nix-less fetched flake sources are stored (`<cache_dir>/flake-sources`).
+    pub fn flake_sources_dir(&self) -> PathBuf {
+        self.cache_dir
+            .clone()
+            .unwrap_or_else(jix_cache::EvalCache::default_cache_dir)
+            .join("flake-sources")
+    }
+
+    /// Look up an HTTP access token for `host` (e.g. `"github.com"`, `"gitlab.com"`) from
+    /// `nix.conf`'s `access-tokens` / `extra-access-tokens` settings or standard CI env vars.
+    pub fn access_token_for_host(&self, host: &str) -> Option<String> {
+        for key in ["extra-access-tokens", "access-tokens"] {
+            if let Some(val) = self.raw_nix_settings.get(key) {
+                for entry in val.split_whitespace() {
+                    if let Some((h, tok)) = entry.split_once('=')
+                        && h.eq_ignore_ascii_case(host)
+                        && !tok.is_empty()
+                    {
+                        return Some(tok.to_owned());
+                    }
+                }
+            }
+        }
+        if host.eq_ignore_ascii_case("github.com") {
+            for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+                if let Ok(tok) = std::env::var(var)
+                    && !tok.trim().is_empty()
+                {
+                    return Some(tok.trim().to_owned());
+                }
+            }
+        } else if host.eq_ignore_ascii_case("gitlab.com") {
+            for var in ["GITLAB_TOKEN", "CI_JOB_TOKEN"] {
+                if let Ok(tok) = std::env::var(var)
+                    && !tok.trim().is_empty()
+                {
+                    return Some(tok.trim().to_owned());
+                }
+            }
+        }
+        None
     }
 
     fn load_nix_conf_file(&mut self, path: &Path) {

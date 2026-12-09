@@ -184,6 +184,16 @@ impl TracedVfs {
             .or_insert_with(|| "immutable-store".to_owned());
     }
 
+    /// Record an existence check inside an immutable `/nix/store/` root (real or virtually mounted).
+    pub fn record_immutable_store_exists(&mut self, path: &Path, exists: bool) {
+        if exists && let Some(root) = immutable_store_root(path) {
+            self.exists_checks.entry(root).or_insert(true);
+        } else {
+            let key = path.to_string_lossy().into_owned();
+            self.exists_checks.entry(key).or_insert(exists);
+        }
+    }
+
     /// Build a `CacheEntry` from this VFS trace and the evaluated output string.
     pub fn into_entry(self, output: String) -> CacheEntry {
         CacheEntry {
@@ -212,6 +222,7 @@ pub struct CacheEntry {
 pub struct EvalCache {
     db_path: PathBuf,
     l2_dir: PathBuf,
+    flake_sources_dir: PathBuf,
     db: OnceLock<Result<Database, String>>,
 }
 
@@ -225,6 +236,7 @@ impl EvalCache {
         Ok(Self {
             db_path: path.to_path_buf(),
             l2_dir: parent.join("l2"),
+            flake_sources_dir: parent.join("flake-sources"),
             db: OnceLock::new(),
         })
     }
@@ -240,22 +252,48 @@ impl EvalCache {
         self.l2_dir.join(format!("{key}.json"))
     }
 
-    pub fn default_path() -> PathBuf {
-        if let Ok(dir) = std::env::var("JIX_CACHE_DIR") {
-            return PathBuf::from(dir).join("eval.redb");
+    pub fn default_cache_dir() -> PathBuf {
+        if let Ok(dir) = std::env::var("JIX_CACHE_DIR")
+            && !dir.trim().is_empty()
+        {
+            return PathBuf::from(dir.trim());
         }
-        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-            return PathBuf::from(xdg).join("jix/eval.redb");
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg.trim()).join("jix");
         }
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(".cache/jix/eval.redb");
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home.trim()).join(".cache/jix");
         }
-        PathBuf::from("/tmp/jix-cache/eval.redb")
+        PathBuf::from("/tmp/jix-cache")
     }
 
-    /// Compute a deterministic lookup key for an evaluation request.
+    pub fn default_path() -> PathBuf {
+        Self::default_cache_dir().join("eval.redb")
+    }
+
+    pub fn default_flake_sources_dir() -> PathBuf {
+        Self::default_cache_dir().join("flake-sources")
+    }
+
+    fn path_exists_with_virtual_store(&self, path_str: &str) -> bool {
+        if Path::new(path_str).exists() {
+            return true;
+        }
+        if let Some(rest) = path_str.strip_prefix("/nix/store/") {
+            return self.flake_sources_dir.join(rest).exists();
+        }
+        false
+    }
+
+    /// Compute a deterministic lookup key for an evaluation request (version-scoped so upgrading
+    /// `jix` automatically invalidates stale L2 entries from older evaluator versions).
     pub fn make_key(expr_or_path: &str, strict: bool, json: bool, raw: bool) -> String {
-        let payload = format!("v1|strict={strict}|json={json}|raw={raw}|{expr_or_path}");
+        let ver = env!("CARGO_PKG_VERSION");
+        let payload = format!("v2|{ver}|strict={strict}|json={json}|raw={raw}|{expr_or_path}");
         sha256_hex(payload.as_bytes())
     }
 
@@ -280,7 +318,7 @@ impl EvalCache {
         for (path_str, expected_hash) in &entry.file_deps {
             let p = Path::new(path_str);
             if path_str.starts_with("/nix/store/") {
-                if !p.exists() {
+                if !self.path_exists_with_virtual_store(path_str) {
                     return Ok(None);
                 }
             } else {
@@ -297,7 +335,7 @@ impl EvalCache {
         for (dir_str, expected_hash) in &entry.dir_deps {
             let p = Path::new(dir_str);
             if dir_str.starts_with("/nix/store/") {
-                if !p.exists() {
+                if !self.path_exists_with_virtual_store(dir_str) {
                     return Ok(None);
                 }
             } else {
@@ -313,7 +351,7 @@ impl EvalCache {
 
         // Validate existence checks
         for (path_str, expected_exists) in &entry.exists_deps {
-            if Path::new(path_str).exists() != *expected_exists {
+            if self.path_exists_with_virtual_store(path_str) != *expected_exists {
                 return Ok(None);
             }
         }
@@ -565,5 +603,45 @@ mod tests {
             immutable_store_root(Path::new("/nix/store/short-name")),
             None
         );
+    }
+
+    #[test]
+    fn l2_cache_validates_virtual_store_mounts_in_flake_sources_dir() {
+        let dir = std::env::temp_dir().join(format!("jix-l2-vstore-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fake_store_name = "00000000000000000000000000000000-source";
+        let host_root = dir.join("flake-sources").join(fake_store_name);
+        std::fs::create_dir_all(&host_root).unwrap();
+        std::fs::write(host_root.join("flake.nix"), "{ }\n").unwrap();
+
+        let cache = EvalCache::open(&dir.join("eval.redb")).unwrap();
+        let key = EvalCache::make_key("vstore-test", false, true, false);
+        let mut vfs = TracedVfs::new();
+        let logical = PathBuf::from(format!("/nix/store/{fake_store_name}/flake.nix"));
+        vfs.record_immutable_store_file(&logical);
+        vfs.record_immutable_store_dir(Path::new(&format!("/nix/store/{fake_store_name}")));
+        vfs.record_immutable_store_exists(&logical, true);
+        vfs.record_immutable_store_exists(
+            Path::new(&format!("/nix/store/{fake_store_name}/missing.nix")),
+            false,
+        );
+        cache
+            .commit(&key, &vfs.into_entry("{\"ok\":true}".to_owned()))
+            .unwrap();
+
+        assert_eq!(
+            cache.lookup(&key).unwrap(),
+            Some("{\"ok\":true}".to_owned()),
+            "L2 cache should validate virtual store roots under <cache_dir>/flake-sources/"
+        );
+
+        std::fs::remove_dir_all(&host_root).unwrap();
+        assert_eq!(
+            cache.lookup(&key).unwrap(),
+            None,
+            "L2 cache should invalidate once virtual store root is evicted"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

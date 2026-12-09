@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use jix_arena::{FxBuildHasher, FxHashMap, FxHashSet, StringId};
 use jix_ir::ParamSpec;
 use jix_syntax::Span;
-use jix_value::{AttrEntry, ContextElement, Value, ValueTag};
+use jix_value::{AttrEntry, AttrSetId, ContextElement, Value, ValueTag};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
@@ -894,6 +894,10 @@ impl Vm {
                 let name_sym = self.syms.name;
                 let value_sym = self.syms.value;
                 let mut entries = Vec::with_capacity(len);
+                let mut elem_origins: Vec<(StringId, AttrSetId)> = Vec::new();
+                let mut any_origin = false;
+                let mut uniform_origin: Option<(crate::vm::AttrSetOrigin, AttrSetId)> = None;
+                let mut is_uniform = true;
                 if len <= 16 {
                     for i in 0..len {
                         let item = self.heap.list(lid)[i];
@@ -919,6 +923,20 @@ impl Vm {
                             )
                         })?;
                         entries.push(AttrEntry { key, value: v_val });
+                        let orig = self.attrset_origin(aid);
+                        if !orig.is_none() {
+                            any_origin = true;
+                        }
+                        if is_uniform {
+                            match uniform_origin {
+                                None => uniform_origin = Some((orig, aid)),
+                                Some((first_orig, _)) if first_orig != orig => {
+                                    is_uniform = false;
+                                }
+                                _ => {}
+                            }
+                        }
+                        elem_origins.push((key, aid));
                     }
                 } else {
                     let mut seen = FxHashSet::with_capacity_and_hasher(len, FxBuildHasher);
@@ -947,9 +965,40 @@ impl Vm {
                             )
                         })?;
                         entries.push(AttrEntry { key, value: v_val });
+                        let orig = self.attrset_origin(aid);
+                        if !orig.is_none() {
+                            any_origin = true;
+                        }
+                        if is_uniform {
+                            match uniform_origin {
+                                None => uniform_origin = Some((orig, aid)),
+                                Some((first_orig, _)) if first_orig != orig => {
+                                    is_uniform = false;
+                                }
+                                _ => {}
+                            }
+                        }
+                        elem_origins.push((key, aid));
                     }
                 }
-                Ok(Value::attrset(self.heap.alloc_attrset(entries)))
+                let res = self.heap.alloc_attrset(entries);
+                if any_origin {
+                    if is_uniform && let Some((_, sample_aid)) = uniform_origin {
+                        self.record_attrset_origin(
+                            res,
+                            crate::vm::AttrSetOrigin::uniform_value_attr(sample_aid),
+                        );
+                    } else {
+                        let slot = self.list_to_attrs_origins.len() as u32;
+                        self.list_to_attrs_origins
+                            .push(elem_origins.into_boxed_slice());
+                        self.record_attrset_origin(
+                            res,
+                            crate::vm::AttrSetOrigin::per_key_value_attr(slot),
+                        );
+                    }
+                }
+                Ok(Value::attrset(res))
             }
 
             // --- AttrSets & Functions ---
@@ -1788,7 +1837,8 @@ impl Vm {
                     out
                 } else {
                     // Direct zero-String-alloc read_dir fast path for cold evaluation!
-                    let rd = std::fs::read_dir(&path).map_err(|e| {
+                    let host_path = self.remap_virtual_store_path(&path);
+                    let rd = std::fs::read_dir(&*host_path).map_err(|e| {
                         EvalError::runtime(
                             RuntimeErrorKind::IoError,
                             format!("reading directory '{}': {e}", path.display()),
@@ -1859,7 +1909,8 @@ impl Vm {
             }
             BuiltinId::ReadFileType => {
                 let path = self.extract_fs_path(args[0], span, source_id)?;
-                let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                let host_path = self.remap_virtual_store_path(&path);
+                let meta = std::fs::symlink_metadata(&*host_path).map_err(|e| {
                     EvalError::runtime(
                         RuntimeErrorKind::IoError,
                         format!("stat '{}': {e}", path.display()),
@@ -1987,14 +2038,15 @@ impl Vm {
                     true
                 };
                 let p = self.extract_fs_path(pv, span, source_id)?;
-                if !p.exists() {
+                let host_p = self.remap_virtual_store_path(&p).into_owned();
+                if !host_p.exists() {
                     let s = p.to_string_lossy().into_owned();
                     let sid = self.interner.intern(&s);
                     let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
                     return Ok(self.heap.make_string(sid, ctx));
                 }
                 if !recursive {
-                    let bytes = std::fs::read(&p).map_err(|e| {
+                    let bytes = std::fs::read(&host_p).map_err(|e| {
                         EvalError::runtime(
                             RuntimeErrorKind::IoError,
                             format!("cannot read '{}': {e}", p.display()),
@@ -2029,7 +2081,7 @@ impl Vm {
             BuiltinId::FilterSource => {
                 let pred = self.force(args[0])?;
                 let p = self.extract_fs_path(args[1], span, source_id)?;
-                if p.exists() {
+                if self.remap_virtual_store_path(&p).exists() {
                     let allowed = self.collect_filtered_paths(&p, pred, span, source_id)?;
                     let (store_path, ctx) =
                         self.path_to_store_string_filtered(&p, None, allowed, span, source_id)?;
@@ -2254,39 +2306,41 @@ impl Vm {
         span: Span,
         source_id: SourceId,
     ) -> Result<BTreeSet<PathBuf>, EvalError> {
+        let host_root = self.remap_virtual_store_path(root).into_owned();
         let mut allowed = BTreeSet::new();
-        self.walk_filter_dir(root, pred, &mut allowed, span, source_id)?;
+        self.walk_filter_dir(root, &host_root, pred, &mut allowed, span, source_id)?;
         Ok(allowed)
     }
 
     fn walk_filter_dir(
         &mut self,
-        dir: &Path,
+        logical_dir: &Path,
+        host_dir: &Path,
         pred: Value,
         allowed: &mut BTreeSet<PathBuf>,
         span: Span,
         source_id: SourceId,
     ) -> Result<(), EvalError> {
-        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        let Ok(meta) = std::fs::symlink_metadata(host_dir) else {
             return Ok(());
         };
         if !meta.file_type().is_dir() {
             return Ok(());
         }
-        let rd = std::fs::read_dir(dir).map_err(|e| {
+        let rd = std::fs::read_dir(host_dir).map_err(|e| {
             EvalError::runtime(
                 RuntimeErrorKind::IoError,
-                format!("reading directory '{}': {e}", dir.display()),
+                format!("reading directory '{}': {e}", logical_dir.display()),
                 source_id,
                 span,
             )
         })?;
-        let mut entries: Vec<(PathBuf, std::fs::FileType)> = Vec::new();
+        let mut entries: Vec<(PathBuf, PathBuf, std::fs::FileType)> = Vec::new();
         for entry in rd {
             let entry = entry.map_err(|e| {
                 EvalError::runtime(
                     RuntimeErrorKind::IoError,
-                    format!("reading directory '{}': {e}", dir.display()),
+                    format!("reading directory '{}': {e}", logical_dir.display()),
                     source_id,
                     span,
                 )
@@ -2299,11 +2353,12 @@ impl Vm {
                     span,
                 )
             })?;
-            entries.push((entry.path(), ft));
+            let child_logical = logical_dir.join(entry.file_name());
+            entries.push((child_logical, entry.path(), ft));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (child_path, ft) in entries {
+        for (child_logical, child_host, ft) in entries {
             let kind_sym = if ft.is_dir() {
                 self.syms.dir_directory
             } else if ft.is_symlink() {
@@ -2313,15 +2368,22 @@ impl Vm {
             } else {
                 self.syms.dir_unknown
             };
-            let path_str = child_path.to_string_lossy();
+            let path_str = child_logical.to_string_lossy();
             let path_val = Value::string_plain(self.interner.intern(&path_str));
             let type_val = Value::string_plain(kind_sym);
             let partial = self.call_value(pred, path_val, span, source_id)?;
             let keep_val = self.call_value(partial, type_val, span, source_id)?;
             if self.expect_bool(keep_val, span, source_id)? {
-                allowed.insert(child_path.clone());
+                allowed.insert(child_host.clone());
                 if ft.is_dir() {
-                    self.walk_filter_dir(&child_path, pred, allowed, span, source_id)?;
+                    self.walk_filter_dir(
+                        &child_logical,
+                        &child_host,
+                        pred,
+                        allowed,
+                        span,
+                        source_id,
+                    )?;
                 }
             }
         }
@@ -2362,14 +2424,17 @@ impl Vm {
             let (u, _) = self.expect_string_owned(v, span, source_id)?;
             (u, None, None)
         };
-        // Zero-subprocess fast path: when `sha256` is pinned, check `/nix/store/<hash>-<name>` directly!
+        // Zero-subprocess fast path: when `sha256` is pinned, check `/nix/store/<hash>-<name>`
+        // (and `<cache_dir>/flake-sources/<hash>-<name>`) directly!
         let name = name_opt.as_deref().unwrap_or("source");
-        if let Some(ref sha) = sha_opt
-            && let Ok((algo, hex)) = crate::nar::normalize_fod_hash(sha, Some("sha256"))
-            && algo == "sha256"
-        {
-            let candidate = crate::builtins::make_store_path("/nix/store", "source", &hex, name);
-            if Path::new(&candidate).exists() {
+        let pinned_hex = sha_opt
+            .as_deref()
+            .and_then(|s| crate::nar::normalize_fod_hash(s, Some("sha256")).ok())
+            .filter(|(algo, _)| algo == "sha256")
+            .map(|(_, hex)| hex);
+        if let Some(ref hex) = pinned_hex {
+            let candidate = crate::builtins::make_store_path("/nix/store", "source", hex, name);
+            if !crate::flake::no_nix_mode() && Path::new(&candidate).exists() {
                 if let Some(ref mut vfs) = self.vfs_trace {
                     vfs.record_immutable_store_file(Path::new(&candidate));
                 }
@@ -2377,6 +2442,34 @@ impl Vm {
                 let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
                 return Ok(self.heap.make_string(sid, ctx));
             }
+            if let Some(base) = candidate.strip_prefix("/nix/store/") {
+                let cached = self.config.flake_sources_dir().join(base);
+                if cached.exists() {
+                    self.mount_virtual_store_path(candidate.clone(), cached, Some(hex.clone()));
+                    if let Some(ref mut vfs) = self.vfs_trace {
+                        vfs.record_immutable_store_file(Path::new(&candidate));
+                    }
+                    let sid = self.interner.intern(&candidate);
+                    let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+                    return Ok(self.heap.make_string(sid, ctx));
+                }
+            }
+        }
+        if !crate::flake::nix_store_usable() {
+            let store_path = crate::flake::fetch_tarball_nixless(
+                self,
+                &url,
+                name,
+                pinned_hex.as_deref(),
+                span,
+                source_id,
+            )?;
+            if let Some(ref mut vfs) = self.vfs_trace {
+                vfs.record_immutable_store_file(Path::new(&store_path));
+            }
+            let sid = self.interner.intern(&store_path);
+            let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+            return Ok(self.heap.make_string(sid, ctx));
         }
         let mut cmd = std::process::Command::new("nix-prefetch-url");
         cmd.arg("--unpack").arg("--print-path");
@@ -2387,27 +2480,45 @@ impl Vm {
         if let Some(ref s) = sha_opt {
             cmd.arg(s);
         }
-        let out = cmd.output().map_err(|e| {
-            EvalError::runtime(
-                RuntimeErrorKind::IoError,
-                format!("fetchTarball failed to invoke nix-prefetch-url for '{url}': {e}"),
-                source_id,
+        let store_path = match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                stdout.lines().last().unwrap_or("").trim().to_owned()
+            }
+            other => match crate::flake::fetch_tarball_nixless(
+                self,
+                &url,
+                name,
+                pinned_hex.as_deref(),
                 span,
-            )
-        })?;
-        if !out.status.success() {
-            return Err(EvalError::runtime(
-                RuntimeErrorKind::IoError,
-                format!(
-                    "fetchTarball failed for '{url}': {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
                 source_id,
-                span,
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let store_path = stdout.lines().last().unwrap_or("").trim().to_owned();
+            ) {
+                Ok(sp) => sp,
+                Err(_) => match other {
+                    Ok(out) => {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!(
+                                "fetchTarball failed for '{url}': {}",
+                                String::from_utf8_lossy(&out.stderr).trim()
+                            ),
+                            source_id,
+                            span,
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!(
+                                "fetchTarball failed to invoke nix-prefetch-url for '{url}': {e}"
+                            ),
+                            source_id,
+                            span,
+                        ));
+                    }
+                },
+            },
+        };
         if let Some(ref mut vfs) = self.vfs_trace {
             vfs.record_immutable_store_file(Path::new(&store_path));
         }
@@ -2516,9 +2627,16 @@ impl Vm {
         };
         let info = crate::flake::resolve_flake_source(self, &url, span, source_id)?;
         let out_str = info.path.to_string_lossy().into_owned();
+        let out_sid = self.interner.intern(&out_str);
+        let out_val = if out_str.starts_with("/nix/store/") {
+            let ctx = self.heap.contexts.single(ContextElement::Plain(out_sid));
+            self.heap.make_string(out_sid, ctx)
+        } else {
+            Value::string_plain(out_sid)
+        };
         let mut entries = vec![AttrEntry {
             key: self.syms.out_path,
-            value: Value::string_plain(self.interner.intern(&out_str)),
+            value: out_val,
         }];
         if let Some(ref rev) = info.rev {
             entries.push(AttrEntry {

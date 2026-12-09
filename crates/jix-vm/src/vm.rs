@@ -70,9 +70,11 @@ pub(crate) enum FrameUpvalues {
 ///
 /// Encoding:
 /// - `0`: `None`
+/// - low 3 bits `0b100`: `UniformValueAttr { sample_elem: bits 3..35 }` (`listToAttrs` where every element shares the same `value` pos)
+/// - low 3 bits `0b000` (non-zero): `PerKeyValueAttr { slot_plus_1: bits 3..35 }` (mixed-origin `listToAttrs` side table)
 /// - low 2 bits `0b01`: `Static { chunk_id: bits 32..64, keys_const: bits 2..32 }`
 /// - low 3 bits `0b010`: `FunctionArgs { chunk_id: bits 32..64 }`
-/// - low 3 bits `0b110`: `Derived { parent: bits 32..64 }` (`removeAttrs` / `intersectAttrs`)
+/// - low 3 bits `0b110`: `Derived { parent: bits 32..64 }` (`removeAttrs` / `intersectAttrs` / `mapAttrs`)
 /// - low 2 bits `0b11`: `Update { left: bits 2..33 (31 bits), right: bits 33..64 (31 bits) }`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AttrSetOrigin(u64);
@@ -94,6 +96,16 @@ impl AttrSetOrigin {
     #[inline]
     pub(crate) fn derived(parent: AttrSetId) -> Self {
         Self(((parent.0 as u64) << 32) | 0b110)
+    }
+
+    #[inline]
+    pub(crate) fn uniform_value_attr(sample_elem: AttrSetId) -> Self {
+        Self(((sample_elem.0 as u64) << 3) | 0b100)
+    }
+
+    #[inline]
+    pub(crate) fn per_key_value_attr(slot: u32) -> Self {
+        Self((slot as u64 + 1) << 3)
     }
 
     #[inline]
@@ -233,6 +245,17 @@ impl WellKnownSyms {
     }
 }
 
+/// Backing host directory for an immutable `/nix/store/<hash>-<name>` path fetched
+/// directly by `jix` without requiring `/nix/store` or `nix-daemon` (Nix-less flake eval).
+#[derive(Clone, Debug)]
+pub struct VirtualStoreMount {
+    /// Canonical host directory backing this store root (e.g. `<cache_dir>/flake-sources/<hash>-source`).
+    pub host_root: PathBuf,
+    /// Pre-verified lowercase SHA-256 NAR hex digest, when known (avoids re-hashing 200 MB trees
+    /// on `"${pkgs.path}"`).
+    pub nar_sha256_hex: Option<String>,
+}
+
 /// Register-based Nix bytecode VM with flat IC table, VFS tracing, and
 /// lock-free parallel thunk forcing.
 pub struct Vm {
@@ -294,6 +317,8 @@ pub struct Vm {
     pub(crate) chunk_scopes: Vec<Option<Rc<FxHashMap<StringId, Value>>>>,
     /// Optional per-`AttrSetId` origin metadata for `builtins.unsafeGetAttrPos`.
     pub(crate) attrset_origins: Vec<AttrSetOrigin>,
+    /// Side table for mixed-origin `builtins.listToAttrs` attrsets (maps key -> element `{name; value;}` AttrSetId).
+    pub(crate) list_to_attrs_origins: Vec<Box<[(StringId, AttrSetId)]>>,
     /// Compiled regex cache keyed by `(pattern_sid, anchored)` for `builtins.match` / `builtins.split`.
     pub(crate) regex_cache: FxHashMap<(StringId, bool), std::sync::Arc<regex::Regex>>,
     /// Cached sorted `StringId` lists for repeated `builtins.removeAttrs` calls (e.g. `make-derivation`).
@@ -316,6 +341,9 @@ pub struct Vm {
     /// Map from NAR store path -> source filesystem path (and optional filter allow-list)
     /// for `jix build` `wopAddToStore` upload if missing from `/nix/store`.
     pub pending_store_paths: FxHashMap<String, PendingStorePath>,
+    /// Virtual `/nix/store/<hash>-<name>` mounts backed by `<cache_dir>/flake-sources/<hash>-<name>`
+    /// for Nix-less locked-flake pure evaluation (preserves exact `/nix/store/...` paths & `.drv` hashes).
+    pub virtual_store_mounts: FxHashMap<String, VirtualStoreMount>,
     /// Optional VFS file/dir read tracer for persistent `jix-cache` (`--cache`).
     pub vfs_trace: Option<TracedVfs>,
     /// Optional L1.5 persistent immutable `/nix/store/` bytecode & `readDir` cache reader.
@@ -405,6 +433,7 @@ impl Vm {
             flake_input_overrides: BTreeMap::new(),
             chunk_scopes: Vec::new(),
             attrset_origins: Vec::new(),
+            list_to_attrs_origins: Vec::new(),
             regex_cache: FxHashMap::default(),
             remove_attrs_list_cache: FxHashMap::default(),
             str_scratch: String::with_capacity(256),
@@ -415,6 +444,7 @@ impl Vm {
             pending_text_files: FxHashMap::default(),
             nar_path_cache: FxHashMap::default(),
             pending_store_paths: FxHashMap::default(),
+            virtual_store_mounts: FxHashMap::default(),
             vfs_trace: None,
             l15_reader: None,
             l15_pending_bc: Vec::new(),
@@ -640,14 +670,34 @@ impl Vm {
         Ok(())
     }
 
-    /// Transparently remap a virtual interpolated `/nix/store/<pending-hash>-<name>/subpath`
-    /// back to its real local `fs_path/subpath` when not yet uploaded to `/nix/store`.
+    /// Mount a verified immutable `/nix/store/<hash>-<name>` directory backed by a local host path
+    /// (e.g. `<cache_dir>/flake-sources/<hash>-source`) for Nix-less pure evaluation.
+    pub fn mount_virtual_store_path(
+        &mut self,
+        store_root: String,
+        host_root: PathBuf,
+        nar_sha256_hex: Option<String>,
+    ) {
+        let canon_host = host_root.canonicalize().unwrap_or(host_root);
+        self.virtual_store_mounts.insert(
+            store_root,
+            VirtualStoreMount {
+                host_root: canon_host,
+                nar_sha256_hex,
+            },
+        );
+    }
+
+    /// Transparently remap a virtual `/nix/store/<hash>-<name>[/subpath]` path to its backing
+    /// host path (either an immutable `virtual_store_mounts` root from Nix-less flake fetching
+    /// or a `pending_store_paths` local source not yet uploaded to `/nix/store`).
     ///
-    /// Fast path: zero syscalls and zero allocations whenever `pending_store_paths` is empty
-    /// or does not contain the `/nix/store/<root>` prefix!
-    pub(crate) fn remap_pending_store_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
-        if self.pending_store_paths.is_empty() {
-            return Cow::Borrowed(path);
+    /// Returns `(host_path, is_virtual_store_mount)`.
+    /// Fast path: zero syscalls and zero allocations when both maps are empty or the prefix
+    /// does not match `/nix/store/`.
+    pub(crate) fn remap_store_path_with_flag<'a>(&self, path: &'a Path) -> (Cow<'a, Path>, bool) {
+        if self.virtual_store_mounts.is_empty() && self.pending_store_paths.is_empty() {
+            return (Cow::Borrowed(path), false);
         }
         if let Some(s) = path.to_str()
             && let Some(rest) = s.strip_prefix("/nix/store/")
@@ -657,16 +707,70 @@ impl Vm {
                 None => (rest, None),
             };
             let store_root = &s[.."/nix/store/".len() + root_name.len()];
+            if let Some(mount) = self.virtual_store_mounts.get(store_root) {
+                return (
+                    Cow::Owned(match subpath {
+                        Some(sub) => mount.host_root.join(sub),
+                        None => mount.host_root.clone(),
+                    }),
+                    true,
+                );
+            }
             if let Some(pending) = self.pending_store_paths.get(store_root)
                 && !path.exists()
             {
-                return Cow::Owned(match subpath {
-                    Some(sub) => pending.fs_path.join(sub),
-                    None => pending.fs_path.clone(),
-                });
+                return (
+                    Cow::Owned(match subpath {
+                        Some(sub) => pending.fs_path.join(sub),
+                        None => pending.fs_path.clone(),
+                    }),
+                    false,
+                );
             }
         }
-        Cow::Borrowed(path)
+        (Cow::Borrowed(path), false)
+    }
+
+    /// Transparently remap a virtual `/nix/store/<hash>-<name>[/subpath]` path to its backing
+    /// host path when not present in `/nix/store`.
+    pub(crate) fn remap_virtual_store_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        self.remap_store_path_with_flag(path).0
+    }
+
+    /// Canonicalize `path` while preserving logical `/nix/store/<hash>-<name>/...` prefixes for
+    /// virtually mounted store roots (so relative imports, `unsafeGetAttrPos`, L1.5 cache keys,
+    /// and `builtins.toString` remain 100% bit-for-bit identical to native `/nix/store`).
+    pub(crate) fn canonicalize_logical_entry(&mut self, path: &Path) -> (PathBuf, bool) {
+        if !self.virtual_store_mounts.is_empty()
+            && let Some(s) = path.to_str()
+            && let Some(rest) = s.strip_prefix("/nix/store/")
+        {
+            let (root_name, subpath) = match rest.split_once('/') {
+                Some((r, sub)) => (r, Some(sub)),
+                None => (rest, None),
+            };
+            let store_root = &s[.."/nix/store/".len() + root_name.len()];
+            if let Some(mount) = self.virtual_store_mounts.get(store_root) {
+                let host_root = mount.host_root.clone();
+                let store_root_owned = store_root.to_owned();
+                let host_path = match subpath {
+                    Some(sub) => host_root.join(sub),
+                    None => host_root.clone(),
+                };
+                let (canon_host, is_dir) = self.fast_canonicalize_entry(&host_path);
+                if let Ok(rel) = canon_host.strip_prefix(&host_root) {
+                    let logical = if rel.as_os_str().is_empty() {
+                        PathBuf::from(store_root_owned)
+                    } else {
+                        Path::new(&store_root_owned).join(rel)
+                    };
+                    return (logical, is_dir);
+                }
+                return (canon_host, is_dir);
+            }
+        }
+        let remapped = self.remap_virtual_store_path(path).into_owned();
+        self.fast_canonicalize_entry(&remapped)
     }
 
     /// Parent-directory-cached `canonicalize()` + `is_dir()` resolver.
@@ -722,8 +826,14 @@ impl Vm {
     }
 
     pub(crate) fn vfs_read_to_string(&mut self, path: &Path) -> std::io::Result<String> {
-        let p = self.remap_pending_store_path(path);
-        if let Some(ref mut vfs) = self.vfs_trace {
+        let (p, is_virtual_store) = self.remap_store_path_with_flag(path);
+        if is_virtual_store {
+            let text = std::fs::read_to_string(&p)?;
+            if let Some(ref mut vfs) = self.vfs_trace {
+                vfs.record_immutable_store_file(path);
+            }
+            Ok(text)
+        } else if let Some(ref mut vfs) = self.vfs_trace {
             vfs.read_to_string(&p)
         } else {
             std::fs::read_to_string(&p)
@@ -731,8 +841,14 @@ impl Vm {
     }
 
     pub(crate) fn vfs_read_bytes(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
-        let p = self.remap_pending_store_path(path);
-        if let Some(ref mut vfs) = self.vfs_trace {
+        let (p, is_virtual_store) = self.remap_store_path_with_flag(path);
+        if is_virtual_store {
+            let bytes = std::fs::read(&p)?;
+            if let Some(ref mut vfs) = self.vfs_trace {
+                vfs.record_immutable_store_file(path);
+            }
+            Ok(bytes)
+        } else if let Some(ref mut vfs) = self.vfs_trace {
             vfs.read_bytes(&p)
         } else {
             std::fs::read(&p)
@@ -740,8 +856,14 @@ impl Vm {
     }
 
     pub(crate) fn vfs_path_exists(&mut self, path: &Path) -> bool {
-        let p = self.remap_pending_store_path(path);
-        if let Some(ref mut vfs) = self.vfs_trace {
+        let (p, is_virtual_store) = self.remap_store_path_with_flag(path);
+        if is_virtual_store {
+            let exists = p.exists();
+            if let Some(ref mut vfs) = self.vfs_trace {
+                vfs.record_immutable_store_exists(path, exists);
+            }
+            exists
+        } else if let Some(ref mut vfs) = self.vfs_trace {
             vfs.path_exists(&p)
         } else {
             p.exists()
@@ -749,8 +871,31 @@ impl Vm {
     }
 
     pub(crate) fn vfs_read_dir(&mut self, path: &Path) -> std::io::Result<Vec<(String, String)>> {
-        let p = self.remap_pending_store_path(path);
-        if let Some(ref mut vfs) = self.vfs_trace {
+        let (p, is_virtual_store) = self.remap_store_path_with_flag(path);
+        if is_virtual_store {
+            let rd = std::fs::read_dir(&p)?;
+            let mut entries = Vec::new();
+            for entry in rd {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let ft = entry.file_type()?;
+                let kind = if ft.is_dir() {
+                    "directory"
+                } else if ft.is_symlink() {
+                    "symlink"
+                } else if ft.is_file() {
+                    "regular"
+                } else {
+                    "unknown"
+                };
+                entries.push((name, kind.to_owned()));
+            }
+            entries.sort_unstable();
+            if let Some(ref mut vfs) = self.vfs_trace {
+                vfs.record_immutable_store_dir(path);
+            }
+            Ok(entries)
+        } else if let Some(ref mut vfs) = self.vfs_trace {
             vfs.read_dir_entries(&p)
         } else {
             let rd = std::fs::read_dir(&p)?;
@@ -1018,10 +1163,10 @@ impl Vm {
         if self.debug_mode && self.debug_frames.is_empty() {
             self.last_debug_trace.clear();
         }
-        let (canon, is_dir) = self.fast_canonicalize_entry(path);
+        let (canon, is_dir) = self.canonicalize_logical_entry(path);
         let file_path = if is_dir {
             let d = canon.join("default.nix");
-            self.fast_canonicalize_entry(&d).0
+            self.canonicalize_logical_entry(&d).0
         } else {
             canon
         };
@@ -1079,16 +1224,17 @@ impl Vm {
             return Ok(val);
         }
 
-        let remapped = self.remap_pending_store_path(path);
-        let was_remapped = matches!(remapped, Cow::Owned(_));
+        let (remapped, is_virtual_store) = self.remap_store_path_with_flag(path);
+        let was_pending_remapped = matches!(remapped, Cow::Owned(_)) && !is_virtual_store;
+        drop(remapped);
 
-        // Zero-syscall L1.5 fast path for immutable `/nix/store/` paths (both `.nix` files and
-        // directory imports resolving to `<dir>/default.nix`): an L1.5 entry is only written under
+        // Zero-syscall L1.5 fast path for immutable `/nix/store/` paths (both real `/nix/store/`
+        // and verified Nix-less virtual store mounts!): an L1.5 entry is only written under
         // a canonical `/nix/store/` path, so a hit proves canonicality & existence with 0 syscalls!
         if extra_scope.is_empty()
-            && !was_remapped
+            && !was_pending_remapped
             && let Some(ref reader) = self.l15_reader
-            && let Some(s) = remapped.to_str()
+            && let Some(s) = path.to_str()
             && s.starts_with("/nix/store/")
             && is_clean_abs_path(s)
         {
@@ -1134,11 +1280,10 @@ impl Vm {
             }
         }
 
-        let remapped_owned = remapped.into_owned();
-        let (canon_or_dir, is_dir) = self.fast_canonicalize_entry(&remapped_owned);
+        let (canon_or_dir, is_dir) = self.canonicalize_logical_entry(path);
         let canon = if is_dir {
             let d = canon_or_dir.join("default.nix");
-            self.fast_canonicalize_entry(&d).0
+            self.canonicalize_logical_entry(&d).0
         } else {
             canon_or_dir
         };
@@ -1146,7 +1291,7 @@ impl Vm {
         if extra_scope.is_empty()
             && let Some(&cached) = self.import_cache.get(&canon)
         {
-            if !was_remapped {
+            if !was_pending_remapped {
                 self.raw_import_cache.insert(path.to_path_buf(), cached);
             }
             return self.force(cached);
@@ -1241,7 +1386,7 @@ impl Vm {
             .and_then(|v| self.force(v))?;
         if extra_scope.is_empty() {
             self.import_cache.insert(canon, val);
-            if !was_remapped {
+            if !was_pending_remapped {
                 self.raw_import_cache.insert(path.to_path_buf(), val);
             }
         }
@@ -1353,6 +1498,12 @@ impl Vm {
     /// Call a Nix function with an empty attrset `{}` (used by `jix print-dev-env` / `shell.nix`).
     pub fn call_with_empty_set(&mut self, callee: Value) -> Result<Value, EvalError> {
         self.call_with_attr_args(callee, Vec::new())
+    }
+
+    /// Apply a Nix function to a single argument value and force the result (used by `jix eval --apply`).
+    pub fn apply_value(&mut self, callee: Value, arg: Value) -> Result<Value, EvalError> {
+        let res = self.call_value(callee, arg, Span::default(), 0)?;
+        self.force(res)
     }
 
     /// Format a value as Nix syntax (set `strict = true` for `--strict` deep evaluation).
@@ -3966,21 +4117,35 @@ impl Vm {
         let store_path = if let Some(cached) = self.nar_path_cache.get(&cache_key) {
             cached.clone()
         } else {
-            let computed =
-                crate::nar::compute_nar_store_path(fs_path, custom_name).map_err(|e| {
-                    EvalError::runtime(
-                        RuntimeErrorKind::IoError,
-                        format!("cannot hash path '{}': {e}", fs_path.display()),
-                        source_id,
-                        span,
-                    )
-                })?;
             let store_name = crate::nar::store_name_for_path(fs_path, custom_name);
+            // Zero-I/O fast path when coercing a top-level virtually-mounted store root (e.g.
+            // `"${pkgs.path}"` on a Nix-less runner): reuse the pre-verified `nar_sha256_hex`!
+            let (computed, host_path) = if let Some(s) = fs_path.to_str()
+                && let Some(mount) = self.virtual_store_mounts.get(s)
+                && let Some(ref hex) = mount.nar_sha256_hex
+            {
+                (
+                    crate::builtins::make_store_path("/nix/store", "source", hex, &store_name),
+                    mount.host_root.clone(),
+                )
+            } else {
+                let host = self.remap_virtual_store_path(fs_path).into_owned();
+                let computed = crate::nar::compute_nar_store_path(&host, Some(&store_name))
+                    .map_err(|e| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!("cannot hash path '{}': {e}", fs_path.display()),
+                            source_id,
+                            span,
+                        )
+                    })?;
+                (computed, host)
+            };
             self.nar_path_cache.insert(cache_key, computed.clone());
             self.pending_store_paths.insert(
                 computed.clone(),
                 PendingStorePath {
-                    fs_path: fs_path.to_path_buf(),
+                    fs_path: host_path,
                     name: store_name,
                     allowed_files: None,
                 },
@@ -4002,21 +4167,25 @@ impl Vm {
         span: Span,
         source_id: SourceId,
     ) -> Result<(String, u32), EvalError> {
-        let store_path =
-            crate::nar::compute_nar_store_path_filtered(fs_path, custom_name, Some(&allowed))
-                .map_err(|e| {
-                    EvalError::runtime(
-                        RuntimeErrorKind::IoError,
-                        format!("cannot hash filtered path '{}': {e}", fs_path.display()),
-                        source_id,
-                        span,
-                    )
-                })?;
         let store_name = crate::nar::store_name_for_path(fs_path, custom_name);
+        let host_path = self.remap_virtual_store_path(fs_path).into_owned();
+        let store_path = crate::nar::compute_nar_store_path_filtered(
+            &host_path,
+            Some(&store_name),
+            Some(&allowed),
+        )
+        .map_err(|e| {
+            EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!("cannot hash filtered path '{}': {e}", fs_path.display()),
+                source_id,
+                span,
+            )
+        })?;
         self.pending_store_paths.insert(
             store_path.clone(),
             PendingStorePath {
-                fs_path: fs_path.to_path_buf(),
+                fs_path: host_path,
                 name: store_name,
                 allowed_files: Some(allowed),
             },
@@ -4060,7 +4229,7 @@ impl Vm {
                 let p = self.heap.path(v.as_path().unwrap()).to_owned();
                 if copy_to_store {
                     let fs_path = Path::new(&p);
-                    if fs_path.exists() {
+                    if self.remap_virtual_store_path(fs_path).exists() {
                         return self.path_to_store_string(fs_path, None, span, source_id);
                     }
                     if !p.starts_with("/nix/store/") && !p.starts_with('<') {
@@ -4319,6 +4488,13 @@ impl Vm {
             .is_none()
     }
 
+    pub(crate) fn attrset_origin(&self, aid: AttrSetId) -> AttrSetOrigin {
+        self.attrset_origins
+            .get(aid.0 as usize)
+            .copied()
+            .unwrap_or(AttrSetOrigin::NONE)
+    }
+
     pub(crate) fn record_attrset_origin(&mut self, aid: AttrSetId, origin: AttrSetOrigin) {
         let idx = aid.0 as usize;
         if self.attrset_origins.len() <= idx {
@@ -4365,7 +4541,7 @@ impl Vm {
         Value::attrset(self.heap.alloc_attrset(entries))
     }
 
-    pub(crate) fn lookup_attr_pos(&mut self, mut aid: AttrSetId, key: StringId) -> Value {
+    pub(crate) fn lookup_attr_pos(&mut self, mut aid: AttrSetId, mut key: StringId) -> Value {
         for _ in 0..256 {
             let raw = self
                 .attrset_origins
@@ -4377,6 +4553,24 @@ impl Vm {
                 return Value::null();
             }
             match raw & 0b11 {
+                0b00 => {
+                    if (raw & 0b100) != 0 {
+                        // Uniform `listToAttrs`: all entries inherited `value` position from `sample_elem`
+                        aid = AttrSetId((raw >> 3) as u32);
+                        key = self.syms.value;
+                    } else {
+                        // Heterogeneous `listToAttrs`: look up per-key element AttrSetId
+                        let slot = ((raw >> 3) - 1) as usize;
+                        let Some(table) = self.list_to_attrs_origins.get(slot) else {
+                            return Value::null();
+                        };
+                        let Some(&(_, elem_aid)) = table.iter().find(|&&(k, _)| k == key) else {
+                            return Value::null();
+                        };
+                        aid = elem_aid;
+                        key = self.syms.value;
+                    }
+                }
                 0b11 => {
                     let left = AttrSetId(((raw >> 2) & 0x7FFF_FFFF) as u32);
                     let right = AttrSetId((raw >> 33) as u32);
@@ -5036,5 +5230,147 @@ mod tests {
             .unwrap();
         // sum_{i=0..31} (i + 10) = 496 + 320 = 816
         assert_eq!(par_val.as_inline_int(), Some(816));
+    }
+
+    #[test]
+    fn unsafe_get_attr_pos_preserves_list_to_attrs_value_positions() {
+        let dir = std::env::temp_dir().join(format!("jix-pos-lta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pos.nix");
+        std::fs::write(
+            &file,
+            "let\n  mk = name: value: { inherit name value; };\n  uniform = builtins.listToAttrs [ (mk \"a\" 1) (mk \"b\" 2) ];\n  mixed = builtins.listToAttrs [\n    { name = \"x\"; value = 10; }\n    { name = \"y\"; value = 20; }\n  ];\nin {\n  ua = (builtins.unsafeGetAttrPos \"a\" uniform).line;\n  ub = (builtins.unsafeGetAttrPos \"b\" uniform).line;\n  mx = (builtins.unsafeGetAttrPos \"x\" mixed).line;\n  my = (builtins.unsafeGetAttrPos \"y\" mixed).line;\n}\n",
+        )
+        .unwrap();
+
+        let mut vm = Vm::new();
+        let val = vm.eval_file(&file).unwrap();
+        let json = vm.format_json(val).unwrap();
+        assert_eq!(json, r#"{"mx":5,"my":6,"ua":2,"ub":2}"#);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn virtual_store_mount_preserves_logical_paths_imports_readdir_filter_and_drv_hash() {
+        let dir = std::env::temp_dir().join(format!("jix-vmount-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host_root = dir.join("host-source");
+        std::fs::create_dir_all(host_root.join("sub")).unwrap();
+        std::fs::write(host_root.join("data.txt"), "hello-nixless\n").unwrap();
+        std::fs::write(host_root.join("sub/helper.nix"), "{\n  val = 42;\n}\n").unwrap();
+        std::fs::write(
+            host_root.join("default.nix"),
+            r#"
+            let
+              helper = import ./sub/helper.nix;
+              filtered = builtins.filterSource (p: _t: builtins.baseNameOf p != "sub") ./.;
+              drv = derivation {
+                name = "vstore-demo";
+                system = "x86_64-linux";
+                builder = "/bin/sh";
+                args = [ "-c" "echo ok > $out" ];
+                src = builtins.path { path = ./.; name = "source"; };
+                data = "${./data.txt}";
+              };
+            in {
+              helperVal = helper.val;
+              posFile = (builtins.unsafeGetAttrPos "val" helper).file;
+              text = builtins.readFile ./data.txt;
+              dirEntries = builtins.readDir ./.;
+              hasData = builtins.pathExists ./data.txt;
+              missing = builtins.pathExists ./nope.txt;
+              subType = builtins.readFileType ./sub;
+              selfPath = builtins.path { path = ./.; name = "source"; };
+              selfInterp = "${./.}";
+              inherit filtered;
+              drvPath = drv.drvPath;
+            }
+            "#,
+        )
+        .unwrap();
+
+        let nar_hex = crate::nar::nar_sha256_hex_filtered(&host_root, None).unwrap();
+        let store_root =
+            crate::builtins::make_store_path("/nix/store", "source", &nar_hex, "source");
+        let store_base = store_root.strip_prefix("/nix/store/").unwrap();
+        let expected_interp =
+            crate::builtins::make_store_path("/nix/store", "source", &nar_hex, store_base);
+        assert!(
+            !Path::new(&store_root).exists(),
+            "synthetic store path should not exist in real /nix/store"
+        );
+
+        let mut vm = Vm::new();
+        vm.mount_virtual_store_path(store_root.clone(), host_root.clone(), Some(nar_hex));
+        let val = vm.eval_file(Path::new(&store_root)).unwrap();
+        let json_str = vm.format_json(val).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        assert_eq!(parsed["helperVal"], 42);
+        assert_eq!(
+            parsed["posFile"].as_str(),
+            Some(format!("{store_root}/sub/helper.nix").as_str()),
+            "unsafeGetAttrPos must preserve logical /nix/store/... path"
+        );
+        assert_eq!(parsed["text"], "hello-nixless\n");
+        assert_eq!(parsed["hasData"], true);
+        assert_eq!(parsed["missing"], false);
+        assert_eq!(parsed["subType"], "directory");
+        assert_eq!(parsed["dirEntries"]["data.txt"], "regular");
+        assert_eq!(parsed["dirEntries"]["sub"], "directory");
+        assert_eq!(
+            parsed["selfPath"].as_str(),
+            Some(store_root.as_str()),
+            "builtins.path {{ path = ./.; name = \"source\"; }} must preserve exact /nix/store/<hash>-source"
+        );
+        assert_eq!(
+            parsed["selfInterp"].as_str(),
+            Some(expected_interp.as_str()),
+            "interpolating a /nix/store/<hash>-source path must match upstream Nix basename hashing"
+        );
+        assert!(
+            parsed["filtered"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("/nix/store/")),
+            "filterSource must produce a valid /nix/store path"
+        );
+        assert!(
+            parsed["drvPath"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("-vstore-demo.drv")),
+            "derivation must produce a valid .drv path"
+        );
+
+        // Compare `drvPath` against evaluating directly from `host_root` with custom name "source":
+        // both must hash `data.txt` and `source` identically!
+        let mut native_vm = Vm::new();
+        let native_val = native_vm
+            .eval_str(&format!(
+                r#"
+                let
+                  src = builtins.path {{ path = {}; name = "source"; }};
+                  data = "${{{}}}";
+                  drv = derivation {{
+                    name = "vstore-demo";
+                    system = "x86_64-linux";
+                    builder = "/bin/sh";
+                    args = [ "-c" "echo ok > $out" ];
+                    inherit src data;
+                  }};
+                in drv.drvPath
+                "#,
+                host_root.display(),
+                host_root.join("data.txt").display(),
+            ))
+            .unwrap();
+        let native_drv = native_vm.format_value(native_val, false).unwrap();
+        assert_eq!(
+            format!("\"{}\"", parsed["drvPath"].as_str().unwrap()),
+            native_drv,
+            "virtual store mount .drv hash must match native evaluation byte-for-byte!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
