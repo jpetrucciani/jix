@@ -47,22 +47,44 @@ jix gc --keep-generations 5 --older-than 30d --no-gc   # unlink symlinks only
 jix gc --keep-generations 5 --older-than 30d           # unlink + native daemon GC
 ```
 
-## Pre-Build Closure Bloat Explorer (`jix size --tui` & `jix why-depends`)
+## Pre-Build & Realized Closure Bloat Explorer (`jix size` / `jix bloat` & `jix why-depends`)
 
-Inspect closure size and trace dependency chains **before downloading or building anything**, combining `.drv` DAG traversal with local store sizes and remote `.narinfo` sizes:
+Inspect closure size and trace dependency chains **before downloading or building anything** (combining `.drv` DAG traversal with local store sizes and remote `.narinfo` sizes), or inspect any realized store path or symlink directly via `nix-daemon`.
+
+When invoked with no target (`jix bloat --tui` / `jix size`), `jix` auto-resolves:
+1. `./result` (if it exists and resolves into `/nix/store/...`)
+2. `.#default` / `default.nix` in the current directory
+3. `/run/current-system` (when outside a project or when a flake has no `.#default`, such as a NixOS config repo)
+
+Explicit symlink targets like `./result/`, `/run/current-system`, or `/nix/var/nix/profiles/system` are also resolved straight into `/nix/store/...` without evaluating Nix.
 
 ```bash
-# Interactive ncdu-style closure explorer (Enter / l drills into references, Backspace / h goes back)
-jix size --tui .#default
+# Auto-resolve ./result, local flake, or /run/current-system
+jix bloat --tui
+jix size
+
+# Explicit symlink, store path, or flake installable
+jix bloat --tui ./result/
+jix bloat --tui /run/current-system
 jix bloat --tui nixpkgs#hello
 
 # Non-interactive ranked top-N size report or JSON
+jix size --top 20 /run/current-system
+jix size --json ./result
 jix size --top 20 .#default
-jix size --json .#default
 
 # Trace shortest dependency chain(s)
 jix why-depends nixpkgs#hello glibc
 ```
+
+Inside `jix bloat --tui`:
+
+- `Enter` / `l`: drill into a path's direct references
+- `r`: drill into **reverse references** ("which paths in this closure depend on this?")
+- `w`: toggle the inline shortest **`why-depends` chain** from the root closure
+- `/`: live substring search across the current view (`Esc` clears)
+- `s`: toggle sort between **self** and **closure** size
+- `Backspace` / `h`: navigate back up the breadcrumb trail
 
 ## `jix rebuild` (NixOS & `nix-darwin`)
 
@@ -83,9 +105,32 @@ jix rebuild build --flake .#voyager
 jix rebuild test --flake .#voyager
 ```
 
-## `jix deploy` (Multi-Host Fleet Deploy)
+## `jix fleet` & `jix deploy` (Colmena-Compatible `hive.nix` & Flake Fleet Manager)
 
-Evaluates multiple NixOS / `nix-darwin` hosts in a single shared VM, displays a unified fleet `diff-closures` matrix, pushes closures in parallel over `ssh-ng://`, and activates with optional health checks and automatic rollback:
+Zero-migration fleet manager that evaluates existing Colmena `hive.nix` files unmodified (`meta.nixpkgs`, `defaults`, per-node modules, `deployment.{targetHost, targetUser, targetPort, buildOnTarget, tags, allowLocalDeployment, privilegeEscalationCommand}`) as well as flake `nixosConfigurations` / `darwinConfigurations`, all inside a single shared `Vm`:
+
+```bash
+# Evaluate selected hosts (`--on` supports names, globs, `@tags`, and `!` negations)
+jix fleet eval -f ./hive.nix --on avalon,estero
+jix fleet eval -f ./hive.nix --on @home,!canary --json
+
+# Build (honors `deployment.buildOnTarget = true` via native `ssh-ng://`, or batches local builds)
+jix fleet build -f ./hive.nix --on avalon
+jix fleet build -f ./hive.nix --dry-run
+
+# Terraform-style apply: shows `diff-closures` matrix, prompts `[y/N/d(iff)]`, then builds & switches
+jix fleet apply -f ./hive.nix --on avalon --rollback-on-fail
+jix fleet apply -f ./hive.nix --on @home -y --action boot    # `-y` / `--auto-approve` skips prompt
+
+# Live drift, reboot-needed, uptime & closure-diff dashboard (table, `--json`, or `--tui`)
+jix fleet status -f ./hive.nix --tui
+jix fleet status --flake ~/cfg --tui
+
+# Fast parallel SSH execution across selected nodes (metadata-only eval — skips toplevel `.drv`)
+jix fleet exec -f ./hive.nix --on avalon,estero -- uptime
+```
+
+Direct flake multi-host deployment is also available via `jix deploy`:
 
 ```bash
 jix deploy --flake . \
@@ -99,8 +144,13 @@ jix deploy --flake . \
 Explore options directly from your flake's evaluated configuration — auto-detecting the local hostname in `nixosConfigurations` / `darwinConfigurations` / `homeConfigurations` (or targeting one explicitly with `-F`) — with fast dotted prefix descent so targeted queries don't force all 20,000+ NixOS options:
 
 ```bash
+# Interactive fuzzy-search TUI with split-pane preview (`/` search, `e` open in $EDITOR, `Enter` print)
+jix options --tui
+jix options --tui services -F .#voyager
+
+# Direct CLI queries (add `--daemon` for instant repeat queries via warm `jixd`)
 jix options services.caddy
-jix options services.caddy.enable -F .#voyager --value-only
+jix options --daemon services.caddy.enable -F .#voyager --value-only
 jix options programs.git --json
 jix options services.caddy.enable --edit        # jump straight to declaration in $EDITOR
 ```
@@ -125,14 +175,37 @@ jix graph --modules .#nixosConfigurations.voyager --focus zfs
 
 ## `jix diff-closures` & `jix generations`
 
-`nvd`/`dix`-style closure diff walked natively via `nix-daemon`:
+`nvd`/`dix`-style closure diff walked natively via `nix-daemon`, plus interactive TUIs for auditing upgrades and managing profile generations:
 
 ```bash
-# Diff current system against a new build
+# Interactive closure upgrade auditor (`s` sort by delta/name, `f` filter added/removed/changed, `/` search, `w` inline why-depends)
+jix diff-closures --tui /run/current-system ./result
+
+# Non-interactive diff
 jix diff-closures /run/current-system ./result
+
+# Interactive generation time-machine (live diff preview vs current/previous, `r` rollback, `Space`+`d` prune)
+jix generations --tui
+jix generations --tui --dry-run
 
 # Inspect, diff, or roll back system / user profile generations
 jix generations list
 jix generations diff 140 142
 jix generations rollback
+```
+
+## `jix sbom` & `jix audit` (CycloneDX/SPDX SBOM & Live OSV.dev CVE Scan)
+
+Walk any realized store closure (via native `nix-daemon`) or pre-build `.drv` DAG — auto-resolving `./result` → local flake → `/run/current-system` when no target is passed — to generate industry-standard SBOMs or scan for live vulnerabilities via OSV.dev:
+
+```bash
+# Generate CycloneDX 1.5 or SPDX 2.3 JSON SBOM (table on TTY, CycloneDX when piped or `-o`)
+jix sbom /run/current-system --format cyclonedx -o system.cdx.json
+jix sbom ./result --format spdx -o app.spdx.json
+jix sbom .#default
+
+# Live CVE audit via OSV.dev batch API (in-process rustls HTTPS)
+jix audit /run/current-system
+jix audit ./result --fail-on high       # non-zero exit in CI if HIGH/CRITICAL CVEs exist
+jix audit --offline --json .#default    # closure inventory without network access
 ```

@@ -1189,7 +1189,7 @@ pub fn resolve_flake_source(
 
     // 1. Explicit `path:` or filesystem paths (`.`, `./...`, `../...`, `/...`)
     if let Some(rest) = base_ref.strip_prefix("path:") {
-        return resolve_local_dir(Path::new(rest), raw_ref, span, source_id);
+        return resolve_local_dir(vm, Path::new(rest), raw_ref, span, source_id);
     }
     if base_ref == "."
         || base_ref == ".."
@@ -1197,7 +1197,7 @@ pub fn resolve_flake_source(
         || base_ref.starts_with("../")
         || base_ref.starts_with('/')
     {
-        return resolve_local_dir(Path::new(base_ref), raw_ref, span, source_id);
+        return resolve_local_dir(vm, Path::new(base_ref), raw_ref, span, source_id);
     }
 
     // 2. Default `nixpkgs` resolution via `NIX_PATH`'s `nixpkgs=` entry!
@@ -1246,15 +1246,21 @@ pub fn resolve_flake_source(
 }
 
 fn resolve_local_dir(
+    vm: &Vm,
     path: &Path,
     original_ref: &str,
     span: Span,
     source_id: SourceId,
 ) -> Result<FlakeSourceInfo, EvalError> {
-    let canon = path.canonicalize().map_err(|e| {
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        vm.base_dir.join(path)
+    };
+    let canon = resolved.canonicalize().map_err(|e| {
         EvalError::runtime(
             RuntimeErrorKind::IoError,
-            format!("cannot resolve flake path '{}': {e}", path.display()),
+            format!("cannot resolve flake path '{}': {e}", resolved.display()),
             source_id,
             span,
         )
@@ -1708,7 +1714,7 @@ pub(crate) fn eval_locked_node_by_id(
                 span,
             )
         })?;
-        resolve_local_dir(Path::new(p), &format!("path:{p}"), span, source_id)?
+        resolve_local_dir(vm, Path::new(p), &format!("path:{p}"), span, source_id)?
     } else {
         // Tier 2: fast direct curl+tar+NAR-verify fetch into `<cache_dir>/flake-sources/`
         // (avoids per-input `nix flake prefetch` startup & daemon overhead on cold Linux/macOS CI

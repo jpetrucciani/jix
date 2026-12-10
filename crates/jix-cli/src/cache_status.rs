@@ -34,6 +34,83 @@ pub struct CacheStatusReport {
     pub substituters: Vec<String>,
 }
 
+/// Check a list of store output paths against the local Nix store (`nix-daemon`) and all
+/// configured binary cache substituters in parallel, returning `out_path -> "local" | "<substituter>"`
+/// for every path that is already cached.
+pub fn find_cached_store_paths(
+    vm: &Vm,
+    out_paths: &[String],
+    store_override: Option<&str>,
+    extra_substituters: &[String],
+) -> HashMap<String, String> {
+    let mut cached: HashMap<String, String> = HashMap::new();
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for p in out_paths {
+        if !p.is_empty() && seen.insert(p.as_str()) {
+            unique.push(p.clone());
+        }
+    }
+    if unique.is_empty() {
+        return cached;
+    }
+
+    let mut substituters: Vec<String> = if vm.config.substituters.is_empty() {
+        vec!["https://cache.nixos.org".to_owned()]
+    } else {
+        vm.config.substituters.clone()
+    };
+    for s in extra_substituters {
+        let trimmed = s.trim_end_matches('/').to_owned();
+        if !trimmed.is_empty() && !substituters.contains(&trimmed) {
+            substituters.push(trimmed);
+        }
+    }
+
+    // 1. Local `/nix/store` validity check via single nix-daemon connection (or fs fallback)
+    let mut daemon = NixDaemonClient::connect_configured(store_override, &vm.config).ok();
+    let mut remaining: Vec<String> = Vec::new();
+    for out in unique {
+        let valid = if let Some(ref mut client) = daemon {
+            client
+                .is_valid_path(&out)
+                .unwrap_or_else(|_| std::path::Path::new(&out).exists())
+        } else {
+            std::path::Path::new(&out).exists()
+        };
+        if valid {
+            cached.insert(out, "local".to_owned());
+        } else {
+            remaining.push(out);
+        }
+    }
+    drop(daemon);
+
+    // 2. Parallel HTTP `.narinfo` probes against each substituter
+    for sub in &substituters {
+        if remaining.is_empty() {
+            break;
+        }
+        let hashes: Vec<(usize, &str)> = remaining
+            .iter()
+            .enumerate()
+            .filter_map(|(i, out)| extract_store_hash(out).map(|h| (i, h)))
+            .collect();
+        let hits = query_narinfo_batch(sub, &hashes);
+        let mut next_remaining = Vec::with_capacity(remaining.len().saturating_sub(hits.len()));
+        for (i, out_path) in remaining.into_iter().enumerate() {
+            if hits.contains_key(&i) {
+                cached.insert(out_path, sub.clone());
+            } else {
+                next_remaining.push(out_path);
+            }
+        }
+        remaining = next_remaining;
+    }
+
+    cached
+}
+
 pub fn check_cache_status(
     vm: &Vm,
     root_drv: &str,

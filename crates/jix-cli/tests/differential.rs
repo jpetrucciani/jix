@@ -348,3 +348,66 @@ fn differential_regressions_and_edge_cases() {
             .unwrap();
     }
 }
+
+#[test]
+fn differential_filtered_builtins_path_repath_and_readdir() {
+    // Run jix BEFORE nix-instantiate on a unique temp tree so the filtered store path does
+    // not yet exist in `/nix/store`: guarantees jix's pending-store-path view matches Nix
+    // bit-for-bit across `readDir`, `pathExists`, nested `builtins.path`, and `filterSource`.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("jix_diff_filtered_{}_{nonce}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".direnv")).unwrap();
+    std::fs::write(dir.join("uv.lock"), format!("nonce = {nonce}\n")).unwrap();
+    std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        "/nonexistent/sandbox-missing/python",
+        dir.join(".direnv/python"),
+    )
+    .unwrap();
+
+    let expr = format!(
+        r#"let
+          src1 = builtins.path {{
+            path = {root};
+            name = "source";
+            filter = p: _t:
+              let b = builtins.baseNameOf p; in b == "uv.lock" || b == "pyproject.toml";
+          }};
+          src2 = builtins.path {{ path = src1; name = "source"; }};
+          src3 = builtins.path {{
+            path = src1;
+            name = "only-lock";
+            filter = p: _t: builtins.baseNameOf p == "uv.lock";
+          }};
+        in {{
+          s1 = builtins.unsafeDiscardStringContext src1;
+          s2 = builtins.unsafeDiscardStringContext src2;
+          s3 = builtins.unsafeDiscardStringContext src3;
+          rd = builtins.readDir src1;
+          hasDirenv = builtins.pathExists "${{src1}}/.direnv";
+          hasLock = builtins.pathExists "${{src1}}/uv.lock";
+        }}"#,
+        root = dir.display()
+    );
+
+    let jix = run_jix(&expr).expect("jix evaluation failed");
+    let out = Command::new("nix-instantiate")
+        .args(["--eval", "--strict", "--read-write-mode", "-E", &expr])
+        .output()
+        .expect("nix-instantiate must be installed for differential tests");
+    assert!(
+        out.status.success(),
+        "nix-instantiate failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let nix = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert_eq!(jix, nix, "filtered builtins.path parity mismatch");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

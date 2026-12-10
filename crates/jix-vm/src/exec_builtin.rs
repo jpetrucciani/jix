@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -15,7 +16,7 @@ use crate::builtins::{
 use crate::error::{EvalError, RuntimeErrorKind, StackFrameInfo};
 use crate::format::{json_to_value, value_to_json, value_to_xml};
 use crate::source::SourceId;
-use crate::vm::{Vm, normalize_path_str};
+use crate::vm::{ResolvedStorePath, Vm, is_immutable_store_path, normalize_path_str};
 
 impl Vm {
     pub(crate) fn exec_builtin(
@@ -395,28 +396,85 @@ impl Vm {
                 let pred = self.force(args[0])?;
                 let lid = self.expect_list(args[1], span, source_id)?;
                 let len = self.heap.list(lid).len();
-                let mut out = Vec::new();
-                for i in 0..len {
-                    let item = self.heap.list(lid)[i];
-                    let res = self.call_value(pred, item, span, source_id)?;
-                    if self.expect_bool(res, span, source_id)? {
-                        out.push(item);
+                if len == 0 {
+                    return Ok(self.empty_list_val());
+                }
+                let mut out = self.take_scratch_vals(len);
+                #[allow(unused_mut)]
+                let mut start_idx = 0usize;
+                #[cfg(feature = "jit")]
+                if len >= 32
+                    && {
+                        let first = self.heap.list(lid)[0];
+                        first.as_inline_int().is_some() || first.as_thunk().is_some()
+                    }
+                    && let Some((c1, int_upvals)) = self.try_get_int1_jit(pred)
+                    && c1.returns_bool
+                {
+                    while start_idx < len {
+                        let item = self.heap.list(lid)[start_idx];
+                        let forced = match self.force(item) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.return_scratch_vals(out);
+                                return Err(e);
+                            }
+                        };
+                        let Some(x) = forced.as_inline_int() else {
+                            break;
+                        };
+                        let Some(keep) = jix_jit::JitEngine::call_int_with_upvals(
+                            c1,
+                            x,
+                            &int_upvals[..c1.num_int_upvalues as usize],
+                        ) else {
+                            break;
+                        };
+                        if keep != 0 {
+                            out.push(item);
+                        }
+                        start_idx += 1;
                     }
                 }
-                Ok(Value::list(self.heap.alloc_list(&out)))
+                for i in start_idx..len {
+                    let item = self.heap.list(lid)[i];
+                    let res = match self.call_value(pred, item, span, source_id) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.return_scratch_vals(out);
+                            return Err(e);
+                        }
+                    };
+                    match self.expect_bool(res, span, source_id) {
+                        Ok(true) => out.push(item),
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.return_scratch_vals(out);
+                            return Err(e);
+                        }
+                    }
+                }
+                let res = Value::list(self.heap.alloc_list(&out));
+                self.return_scratch_vals(out);
+                Ok(res)
             }
             BuiltinId::Map => {
                 let func = args[0];
                 let lid = self.expect_list(args[1], span, source_id)?;
                 let len = self.heap.list(lid).len();
-                let mut out = Vec::with_capacity(len);
+                if len == 0 {
+                    return Ok(self.empty_list_val());
+                }
+                let mut out = self.take_scratch_vals(len);
                 for i in 0..len {
                     let item = self.heap.list(lid)[i];
                     // Nix `map` is lazy in its elements! Create a thunk `(func item)`!
                     let thunk = self.make_call_thunk(func, item, span, source_id);
                     out.push(thunk);
                 }
-                Ok(Value::list(self.heap.alloc_list(&out)))
+                let res = Value::list(self.heap.alloc_list(&out));
+                self.return_scratch_vals(out);
+                Ok(res)
             }
             BuiltinId::ConcatMap => {
                 let func = self.force(args[0])?;
@@ -434,17 +492,33 @@ impl Vm {
             BuiltinId::ConcatLists => {
                 let lid = self.expect_list(args[0], span, source_id)?;
                 let len = self.heap.list(lid).len();
+                if len == 0 {
+                    return Ok(self.empty_list_val());
+                }
+                if len == 1 {
+                    let elem = self.heap.list(lid)[0];
+                    let inner_lid = self.expect_list(elem, span, source_id)?;
+                    return Ok(Value::list(inner_lid));
+                }
                 if len >= 64 {
                     let elems = self.heap.list(lid).to_vec();
                     self.speculative_parallel_force_values(&elems, 32);
                 }
-                let mut out = Vec::new();
+                let mut out = self.take_scratch_vals(len * 2);
                 for i in 0..len {
                     let elem = self.heap.list(lid)[i];
-                    let inner_lid = self.expect_list(elem, span, source_id)?;
+                    let inner_lid = match self.expect_list(elem, span, source_id) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            self.return_scratch_vals(out);
+                            return Err(e);
+                        }
+                    };
                     out.extend_from_slice(self.heap.list(inner_lid));
                 }
-                Ok(Value::list(self.heap.alloc_list(&out)))
+                let res = Value::list(self.heap.alloc_list(&out));
+                self.return_scratch_vals(out);
+                Ok(res)
             }
             BuiltinId::GenList => {
                 let func = args[0];
@@ -457,13 +531,18 @@ impl Vm {
                         span,
                     ));
                 }
-                let mut out = Vec::with_capacity(len as usize);
+                if len == 0 {
+                    return Ok(self.empty_list_val());
+                }
+                let mut out = self.take_scratch_vals(len as usize);
                 for i in 0..len {
                     let iv = self.heap.make_int(i);
                     let thunk = self.make_call_thunk(func, iv, span, source_id);
                     out.push(thunk);
                 }
-                Ok(Value::list(self.heap.alloc_list(&out)))
+                let res = Value::list(self.heap.alloc_list(&out));
+                self.return_scratch_vals(out);
+                Ok(res)
             }
             BuiltinId::FoldlStrict => {
                 let op = self.force(args[0])?;
@@ -684,7 +763,37 @@ impl Vm {
                 let pred = self.force(args[0])?;
                 let lid = self.expect_list(args[1], span, source_id)?;
                 let len = self.heap.list(lid).len();
-                for i in 0..len {
+                #[allow(unused_mut)]
+                let mut start_idx = 0usize;
+                #[cfg(feature = "jit")]
+                if len >= 32
+                    && {
+                        let first = self.heap.list(lid)[0];
+                        first.as_inline_int().is_some() || first.as_thunk().is_some()
+                    }
+                    && let Some((c1, int_upvals)) = self.try_get_int1_jit(pred)
+                    && c1.returns_bool
+                {
+                    while start_idx < len {
+                        let item = self.heap.list(lid)[start_idx];
+                        let forced = self.force(item)?;
+                        let Some(x) = forced.as_inline_int() else {
+                            break;
+                        };
+                        let Some(ok) = jix_jit::JitEngine::call_int_with_upvals(
+                            c1,
+                            x,
+                            &int_upvals[..c1.num_int_upvalues as usize],
+                        ) else {
+                            break;
+                        };
+                        if ok == 0 {
+                            return Ok(Value::bool(false));
+                        }
+                        start_idx += 1;
+                    }
+                }
+                for i in start_idx..len {
                     let item = self.heap.list(lid)[i];
                     let res = self.call_value(pred, item, span, source_id)?;
                     if !self.expect_bool(res, span, source_id)? {
@@ -697,7 +806,37 @@ impl Vm {
                 let pred = self.force(args[0])?;
                 let lid = self.expect_list(args[1], span, source_id)?;
                 let len = self.heap.list(lid).len();
-                for i in 0..len {
+                #[allow(unused_mut)]
+                let mut start_idx = 0usize;
+                #[cfg(feature = "jit")]
+                if len >= 32
+                    && {
+                        let first = self.heap.list(lid)[0];
+                        first.as_inline_int().is_some() || first.as_thunk().is_some()
+                    }
+                    && let Some((c1, int_upvals)) = self.try_get_int1_jit(pred)
+                    && c1.returns_bool
+                {
+                    while start_idx < len {
+                        let item = self.heap.list(lid)[start_idx];
+                        let forced = self.force(item)?;
+                        let Some(x) = forced.as_inline_int() else {
+                            break;
+                        };
+                        let Some(hit) = jix_jit::JitEngine::call_int_with_upvals(
+                            c1,
+                            x,
+                            &int_upvals[..c1.num_int_upvalues as usize],
+                        ) else {
+                            break;
+                        };
+                        if hit != 0 {
+                            return Ok(Value::bool(true));
+                        }
+                        start_idx += 1;
+                    }
+                }
+                for i in start_idx..len {
                     let item = self.heap.list(lid)[i];
                     let res = self.call_value(pred, item, span, source_id)?;
                     if self.expect_bool(res, span, source_id)? {
@@ -711,7 +850,7 @@ impl Vm {
                 let lid = self.expect_list(args[1], span, source_id)?;
                 let num_sets = self.heap.list(lid).len();
                 if num_sets == 0 {
-                    return Ok(Value::attrset(self.heap.alloc_attrset_sorted(&[])));
+                    return Ok(self.empty_attrset_val());
                 }
                 if num_sets == 1 {
                     // Single-set fast path (very common in `lib/modules.nix`):
@@ -720,7 +859,10 @@ impl Vm {
                     let aid = self.expect_attrset(s0, span, source_id)?;
                     let keys_slice = self.heap.attrset_keys_slice(aid);
                     let len = keys_slice.len();
-                    let mut new_vals = Vec::with_capacity(len);
+                    if len == 0 {
+                        return Ok(self.empty_attrset_val());
+                    }
+                    let mut new_vals = self.take_scratch_vals(len);
                     for i in 0..len {
                         let key = self.heap.attrset_keys(aid)[i];
                         let val = self.heap.attrset_values(aid)[i];
@@ -734,9 +876,10 @@ impl Vm {
                         );
                         new_vals.push(thunk);
                     }
-                    return Ok(Value::attrset(
-                        self.heap.alloc_attrset_with_keys(keys_slice, &new_vals),
-                    ));
+                    let res =
+                        Value::attrset(self.heap.alloc_attrset_with_keys(keys_slice, &new_vals));
+                    self.return_scratch_vals(new_vals);
+                    return Ok(res);
                 }
                 if num_sets == 2 {
                     // Two-set sorted merge fast path: ZERO FxHashMap, ZERO per-key Vecs, ZERO final sort!
@@ -746,8 +889,8 @@ impl Vm {
                     let b = self.expect_attrset(s1, span, source_id)?;
                     let alen = self.heap.attrset_len(a);
                     let blen = self.heap.attrset_len(b);
-                    let mut out_keys = Vec::with_capacity(alen + blen);
-                    let mut out_vals = Vec::with_capacity(alen + blen);
+                    let mut out_keys = self.take_scratch_keys(alen + blen);
+                    let mut out_vals = self.take_scratch_vals(alen + blen);
                     let (mut i, mut j) = (0usize, 0usize);
                     while i < alen && j < blen {
                         let ka = self.heap.attrset_keys(a)[i];
@@ -807,9 +950,77 @@ impl Vm {
                         out_keys.push(key);
                         out_vals.push(thunk);
                     }
-                    return Ok(Value::attrset(
-                        self.heap.alloc_attrset_soa(&out_keys, &out_vals),
-                    ));
+                    let res = Value::attrset(self.heap.alloc_attrset_soa(&out_keys, &out_vals));
+                    self.return_scratch_keys(out_keys);
+                    self.return_scratch_vals(out_vals);
+                    return Ok(res);
+                }
+
+                // Small k-way sorted merge fast path (`3 <= num_sets <= 8`):
+                // Input attrset keys are already sorted by `StringId`, so merging with stack
+                // arrays eliminates FxHashMap hashing, per-key `Vec` buckets, AND final sorting!
+                if num_sets <= 8 {
+                    let mut aids = [AttrSetId(0); 8];
+                    let mut lens = [0usize; 8];
+                    let mut active = 0usize;
+                    let mut max_len = 0usize;
+                    for i in 0..num_sets {
+                        let s = self.heap.list(lid)[i];
+                        let aid = self.expect_attrset(s, span, source_id)?;
+                        let l = self.heap.attrset_len(aid);
+                        if l > 0 {
+                            aids[active] = aid;
+                            lens[active] = l;
+                            max_len = max_len.max(l);
+                            active += 1;
+                        }
+                    }
+                    if active == 0 {
+                        return Ok(self.empty_attrset_val());
+                    }
+                    let mut cursors = [0usize; 8];
+                    let mut out_keys = self.take_scratch_keys(max_len);
+                    let mut out_vals = self.take_scratch_vals(max_len);
+                    let mut matched = [Value::null(); 8];
+                    loop {
+                        let mut min_key: Option<StringId> = None;
+                        for k in 0..active {
+                            if cursors[k] < lens[k] {
+                                let key = self.heap.attrset_keys(aids[k])[cursors[k]];
+                                min_key = Some(match min_key {
+                                    Some(cur) if cur <= key => cur,
+                                    _ => key,
+                                });
+                            }
+                        }
+                        let Some(target) = min_key else {
+                            break;
+                        };
+                        let mut m = 0usize;
+                        for k in 0..active {
+                            if cursors[k] < lens[k]
+                                && self.heap.attrset_keys(aids[k])[cursors[k]] == target
+                            {
+                                matched[m] = self.heap.attrset_values(aids[k])[cursors[k]];
+                                m += 1;
+                                cursors[k] += 1;
+                            }
+                        }
+                        let list_val = Value::list(self.heap.alloc_list(&matched[..m]));
+                        let thunk = self.make_call2_thunk(
+                            f,
+                            Value::string_plain(target),
+                            list_val,
+                            span,
+                            source_id,
+                        );
+                        out_keys.push(target);
+                        out_vals.push(thunk);
+                    }
+                    let res = Value::attrset(self.heap.alloc_attrset_soa(&out_keys, &out_vals));
+                    self.return_scratch_keys(out_keys);
+                    self.return_scratch_vals(out_vals);
+                    return Ok(res);
                 }
 
                 // General path (`num_sets >= 3`): inline 1- and 2-element buckets avoid
@@ -1088,7 +1299,10 @@ impl Vm {
                 // Reuse the exact immutable `ArenaSlice<StringId>` — ZERO key copy, ZERO orig_vals copy!
                 let keys_slice = self.heap.attrset_keys_slice(aid);
                 let len = keys_slice.len();
-                let mut new_vals = Vec::with_capacity(len);
+                if len == 0 {
+                    return Ok(self.empty_attrset_val());
+                }
+                let mut new_vals = self.take_scratch_vals(len);
                 for i in 0..len {
                     let key = self.heap.attrset_keys(aid)[i];
                     let val = self.heap.attrset_values(aid)[i];
@@ -1096,9 +1310,9 @@ impl Vm {
                     let thunk = self.make_call2_thunk(func, key_val, val, span, source_id);
                     new_vals.push(thunk);
                 }
-                Ok(Value::attrset(
-                    self.heap.alloc_attrset_with_keys(keys_slice, &new_vals),
-                ))
+                let res = Value::attrset(self.heap.alloc_attrset_with_keys(keys_slice, &new_vals));
+                self.return_scratch_vals(new_vals);
+                Ok(res)
             }
             BuiltinId::FunctionArgs => {
                 let f = self.force(args[0])?;
@@ -1776,81 +1990,65 @@ impl Vm {
                 let path_str = path.to_string_lossy();
                 let is_store_dir = path_str.starts_with("/nix/store/");
 
-                // L1.5 persistent immutable `/nix/store/` readDir cache hit:
-                // skips 767 `pkgs/by-name` directory syscalls completely!
-                let mut entries = if is_store_dir
-                    && let Some(ref reader) = self.l15_reader
-                    && let Some(cached_entries) = reader.get_readdir(&path_str)
-                {
-                    if let Some(ref mut vfs) = self.vfs_trace {
-                        vfs.record_immutable_store_dir(&path);
-                    }
-                    self.profile.l15_rd_hits += 1;
-                    let mut out = Vec::with_capacity(cached_entries.len());
-                    for (name, kind_u8) in cached_entries {
-                        let kind_sym = match kind_u8 {
-                            jix_cache::DIR_KIND_DIRECTORY => self.syms.dir_directory,
-                            jix_cache::DIR_KIND_REGULAR => self.syms.dir_regular,
-                            jix_cache::DIR_KIND_SYMLINK => self.syms.dir_symlink,
-                            _ => self.syms.dir_unknown,
-                        };
-                        out.push(AttrEntry {
-                            key: self.interner.intern(&name),
-                            value: Value::string_plain(kind_sym),
-                        });
-                    }
-                    out
-                } else if self.vfs_trace.is_some() {
-                    let raw_entries = self.vfs_read_dir(&path).map_err(|e| {
-                        EvalError::runtime(
+                enum ReadDirMode<'p> {
+                    PendingFiltered(Vec<(String, String)>),
+                    PendingUnfiltered,
+                    Regular(Cow<'p, Path>),
+                }
+                let mode = match self.resolve_store_path(&path) {
+                    ResolvedStorePath::FilteredOut => {
+                        return Err(EvalError::runtime(
                             RuntimeErrorKind::IoError,
-                            format!("reading directory '{}': {e}", path.display()),
+                            format!(
+                                "reading directory '{}': No such file or directory",
+                                path.display()
+                            ),
                             source_id,
                             span,
-                        )
-                    })?;
-                    let mut out = Vec::with_capacity(raw_entries.len());
-                    let record_l15 = is_store_dir && self.l15_reader.is_some();
-                    let mut l15_items = if record_l15 {
-                        Vec::with_capacity(raw_entries.len())
-                    } else {
-                        Vec::new()
-                    };
-                    for (name, kind) in raw_entries {
-                        let (kind_sym, kind_u8) = match kind.as_str() {
-                            "directory" => (self.syms.dir_directory, jix_cache::DIR_KIND_DIRECTORY),
-                            "regular" => (self.syms.dir_regular, jix_cache::DIR_KIND_REGULAR),
-                            "symlink" => (self.syms.dir_symlink, jix_cache::DIR_KIND_SYMLINK),
-                            _ => (self.syms.dir_unknown, jix_cache::DIR_KIND_UNKNOWN),
-                        };
-                        out.push(AttrEntry {
-                            key: self.interner.intern(&name),
-                            value: Value::string_plain(kind_sym),
-                        });
-                        if record_l15 {
-                            l15_items.push((name, kind_u8));
+                        ));
+                    }
+                    ResolvedStorePath::Pending {
+                        host_path,
+                        allowed: Some(allow_set),
+                    } => {
+                        let raw = crate::vm::read_dir_entries_filtered(&host_path, Some(allow_set))
+                            .map_err(|e| {
+                                EvalError::runtime(
+                                    RuntimeErrorKind::IoError,
+                                    format!("reading directory '{}': {e}", path.display()),
+                                    source_id,
+                                    span,
+                                )
+                            })?;
+                        ReadDirMode::PendingFiltered(raw)
+                    }
+                    ResolvedStorePath::Pending {
+                        host_path: _,
+                        allowed: None,
+                    } => ReadDirMode::PendingUnfiltered,
+                    ResolvedStorePath::VirtualMount(host) => ReadDirMode::Regular(Cow::Owned(host)),
+                    ResolvedStorePath::Direct(p) => ReadDirMode::Regular(Cow::Borrowed(p)),
+                };
+
+                let mut entries = match mode {
+                    ReadDirMode::PendingFiltered(raw_entries) => {
+                        let mut out = Vec::with_capacity(raw_entries.len());
+                        for (name, kind) in raw_entries {
+                            let kind_sym = match kind.as_str() {
+                                "directory" => self.syms.dir_directory,
+                                "regular" => self.syms.dir_regular,
+                                "symlink" => self.syms.dir_symlink,
+                                _ => self.syms.dir_unknown,
+                            };
+                            out.push(AttrEntry {
+                                key: self.interner.intern(&name),
+                                value: Value::string_plain(kind_sym),
+                            });
                         }
+                        out
                     }
-                    if record_l15 {
-                        self.l15_pending_rd.push((path_str.into_owned(), l15_items));
-                    }
-                    out
-                } else {
-                    // Direct zero-String-alloc read_dir fast path for cold evaluation!
-                    let host_path = self.remap_virtual_store_path(&path);
-                    let rd = std::fs::read_dir(&*host_path).map_err(|e| {
-                        EvalError::runtime(
-                            RuntimeErrorKind::IoError,
-                            format!("reading directory '{}': {e}", path.display()),
-                            source_id,
-                            span,
-                        )
-                    })?;
-                    let mut out = Vec::with_capacity(32);
-                    let record_l15 = is_store_dir && self.l15_reader.is_some();
-                    let mut l15_items = Vec::new();
-                    for entry in rd {
-                        let entry = entry.map_err(|e| {
+                    ReadDirMode::PendingUnfiltered => {
+                        let raw_entries = self.vfs_read_dir(&path).map_err(|e| {
                             EvalError::runtime(
                                 RuntimeErrorKind::IoError,
                                 format!("reading directory '{}': {e}", path.display()),
@@ -1858,48 +2056,153 @@ impl Vm {
                                 span,
                             )
                         })?;
-                        let fname = entry.file_name();
-                        let key = if let Some(s) = fname.to_str() {
-                            if record_l15 {
-                                l15_items.push((s.to_owned(), 0u8));
-                            }
-                            self.interner.intern(s)
-                        } else {
-                            let lossy = fname.to_string_lossy();
-                            if record_l15 {
-                                l15_items.push((lossy.to_string(), 0u8));
-                            }
-                            self.interner.intern(&lossy)
-                        };
-                        let ft = entry.file_type().map_err(|e| {
-                            EvalError::runtime(
-                                RuntimeErrorKind::IoError,
-                                format!("reading directory '{}': {e}", path.display()),
-                                source_id,
-                                span,
-                            )
-                        })?;
-                        let (kind_sym, kind_u8) = if ft.is_dir() {
-                            (self.syms.dir_directory, jix_cache::DIR_KIND_DIRECTORY)
-                        } else if ft.is_symlink() {
-                            (self.syms.dir_symlink, jix_cache::DIR_KIND_SYMLINK)
-                        } else if ft.is_file() {
-                            (self.syms.dir_regular, jix_cache::DIR_KIND_REGULAR)
-                        } else {
-                            (self.syms.dir_unknown, jix_cache::DIR_KIND_UNKNOWN)
-                        };
-                        if let Some(last) = l15_items.last_mut() {
-                            last.1 = kind_u8;
+                        let mut out = Vec::with_capacity(raw_entries.len());
+                        for (name, kind) in raw_entries {
+                            let kind_sym = match kind.as_str() {
+                                "directory" => self.syms.dir_directory,
+                                "regular" => self.syms.dir_regular,
+                                "symlink" => self.syms.dir_symlink,
+                                _ => self.syms.dir_unknown,
+                            };
+                            out.push(AttrEntry {
+                                key: self.interner.intern(&name),
+                                value: Value::string_plain(kind_sym),
+                            });
                         }
-                        out.push(AttrEntry {
-                            key,
-                            value: Value::string_plain(kind_sym),
-                        });
+                        out
                     }
-                    if record_l15 {
-                        self.l15_pending_rd.push((path_str.into_owned(), l15_items));
+                    ReadDirMode::Regular(host_path) => {
+                        // L1.5 persistent immutable `/nix/store/` readDir cache hit:
+                        // skips 767 `pkgs/by-name` directory syscalls completely!
+                        if is_store_dir
+                            && let Some(ref reader) = self.l15_reader
+                            && let Some(cached_entries) = reader.get_readdir(&path_str)
+                        {
+                            if let Some(ref mut vfs) = self.vfs_trace {
+                                vfs.record_immutable_store_dir(&path);
+                            }
+                            self.profile.l15_rd_hits += 1;
+                            let mut out = Vec::with_capacity(cached_entries.len());
+                            for (name, kind_u8) in cached_entries {
+                                let kind_sym = match kind_u8 {
+                                    jix_cache::DIR_KIND_DIRECTORY => self.syms.dir_directory,
+                                    jix_cache::DIR_KIND_REGULAR => self.syms.dir_regular,
+                                    jix_cache::DIR_KIND_SYMLINK => self.syms.dir_symlink,
+                                    _ => self.syms.dir_unknown,
+                                };
+                                out.push(AttrEntry {
+                                    key: self.interner.intern(&name),
+                                    value: Value::string_plain(kind_sym),
+                                });
+                            }
+                            out
+                        } else if self.vfs_trace.is_some() {
+                            let raw_entries = self.vfs_read_dir(&path).map_err(|e| {
+                                EvalError::runtime(
+                                    RuntimeErrorKind::IoError,
+                                    format!("reading directory '{}': {e}", path.display()),
+                                    source_id,
+                                    span,
+                                )
+                            })?;
+                            let mut out = Vec::with_capacity(raw_entries.len());
+                            let record_l15 = is_store_dir && self.l15_reader.is_some();
+                            let mut l15_items = if record_l15 {
+                                Vec::with_capacity(raw_entries.len())
+                            } else {
+                                Vec::new()
+                            };
+                            for (name, kind) in raw_entries {
+                                let (kind_sym, kind_u8) = match kind.as_str() {
+                                    "directory" => {
+                                        (self.syms.dir_directory, jix_cache::DIR_KIND_DIRECTORY)
+                                    }
+                                    "regular" => {
+                                        (self.syms.dir_regular, jix_cache::DIR_KIND_REGULAR)
+                                    }
+                                    "symlink" => {
+                                        (self.syms.dir_symlink, jix_cache::DIR_KIND_SYMLINK)
+                                    }
+                                    _ => (self.syms.dir_unknown, jix_cache::DIR_KIND_UNKNOWN),
+                                };
+                                out.push(AttrEntry {
+                                    key: self.interner.intern(&name),
+                                    value: Value::string_plain(kind_sym),
+                                });
+                                if record_l15 {
+                                    l15_items.push((name, kind_u8));
+                                }
+                            }
+                            if record_l15 {
+                                self.l15_pending_rd.push((path_str.into_owned(), l15_items));
+                            }
+                            out
+                        } else {
+                            // Direct zero-String-alloc read_dir fast path for cold evaluation!
+                            let rd = std::fs::read_dir(&*host_path).map_err(|e| {
+                                EvalError::runtime(
+                                    RuntimeErrorKind::IoError,
+                                    format!("reading directory '{}': {e}", path.display()),
+                                    source_id,
+                                    span,
+                                )
+                            })?;
+                            let mut out = Vec::with_capacity(32);
+                            let record_l15 = is_store_dir && self.l15_reader.is_some();
+                            let mut l15_items = Vec::new();
+                            for entry in rd {
+                                let entry = entry.map_err(|e| {
+                                    EvalError::runtime(
+                                        RuntimeErrorKind::IoError,
+                                        format!("reading directory '{}': {e}", path.display()),
+                                        source_id,
+                                        span,
+                                    )
+                                })?;
+                                let fname = entry.file_name();
+                                let key = if let Some(s) = fname.to_str() {
+                                    if record_l15 {
+                                        l15_items.push((s.to_owned(), 0u8));
+                                    }
+                                    self.interner.intern(s)
+                                } else {
+                                    let lossy = fname.to_string_lossy();
+                                    if record_l15 {
+                                        l15_items.push((lossy.to_string(), 0u8));
+                                    }
+                                    self.interner.intern(&lossy)
+                                };
+                                let ft = entry.file_type().map_err(|e| {
+                                    EvalError::runtime(
+                                        RuntimeErrorKind::IoError,
+                                        format!("reading directory '{}': {e}", path.display()),
+                                        source_id,
+                                        span,
+                                    )
+                                })?;
+                                let (kind_sym, kind_u8) = if ft.is_dir() {
+                                    (self.syms.dir_directory, jix_cache::DIR_KIND_DIRECTORY)
+                                } else if ft.is_symlink() {
+                                    (self.syms.dir_symlink, jix_cache::DIR_KIND_SYMLINK)
+                                } else if ft.is_file() {
+                                    (self.syms.dir_regular, jix_cache::DIR_KIND_REGULAR)
+                                } else {
+                                    (self.syms.dir_unknown, jix_cache::DIR_KIND_UNKNOWN)
+                                };
+                                if let Some(last) = l15_items.last_mut() {
+                                    last.1 = kind_u8;
+                                }
+                                out.push(AttrEntry {
+                                    key,
+                                    value: Value::string_plain(kind_sym),
+                                });
+                            }
+                            if record_l15 {
+                                self.l15_pending_rd.push((path_str.into_owned(), l15_items));
+                            }
+                            out
+                        }
                     }
-                    out
                 };
                 entries.sort_unstable_by_key(|e| e.key);
                 let res = Ok(Value::attrset(self.heap.alloc_attrset_sorted(&entries)));
@@ -1909,7 +2212,19 @@ impl Vm {
             }
             BuiltinId::ReadFileType => {
                 let path = self.extract_fs_path(args[0], span, source_id)?;
-                let host_path = self.remap_virtual_store_path(&path);
+                let host_path = match self.resolve_store_path(&path) {
+                    ResolvedStorePath::FilteredOut => {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!("stat '{}': No such file or directory", path.display()),
+                            source_id,
+                            span,
+                        ));
+                    }
+                    ResolvedStorePath::Direct(p) => Cow::Borrowed(p),
+                    ResolvedStorePath::VirtualMount(h)
+                    | ResolvedStorePath::Pending { host_path: h, .. } => Cow::Owned(h),
+                };
                 let meta = std::fs::symlink_metadata(&*host_path).map_err(|e| {
                     EvalError::runtime(
                         RuntimeErrorKind::IoError,
@@ -2038,15 +2353,36 @@ impl Vm {
                     true
                 };
                 let p = self.extract_fs_path(pv, span, source_id)?;
-                let host_p = self.remap_virtual_store_path(&p).into_owned();
-                if !host_p.exists() {
+                let (host_p, parent_allowed) = match self.resolve_store_path(&p) {
+                    ResolvedStorePath::FilteredOut => {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!("path '{}' does not exist", p.display()),
+                            source_id,
+                            span,
+                        ));
+                    }
+                    ResolvedStorePath::Direct(dp) => (dp.to_path_buf(), None),
+                    ResolvedStorePath::VirtualMount(hp) => (hp, None),
+                    ResolvedStorePath::Pending { host_path, allowed } => {
+                        (host_path, allowed.cloned())
+                    }
+                };
+                if std::fs::symlink_metadata(&host_p).is_err() {
                     let s = p.to_string_lossy().into_owned();
                     let sid = self.interner.intern(&s);
                     let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
                     return Ok(self.heap.make_string(sid, ctx));
                 }
                 if !recursive {
-                    let bytes = std::fs::read(&host_p).map_err(|e| {
+                    let bytes = if let Some(ref mut vfs) = self.vfs_trace
+                        && !is_immutable_store_path(&host_p)
+                    {
+                        vfs.read_bytes(&host_p)
+                    } else {
+                        std::fs::read(&host_p)
+                    }
+                    .map_err(|e| {
                         EvalError::runtime(
                             RuntimeErrorKind::IoError,
                             format!("cannot read '{}': {e}", p.display()),
@@ -2073,11 +2409,26 @@ impl Vm {
                 }
                 let (store_path, ctx) = if let Some(pred) = filter_fn {
                     let pred = self.force(pred)?;
-                    let allowed = self.collect_filtered_paths(&p, pred, span, source_id)?;
+                    let allowed = self.collect_filtered_paths_with_parent(
+                        &p,
+                        &host_p,
+                        parent_allowed.as_ref(),
+                        pred,
+                        span,
+                        source_id,
+                    )?;
                     self.path_to_store_string_filtered(
                         &p,
                         custom_name.as_deref(),
                         allowed,
+                        span,
+                        source_id,
+                    )?
+                } else if let Some(parent_set) = parent_allowed {
+                    self.path_to_store_string_filtered(
+                        &p,
+                        custom_name.as_deref(),
+                        parent_set,
                         span,
                         source_id,
                     )?
@@ -2090,8 +2441,30 @@ impl Vm {
             BuiltinId::FilterSource => {
                 let pred = self.force(args[0])?;
                 let p = self.extract_fs_path(args[1], span, source_id)?;
-                if self.remap_virtual_store_path(&p).exists() {
-                    let allowed = self.collect_filtered_paths(&p, pred, span, source_id)?;
+                let (host_p, parent_allowed) = match self.resolve_store_path(&p) {
+                    ResolvedStorePath::FilteredOut => {
+                        return Err(EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!("path '{}' does not exist", p.display()),
+                            source_id,
+                            span,
+                        ));
+                    }
+                    ResolvedStorePath::Direct(dp) => (dp.to_path_buf(), None),
+                    ResolvedStorePath::VirtualMount(hp) => (hp, None),
+                    ResolvedStorePath::Pending { host_path, allowed } => {
+                        (host_path, allowed.cloned())
+                    }
+                };
+                if std::fs::symlink_metadata(&host_p).is_ok() {
+                    let allowed = self.collect_filtered_paths_with_parent(
+                        &p,
+                        &host_p,
+                        parent_allowed.as_ref(),
+                        pred,
+                        span,
+                        source_id,
+                    )?;
                     let (store_path, ctx) =
                         self.path_to_store_string_filtered(&p, None, allowed, span, source_id)?;
                     let sid = self.interner.intern(&store_path);
@@ -2319,23 +2692,34 @@ impl Vm {
         Ok(())
     }
 
-    fn collect_filtered_paths(
+    fn collect_filtered_paths_with_parent(
         &mut self,
         root: &Path,
+        host_root: &Path,
+        parent_allowed: Option<&BTreeSet<PathBuf>>,
         pred: Value,
         span: Span,
         source_id: SourceId,
     ) -> Result<BTreeSet<PathBuf>, EvalError> {
-        let host_root = self.remap_virtual_store_path(root).into_owned();
         let mut allowed = BTreeSet::new();
-        self.walk_filter_dir(root, &host_root, pred, &mut allowed, span, source_id)?;
+        self.walk_filter_dir(
+            root,
+            host_root,
+            parent_allowed,
+            pred,
+            &mut allowed,
+            span,
+            source_id,
+        )?;
         Ok(allowed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_filter_dir(
         &mut self,
         logical_dir: &Path,
         host_dir: &Path,
+        parent_allowed: Option<&BTreeSet<PathBuf>>,
         pred: Value,
         allowed: &mut BTreeSet<PathBuf>,
         span: Span,
@@ -2365,16 +2749,22 @@ impl Vm {
                     span,
                 )
             })?;
+            let child_host = entry.path();
+            if let Some(parent_set) = parent_allowed
+                && !parent_set.contains(&child_host)
+            {
+                continue;
+            }
             let ft = entry.file_type().map_err(|e| {
                 EvalError::runtime(
                     RuntimeErrorKind::IoError,
-                    format!("stat '{}': {e}", entry.path().display()),
+                    format!("stat '{}': {e}", child_host.display()),
                     source_id,
                     span,
                 )
             })?;
             let child_logical = logical_dir.join(entry.file_name());
-            entries.push((child_logical, entry.path(), ft));
+            entries.push((child_logical, child_host, ft));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -2399,6 +2789,7 @@ impl Vm {
                     self.walk_filter_dir(
                         &child_logical,
                         &child_host,
+                        parent_allowed,
                         pred,
                         allowed,
                         span,
@@ -3457,9 +3848,14 @@ impl Vm {
             }
             for (child_drv, outs) in &input_drvs {
                 let key: &str = self
-                    .pending_drvs
+                    .drv_modulo_cache
                     .get(child_drv)
-                    .map(|d| d.modulo_hash.as_str())
+                    .map(String::as_str)
+                    .or_else(|| {
+                        self.pending_drvs
+                            .get(child_drv)
+                            .map(|d| d.modulo_hash.as_str())
+                    })
                     .unwrap_or(child_drv.as_str());
                 modulo_input_drvs
                     .entry(key)
@@ -3548,6 +3944,8 @@ impl Vm {
         };
         let suffix = format!("{name}.drv");
         let drv_path = make_store_path(store_dir, &text_kind, &drv_text_hash, &suffix);
+        self.drv_modulo_cache
+            .insert(drv_path.clone(), modulo_hash.clone());
         self.pending_drvs.insert(
             drv_path.clone(),
             crate::daemon::PendingDrv {

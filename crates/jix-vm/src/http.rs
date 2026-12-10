@@ -111,6 +111,29 @@ pub fn get_bytes_with_agent(
     Ok(HttpResponse { status, body })
 }
 
+/// Perform an HTTP `POST` with a JSON body and read the complete response body into memory.
+pub fn post_json(
+    url: &str,
+    json_body: &[u8],
+    timeout_global: Option<Duration>,
+) -> Result<HttpResponse, String> {
+    let mut req = agent()
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json");
+    if let Some(t) = timeout_global {
+        req = req.config().timeout_global(Some(t)).build();
+    }
+    let mut resp = req.send(json_body).map_err(|e| format!("{e}"))?;
+    let status = resp.status().as_u16();
+    let mut body = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .read_to_end(&mut body)
+        .map_err(|e| format!("failed reading response body: {e}"))?;
+    Ok(HttpResponse { status, body })
+}
+
 /// Stream an HTTP `GET` response directly to a file on disk (zero full-body buffering).
 pub fn get_to_file(
     url: &str,

@@ -33,6 +33,6 @@ pub use flake::{
     resolve_flake_archive_tree, resolve_flake_source, split_attr_path,
 };
 pub use format::{format_nix_value, json_to_value, value_to_json};
-pub use profiler::EvalProfiler;
+pub use profiler::{EvalProfiler, ProfileRow, ProfileSnapshot};
 pub use source::{SourceFile, SourceId, SourceMap};
 pub use vm::{Vm, detect_current_system};

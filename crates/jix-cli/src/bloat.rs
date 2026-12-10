@@ -214,9 +214,62 @@ pub fn run_why_depends(vm: &Vm, root_drv: &str, needle: &str) -> Result<String, 
     Ok(out)
 }
 
+/// Normalize a `/nix/store/...` path (stripping trailing slashes or subpaths like `/bin/foo`)
+/// to its top-level `/nix/store/<hash>-<name>` store path.
+fn normalize_top_store_path(p: &str) -> Option<String> {
+    let rest = p.strip_prefix("/nix/store/")?;
+    let first = rest.split('/').next()?;
+    if first.is_empty() {
+        return None;
+    }
+    Some(format!("/nix/store/{first}"))
+}
+
+/// Resolve a direct store path or filesystem symlink (such as `./result`, `./result/`,
+/// `/run/current-system`, or `/nix/var/nix/profiles/system`) into a `/nix/store/...` path
+/// (or `.drv` path) without invoking the Nix evaluator.
+pub fn resolve_direct_store_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains('#') {
+        return None;
+    }
+    if trimmed.starts_with("/nix/store/") {
+        if trimmed.ends_with(".drv") {
+            return Some(trimmed.to_owned());
+        }
+        return normalize_top_store_path(trimmed);
+    }
+    let path = Path::new(trimmed);
+    if !path.exists() {
+        return None;
+    }
+    let canon = path.canonicalize().ok()?;
+    let canon_str = canon.to_str()?;
+    if canon_str.ends_with(".drv") && canon_str.starts_with("/nix/store/") {
+        return Some(canon_str.to_owned());
+    }
+    normalize_top_store_path(canon_str)
+}
+
+/// Auto-resolve a default target for `jix size` / `jix bloat` when no explicit target or
+/// `-E` expression is supplied:
+/// 1. `./result` (if it exists and resolves into `/nix/store/...`)
+/// 2. `/run/current-system` (when neither `flake.nix` nor `default.nix` exists in `cwd`)
+pub fn auto_resolve_default_size_target(cwd: &Path) -> Option<String> {
+    let result_link = cwd.join("result");
+    if let Some(sp) = result_link.to_str().and_then(resolve_direct_store_target) {
+        return Some(sp);
+    }
+    if !cwd.join("flake.nix").exists() && !cwd.join("default.nix").exists() {
+        return resolve_direct_store_target("/run/current-system");
+    }
+    None
+}
+
 /// Measure and rank the largest store outputs in a derivation's transitive closure
 /// (using local filesystem size for realized paths and parallel `.narinfo` queries for
-/// unbuilt paths cached on substituters).
+/// unbuilt paths cached on substituters), or directly measure a realized `/nix/store/...`
+/// runtime closure via `nix-daemon`.
 pub fn run_closure_size(
     vm: &Vm,
     root_drv: &str,
@@ -224,6 +277,99 @@ pub fn run_closure_size(
     store_override: Option<&str>,
     json: bool,
 ) -> Result<String, String> {
+    if !root_drv.ends_with(".drv") {
+        let mut client = NixDaemonClient::connect_configured(store_override, &vm.config)?;
+        let infos = client.query_closure(root_drv)?;
+        if infos.is_empty() {
+            return Err(format!(
+                "store path '{root_drv}' is not valid in nix-daemon"
+            ));
+        }
+        let root_name = store_short_name(root_drv).to_owned();
+        let total_outputs = infos.len();
+        let total_bytes: u64 = infos.iter().map(|i| i.nar_size).sum();
+        let mut ranked: Vec<ClosureSizeEntry> = infos
+            .into_iter()
+            .map(|info| ClosureSizeEntry {
+                name: store_short_name(&info.store_path).to_owned(),
+                out_path: info.store_path,
+                drv_path: info.deriver,
+                nar_size: info.nar_size,
+                file_size: None,
+                source: "local",
+                percent: if total_bytes > 0 {
+                    (info.nar_size as f64 / total_bytes as f64) * 100.0
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.nar_size
+                .cmp(&a.nar_size)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let limit = if top_n == 0 {
+            ranked.len()
+        } else {
+            top_n.min(ranked.len())
+        };
+        let top_entries: Vec<ClosureSizeEntry> = ranked.into_iter().take(limit).collect();
+
+        if json {
+            let report = ClosureSizeReport {
+                root_drv: root_drv.to_owned(),
+                total_outputs,
+                local_outputs: total_outputs,
+                cached_outputs: 0,
+                unbuilt_outputs: 0,
+                total_bytes,
+                total_human: human_bytes(total_bytes),
+                top: top_entries,
+            };
+            let mut s = serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("failed to serialize JSON: {e}"))?;
+            s.push('\n');
+            return Ok(s);
+        }
+
+        let mut out = String::new();
+        let _ = writeln!(out, "Closure Size Breakdown: {root_name}");
+        let _ = writeln!(
+            out,
+            "  Total outputs: {total_outputs} ({total_outputs} local, 0 cached, 0 unbuilt)"
+        );
+        let _ = writeln!(out, "  Total size:    {}", human_bytes(total_bytes));
+        if !top_entries.is_empty() {
+            let _ = writeln!(out, "\nTop {} largest outputs:", top_entries.len());
+            let max_bytes = top_entries
+                .iter()
+                .map(|e| e.nar_size)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let bar_width = 24usize;
+            for (i, e) in top_entries.iter().enumerate() {
+                let filled =
+                    ((e.nar_size as f64 / max_bytes as f64) * bar_width as f64).round() as usize;
+                let bar: String =
+                    "█".repeat(filled) + &"░".repeat(bar_width.saturating_sub(filled));
+                let label = truncate_label(&e.name, 30);
+                let _ = writeln!(
+                    out,
+                    "  {:>2}. {:<30} {:>10} ({:>5.1}%) {} [{}]",
+                    i + 1,
+                    label,
+                    human_bytes(e.nar_size),
+                    e.percent,
+                    bar,
+                    e.source
+                );
+            }
+        }
+        return Ok(out);
+    }
+
     let root_parsed = load_drv(vm, root_drv)?;
     let root_name = drv_display_name(root_drv, Some(&root_parsed));
 
@@ -807,5 +953,36 @@ mod tests {
             extract_store_hash("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0"),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
+    }
+
+    #[test]
+    fn resolve_direct_store_target_handles_store_paths_subpaths_and_symlinks() {
+        assert_eq!(
+            resolve_direct_store_target("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0/"),
+            Some("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0".to_owned())
+        );
+        assert_eq!(
+            resolve_direct_store_target(
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0/bin/hello"
+            ),
+            Some("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0".to_owned())
+        );
+        assert_eq!(
+            resolve_direct_store_target("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello.drv"),
+            Some("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello.drv".to_owned())
+        );
+        assert_eq!(resolve_direct_store_target(".#default"), None);
+        assert_eq!(resolve_direct_store_target("nixpkgs#hello"), None);
+
+        // If /run/current-system exists on this NixOS/nix-darwin host, it resolves into /nix/store/
+        if Path::new("/run/current-system").exists() {
+            let resolved = resolve_direct_store_target("/run/current-system");
+            assert!(
+                resolved
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("/nix/store/")),
+                "expected /nix/store/... for /run/current-system, got {resolved:?}"
+            );
+        }
     }
 }

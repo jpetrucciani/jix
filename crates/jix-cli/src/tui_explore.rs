@@ -30,6 +30,9 @@ pub enum Key {
     Filter,
     Search,
     GroupByProject,
+    Why,
+    ReverseRefs,
+    Edit,
     ConfirmYes,
     ConfirmNo,
     Home,
@@ -54,6 +57,9 @@ pub fn parse_key_bytes(bytes: &[u8]) -> Key {
         [b'f'] | [b'F'] => Key::Filter,
         [b'/'] => Key::Search,
         [b'p'] | [b'P'] => Key::GroupByProject,
+        [b'w'] | [b'W'] => Key::Why,
+        [b'r'] | [b'R'] => Key::ReverseRefs,
+        [b'e'] | [b'E'] => Key::Edit,
         [b'y'] | [b'Y'] => Key::ConfirmYes,
         [b'n'] | [b'N'] => Key::ConfirmNo,
         [b'g'] | [b'\x1b', b'[', b'H'] | [b'\x1b', b'[', b'1', b'~'] => Key::Home,
@@ -98,7 +104,7 @@ pub fn detect_term_size() -> (usize, usize) {
 }
 
 #[cfg(unix)]
-mod raw_tty {
+pub(crate) mod raw_tty {
     use std::io::{self, Read, Write};
     use std::os::fd::AsFd;
 
@@ -148,10 +154,6 @@ mod raw_tty {
             stdout.flush()
         }
 
-        pub fn read_key(&self) -> io::Result<Key> {
-            Ok(self.read_event()?.0)
-        }
-
         /// Read a normalized `Key` plus optional printable ASCII character (used for live `/` search).
         pub fn read_event(&self) -> io::Result<(Key, Option<char>)> {
             let stdin = io::stdin();
@@ -193,7 +195,7 @@ mod raw_tty {
     }
 }
 
-fn render_bar(value: u64, max_value: u64, width: usize) -> String {
+pub(crate) fn render_bar(value: u64, max_value: u64, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
@@ -212,7 +214,7 @@ fn render_bar(value: u64, max_value: u64, width: usize) -> String {
     s
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -1087,6 +1089,85 @@ impl BloatGraph {
             }
         }
     }
+
+    /// Find the shortest dependency chain from a root node (largest/first `top_level` node or
+    /// any `top_level` node with no incoming edges) to `target` via BFS over `references`.
+    pub fn shortest_why_chain(&self, target: &str) -> Option<Vec<String>> {
+        if !self.nodes.contains_key(target) {
+            return None;
+        }
+        // Identify true roots (nodes referenced by no other node in `self.nodes`), falling back
+        // to the largest-closure `top_level` entry if the graph is cyclic or flat.
+        let mut has_incoming: HashSet<&str> = HashSet::new();
+        for (p, n) in &self.nodes {
+            for r in &n.references {
+                if r != p && self.nodes.contains_key(r) {
+                    has_incoming.insert(r.as_str());
+                }
+            }
+        }
+        let mut starts: Vec<&str> = self
+            .top_level
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !has_incoming.contains(p))
+            .collect();
+        if starts.is_empty()
+            && let Some(best) = self
+                .top_level
+                .iter()
+                .max_by_key(|p| self.nodes.get(*p).map(|n| n.closure_size).unwrap_or(0))
+        {
+            starts.push(best.as_str());
+        }
+        if starts.contains(&target) {
+            return Some(vec![target.to_owned()]);
+        }
+
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut parent: HashMap<&str, &str> = HashMap::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        for s in starts {
+            if visited.insert(s) {
+                queue.push_back(s);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            let Some(node) = self.nodes.get(cur) else {
+                continue;
+            };
+            for r in &node.references {
+                if r == cur || !self.nodes.contains_key(r) {
+                    continue;
+                }
+                if visited.insert(r.as_str()) {
+                    parent.insert(r.as_str(), cur);
+                    if r == target {
+                        let mut chain = vec![r.clone()];
+                        let mut back = cur;
+                        chain.push(back.to_owned());
+                        while let Some(&p) = parent.get(back) {
+                            chain.push(p.to_owned());
+                            back = p;
+                        }
+                        chain.reverse();
+                        return Some(chain);
+                    }
+                    queue.push_back(r.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    /// Return all store paths in the graph that directly reference `target`.
+    pub fn reverse_references(&self, target: &str) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter(|(p, n)| p.as_str() != target && n.references.iter().any(|r| r == target))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1132,6 +1213,9 @@ pub struct BloatTuiState {
     pub graph: BloatGraph,
     pub stack: Vec<BloatFrame>,
     pub sort_mode: BloatSortMode,
+    pub search_query: String,
+    pub search_editing: bool,
+    pub show_why: bool,
     pub status_message: Option<String>,
 }
 
@@ -1150,6 +1234,9 @@ impl BloatTuiState {
             graph,
             stack: vec![root_frame],
             sort_mode: BloatSortMode::SelfSize,
+            search_query: String::new(),
+            search_editing: false,
+            show_why: false,
             status_message: None,
         }
     }
@@ -1166,14 +1253,47 @@ impl BloatTuiState {
         self.stack.iter().map(|f| f.title.as_str()).collect()
     }
 
-    pub fn selected_store_path(&self) -> Option<&str> {
+    /// Return the visible store paths in the current frame after applying `search_query`.
+    pub fn visible_items(&self) -> Vec<&str> {
         let frame = self.current_frame();
-        frame.items.get(frame.cursor).map(String::as_str)
+        let needle = self.search_query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return frame.items.iter().map(String::as_str).collect();
+        }
+        frame
+            .items
+            .iter()
+            .filter(|p| {
+                let name_match = self
+                    .graph
+                    .nodes
+                    .get(p.as_str())
+                    .map(|n| n.name.to_ascii_lowercase().contains(&needle))
+                    .unwrap_or(false);
+                name_match || p.to_ascii_lowercase().contains(&needle)
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
+    pub fn selected_store_path(&self) -> Option<&str> {
+        let visible = self.visible_items();
+        let cursor = self.current_frame().cursor;
+        visible.get(cursor).copied()
     }
 
     pub fn adjust_scroll(&mut self, visible_rows: usize) {
         let rows = visible_rows.max(1);
+        let vis_len = self.visible_items().len();
         let frame = self.current_frame_mut();
+        if vis_len == 0 {
+            frame.cursor = 0;
+            frame.scroll = 0;
+            return;
+        }
+        if frame.cursor >= vis_len {
+            frame.cursor = vis_len - 1;
+        }
         if frame.cursor < frame.scroll {
             frame.scroll = frame.cursor;
         } else if frame.cursor >= frame.scroll + rows {
@@ -1181,15 +1301,96 @@ impl BloatTuiState {
         }
     }
 
+    #[cfg(test)]
     pub fn handle_key(&mut self, key: Key, visible_rows: usize) -> BloatTuiAction {
+        self.handle_event(key, None, visible_rows)
+    }
+
+    pub fn handle_event(
+        &mut self,
+        key: Key,
+        ch: Option<char>,
+        visible_rows: usize,
+    ) -> BloatTuiAction {
         self.status_message = None;
         let page = visible_rows.max(1);
 
+        if self.search_editing {
+            match key {
+                Key::Enter => {
+                    self.search_editing = false;
+                    self.adjust_scroll(page);
+                }
+                Key::Quit => {
+                    self.search_editing = false;
+                    self.search_query.clear();
+                    self.current_frame_mut().cursor = 0;
+                    self.current_frame_mut().scroll = 0;
+                }
+                Key::Back => {
+                    self.search_query.pop();
+                    self.current_frame_mut().cursor = 0;
+                    self.current_frame_mut().scroll = 0;
+                }
+                _ => {
+                    if let Some(c) = ch
+                        && !c.is_control()
+                    {
+                        self.search_query.push(c);
+                        self.current_frame_mut().cursor = 0;
+                        self.current_frame_mut().scroll = 0;
+                    }
+                }
+            }
+            return BloatTuiAction::Continue;
+        }
+
+        let vis_len = self.visible_items().len();
         match key {
-            Key::Quit => return BloatTuiAction::Quit,
+            Key::Quit => {
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.current_frame_mut().cursor = 0;
+                    self.current_frame_mut().scroll = 0;
+                    return BloatTuiAction::Continue;
+                }
+                return BloatTuiAction::Quit;
+            }
+            Key::Search => {
+                self.search_editing = true;
+            }
+            Key::Why => {
+                self.show_why = !self.show_why;
+            }
+            Key::ReverseRefs => {
+                let Some(sel_path) = self.selected_store_path().map(str::to_owned) else {
+                    return BloatTuiAction::Continue;
+                };
+                let label = self
+                    .graph
+                    .nodes
+                    .get(&sel_path)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| sel_path.clone());
+                let mut rev = self.graph.reverse_references(&sel_path);
+                if rev.is_empty() {
+                    self.status_message = Some(format!(
+                        "No other paths in this closure reference '{label}' (root path)."
+                    ));
+                } else {
+                    sort_bloat_items(&self.graph, &mut rev, self.sort_mode);
+                    self.search_query.clear();
+                    self.stack.push(BloatFrame {
+                        title: format!("← {label}"),
+                        items: rev,
+                        cursor: 0,
+                        scroll: 0,
+                    });
+                }
+            }
             Key::Down => {
                 let frame = self.current_frame_mut();
-                if !frame.items.is_empty() && frame.cursor + 1 < frame.items.len() {
+                if vis_len > 0 && frame.cursor + 1 < vis_len {
                     frame.cursor += 1;
                 }
                 self.adjust_scroll(page);
@@ -1207,15 +1408,15 @@ impl BloatTuiState {
             }
             Key::End => {
                 let frame = self.current_frame_mut();
-                if !frame.items.is_empty() {
-                    frame.cursor = frame.items.len() - 1;
+                if vis_len > 0 {
+                    frame.cursor = vis_len - 1;
                 }
                 self.adjust_scroll(page);
             }
             Key::PageDown => {
                 let frame = self.current_frame_mut();
-                if !frame.items.is_empty() {
-                    frame.cursor = (frame.cursor + page).min(frame.items.len() - 1);
+                if vis_len > 0 {
+                    frame.cursor = (frame.cursor + page).min(vis_len - 1);
                 }
                 self.adjust_scroll(page);
             }
@@ -1242,6 +1443,7 @@ impl BloatTuiState {
                         ));
                     } else {
                         sort_bloat_items(&self.graph, &mut refs, self.sort_mode);
+                        self.search_query.clear();
                         self.stack.push(BloatFrame {
                             title: node.name.clone(),
                             items: refs,
@@ -1253,6 +1455,7 @@ impl BloatTuiState {
             }
             Key::Back => {
                 if self.stack.len() > 1 {
+                    self.search_query.clear();
                     self.stack.pop();
                     self.adjust_scroll(page);
                 } else {
@@ -1291,20 +1494,20 @@ impl BloatTuiState {
         };
 
         let w = width.max(60);
-        let visible_rows = height.saturating_sub(7).max(1);
+        let extra_footer = usize::from(self.show_why);
+        let visible_rows = height.saturating_sub(7 + extra_footer).max(1);
         let frame = self.current_frame();
+        let vis_items = self.visible_items();
         let breadcrumb = self.breadcrumbs().join(" > ");
 
-        let level_bytes: u64 = frame
-            .items
+        let level_bytes: u64 = vis_items
             .iter()
-            .filter_map(|p| self.graph.nodes.get(p))
+            .filter_map(|p| self.graph.nodes.get(*p))
             .map(|n| n.nar_size)
             .sum();
-        let max_metric = frame
-            .items
+        let max_metric = vis_items
             .iter()
-            .filter_map(|p| self.graph.nodes.get(p))
+            .filter_map(|p| self.graph.nodes.get(*p))
             .map(|n| match self.sort_mode {
                 BloatSortMode::SelfSize => n.nar_size,
                 BloatSortMode::ClosureSize => n.closure_size,
@@ -1314,7 +1517,7 @@ impl BloatTuiState {
             .max(1);
         let pct_denom = match self.sort_mode {
             BloatSortMode::SelfSize => {
-                if self.stack.len() == 1 {
+                if self.stack.len() == 1 && self.search_query.is_empty() {
                     self.graph.total_bytes.max(1)
                 } else {
                     level_bytes.max(1)
@@ -1324,17 +1527,25 @@ impl BloatTuiState {
         };
 
         let mut out = String::new();
+        let search_badge = if self.search_editing {
+            format!("  |  search: {yellow}/{}▌{reset}", self.search_query)
+        } else if !self.search_query.is_empty() {
+            format!("  |  filter: {yellow}/{}{reset}", self.search_query)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "{bold}jix size --tui{reset}  |  total closure: {green}{}{reset} ({} paths)  |  sort: {cyan}{}{reset}",
+            "{bold}jix bloat --tui{reset}  |  total closure: {green}{}{reset} ({} paths)  |  sort: {cyan}{}{reset}{search_badge}",
             format_bytes_human(self.graph.total_bytes),
             self.graph.nodes.len(),
             self.sort_mode.label(),
         );
         let _ = writeln!(
             out,
-            "Path: {cyan}{}{reset}  ({} items, self sum: {})",
-            truncate_chars(&breadcrumb, w.saturating_sub(36).max(20)),
+            "Path: {cyan}{}{reset}  ({}/{} items, self sum: {})",
+            truncate_chars(&breadcrumb, w.saturating_sub(40).max(20)),
+            vis_items.len(),
             frame.items.len(),
             format_bytes_human(level_bytes),
         );
@@ -1349,14 +1560,14 @@ impl BloatTuiState {
         // Columns before name: 2 + 16 + 2 + 6 + 2 + 10 + 2 + 10 + 2 + 6 + 2 = 60
         let name_col = w.saturating_sub(60).max(18);
 
-        if frame.items.is_empty() {
-            let _ = writeln!(out, "  (empty)");
+        if vis_items.is_empty() {
+            let _ = writeln!(out, "  (no matching store paths)");
         } else {
-            let start = frame.scroll.min(frame.items.len().saturating_sub(1));
-            let end = (start + visible_rows).min(frame.items.len());
-            for (pos, path) in frame.items[start..end].iter().enumerate() {
+            let start = frame.scroll.min(vis_items.len().saturating_sub(1));
+            let end = (start + visible_rows).min(vis_items.len());
+            for (pos, path) in vis_items[start..end].iter().enumerate() {
                 let row_idx = start + pos;
-                let Some(node) = self.graph.nodes.get(path) else {
+                let Some(node) = self.graph.nodes.get(*path) else {
                     continue;
                 };
                 let is_selected = row_idx == frame.cursor;
@@ -1400,16 +1611,42 @@ impl BloatTuiState {
         }
 
         let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(120)));
+        if self.show_why {
+            let chain_text = self
+                .selected_store_path()
+                .and_then(|sel| self.graph.shortest_why_chain(sel))
+                .map(|chain| {
+                    chain
+                        .iter()
+                        .map(|p| {
+                            self.graph
+                                .nodes
+                                .get(p)
+                                .map(|n| n.name.as_str())
+                                .unwrap_or(p.as_str())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" → ")
+                })
+                .unwrap_or_else(|| "(no path from root)".to_owned());
+            let _ = writeln!(
+                out,
+                "{green}Why:{reset} {}",
+                truncate_chars(&chain_text, w.saturating_sub(6).max(20))
+            );
+        }
         if let Some(ref msg) = self.status_message {
             let _ = writeln!(out, "{yellow}{msg}{reset}");
         } else if let Some(sel) = self.selected_store_path()
             && let Some(node) = self.graph.nodes.get(sel)
         {
+            let rev_count = self.graph.reverse_references(sel).len();
             let _ = writeln!(
                 out,
-                "{dim}Selected: {} [{}]{reset}",
-                truncate_chars(&node.store_path, w.saturating_sub(22).max(20)),
-                node.source
+                "{dim}Selected: {} [{} · {} referrer(s)]{reset}",
+                truncate_chars(&node.store_path, w.saturating_sub(36).max(20)),
+                node.source,
+                rev_count
             );
         } else {
             let _ = writeln!(out);
@@ -1417,7 +1654,7 @@ impl BloatTuiState {
 
         let _ = write!(
             out,
-            "{dim}Keys: j/k/↑↓ move  Enter drill into refs  Backspace/h back  s sort (self/closure)  q/Esc quit{reset}"
+            "{dim}Keys: j/k move  Enter refs  r referrers  Backspace back  w why-depends  / search  s sort  q quit{reset}"
         );
         out
     }
@@ -1456,15 +1693,16 @@ pub fn run_bloat_tui(graph: BloatGraph) -> Result<bool, String> {
         let mut state = BloatTuiState::new(graph);
         loop {
             let (w, h) = detect_term_size();
-            let visible_rows = h.saturating_sub(7).max(1);
+            let extra_footer = usize::from(state.show_why);
+            let visible_rows = h.saturating_sub(7 + extra_footer).max(1);
             state.adjust_scroll(visible_rows);
             let frame = state.render(w, h, true);
             tty.draw(&frame)
                 .map_err(|e| format!("terminal write error: {e}"))?;
-            let key = tty
-                .read_key()
+            let (key, ch) = tty
+                .read_event()
                 .map_err(|e| format!("terminal read error: {e}"))?;
-            match state.handle_key(key, visible_rows) {
+            match state.handle_event(key, ch, visible_rows) {
                 BloatTuiAction::Continue => {}
                 BloatTuiAction::Quit => return Ok(true),
             }
@@ -1475,6 +1713,354 @@ pub fn run_bloat_tui(graph: BloatGraph) -> Result<bool, String> {
     {
         let _ = graph;
         Ok(false)
+    }
+}
+
+// ============================================================================
+// Interactive NixOS / Darwin / Home Manager Option Explorer (`jix options --tui`)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionsTuiAction {
+    Continue,
+    Quit,
+    PrintSelected(crate::options_cmd::OptionMatch),
+    EditSelected(crate::options_cmd::OptionMatch),
+}
+
+#[derive(Clone, Debug)]
+pub struct OptionsTuiState {
+    pub title: String,
+    pub items: Vec<crate::options_cmd::OptionMatch>,
+    pub search_query: String,
+    pub search_editing: bool,
+    pub cursor: usize,
+    pub scroll: usize,
+}
+
+impl OptionsTuiState {
+    pub fn new(
+        title: String,
+        items: Vec<crate::options_cmd::OptionMatch>,
+        initial_query: String,
+    ) -> Self {
+        Self {
+            title,
+            items,
+            search_query: initial_query,
+            search_editing: false,
+            cursor: 0,
+            scroll: 0,
+        }
+    }
+
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..self.items.len()).collect();
+        }
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                let path_l = item.path.to_ascii_lowercase();
+                let desc_l = item.description.to_ascii_lowercase();
+                let type_l = item.type_desc.to_ascii_lowercase();
+                tokens
+                    .iter()
+                    .all(|tok| path_l.contains(tok) || desc_l.contains(tok) || type_l.contains(tok))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn selected_item(&self) -> Option<&crate::options_cmd::OptionMatch> {
+        let vis = self.visible_indices();
+        vis.get(self.cursor).and_then(|&idx| self.items.get(idx))
+    }
+
+    pub fn adjust_scroll(&mut self, visible_rows: usize) {
+        let rows = visible_rows.max(1);
+        let len = self.visible_indices().len();
+        if len == 0 {
+            self.cursor = 0;
+            self.scroll = 0;
+            return;
+        }
+        if self.cursor >= len {
+            self.cursor = len - 1;
+        }
+        if self.cursor < self.scroll {
+            self.scroll = self.cursor;
+        } else if self.cursor >= self.scroll + rows {
+            self.scroll = self.cursor + 1 - rows;
+        }
+    }
+
+    pub fn handle_event(
+        &mut self,
+        key: Key,
+        ch: Option<char>,
+        visible_rows: usize,
+    ) -> OptionsTuiAction {
+        let page = visible_rows.max(1);
+        if self.search_editing {
+            match key {
+                Key::Enter => {
+                    self.search_editing = false;
+                    self.adjust_scroll(page);
+                }
+                Key::Quit => {
+                    self.search_editing = false;
+                    self.search_query.clear();
+                    self.cursor = 0;
+                    self.scroll = 0;
+                }
+                Key::Back => {
+                    self.search_query.pop();
+                    self.cursor = 0;
+                    self.scroll = 0;
+                }
+                _ => {
+                    if let Some(c) = ch
+                        && !c.is_control()
+                    {
+                        self.search_query.push(c);
+                        self.cursor = 0;
+                        self.scroll = 0;
+                    }
+                }
+            }
+            return OptionsTuiAction::Continue;
+        }
+
+        let len = self.visible_indices().len();
+        match key {
+            Key::Quit => {
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.cursor = 0;
+                    self.scroll = 0;
+                    return OptionsTuiAction::Continue;
+                }
+                return OptionsTuiAction::Quit;
+            }
+            Key::Search => {
+                self.search_editing = true;
+            }
+            Key::Down => {
+                if len > 0 && self.cursor + 1 < len {
+                    self.cursor += 1;
+                }
+                self.adjust_scroll(page);
+            }
+            Key::Up => {
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                }
+                self.adjust_scroll(page);
+            }
+            Key::Home => {
+                self.cursor = 0;
+                self.adjust_scroll(page);
+            }
+            Key::End => {
+                if len > 0 {
+                    self.cursor = len - 1;
+                }
+                self.adjust_scroll(page);
+            }
+            Key::PageDown => {
+                if len > 0 {
+                    self.cursor = (self.cursor + page).min(len - 1);
+                }
+                self.adjust_scroll(page);
+            }
+            Key::PageUp => {
+                self.cursor = self.cursor.saturating_sub(page);
+                self.adjust_scroll(page);
+            }
+            Key::Edit => {
+                if let Some(sel) = self.selected_item().cloned() {
+                    return OptionsTuiAction::EditSelected(sel);
+                }
+            }
+            Key::Enter => {
+                if let Some(sel) = self.selected_item().cloned() {
+                    return OptionsTuiAction::PrintSelected(sel);
+                }
+            }
+            _ => {}
+        }
+        OptionsTuiAction::Continue
+    }
+
+    pub fn render(&self, width: usize, height: usize, use_ansi: bool) -> String {
+        let (bold, dim, rev, cyan, green, yellow, reset) = if use_ansi {
+            (
+                "\x1b[1m", "\x1b[2m", "\x1b[7m", "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[0m",
+            )
+        } else {
+            ("", "", "", "", "", "", "")
+        };
+
+        let w = width.max(60);
+        // Header (3) + Divider (1) + Detail preview (7) + Footer (1) = 12 fixed rows
+        let list_rows = height.saturating_sub(12).max(3);
+        let vis = self.visible_indices();
+
+        let search_badge = if self.search_editing {
+            format!("  |  search: {yellow}/{}▌{reset}", self.search_query)
+        } else if !self.search_query.is_empty() {
+            format!("  |  filter: {yellow}/{}{reset}", self.search_query)
+        } else {
+            String::new()
+        };
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{bold}jix options --tui{reset}  |  {cyan}{}{reset}  |  {green}{}{reset}/{} options{search_badge}",
+            truncate_chars(&self.title, 36),
+            vis.len(),
+            self.items.len(),
+        );
+        let _ = writeln!(
+            out,
+            "{bold}  {:44}  {:24}  CURRENT VALUE{reset}",
+            "OPTION", "TYPE"
+        );
+        let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(120)));
+
+        let val_col = w.saturating_sub(74).max(16);
+        if vis.is_empty() {
+            let _ = writeln!(out, "  (no matching options — press Esc to clear filter)");
+            for _ in 1..list_rows {
+                let _ = writeln!(out);
+            }
+        } else {
+            let start = self.scroll.min(vis.len().saturating_sub(1));
+            let end = (start + list_rows).min(vis.len());
+            for (pos, &idx) in vis[start..end].iter().enumerate() {
+                let row_idx = start + pos;
+                let item = &self.items[idx];
+                let is_sel = row_idx == self.cursor;
+                let ptr = if is_sel { ">" } else { " " };
+                let path_s = truncate_chars(&item.path, 44);
+                let type_s = truncate_chars(&item.type_desc, 24);
+                let cur_s = truncate_chars(item.current_value.as_deref().unwrap_or("—"), val_col);
+                if is_sel {
+                    let _ = writeln!(out, "{rev}{ptr} {path_s:44}  {type_s:24}  {cur_s}{reset}");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{ptr} {cyan}{path_s:44}{reset}  {dim}{type_s:24}{reset}  {green}{cur_s}{reset}"
+                    );
+                }
+            }
+            for _ in (end - start)..list_rows {
+                let _ = writeln!(out);
+            }
+        }
+
+        let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(120)));
+        if let Some(sel) = self.selected_item() {
+            let max_v = w.saturating_sub(14).max(20);
+            let _ = writeln!(
+                out,
+                "{bold}Option:{reset}   {cyan}{}{reset}",
+                truncate_chars(&sel.path, max_v)
+            );
+            let _ = writeln!(
+                out,
+                "{dim}Type:{reset}     {}",
+                truncate_chars(&sel.type_desc, max_v)
+            );
+            let _ = writeln!(
+                out,
+                "{dim}Value:{reset}    {green}{}{reset}",
+                truncate_chars(sel.current_value.as_deref().unwrap_or("—"), max_v)
+            );
+            let _ = writeln!(
+                out,
+                "{dim}Default:{reset}  {}",
+                truncate_chars(sel.default_text.as_deref().unwrap_or("—"), max_v)
+            );
+            let desc_line = sel
+                .description
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = writeln!(
+                out,
+                "{dim}Desc:{reset}     {}",
+                truncate_chars(
+                    if desc_line.is_empty() {
+                        "—"
+                    } else {
+                        &desc_line
+                    },
+                    max_v
+                )
+            );
+            let decl = sel
+                .position
+                .as_deref()
+                .or_else(|| sel.declarations.first().map(String::as_str))
+                .unwrap_or("—");
+            let _ = writeln!(out, "{dim}Declared:{reset} {}", truncate_chars(decl, max_v));
+        } else {
+            for _ in 0..6 {
+                let _ = writeln!(out);
+            }
+        }
+        let _ = write!(
+            out,
+            "{dim}Keys: j/k/↑↓ move  / search  e edit in $EDITOR  Enter print detail  q/Esc quit{reset}"
+        );
+        out
+    }
+}
+
+/// Run the interactive NixOS/Darwin/Home-Manager option explorer (`jix options --tui`).
+/// Returns `Ok(None)` when stdin/stdout is not a TTY (caller should fall back to plain text).
+pub fn run_options_tui(
+    title: String,
+    items: Vec<crate::options_cmd::OptionMatch>,
+    initial_query: String,
+) -> Result<Option<OptionsTuiAction>, String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(None);
+    }
+
+    #[cfg(unix)]
+    {
+        let tty = raw_tty::RawTerminal::enter()?;
+        let mut state = OptionsTuiState::new(title, items, initial_query);
+        loop {
+            let (w, h) = detect_term_size();
+            let list_rows = h.saturating_sub(12).max(3);
+            state.adjust_scroll(list_rows);
+            let frame = state.render(w, h, true);
+            tty.draw(&frame)
+                .map_err(|e| format!("terminal write error: {e}"))?;
+            let (key, ch) = tty
+                .read_event()
+                .map_err(|e| format!("terminal read error: {e}"))?;
+            match state.handle_event(key, ch, list_rows) {
+                OptionsTuiAction::Continue => {}
+                action => return Ok(Some(action)),
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (title, items, initial_query);
+        Ok(None)
     }
 }
 
@@ -2219,6 +2805,120 @@ mod tests {
         assert_eq!(
             state.handle_input(Key::Enter, None, 10),
             FlakeUpdateTuiAction::Apply(vec!["nixpkgs".to_owned()])
+        );
+    }
+
+    #[test]
+    fn bloat_tui_why_depends_reverse_refs_and_search() {
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            "/nix/store/aaaa-app".into(),
+            BloatNode {
+                store_path: "/nix/store/aaaa-app".into(),
+                name: "app".into(),
+                nar_size: 100,
+                closure_size: 0,
+                references: vec!["/nix/store/bbbb-mid".into()],
+                source: "local",
+            },
+        );
+        nodes.insert(
+            "/nix/store/bbbb-mid".into(),
+            BloatNode {
+                store_path: "/nix/store/bbbb-mid".into(),
+                name: "mid-lib".into(),
+                nar_size: 500,
+                closure_size: 0,
+                references: vec!["/nix/store/cccc-huge".into()],
+                source: "local",
+            },
+        );
+        nodes.insert(
+            "/nix/store/cccc-huge".into(),
+            BloatNode {
+                store_path: "/nix/store/cccc-huge".into(),
+                name: "huge-llvm".into(),
+                nar_size: 9000,
+                closure_size: 0,
+                references: vec![],
+                source: "local",
+            },
+        );
+        let graph = BloatGraph {
+            root_label: "app".into(),
+            total_bytes: 9600,
+            top_level: vec![
+                "/nix/store/aaaa-app".into(),
+                "/nix/store/bbbb-mid".into(),
+                "/nix/store/cccc-huge".into(),
+            ],
+            nodes,
+        };
+        let mut state = BloatTuiState::new(graph);
+        // Biggest by self size is huge-llvm (cursor 0)
+        assert_eq!(state.selected_store_path(), Some("/nix/store/cccc-huge"));
+        // Toggle `w` why-depends chain -> should render app -> mid-lib -> huge-llvm
+        state.handle_key(Key::Why, 10);
+        let frame = state.render(100, 20, false);
+        assert!(frame.contains("app → mid-lib → huge-llvm"), "{frame}");
+
+        // Press `r` reverse refs on huge-llvm -> should drill into `← huge-llvm` containing mid-lib
+        state.handle_key(Key::ReverseRefs, 10);
+        assert_eq!(state.selected_store_path(), Some("/nix/store/bbbb-mid"));
+        assert!(state.breadcrumbs().last().unwrap().contains("← huge-llvm"));
+        state.handle_key(Key::Back, 10);
+
+        // Live `/` search for "mid"
+        state.handle_event(Key::Search, Some('/'), 10);
+        for c in "mid".chars() {
+            state.handle_event(Key::Unknown, Some(c), 10);
+        }
+        state.handle_event(Key::Enter, None, 10);
+        assert_eq!(state.visible_items(), vec!["/nix/store/bbbb-mid"]);
+    }
+
+    #[test]
+    fn options_tui_search_preview_and_actions() {
+        let items = vec![
+            crate::options_cmd::OptionMatch {
+                path: "services.caddy.enable".into(),
+                type_desc: "boolean".into(),
+                default_text: Some("false".into()),
+                current_value: Some("true".into()),
+                description: "Whether to enable Caddy web server.".into(),
+                declarations: vec!["/nix/store/xxx/caddy.nix".into()],
+                position: Some("/nix/store/xxx/caddy.nix:42".into()),
+            },
+            crate::options_cmd::OptionMatch {
+                path: "boot.loader.grub.enable".into(),
+                type_desc: "boolean".into(),
+                default_text: Some("false".into()),
+                current_value: Some("true".into()),
+                description: "Enable GRUB bootloader.".into(),
+                declarations: vec!["/nix/store/xxx/grub.nix".into()],
+                position: Some("/nix/store/xxx/grub.nix:10".into()),
+            },
+        ];
+        let mut st = OptionsTuiState::new(".#voyager".into(), items, String::new());
+        let frame = st.render(100, 22, false);
+        assert!(frame.contains("jix options --tui"), "{frame}");
+        assert!(frame.contains("services.caddy.enable"), "{frame}");
+        assert!(frame.contains("Whether to enable Caddy"), "{frame}");
+
+        // Search for "grub"
+        st.handle_event(Key::Search, Some('/'), 10);
+        for c in "grub".chars() {
+            st.handle_event(Key::Unknown, Some(c), 10);
+        }
+        st.handle_event(Key::Enter, None, 10);
+        assert_eq!(st.visible_indices(), vec![1]);
+        assert_eq!(
+            st.handle_event(Key::Edit, Some('e'), 10),
+            OptionsTuiAction::EditSelected(st.items[1].clone())
+        );
+        assert_eq!(
+            st.handle_event(Key::Enter, None, 10),
+            OptionsTuiAction::PrintSelected(st.items[1].clone())
         );
     }
 }

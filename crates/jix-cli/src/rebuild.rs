@@ -128,7 +128,8 @@ pub fn parse_target_host(raw: &str) -> Result<RemoteTarget, String> {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SystemKind {
     NixOs,
     Darwin,

@@ -60,9 +60,9 @@ jix flake update nixpkgs --why-changed .#default
 
 In interactive mode (`-i`), `jix` fetches latest revisions, age deltas, and commit summaries in parallel without touching `flake.lock`, pre-selects outdated inputs, and lets you toggle selections (`Space`, `a` all outdated, `n` clear, `Enter` apply, `q`/`Esc` cancel).
 
-### `jix flake diff` (PR Impact Analyzer)
+### `jix flake diff` (PR Impact Analyzer & Zero-Waste CI Builder)
 
-Compare flake outputs across two git refs (e.g., `main` vs current working tree `.`) or two flake references in a single shared VM:
+Compare flake outputs across two git refs (e.g., `main` vs current working tree `.`) or two flake references in a single shared VM, optionally filtering out already-cached derivations (`--uncached`) or building only the affected uncached outputs (`--build`):
 
 ```bash
 # Compare current working tree against main (git ref materialized via git archive)
@@ -71,8 +71,44 @@ jix flake diff main
 # Include inline `why-changed` root-cause diffs on changed derivations
 jix flake diff origin/main . --why
 
-# Restrict sections and emit JSON for selective CI sharding
-jix flake diff origin/main . --only packages,nixosConfigurations --json
+# Show ONLY changed/added outputs not already in /nix/store or configured binary caches
+jix flake diff origin/main . --only packages --uncached
+
+# Zero-waste PR build: evaluate diff, skip cached outputs, build only what's missing
+jix flake diff origin/main . --only packages --uncached --build
+
+# Emit JSON for selective CI sharding (includes cached_skipped_count & affected_attrs)
+jix flake diff origin/main . --only packages,nixosConfigurations --uncached --json
+```
+
+## `jix flake inputs` & `jix flake inputs --tui` (Duplicate Input & `.follows` Inspector)
+
+Inspects `flake.lock` in `<5 ms` (zero Nix eval), highlights duplicate revisions (such as multiple `nixpkgs` or `flake-utils` nodes), shows input ages, and generates copy-pastable `.follows` fixes:
+
+```bash
+# Interactive TUI (`d` duplicates-only, `s` sort by name/age/duplicates, `/` search, `f` `.follows` fixes, `u` update input)
+jix flake inputs --tui
+
+# CLI summary, duplicates-only check, or JSON for CI
+jix flake inputs
+jix flake inputs --duplicates
+jix flake inputs --json
+```
+
+## `jix fix-hash` (Automatic FOD Hash Updater)
+
+Eliminates the manual `lib.fakeHash` → build → copy → paste cycle. `jix fix-hash` builds via native `nix-daemon`, parses fixed-output derivation hash mismatches (`specified:` / `got:`), locates the exact `.nix` file & line via `meta.position` and `TracedVfs`, patches it in place, and loops automatically for chained FODs (e.g. `src.hash` followed by `cargoHash` or `vendorHash`):
+
+```bash
+# Auto-patch hash mismatches and verify the build passes
+jix fix-hash .#myPkg
+jix fix-hash -f ./pkg.nix
+
+# Preview the exact line diff without editing files
+jix fix-hash --dry-run .#myPkg
+
+# Point explicitly at a file or cap chained rounds
+jix fix-hash --path pkgs/my-pkg.nix --max-rounds 5 .#myPkg
 ```
 
 ## `jix eval-jobs` (`nix-eval-jobs` Built-In)

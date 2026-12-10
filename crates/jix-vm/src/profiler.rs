@@ -5,6 +5,7 @@
 //! and exclusive time, plus collapsed call stacks exportable to `.folded` or Speedscope JSON.
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::time::Instant;
 
 use jix_arena::{FxHashMap, Interner};
@@ -24,6 +25,27 @@ pub struct DrvProfileEntry {
     pub name: String,
     pub out_path: String,
     pub inclusive_ns: u64,
+}
+
+/// Structured row in a `ProfileSnapshot` for interactive TUI / JSON exploration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileRow {
+    pub label: String,
+    pub self_ns: u64,
+    pub total_ns: u64,
+    pub calls: u64,
+    pub file_path: Option<String>,
+    pub line: usize,
+}
+
+/// Complete structured profiling snapshot exported by `EvalProfiler::snapshot`.
+#[derive(Clone, Debug, Default)]
+pub struct ProfileSnapshot {
+    pub total_calls: u64,
+    pub total_self_ns: u64,
+    pub files: Vec<ProfileRow>,
+    pub functions: Vec<ProfileRow>,
+    pub derivations: Vec<ProfileRow>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,6 +138,105 @@ impl EvalProfiler {
             out_path,
             inclusive_ns,
         });
+    }
+
+    /// Build a structured `ProfileSnapshot` (files, functions/thunks with exact `file:line`, and
+    /// derivations) for the interactive `jix eval --profile --tui` flame explorer.
+    pub fn snapshot(
+        &self,
+        chunks: &[Chunk],
+        sources: &SourceMap,
+        interner: &Interner,
+    ) -> ProfileSnapshot {
+        let mut files: Vec<ProfileRow> = self
+            .by_file
+            .iter()
+            .map(|(&sid, b)| {
+                let (label, file_path) = match sources.get(sid) {
+                    Some(f) => {
+                        let real = if Path::new(&f.name).exists() {
+                            Some(f.name.clone())
+                        } else {
+                            None
+                        };
+                        (shorten_store_path(&f.name), real)
+                    }
+                    None => (format!("<source #{sid}>"), None),
+                };
+                ProfileRow {
+                    label,
+                    self_ns: b.exclusive_ns,
+                    total_ns: b.inclusive_ns,
+                    calls: b.calls,
+                    file_path,
+                    line: 1,
+                }
+            })
+            .collect();
+        files.sort_by_key(|r| std::cmp::Reverse(r.self_ns));
+        let total_self_ns: u64 = files.iter().map(|r| r.self_ns).sum();
+
+        let mut functions: Vec<ProfileRow> = self
+            .by_chunk
+            .iter()
+            .map(|(&cid, b)| {
+                let (label, file_path, line) = match chunks.get(cid as usize) {
+                    Some(ch) => {
+                        let lbl = format_chunk_label(ch, sources, interner);
+                        let (fp, ln) = match sources.get(ch.source_id) {
+                            Some(f) => {
+                                let ln = if !f.text.is_empty() {
+                                    let pos = (ch.span.start as usize).min(f.text.len());
+                                    f.text[..pos].bytes().filter(|&x| x == b'\n').count() + 1
+                                } else {
+                                    1
+                                };
+                                let real = if Path::new(&f.name).exists() {
+                                    Some(f.name.clone())
+                                } else {
+                                    None
+                                };
+                                (real, ln)
+                            }
+                            None => (None, 1),
+                        };
+                        (lbl, fp, ln)
+                    }
+                    None => (format!("chunk#{cid}"), None, 1),
+                };
+                ProfileRow {
+                    label,
+                    self_ns: b.exclusive_ns,
+                    total_ns: b.inclusive_ns,
+                    calls: b.calls,
+                    file_path,
+                    line,
+                }
+            })
+            .collect();
+        functions.sort_by_key(|r| std::cmp::Reverse(r.self_ns));
+
+        let mut derivations: Vec<ProfileRow> = self
+            .drv_entries
+            .iter()
+            .map(|d| ProfileRow {
+                label: format!("{} ({})", d.name, d.out_path),
+                self_ns: d.inclusive_ns,
+                total_ns: d.inclusive_ns,
+                calls: 1,
+                file_path: None,
+                line: 1,
+            })
+            .collect();
+        derivations.sort_by_key(|r| std::cmp::Reverse(r.total_ns));
+
+        ProfileSnapshot {
+            total_calls: self.total_calls,
+            total_self_ns,
+            files,
+            functions,
+            derivations,
+        }
     }
 
     /// Render a crisp terminal profiling summary (Top Files, Top Functions/Chunks, Top Derivations).

@@ -17,9 +17,12 @@ mod diagnostics;
 mod diff;
 mod edit;
 mod eval_daemon;
+mod fix_hash;
 mod flake_archive;
 mod flake_diff;
+mod flake_inputs;
 mod flake_update;
+mod fleet;
 mod gc_cmd;
 mod generations;
 mod graph_cmd;
@@ -30,8 +33,10 @@ mod options_cmd;
 mod push;
 mod rebuild;
 mod repl;
+mod sbom;
 mod search;
 mod tui_explore;
+mod tui_views;
 mod watch;
 mod which_cmd;
 
@@ -205,6 +210,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
 
+        /// Launch the interactive upgrade auditor TUI (sort by size delta, filter, why-depends)
+        #[arg(long)]
+        tui: bool,
+
         /// Add a Nix search path entry (`prefix=path` or `path`)
         #[arg(short = 'I')]
         include: Vec<String>,
@@ -280,6 +289,12 @@ enum Commands {
     /// Deploy multiple NixOS / `nix-darwin` hosts in parallel from one shared VM evaluation
     Deploy(Box<DeployCliArgs>),
 
+    /// Colmena-compatible `hive.nix` & flake fleet manager (`eval`, `build`, `apply`, `exec`, `status --tui`)
+    Fleet {
+        #[command(subcommand)]
+        action: FleetCommands,
+    },
+
     /// Browse, diff, and roll back NixOS or Home-Manager generations (`list`, `diff`, `rollback`)
     Generations {
         #[command(subcommand)]
@@ -296,6 +311,14 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long, global = true)]
         json: bool,
+
+        /// Launch the interactive generation time-machine TUI (live closure diff, rollback, prune)
+        #[arg(long, global = true)]
+        tui: bool,
+
+        /// Preview rollback / delete actions in `--tui` without modifying the profile
+        #[arg(long, global = true)]
+        dry_run: bool,
     },
 
     /// Locate which local `/nix/store`, custom flake (`jpkgs`), or `nix-index-database` package provides a binary in `<1 ms`
@@ -440,10 +463,10 @@ enum Commands {
         include: Vec<String>,
     },
 
-    /// Pre-build closure size & bloat breakdown (local store + remote narinfo sizes, or `--tui`)
+    /// Pre-build or realized closure size & bloat breakdown (auto-resolves `./result`, flake, or `/run/current-system`)
     #[command(visible_alias = "bloat")]
     Size {
-        /// Flake installable, `.nix` file, `/nix/store/*.drv`, or realized `/nix/store/...` path
+        /// Flake installable, `.nix` file, `./result`, `/run/current-system`, `/nix/store/*.drv`, or `/nix/store/...` path
         target: Option<String>,
 
         /// Inline Nix expression returning a derivation
@@ -550,8 +573,8 @@ enum Commands {
 
     /// Inspect build logs for a flake installable, `.nix` file, or `/nix/store/*.drv`
     Log {
-        /// Flake installable (`nixpkgs#hello`), `.nix` file, `/nix/store/*.drv`, or store path
-        target: String,
+        /// Flake installable (`nixpkgs#hello`), `.nix` file, `/nix/store/*.drv`, or store path (optional with `--tui`)
+        target: Option<String>,
 
         /// Show only the last `N` lines of the build log
         #[arg(long, short = 'n')]
@@ -560,6 +583,10 @@ enum Commands {
         /// Print raw build log verbatim without stripping `@nix` metadata or colorizing
         #[arg(long)]
         raw: bool,
+
+        /// Launch the interactive build-log post-mortem browser & phase/error viewer TUI
+        #[arg(long)]
+        tui: bool,
 
         /// Resolve target via the resident warm `jix daemon` (`jixd`)
         #[arg(long)]
@@ -572,8 +599,7 @@ enum Commands {
 
     /// Sub-15ms cached package search across nixpkgs or any flake
     Search {
-        /// Search query terms (case-insensitive multi-token + fuzzy matching)
-        #[arg(required = true)]
+        /// Search query terms (optional when `--tui` is set)
         query: Vec<String>,
 
         /// Flake reference to search (defaults to `nixpkgs`)
@@ -587,6 +613,10 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+
+        /// Launch the interactive fuzzy package browser TUI (`r` run, `s` shell, `/` search)
+        #[arg(long)]
+        tui: bool,
 
         /// Force rebuilding the cached search index
         #[arg(long)]
@@ -684,6 +714,88 @@ enum Commands {
         json: bool,
     },
 
+    /// Automatically fix fixed-output derivation (FOD) hash mismatches in `.nix` files
+    FixHash {
+        /// Flake installable (`.\#myPkg`) or `.nix` file (defaults to `.\#default` / `default.nix`)
+        target: Option<String>,
+
+        /// Evaluate a specific Nix file (like `nix-build -f`)
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+
+        /// Inline Nix expression returning a derivation
+        #[arg(short = 'E', long)]
+        expr: Option<String>,
+
+        /// Explicit `.nix` file to patch instead of auto-detecting via `meta.position` / `TracedVfs`
+        #[arg(long = "path")]
+        patch_path: Option<PathBuf>,
+
+        /// Preview the hash patch without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Maximum build-and-patch rounds for chained FODs (e.g. `src.hash` + `cargoHash`)
+        #[arg(long, default_value_t = 5)]
+        max_rounds: usize,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Add a Nix search path entry (`prefix=path` or `path`)
+        #[arg(short = 'I')]
+        include: Vec<String>,
+    },
+
+    /// Generate a CycloneDX 1.5 or SPDX 2.3 SBOM from a closure (auto-resolves `./result`, flake, or `/run/current-system`)
+    Sbom {
+        /// Flake installable, `.nix` file, `./result`, `/run/current-system`, `/nix/store/*.drv`, or `/nix/store/...`
+        target: Option<String>,
+
+        /// Inline Nix expression returning a derivation
+        #[arg(short = 'E', long)]
+        expr: Option<String>,
+
+        /// Output format: `cyclonedx`, `spdx`, or `table` (defaults to `table` on TTY, `cyclonedx` when piped or `-o`)
+        #[arg(long)]
+        format: Option<String>,
+
+        /// Write SBOM directly to a file instead of stdout
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+
+        /// Add a Nix search path entry (`prefix=path` or `path`)
+        #[arg(short = 'I')]
+        include: Vec<String>,
+    },
+
+    /// Scan a Nix closure for known CVEs via OSV.dev (auto-resolves `./result`, flake, or `/run/current-system`)
+    Audit {
+        /// Flake installable, `.nix` file, `./result`, `/run/current-system`, `/nix/store/*.drv`, or `/nix/store/...`
+        target: Option<String>,
+
+        /// Inline Nix expression returning a derivation
+        #[arg(short = 'E', long)]
+        expr: Option<String>,
+
+        /// Skip live OSV.dev network queries (inventory only)
+        #[arg(long)]
+        offline: bool,
+
+        /// Exit non-zero if any vulnerability meets or exceeds this severity (`low`, `medium`, `high`, `critical`)
+        #[arg(long)]
+        fail_on: Option<String>,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Add a Nix search path entry (`prefix=path` or `path`)
+        #[arg(short = 'I')]
+        include: Vec<String>,
+    },
+
     /// Dump compiled register bytecode for an expression
     DumpBc {
         /// Inline Nix expression to compile and disassemble
@@ -703,6 +815,10 @@ enum DaemonCommands {
         /// Pre-warm `NIX_PATH`'s `nixpkgs` on startup
         #[arg(long)]
         prewarm: bool,
+
+        /// Pre-warm a specific flake or installable on startup (e.g. `.` or `~/cfg#nixosConfigurations.voyager.options`)
+        #[arg(long = "prewarm-flake")]
+        prewarm_flake: Option<String>,
 
         /// Automatically recycle the VM arena when RSS exceeds this MiB cap (0 disables)
         #[arg(long, default_value_t = 2048)]
@@ -1018,7 +1134,38 @@ enum FlakeCommands {
         #[arg(long, default_value_t = 5)]
         max_why: usize,
 
+        /// Filter added/changed outputs to only those NOT already in `/nix/store` or configured binary caches
+        #[arg(long)]
+        uncached: bool,
+
+        /// Build all added/changed outputs (or only uncached ones when combined with `--uncached`)
+        #[arg(long)]
+        build: bool,
+
+        /// Additional binary cache substituter URL(s) to probe when `--uncached` is set
+        #[arg(long = "substituter")]
+        substituters: Vec<String>,
+
         /// Output machine-readable JSON (ideal for selective CI sharding)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect `flake.lock` inputs, detect duplicate revisions, suggest `.follows` fixes, or launch `--tui`
+    Inputs {
+        /// Flake directory (defaults to `.`)
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+
+        /// Launch interactive flake input explorer TUI (`d` dups, `s` sort, `f` follows fixes, `u` update)
+        #[arg(long)]
+        tui: bool,
+
+        /// Show only duplicated inputs
+        #[arg(long)]
+        duplicates: bool,
+
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -1056,6 +1203,10 @@ struct EvalCliArgs {
     /// Print top slowest files, functions, and derivations profile report to stderr
     #[arg(long)]
     profile: bool,
+
+    /// Open the interactive in-terminal profile flame explorer after evaluation (implies `--profile`)
+    #[arg(long)]
+    tui: bool,
 
     /// Export flamegraph profile (`.folded` collapsed stacks or `.json` Speedscope format)
     #[arg(long, value_name = "PATH")]
@@ -1258,6 +1409,151 @@ struct DeployCliArgs {
     include: Vec<String>,
 }
 
+#[derive(Args, Debug, Clone)]
+struct FleetCommonCliArgs {
+    /// Colmena-compatible `hive.nix` file (auto-detects `./hive.nix` if present)
+    #[arg(short = 'f', long)]
+    file: Option<PathBuf>,
+
+    /// Flake reference containing `nixosConfigurations` / `darwinConfigurations`
+    #[arg(long)]
+    flake: Option<String>,
+
+    /// Target host subset: names, globs, tags, or negations (e.g. `--on avalon,estero`, `--on @home,!canary`)
+    #[arg(long)]
+    on: Option<String>,
+
+    /// Override SSH target for a host (`--host-map avalon=jacobi@100.125.216.33`, repeatable)
+    #[arg(long = "host-map", value_name = "NAME=USER@HOST", action = clap::ArgAction::Append)]
+    host_maps: Vec<String>,
+
+    /// Allow impure builtins when evaluating a flake fleet
+    #[arg(long)]
+    impure: bool,
+
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+impl FleetCommonCliArgs {
+    fn into_fleet_args(self) -> fleet::FleetCommonArgs {
+        fleet::FleetCommonArgs {
+            file: self.file,
+            flake: self.flake,
+            on: self.on,
+            host_maps: self.host_maps,
+            include: self.include,
+            impure: self.impure,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum FleetCommands {
+    /// Evaluate selected fleet nodes and show targets, build mode, tags, and `.drv` paths
+    Eval {
+        #[command(flatten)]
+        common: FleetCommonCliArgs,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Build selected fleet nodes (honors `deployment.buildOnTarget` via native `ssh-ng://`)
+    Build {
+        #[command(flatten)]
+        common: FleetCommonCliArgs,
+
+        /// Preview planned builds without running them
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Force local builds even when `deployment.buildOnTarget = true`
+        #[arg(long, conflicts_with = "build_on_target")]
+        local_build: bool,
+
+        /// Force remote builds on target hosts via `ssh-ng://`
+        #[arg(long, conflicts_with = "local_build")]
+        build_on_target: bool,
+    },
+
+    /// Terraform-style fleet apply: show `diff-closures` plan, prompt `[y/N/d]` (or `-y`), build, and activate
+    Apply {
+        #[command(flatten)]
+        common: FleetCommonCliArgs,
+
+        /// Activation action (`switch`, `boot`, `test`, `build`, `dry-build`)
+        #[arg(long, value_enum, default_value_t = rebuild::RebuildAction::Switch)]
+        action: rebuild::RebuildAction,
+
+        /// Skip interactive confirmation prompt (Terraform `-auto-approve` style)
+        #[arg(short = 'y', long = "auto-approve", visible_alias = "yes")]
+        auto_approve: bool,
+
+        /// Show the `diff-closures` plan and exit without modifying any host
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Immediately display full per-package `nvd`-style diffs for every host
+        #[arg(long)]
+        show_diff: bool,
+
+        /// Force local builds + parallel closure push
+        #[arg(long, conflicts_with = "build_on_target")]
+        local_build: bool,
+
+        /// Force remote builds on target hosts via `ssh-ng://`
+        #[arg(long, conflicts_with = "local_build")]
+        build_on_target: bool,
+
+        /// Optional remote health-check command run via SSH after activation
+        #[arg(long, value_name = "CMD")]
+        health_cmd: Option<String>,
+
+        /// Roll back to previous `/run/current-system` if activation or `--health-cmd` fails
+        #[arg(long)]
+        rollback_on_fail: bool,
+
+        /// Use `sudo` on remote hosts
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        sudo: Option<bool>,
+
+        /// Do not use `sudo` on remote hosts
+        #[arg(long, conflicts_with = "sudo")]
+        no_sudo: bool,
+    },
+
+    /// Run an ad-hoc command in parallel across selected fleet hosts via SSH (fast metadata-only eval)
+    Exec {
+        #[command(flatten)]
+        common: FleetCommonCliArgs,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Command and arguments to execute on each host (pass after `--`)
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+
+    /// Live fleet drift, reboot-needed, uptime & closure-diff dashboard (table, `--json`, or `--tui`)
+    Status {
+        #[command(flatten)]
+        common: FleetCommonCliArgs,
+
+        /// Launch interactive fleet status & drift TUI dashboard
+        #[arg(long)]
+        tui: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Args, Debug)]
 struct OptionsCliArgs {
     /// Fuzzy or dotted option query (e.g. `services.caddy`, `programs.git`, `boot.loader`)
@@ -1274,6 +1570,14 @@ struct OptionsCliArgs {
     /// Open the top matching option's declaration in `$EDITOR`
     #[arg(long)]
     edit: bool,
+
+    /// Launch the interactive fuzzy-search option explorer TUI
+    #[arg(long)]
+    tui: bool,
+
+    /// Evaluate via the resident `jixd` daemon for instant repeat option queries
+    #[arg(long)]
+    daemon: bool,
 
     /// Maximum number of matching options to display
     #[arg(long, default_value_t = 25)]
@@ -1441,6 +1745,61 @@ fn create_out_link(_out_path: &str, _link_path: &Path) -> std::io::Result<()> {
 }
 
 /// Evaluate a target string / expr into a Nix `Value` (preferring `packages.<sys>` for builds).
+/// Resolve a closure inspection target (`jix size`/`bloat`, `jix sbom`, `jix audit`):
+/// 1. Direct `/nix/store/...` or symlink (`./result`, `/run/current-system`) without Nix eval
+/// 2. When omitted: `./result` → local flake/`default.nix` → `/run/current-system`
+fn resolve_closure_target(
+    vm: &mut Vm,
+    target: Option<&str>,
+    expr: Option<&str>,
+    nix_args: &[String],
+    nix_argstrs: &[String],
+    show_trace: bool,
+) -> Result<String, ExitCode> {
+    if expr.is_none()
+        && let Some(t) = target
+        && let Some(resolved) = bloat::resolve_direct_store_target(t)
+    {
+        return Ok(resolved);
+    }
+    if expr.is_none()
+        && target.is_none()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Some(auto) = bloat::auto_resolve_default_size_target(&cwd)
+    {
+        return Ok(auto);
+    }
+    let eval_res = eval_build_target(vm, target, expr)
+        .and_then(|v| apply_cli_func_args(vm, v, nix_args, nix_argstrs));
+    match eval_res {
+        Ok(v) => match extract_drv_paths(vm, v) {
+            Ok((d, _, _)) => Ok(d),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                Err(ExitCode::FAILURE)
+            }
+        },
+        Err(e) => {
+            if target.is_none()
+                && expr.is_none()
+                && matches!(
+                    e,
+                    jix_vm::EvalError::Runtime {
+                        kind: jix_vm::RuntimeErrorKind::MissingAttribute,
+                        ..
+                    }
+                )
+                && let Some(sys) = bloat::resolve_direct_store_target("/run/current-system")
+            {
+                Ok(sys)
+            } else {
+                diagnostics::render_error_opts(vm, &e, show_trace);
+                Err(ExitCode::FAILURE)
+            }
+        }
+    }
+}
+
 fn eval_build_target(
     vm: &mut Vm,
     target: Option<&str>,
@@ -1743,9 +2102,26 @@ fn apply_cli_func_args_pairs(
     vm.call_with_attr_args(val, pairs)
 }
 
-fn finish_profiling(vm: &mut Vm, profile: bool, flamegraph: Option<&Path>) {
+fn finish_profiling(vm: &mut Vm, profile: bool, profile_tui: bool, flamegraph: Option<&Path>) {
     if let Some(prof) = vm.take_profiler() {
-        if profile {
+        if profile_tui {
+            let snap = prof.snapshot(&vm.chunks, &vm.sources, &vm.interner);
+            match tui_views::run_profile_tui(snap) {
+                Ok(Some(tui_views::ProfileTuiAction::EditLocation { file, line })) => {
+                    if let Err(e) = tui_views::launch_editor_at(&file, line) {
+                        eprintln!("warning: {e}");
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    eprint!(
+                        "{}",
+                        prof.render_report(&vm.chunks, &vm.sources, &vm.interner, 20)
+                    );
+                }
+                Err(e) => eprintln!("warning: failed launching profile TUI: {e}"),
+            }
+        } else if profile {
             eprint!(
                 "{}",
                 prof.render_report(&vm.chunks, &vm.sources, &vm.interner, 20)
@@ -1937,6 +2313,7 @@ fn main() -> ExitCode {
                 raw,
                 stats,
                 profile,
+                tui,
                 flamegraph,
                 cache,
                 daemon,
@@ -1948,10 +2325,11 @@ fn main() -> ExitCode {
             for [k, v] in cli_options.as_chunks::<2>().0 {
                 cfg.apply_option(k, v);
             }
-            let use_cache = (cache || cfg.enable_cache) && !debugger;
+            let want_profile = profile || tui;
+            let use_cache = (cache || cfg.enable_cache) && !debugger && !tui;
             let use_daemon = (daemon || cfg.use_daemon)
                 && apply.is_none()
-                && !profile
+                && !want_profile
                 && flamegraph.is_none()
                 && !debugger;
 
@@ -2055,7 +2433,7 @@ fn main() -> ExitCode {
             if debugger {
                 vm.enable_debug_mode();
             }
-            if profile || flamegraph.is_some() {
+            if want_profile || flamegraph.is_some() {
                 vm.enable_profiling_with_stacks(flamegraph.is_some());
             }
             if let Some((ref db, _)) = cache_handle {
@@ -2109,7 +2487,7 @@ fn main() -> ExitCode {
                             let _ = db.commit(&key, &vfs.into_entry(out));
                         }
                     }
-                    finish_profiling(&mut vm, profile, flamegraph.as_deref());
+                    finish_profiling(&mut vm, want_profile, tui, flamegraph.as_deref());
                     if stats {
                         print_eval_stats(&vm, t0);
                     }
@@ -2135,7 +2513,7 @@ fn main() -> ExitCode {
                             let _ = db.commit(&key, &vfs.into_entry(s));
                         }
                     }
-                    finish_profiling(&mut vm, profile, flamegraph.as_deref());
+                    finish_profiling(&mut vm, want_profile, tui, flamegraph.as_deref());
                     if stats {
                         print_eval_stats(&vm, t0);
                     }
@@ -2729,6 +3107,7 @@ fn main() -> ExitCode {
                     DaemonCommands::Start {
                         foreground,
                         prewarm,
+                        prewarm_flake,
                         max_rss_mb,
                         socket,
                     } => {
@@ -2737,6 +3116,7 @@ fn main() -> ExitCode {
                             match eval_daemon::unix::run_server(
                                 &sock,
                                 prewarm,
+                                prewarm_flake,
                                 max_rss_mb,
                                 &cache_db_path(&cfg),
                                 apply_cli_overrides_pairs,
@@ -2770,6 +3150,9 @@ fn main() -> ExitCode {
                             .arg(&sock);
                             if prewarm {
                                 cmd.arg("--prewarm");
+                            }
+                            if let Some(ref fref) = prewarm_flake {
+                                cmd.args(["--prewarm-flake", fref]);
                             }
                             cmd.stdin(std::process::Stdio::null())
                                 .stdout(std::process::Stdio::null())
@@ -2928,6 +3311,7 @@ fn main() -> ExitCode {
             target_a,
             target_b,
             json,
+            tui,
             include,
         } => {
             let (raw_a, raw_b) = match target_b {
@@ -2967,6 +3351,30 @@ fn main() -> ExitCode {
 
             let report =
                 closure_diff::compute_closure_diff(&label_a, &label_b, &entries_a, &entries_b);
+            if tui && !json {
+                let root_a = std::fs::canonicalize(&raw_a)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| raw_a.clone());
+                let root_b = std::fs::canonicalize(&raw_b)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| raw_b.clone());
+                match tui_views::run_diff_closures_tui(
+                    report.clone(),
+                    &root_a,
+                    &root_b,
+                    store_override,
+                ) {
+                    Ok(true) => {
+                        std::mem::forget(vm);
+                        return ExitCode::SUCCESS;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("error running diff-closures TUI: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             if json {
                 match closure_diff::format_closure_diff_json(&report) {
                     Ok(s) => print!("{s}"),
@@ -3076,36 +3484,142 @@ fn main() -> ExitCode {
             )
         }
 
+        Commands::Fleet { action } => match action {
+            FleetCommands::Eval { common, json } => fleet::run_fleet_eval(
+                &common.into_fleet_args(),
+                json,
+                store_override,
+                &cli_options,
+                &cli_override_inputs,
+                apply_cli_overrides,
+                apply_includes,
+                cache_db_path,
+            ),
+            FleetCommands::Build {
+                common,
+                dry_run,
+                local_build,
+                build_on_target,
+            } => fleet::run_fleet_build(
+                &common.into_fleet_args(),
+                dry_run,
+                local_build,
+                build_on_target,
+                store_override,
+                &cli_options,
+                &cli_override_inputs,
+                apply_cli_overrides,
+                apply_includes,
+                cache_db_path,
+            ),
+            FleetCommands::Apply {
+                common,
+                action,
+                auto_approve,
+                dry_run,
+                show_diff,
+                local_build,
+                build_on_target,
+                health_cmd,
+                rollback_on_fail,
+                sudo,
+                no_sudo,
+            } => fleet::run_fleet_apply(
+                &common.into_fleet_args(),
+                &fleet::FleetApplyArgs {
+                    action,
+                    auto_approve,
+                    dry_run,
+                    show_diff,
+                    force_local_build: local_build,
+                    force_build_on_target: build_on_target,
+                    health_cmd,
+                    rollback_on_fail,
+                    sudo,
+                    no_sudo,
+                },
+                store_override,
+                &cli_options,
+                &cli_override_inputs,
+                apply_cli_overrides,
+                apply_includes,
+                cache_db_path,
+            ),
+            FleetCommands::Exec {
+                common,
+                json,
+                command,
+            } => fleet::run_fleet_exec(
+                &common.into_fleet_args(),
+                &command,
+                json,
+                store_override,
+                &cli_options,
+                &cli_override_inputs,
+                apply_cli_overrides,
+                apply_includes,
+                cache_db_path,
+            ),
+            FleetCommands::Status { common, tui, json } => fleet::run_fleet_status(
+                &common.into_fleet_args(),
+                tui,
+                json,
+                store_override,
+                &cli_options,
+                &cli_override_inputs,
+                apply_cli_overrides,
+                apply_includes,
+                cache_db_path,
+            ),
+        },
+
         Commands::Generations {
             action,
             profile,
             home_manager,
             json,
-        } => match action.unwrap_or(GenerationsCommands::List) {
-            GenerationsCommands::List => {
-                generations::run_list(profile.as_deref(), home_manager, json)
+            tui,
+            dry_run,
+        } => {
+            if tui && action.is_none() && !json {
+                generations::run_tui(profile.as_deref(), home_manager, dry_run, store_override)
+            } else {
+                match action.unwrap_or(GenerationsCommands::List) {
+                    GenerationsCommands::List => {
+                        if tui && !json {
+                            generations::run_tui(
+                                profile.as_deref(),
+                                home_manager,
+                                dry_run,
+                                store_override,
+                            )
+                        } else {
+                            generations::run_list(profile.as_deref(), home_manager, json)
+                        }
+                    }
+                    GenerationsCommands::Diff { gen_a, gen_b } => generations::run_diff(
+                        &gen_a,
+                        &gen_b,
+                        profile.as_deref(),
+                        home_manager,
+                        json,
+                        store_override,
+                    ),
+                    GenerationsCommands::Rollback {
+                        generation,
+                        dry_run: sub_dry,
+                        no_sudo,
+                    } => generations::run_rollback(
+                        generation,
+                        dry_run || sub_dry,
+                        profile.as_deref(),
+                        home_manager,
+                        no_sudo,
+                        store_override,
+                    ),
+                }
             }
-            GenerationsCommands::Diff { gen_a, gen_b } => generations::run_diff(
-                &gen_a,
-                &gen_b,
-                profile.as_deref(),
-                home_manager,
-                json,
-                store_override,
-            ),
-            GenerationsCommands::Rollback {
-                generation,
-                dry_run,
-                no_sudo,
-            } => generations::run_rollback(
-                generation,
-                dry_run,
-                profile.as_deref(),
-                home_manager,
-                no_sudo,
-                store_override,
-            ),
-        },
+        }
 
         Commands::Which {
             cmd,
@@ -3363,28 +3877,16 @@ fn main() -> ExitCode {
             let mut vm = Vm::new();
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
             apply_includes(&mut vm, include);
-            let drv_or_store_path = if let Some(ref t) = target
-                && t.starts_with("/nix/store/")
-                && (t.ends_with(".drv") || (tui && !json))
-            {
-                t.clone()
-            } else {
-                let val = match eval_build_target(&mut vm, target.as_deref(), expr.as_deref())
-                    .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        diagnostics::render_error_opts(&vm, &e, show_trace);
-                        return ExitCode::FAILURE;
-                    }
-                };
-                match extract_drv_paths(&mut vm, val) {
-                    Ok((d, _, _)) => d,
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        return ExitCode::FAILURE;
-                    }
-                }
+            let drv_or_store_path = match resolve_closure_target(
+                &mut vm,
+                target.as_deref(),
+                expr.as_deref(),
+                &nix_args,
+                &nix_argstrs,
+                show_trace,
+            ) {
+                Ok(p) => p,
+                Err(code) => return code,
             };
             if tui && !json {
                 match bloat::run_closure_size_tui(&vm, &drv_or_store_path, top, store_override) {
@@ -3711,12 +4213,14 @@ fn main() -> ExitCode {
             target,
             tail,
             raw,
+            tui,
             daemon,
             include,
         } => log_cmd::run_log(
-            &target,
+            target.as_deref(),
             tail,
             raw,
+            tui,
             daemon,
             store_override,
             &to_pairs(&cli_options),
@@ -3733,6 +4237,7 @@ fn main() -> ExitCode {
             flake,
             limit,
             json,
+            tui,
             refresh,
             include,
         } => {
@@ -3743,6 +4248,7 @@ fn main() -> ExitCode {
                 limit,
                 json,
                 refresh,
+                tui,
                 store_override,
                 &to_pairs(&cli_options),
                 &to_pairs(&cli_override_inputs),
@@ -4175,6 +4681,9 @@ fn main() -> ExitCode {
                     only,
                     why,
                     max_why,
+                    uncached,
+                    build,
+                    substituters,
                     json,
                 } => {
                     let mut vm = Vm::new();
@@ -4197,6 +4706,10 @@ fn main() -> ExitCode {
                             only,
                             why,
                             max_why,
+                            uncached,
+                            build,
+                            extra_substituters: substituters,
+                            store_override: store_override.map(str::to_owned),
                             json,
                         },
                     );
@@ -4206,6 +4719,12 @@ fn main() -> ExitCode {
                     std::mem::forget(vm);
                     code
                 }
+                FlakeCommands::Inputs {
+                    dir,
+                    tui,
+                    duplicates,
+                    json,
+                } => flake_inputs::run_flake_inputs(&dir, tui, duplicates, json),
             }
         }
 
@@ -4215,12 +4734,20 @@ fn main() -> ExitCode {
                 flake,
                 value_only,
                 edit,
+                tui,
+                daemon,
                 limit,
                 json,
             } = *args;
+            let cfg = JixConfig::load();
+            let use_daemon = daemon || cfg.use_daemon;
             let mut vm = Vm::new();
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
-            let cache = EvalCache::open(&cache_db_path(&vm.config)).ok();
+            let cache = if use_daemon {
+                None
+            } else {
+                EvalCache::open(&cache_db_path(&vm.config)).ok()
+            };
             if let Some(ref c) = cache {
                 vm.attach_l15_cache(c);
             }
@@ -4231,8 +4758,13 @@ fn main() -> ExitCode {
                     flake,
                     value_only,
                     edit,
+                    tui,
+                    daemon: use_daemon,
                     limit,
                     json,
+                    include: Vec::new(),
+                    options: to_pairs(&cli_options),
+                    override_inputs: to_pairs(&cli_override_inputs),
                 },
             );
             if let Some(ref c) = cache {
@@ -4331,6 +4863,123 @@ fn main() -> ExitCode {
                 eprintln!("error: provide either a path or `--expr` to `jix diff`");
                 ExitCode::FAILURE
             }
+        }
+
+        Commands::FixHash {
+            target,
+            file,
+            expr,
+            patch_path,
+            dry_run,
+            max_rounds,
+            json,
+            include,
+        } => fix_hash::run_fix_hash(
+            &fix_hash::FixHashArgs {
+                target,
+                file,
+                expr,
+                patch_path,
+                dry_run,
+                max_rounds,
+                json,
+                include,
+            },
+            store_override,
+            &cli_options,
+            &cli_override_inputs,
+            &nix_args,
+            &nix_argstrs,
+            show_trace,
+            apply_cli_overrides,
+            apply_includes,
+            eval_build_target,
+            apply_cli_func_args,
+            extract_drv_paths,
+            cache_db_path,
+        ),
+
+        Commands::Sbom {
+            target,
+            expr,
+            format,
+            output,
+            include,
+        } => {
+            let parsed_fmt = match sbom::infer_sbom_format(format.as_deref(), output.as_deref()) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut vm = Vm::new();
+            apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
+            apply_includes(&mut vm, include);
+            let drv_or_store_path = match resolve_closure_target(
+                &mut vm,
+                target.as_deref(),
+                expr.as_deref(),
+                &nix_args,
+                &nix_argstrs,
+                show_trace,
+            ) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            let code = sbom::run_sbom(
+                &vm,
+                &drv_or_store_path,
+                parsed_fmt,
+                output.as_deref(),
+                store_override,
+            );
+            std::mem::forget(vm);
+            code
+        }
+
+        Commands::Audit {
+            target,
+            expr,
+            offline,
+            fail_on,
+            json,
+            include,
+        } => {
+            let threshold = match fail_on.as_deref() {
+                Some(s) => match sbom::Severity::parse(s) {
+                    Ok(sev) => Some(sev),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let mut vm = Vm::new();
+            apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
+            apply_includes(&mut vm, include);
+            let drv_or_store_path = match resolve_closure_target(
+                &mut vm,
+                target.as_deref(),
+                expr.as_deref(),
+                &nix_args,
+                &nix_argstrs,
+                show_trace,
+            ) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            let code = sbom::run_audit(
+                &vm,
+                &drv_or_store_path,
+                offline,
+                threshold,
+                json,
+                store_override,
+            );
+            std::mem::forget(vm);
+            code
         }
 
         Commands::DumpBc { expr } => {
@@ -4524,7 +5173,7 @@ mod tests {
             Commands::Log {
                 target, tail, raw, ..
             } => {
-                assert_eq!(target, "nixpkgs#hello");
+                assert_eq!(target.as_deref(), Some("nixpkgs#hello"));
                 assert_eq!(tail, Some(50));
                 assert!(raw);
             }

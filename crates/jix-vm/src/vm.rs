@@ -261,6 +261,23 @@ pub struct VirtualStoreMount {
     pub recursive: bool,
 }
 
+/// Resolution of a logical filesystem or `/nix/store/...` path against `virtual_store_mounts`
+/// and un-uploaded `pending_store_paths` (preserving `builtins.path` / `filterSource` allow-lists).
+pub(crate) enum ResolvedStorePath<'s, 'p> {
+    /// Not remapped: access the path directly on the host filesystem.
+    Direct(&'p Path),
+    /// Remapped to an immutable `virtual_store_mounts` host path (Nix-less flake/fetch cache).
+    VirtualMount(PathBuf),
+    /// Remapped to an un-uploaded `pending_store_paths` host path.
+    /// When `allowed` is `Some(set)`, only descendant host paths in `set` exist under the root.
+    Pending {
+        host_path: PathBuf,
+        allowed: Option<&'s BTreeSet<PathBuf>>,
+    },
+    /// A subpath inside a filtered `pending_store_paths` root that was excluded by its filter.
+    FilteredOut,
+}
+
 /// Register-based Nix bytecode VM with flat IC table, VFS tracing, and
 /// lock-free parallel thunk forcing.
 pub struct Vm {
@@ -305,7 +322,7 @@ pub struct Vm {
     nix_path: Vec<(String, PathBuf)>,
     /// Snapshot of initial `nix_path` restored by `reset_for_next_request` (`tla/DaemonSession.tla`).
     base_nix_path: Vec<(String, PathBuf)>,
-    base_dir: PathBuf,
+    pub(crate) base_dir: PathBuf,
     pub(crate) thread_id: u64,
     /// Cached chunks for synthetic helper thunks (e.g. lazy `map` / `mapAttrs` call thunks).
     pub(crate) call1_thunk_chunk: ChunkId,
@@ -338,6 +355,11 @@ pub struct Vm {
     pub(crate) remove_attrs_list_cache: FxHashMap<ListId, Box<[StringId]>>,
     /// Reusable scratch `String` for `Op::ConcatStrings` and `ConcatStringsSep` (taken/restored for reentrancy).
     pub(crate) str_scratch: String,
+    /// Re-entrancy-safe pools of scratch `Vec<Value>` / `Vec<StringId>` reused across hot builtins
+    /// (`zipAttrsWith`, `mapAttrs`, `concatLists`, `genList`, `attrNames`) to avoid millions of
+    /// short-lived allocator round-trips before copying into the bump arena.
+    pub(crate) scratch_val_pool: Vec<Vec<Value>>,
+    pub(crate) scratch_key_pool: Vec<Vec<StringId>>,
     /// True during flake evaluation unless `allow_impure` (`--impure`) is set.
     pub pure_eval: bool,
     /// Set by `--impure` to allow filesystem probes outside `/nix/store/` and flake roots.
@@ -346,6 +368,9 @@ pub struct Vm {
     pub allowed_pure_roots: Vec<PathBuf>,
     /// Recorded `.drv` ATerms evaluated in this VM session (for `jix build` via `nix-daemon`).
     pub pending_drvs: FxHashMap<String, PendingDrv>,
+    /// Content-addressed immutable `drv_path -> modulo_hash` cache preserved across `jixd`
+    /// requests so derivations depending on already-forced cached derivations compute exact hashes.
+    pub(crate) drv_modulo_cache: FxHashMap<String, String>,
     /// Recorded `builtins.toFile` artifacts (for `jix build` via `nix-daemon`).
     pub pending_text_files: FxHashMap<String, PendingTextFile>,
     /// Cache of NAR-hashed `(fs_path, custom_name) -> /nix/store/...` paths (avoids re-hashing
@@ -456,10 +481,13 @@ impl Vm {
             regex_cache: FxHashMap::default(),
             remove_attrs_list_cache: FxHashMap::default(),
             str_scratch: String::with_capacity(256),
+            scratch_val_pool: Vec::with_capacity(8),
+            scratch_key_pool: Vec::with_capacity(8),
             pure_eval: false,
             allow_impure: false,
             allowed_pure_roots: Vec::new(),
             pending_drvs: FxHashMap::default(),
+            drv_modulo_cache: FxHashMap::default(),
             pending_text_files: FxHashMap::default(),
             nar_path_cache: FxHashMap::default(),
             pending_store_paths: FxHashMap::default(),
@@ -482,6 +510,60 @@ impl Vm {
         vm.init_helper_chunks();
         vm.init_globals();
         vm
+    }
+
+    #[inline]
+    pub(crate) fn empty_list_val(&self) -> Value {
+        self.empty_list
+    }
+
+    #[inline]
+    pub(crate) fn empty_attrset_val(&self) -> Value {
+        self.empty_attrset
+    }
+
+    #[inline]
+    pub(crate) fn take_scratch_vals(&mut self, min_cap: usize) -> Vec<Value> {
+        match self.scratch_val_pool.pop() {
+            Some(mut v) => {
+                v.clear();
+                if v.capacity() < min_cap {
+                    v.reserve(min_cap);
+                }
+                v
+            }
+            None => Vec::with_capacity(min_cap),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn return_scratch_vals(&mut self, mut v: Vec<Value>) {
+        if self.scratch_val_pool.len() < 16 && v.capacity() <= 8192 {
+            v.clear();
+            self.scratch_val_pool.push(v);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_scratch_keys(&mut self, min_cap: usize) -> Vec<StringId> {
+        match self.scratch_key_pool.pop() {
+            Some(mut v) => {
+                v.clear();
+                if v.capacity() < min_cap {
+                    v.reserve(min_cap);
+                }
+                v
+            }
+            None => Vec::with_capacity(min_cap),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn return_scratch_keys(&mut self, mut v: Vec<StringId>) {
+        if self.scratch_key_pool.len() < 16 && v.capacity() <= 8192 {
+            v.clear();
+            self.scratch_key_pool.push(v);
+        }
     }
 
     pub fn enable_vfs_tracing(&mut self) {
@@ -580,6 +662,24 @@ impl Vm {
     /// preserving all immutable `/nix/store/` `import_cache`, `flake_cache`, `nar_path_cache`,
     /// and compiled chunks hot in RAM while evicting mutable workspace entries.
     pub fn reset_for_next_request(&mut self, cwd: PathBuf) {
+        self.reset_for_next_request_keep_mutable(cwd);
+        self.import_cache.retain(|p, _| {
+            is_immutable_store_path(p) || p.to_str().is_some_and(|s| s.starts_with("<nix/"))
+        });
+        self.raw_import_cache.retain(|p, _| {
+            is_immutable_store_path(p) || p.to_str().is_some_and(|s| s.starts_with("<nix/"))
+        });
+        self.canon_path_cache
+            .retain(|k, (v, _)| is_immutable_store_path(k) && is_immutable_store_path(v));
+        self.flake_cache.retain(|p, _| is_immutable_store_path(p));
+        self.nar_path_cache
+            .retain(|(p, _), _| is_immutable_store_path(p));
+    }
+
+    /// Reset transient per-request execution stacks/config while ALSO preserving mutable
+    /// workspace `flake_cache` and `import_cache` entries. ONLY safe when the caller (`jixd`)
+    /// has verified via `TracedVfs` stat fingerprints that zero mutable local files changed!
+    pub fn reset_for_next_request_keep_mutable(&mut self, cwd: PathBuf) {
         self.base_dir = cwd;
         self.config = self.base_config.clone();
         self.nix_path = self.base_nix_path.clone();
@@ -600,17 +700,16 @@ impl Vm {
         self.last_debug_trace.clear();
         self.drv_depth = 0;
         self.profile = VmProfile::default();
-        self.import_cache.retain(|p, _| {
-            is_immutable_store_path(p) || p.to_str().is_some_and(|s| s.starts_with("<nix/"))
-        });
-        self.raw_import_cache.retain(|p, _| {
-            is_immutable_store_path(p) || p.to_str().is_some_and(|s| s.starts_with("<nix/"))
-        });
-        self.canon_path_cache
-            .retain(|k, (v, _)| is_immutable_store_path(k) && is_immutable_store_path(v));
-        self.flake_cache.retain(|p, _| is_immutable_store_path(p));
+    }
+
+    /// Return all mutable (non-`/nix/store/`) local paths currently cached in `nar_path_cache`
+    /// so `jixd` can include them in its staleness fingerprint checks.
+    pub fn mutable_nar_paths(&self) -> Vec<PathBuf> {
         self.nar_path_cache
-            .retain(|(p, _), _| is_immutable_store_path(p));
+            .keys()
+            .filter(|(p, _)| !is_immutable_store_path(p))
+            .map(|(p, _)| p.clone())
+            .collect()
     }
 
     /// Clear transient execution stacks between independent attribute selections on the SAME
@@ -806,67 +905,84 @@ impl Vm {
         Value::thunk(tid)
     }
 
-    /// Transparently remap a virtual `/nix/store/<hash>-<name>[/subpath]` path to its backing
-    /// host path (either an immutable `virtual_store_mounts` root from Nix-less flake fetching
-    /// or a `pending_store_paths` local source not yet uploaded to `/nix/store`).
+    /// Resolve a logical `/nix/store/<hash>-<name>[/subpath]` path against `virtual_store_mounts`
+    /// and un-uploaded `pending_store_paths`, strictly enforcing any `allowed_files` filter set
+    /// recorded by `builtins.path` / `builtins.filterSource`.
     ///
-    /// Returns `(host_path, is_virtual_store_mount)`.
     /// Fast path: zero syscalls and zero allocations when both maps are empty or the prefix
     /// does not match `/nix/store/`.
-    pub(crate) fn remap_store_path_with_flag<'a>(&self, path: &'a Path) -> (Cow<'a, Path>, bool) {
+    pub(crate) fn resolve_store_path<'s, 'p>(
+        &'s self,
+        path: &'p Path,
+    ) -> ResolvedStorePath<'s, 'p> {
         if self.virtual_store_mounts.is_empty() && self.pending_store_paths.is_empty() {
-            return (Cow::Borrowed(path), false);
+            return ResolvedStorePath::Direct(path);
         }
         if let Some(s) = path.to_str()
             && let Some(rest) = s.strip_prefix("/nix/store/")
         {
-            let (root_name, subpath) = match rest.split_once('/') {
+            let (root_name, raw_sub) = match rest.split_once('/') {
                 Some((r, sub)) => (r, Some(sub)),
                 None => (rest, None),
             };
+            let subpath = raw_sub
+                .map(|sub| sub.trim_matches('/'))
+                .filter(|sub| !sub.is_empty());
             let store_root = &s[.."/nix/store/".len() + root_name.len()];
             if let Some(mount) = self.virtual_store_mounts.get(store_root) {
-                return (
-                    Cow::Owned(match subpath {
-                        Some(sub) => mount.host_root.join(sub),
-                        None => mount.host_root.clone(),
-                    }),
-                    true,
-                );
+                let host_path = match subpath {
+                    Some(sub) => mount.host_root.join(sub),
+                    None => mount.host_root.clone(),
+                };
+                return ResolvedStorePath::VirtualMount(host_path);
             }
             if let Some(pending) = self.pending_store_paths.get(store_root)
-                && !path.exists()
+                && (crate::flake::no_nix_mode() || std::fs::symlink_metadata(store_root).is_err())
             {
-                return (
-                    Cow::Owned(match subpath {
-                        Some(sub) => pending.fs_path.join(sub),
-                        None => pending.fs_path.clone(),
-                    }),
-                    false,
-                );
+                let host_path = match subpath {
+                    Some(sub) => {
+                        let joined = pending.fs_path.join(sub);
+                        if sub.contains("//") || sub.split('/').any(|c| c == "." || c == "..") {
+                            PathBuf::from(normalize_path_str(&joined.to_string_lossy()))
+                        } else {
+                            joined
+                        }
+                    }
+                    None => pending.fs_path.clone(),
+                };
+                if let Some(ref allowed) = pending.allowed_files {
+                    if subpath.is_some() && !allowed.contains(&host_path) {
+                        return ResolvedStorePath::FilteredOut;
+                    }
+                    return ResolvedStorePath::Pending {
+                        host_path,
+                        allowed: Some(allowed),
+                    };
+                }
+                return ResolvedStorePath::Pending {
+                    host_path,
+                    allowed: None,
+                };
             }
         }
-        (Cow::Borrowed(path), false)
-    }
-
-    /// Transparently remap a virtual `/nix/store/<hash>-<name>[/subpath]` path to its backing
-    /// host path when not present in `/nix/store`.
-    pub(crate) fn remap_virtual_store_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
-        self.remap_store_path_with_flag(path).0
+        ResolvedStorePath::Direct(path)
     }
 
     /// Canonicalize `path` while preserving logical `/nix/store/<hash>-<name>/...` prefixes for
-    /// virtually mounted store roots (so relative imports, `unsafeGetAttrPos`, L1.5 cache keys,
-    /// and `builtins.toString` remain 100% bit-for-bit identical to native `/nix/store`).
+    /// virtually mounted and pending store roots (so relative imports, `unsafeGetAttrPos`,
+    /// L1.5 cache keys, and `builtins.toString` remain 100% bit-for-bit identical to `/nix/store`).
     pub(crate) fn canonicalize_logical_entry(&mut self, path: &Path) -> (PathBuf, bool) {
-        if !self.virtual_store_mounts.is_empty()
+        if (!self.virtual_store_mounts.is_empty() || !self.pending_store_paths.is_empty())
             && let Some(s) = path.to_str()
             && let Some(rest) = s.strip_prefix("/nix/store/")
         {
-            let (root_name, subpath) = match rest.split_once('/') {
+            let (root_name, raw_sub) = match rest.split_once('/') {
                 Some((r, sub)) => (r, Some(sub)),
                 None => (rest, None),
             };
+            let subpath = raw_sub
+                .map(|sub| sub.trim_matches('/'))
+                .filter(|sub| !sub.is_empty());
             let store_root = &s[.."/nix/store/".len() + root_name.len()];
             if let Some(mount) = self.virtual_store_mounts.get(store_root) {
                 let host_root = mount.host_root.clone();
@@ -886,9 +1002,42 @@ impl Vm {
                 }
                 return (canon_host, is_dir);
             }
+            if let Some(pending) = self.pending_store_paths.get(store_root)
+                && (crate::flake::no_nix_mode() || std::fs::symlink_metadata(store_root).is_err())
+            {
+                let host_root = pending.fs_path.clone();
+                let host_path = match subpath {
+                    Some(sub) => {
+                        let joined = host_root.join(sub);
+                        if sub.contains("//") || sub.split('/').any(|c| c == "." || c == "..") {
+                            PathBuf::from(normalize_path_str(&joined.to_string_lossy()))
+                        } else {
+                            joined
+                        }
+                    }
+                    None => host_root.clone(),
+                };
+                if let Some(ref allowed) = pending.allowed_files
+                    && subpath.is_some()
+                    && !allowed.contains(&host_path)
+                {
+                    return (path.to_path_buf(), false);
+                }
+                let store_root_owned = store_root.to_owned();
+                let (canon_root, _) = self.fast_canonicalize_entry(&host_root);
+                let (canon_host, is_dir) = self.fast_canonicalize_entry(&host_path);
+                if let Ok(rel) = canon_host.strip_prefix(&canon_root) {
+                    let logical = if rel.as_os_str().is_empty() {
+                        PathBuf::from(store_root_owned)
+                    } else {
+                        Path::new(&store_root_owned).join(rel)
+                    };
+                    return (logical, is_dir);
+                }
+                return (canon_host, is_dir);
+            }
         }
-        let remapped = self.remap_virtual_store_path(path).into_owned();
-        self.fast_canonicalize_entry(&remapped)
+        self.fast_canonicalize_entry(path)
     }
 
     /// Parent-directory-cached `canonicalize()` + `is_dir()` resolver.
@@ -944,96 +1093,115 @@ impl Vm {
     }
 
     pub(crate) fn vfs_read_to_string(&mut self, path: &Path) -> std::io::Result<String> {
-        let (p, is_virtual_store) = self.remap_store_path_with_flag(path);
+        let (target, is_virtual_store) = match self.resolve_store_path(path) {
+            ResolvedStorePath::FilteredOut => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("path '{}' does not exist", path.display()),
+                ));
+            }
+            ResolvedStorePath::VirtualMount(host) => (Cow::Owned(host), true),
+            ResolvedStorePath::Pending { host_path, .. } => (Cow::Owned(host_path), false),
+            ResolvedStorePath::Direct(p) => (Cow::Borrowed(p), false),
+        };
         if is_virtual_store {
-            let text = std::fs::read_to_string(&p)?;
+            let text = std::fs::read_to_string(&*target)?;
             if let Some(ref mut vfs) = self.vfs_trace {
                 vfs.record_immutable_store_file(path);
             }
             Ok(text)
         } else if let Some(ref mut vfs) = self.vfs_trace {
-            vfs.read_to_string(&p)
+            vfs.read_to_string(&target)
         } else {
-            std::fs::read_to_string(&p)
+            std::fs::read_to_string(&*target)
         }
     }
 
     pub(crate) fn vfs_read_bytes(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
-        let (p, is_virtual_store) = self.remap_store_path_with_flag(path);
+        let (target, is_virtual_store) = match self.resolve_store_path(path) {
+            ResolvedStorePath::FilteredOut => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("path '{}' does not exist", path.display()),
+                ));
+            }
+            ResolvedStorePath::VirtualMount(host) => (Cow::Owned(host), true),
+            ResolvedStorePath::Pending { host_path, .. } => (Cow::Owned(host_path), false),
+            ResolvedStorePath::Direct(p) => (Cow::Borrowed(p), false),
+        };
         if is_virtual_store {
-            let bytes = std::fs::read(&p)?;
+            let bytes = std::fs::read(&*target)?;
             if let Some(ref mut vfs) = self.vfs_trace {
                 vfs.record_immutable_store_file(path);
             }
             Ok(bytes)
         } else if let Some(ref mut vfs) = self.vfs_trace {
-            vfs.read_bytes(&p)
+            vfs.read_bytes(&target)
         } else {
-            std::fs::read(&p)
+            std::fs::read(&*target)
         }
     }
 
     pub(crate) fn vfs_path_exists(&mut self, path: &Path) -> bool {
-        let (p, is_virtual_store) = self.remap_store_path_with_flag(path);
+        let (target, is_virtual_store) = match self.resolve_store_path(path) {
+            ResolvedStorePath::FilteredOut => return false,
+            ResolvedStorePath::VirtualMount(host) => (Cow::Owned(host), true),
+            ResolvedStorePath::Pending { host_path, .. } => (Cow::Owned(host_path), false),
+            ResolvedStorePath::Direct(p) => (Cow::Borrowed(p), false),
+        };
         if is_virtual_store {
-            let exists = p.exists();
+            let exists = target.exists();
             if let Some(ref mut vfs) = self.vfs_trace {
                 vfs.record_immutable_store_exists(path, exists);
             }
             exists
         } else if let Some(ref mut vfs) = self.vfs_trace {
-            vfs.path_exists(&p)
+            vfs.path_exists(&target)
         } else {
-            p.exists()
+            target.exists()
         }
     }
 
     pub(crate) fn vfs_read_dir(&mut self, path: &Path) -> std::io::Result<Vec<(String, String)>> {
-        let (p, is_virtual_store) = self.remap_store_path_with_flag(path);
-        if is_virtual_store {
-            let rd = std::fs::read_dir(&p)?;
-            let mut entries = Vec::new();
-            for entry in rd {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let ft = entry.file_type()?;
-                let kind = if ft.is_dir() {
-                    "directory"
-                } else if ft.is_symlink() {
-                    "symlink"
-                } else if ft.is_file() {
-                    "regular"
+        enum ReadDirAction<'p> {
+            Virtual(PathBuf),
+            Filtered(Vec<(String, String)>),
+            Host(Cow<'p, Path>),
+        }
+        let action = match self.resolve_store_path(path) {
+            ResolvedStorePath::FilteredOut => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("path '{}' does not exist", path.display()),
+                ));
+            }
+            ResolvedStorePath::VirtualMount(host) => ReadDirAction::Virtual(host),
+            ResolvedStorePath::Pending {
+                host_path,
+                allowed: Some(allow_set),
+            } => ReadDirAction::Filtered(read_dir_entries_filtered(&host_path, Some(allow_set))?),
+            ResolvedStorePath::Pending {
+                host_path,
+                allowed: None,
+            } => ReadDirAction::Host(Cow::Owned(host_path)),
+            ResolvedStorePath::Direct(p) => ReadDirAction::Host(Cow::Borrowed(p)),
+        };
+        match action {
+            ReadDirAction::Virtual(host) => {
+                let entries = read_dir_entries_filtered(&host, None)?;
+                if let Some(ref mut vfs) = self.vfs_trace {
+                    vfs.record_immutable_store_dir(path);
+                }
+                Ok(entries)
+            }
+            ReadDirAction::Filtered(entries) => Ok(entries),
+            ReadDirAction::Host(p) => {
+                if let Some(ref mut vfs) = self.vfs_trace {
+                    vfs.read_dir_entries(&p)
                 } else {
-                    "unknown"
-                };
-                entries.push((name, kind.to_owned()));
+                    read_dir_entries_filtered(&p, None)
+                }
             }
-            entries.sort_unstable();
-            if let Some(ref mut vfs) = self.vfs_trace {
-                vfs.record_immutable_store_dir(path);
-            }
-            Ok(entries)
-        } else if let Some(ref mut vfs) = self.vfs_trace {
-            vfs.read_dir_entries(&p)
-        } else {
-            let rd = std::fs::read_dir(&p)?;
-            let mut entries = Vec::new();
-            for entry in rd {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let ft = entry.file_type()?;
-                let kind = if ft.is_dir() {
-                    "directory"
-                } else if ft.is_symlink() {
-                    "symlink"
-                } else if ft.is_file() {
-                    "regular"
-                } else {
-                    "unknown"
-                };
-                entries.push((name, kind.to_owned()));
-            }
-            Ok(entries)
         }
     }
 
@@ -1342,9 +1510,21 @@ impl Vm {
             return Ok(val);
         }
 
-        let (remapped, is_virtual_store) = self.remap_store_path_with_flag(path);
-        let was_pending_remapped = matches!(remapped, Cow::Owned(_)) && !is_virtual_store;
-        drop(remapped);
+        let was_pending_remapped = match self.resolve_store_path(path) {
+            ResolvedStorePath::FilteredOut => {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!(
+                        "cannot import '{}': No such file or directory",
+                        path.display()
+                    ),
+                    caller_source_id,
+                    span,
+                ));
+            }
+            ResolvedStorePath::Pending { .. } => true,
+            ResolvedStorePath::VirtualMount(_) | ResolvedStorePath::Direct(_) => false,
+        };
 
         // Zero-syscall L1.5 fast path for immutable `/nix/store/` paths (both real `/nix/store/`
         // and verified Nix-less virtual store mounts!): an L1.5 entry is only written under
@@ -1401,22 +1581,32 @@ impl Vm {
         let (canon_or_dir, is_dir) = self.canonicalize_logical_entry(path);
         let canon = if is_dir {
             let d = canon_or_dir.join("default.nix");
+            if was_pending_remapped
+                && matches!(self.resolve_store_path(&d), ResolvedStorePath::FilteredOut)
+            {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("cannot import '{}': No such file or directory", d.display()),
+                    caller_source_id,
+                    span,
+                ));
+            }
             self.canonicalize_logical_entry(&d).0
         } else {
             canon_or_dir
         };
 
         if extra_scope.is_empty()
+            && !was_pending_remapped
             && let Some(&cached) = self.import_cache.get(&canon)
         {
-            if !was_pending_remapped {
-                self.raw_import_cache.insert(path.to_path_buf(), cached);
-            }
+            self.raw_import_cache.insert(path.to_path_buf(), cached);
             return self.force(cached);
         }
 
         let canon_str = canon.to_string_lossy().into_owned();
-        let is_immutable_store = extra_scope.is_empty() && canon_str.starts_with("/nix/store/");
+        let is_immutable_store =
+            extra_scope.is_empty() && !was_pending_remapped && canon_str.starts_with("/nix/store/");
 
         // L1.5 persistent bytecode cache fast path for immutable `/nix/store/` files
         // (including symlinked `NIX_PATH` entries like `/etc/nixpkgs-path`!): skips I/O, parse, AND compile!
@@ -1502,11 +1692,9 @@ impl Vm {
         let val = self
             .run_chunk(chunk_id, FrameUpvalues::None, None)
             .and_then(|v| self.force(v))?;
-        if extra_scope.is_empty() {
+        if extra_scope.is_empty() && !was_pending_remapped {
             self.import_cache.insert(canon, val);
-            if !was_pending_remapped {
-                self.raw_import_cache.insert(path.to_path_buf(), val);
-            }
+            self.raw_import_cache.insert(path.to_path_buf(), val);
         }
         Ok(val)
     }
@@ -1835,6 +2023,46 @@ impl Vm {
                 self.jit.as_ref(),
             );
         }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn try_get_int1_jit(
+        &mut self,
+        func: Value,
+    ) -> Option<(jix_jit::CompiledIntFn, [i64; jix_jit::MAX_JIT_INT_UPVALS])> {
+        let cid = func.as_closure()?;
+        if !self.heap.closure_with_stack(cid).is_empty() {
+            return None;
+        }
+        let chunk_id = self.heap.closure_chunk(cid);
+        let compiled = if let Some(cached) = self.jit.as_ref().and_then(|j| j.get(chunk_id)) {
+            cached
+        } else {
+            let chunk = &self.chunks[chunk_id as usize];
+            if !jix_jit::JitEngine::is_int1_candidate(chunk) {
+                return None;
+            }
+            if !self.jit_init_attempted {
+                self.jit_init_attempted = true;
+                self.jit = jix_jit::JitEngine::new().ok();
+            }
+            let jit = self.jit.as_mut()?;
+            jit.try_compile(&self.chunks[chunk_id as usize])?
+        };
+        if let Some(self_idx) = compiled.self_upvalue_idx {
+            let upvals = self.heap.closure_upvalues(cid);
+            if upvals.get(self_idx as usize).and_then(|v| v.as_closure()) != Some(cid) {
+                return None;
+            }
+        }
+        let mut int_upvals = [0i64; jix_jit::MAX_JIT_INT_UPVALS];
+        let n_up = compiled.num_int_upvalues as usize;
+        for (slot, &uv_idx) in compiled.int_upvalue_indices[..n_up].iter().enumerate() {
+            let uv = *self.heap.closure_upvalues(cid).get(uv_idx as usize)?;
+            let forced = self.force(uv).ok()?;
+            int_upvals[slot] = forced.as_inline_int()?;
+        }
+        Some((compiled, int_upvals))
     }
 
     #[cfg(feature = "jit")]
@@ -4231,11 +4459,76 @@ impl Vm {
         span: Span,
         source_id: SourceId,
     ) -> Result<(String, u32), EvalError> {
+        let store_name = crate::nar::store_name_for_path(fs_path, custom_name);
+        enum PathResolution {
+            Pending(PathBuf, Option<BTreeSet<PathBuf>>),
+            VirtualMount(PathBuf),
+            Direct,
+        }
+        let res = match self.resolve_store_path(fs_path) {
+            ResolvedStorePath::FilteredOut => {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("path '{}' does not exist", fs_path.display()),
+                    source_id,
+                    span,
+                ));
+            }
+            ResolvedStorePath::Pending { host_path, allowed } => {
+                PathResolution::Pending(host_path, allowed.cloned())
+            }
+            ResolvedStorePath::VirtualMount(host_path) => PathResolution::VirtualMount(host_path),
+            ResolvedStorePath::Direct(_) => PathResolution::Direct,
+        };
+        if let PathResolution::Pending(host_path, allowed_owned) = res {
+            let store_path = crate::nar::compute_nar_store_path_filtered(
+                &host_path,
+                Some(&store_name),
+                allowed_owned.as_ref(),
+            )
+            .map_err(|e| {
+                EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("cannot hash path '{}': {e}", fs_path.display()),
+                    source_id,
+                    span,
+                )
+            })?;
+            if let Some(ref mut vfs) = self.vfs_trace
+                && !is_immutable_store_path(&host_path)
+            {
+                if let Some(ref allow_set) = allowed_owned {
+                    if allow_set.len() <= 256 {
+                        for f in allow_set {
+                            if std::fs::symlink_metadata(f).is_ok_and(|m| m.file_type().is_file()) {
+                                let _ = vfs.read_bytes(f);
+                            }
+                        }
+                    }
+                } else if std::fs::symlink_metadata(&host_path)
+                    .is_ok_and(|m| m.file_type().is_file())
+                {
+                    let _ = vfs.read_bytes(&host_path);
+                }
+            }
+            self.pending_store_paths.insert(
+                store_path.clone(),
+                PendingStorePath {
+                    fs_path: host_path,
+                    name: store_name,
+                    allowed_files: allowed_owned,
+                    recursive: true,
+                },
+            );
+            let sid = self.interner.intern(&store_path);
+            let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+            return Ok((store_path, ctx));
+        }
+
         let cache_key = (fs_path.to_path_buf(), custom_name.map(str::to_owned));
         let store_path = if let Some(cached) = self.nar_path_cache.get(&cache_key) {
             cached.clone()
         } else {
-            let store_name = crate::nar::store_name_for_path(fs_path, custom_name);
             // Zero-I/O fast path when coercing a top-level virtually-mounted store root (e.g.
             // `"${pkgs.path}"` on a Nix-less runner): reuse the pre-verified `nar_sha256_hex`!
             let (computed, host_path) = if let Some(s) = fs_path.to_str()
@@ -4247,7 +4540,11 @@ impl Vm {
                     mount.host_root.clone(),
                 )
             } else {
-                let host = self.remap_virtual_store_path(fs_path).into_owned();
+                let host = match res {
+                    PathResolution::VirtualMount(h) => h,
+                    PathResolution::Direct => fs_path.to_path_buf(),
+                    PathResolution::Pending(_, _) => unreachable!(),
+                };
                 let computed = crate::nar::compute_nar_store_path(&host, Some(&store_name))
                     .map_err(|e| {
                         EvalError::runtime(
@@ -4259,6 +4556,13 @@ impl Vm {
                     })?;
                 (computed, host)
             };
+            if let Some(ref mut vfs) = self.vfs_trace
+                && !is_immutable_store_path(&host_path)
+                && !is_immutable_store_path(fs_path)
+                && std::fs::symlink_metadata(&host_path).is_ok_and(|m| m.file_type().is_file())
+            {
+                let _ = vfs.read_bytes(&host_path);
+            }
             self.nar_path_cache.insert(cache_key, computed.clone());
             self.pending_store_paths.insert(
                 computed.clone(),
@@ -4287,7 +4591,19 @@ impl Vm {
         source_id: SourceId,
     ) -> Result<(String, u32), EvalError> {
         let store_name = crate::nar::store_name_for_path(fs_path, custom_name);
-        let host_path = self.remap_virtual_store_path(fs_path).into_owned();
+        let host_path = match self.resolve_store_path(fs_path) {
+            ResolvedStorePath::FilteredOut => {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("path '{}' does not exist", fs_path.display()),
+                    source_id,
+                    span,
+                ));
+            }
+            ResolvedStorePath::Direct(p) => p.to_path_buf(),
+            ResolvedStorePath::VirtualMount(h)
+            | ResolvedStorePath::Pending { host_path: h, .. } => h,
+        };
         let store_path = crate::nar::compute_nar_store_path_filtered(
             &host_path,
             Some(&store_name),
@@ -4301,6 +4617,19 @@ impl Vm {
                 span,
             )
         })?;
+        if let Some(ref mut vfs) = self.vfs_trace
+            && !is_immutable_store_path(&host_path)
+        {
+            if std::fs::symlink_metadata(&host_path).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = vfs.read_bytes(&host_path);
+            } else if allowed.len() <= 256 {
+                for f in &allowed {
+                    if std::fs::symlink_metadata(f).is_ok_and(|m| m.file_type().is_file()) {
+                        let _ = vfs.read_bytes(f);
+                    }
+                }
+            }
+        }
         self.pending_store_paths.insert(
             store_path.clone(),
             PendingStorePath {
@@ -4349,7 +4678,22 @@ impl Vm {
                 let p = self.heap.path(v.as_path().unwrap()).to_owned();
                 if copy_to_store {
                     let fs_path = Path::new(&p);
-                    if self.remap_virtual_store_path(fs_path).exists() {
+                    let exists = match self.resolve_store_path(fs_path) {
+                        ResolvedStorePath::FilteredOut => {
+                            return Err(EvalError::runtime(
+                                RuntimeErrorKind::IoError,
+                                format!("path '{}' does not exist", p),
+                                source_id,
+                                span,
+                            ));
+                        }
+                        ResolvedStorePath::Direct(dp) => std::fs::symlink_metadata(dp).is_ok(),
+                        ResolvedStorePath::VirtualMount(hp)
+                        | ResolvedStorePath::Pending { host_path: hp, .. } => {
+                            std::fs::symlink_metadata(&hp).is_ok()
+                        }
+                    };
+                    if exists {
                         return self.path_to_store_string(fs_path, None, span, source_id);
                     }
                     if !p.starts_with("/nix/store/") && !p.starts_with('<') {
@@ -4895,6 +5239,36 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+pub(crate) fn read_dir_entries_filtered(
+    dir: &Path,
+    allowed: Option<&BTreeSet<PathBuf>>,
+) -> std::io::Result<Vec<(String, String)>> {
+    let rd = std::fs::read_dir(dir)?;
+    let mut entries = Vec::new();
+    for entry in rd {
+        let entry = entry?;
+        if let Some(allow_set) = allowed
+            && !allow_set.contains(&entry.path())
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ft = entry.file_type()?;
+        let kind = if ft.is_dir() {
+            "directory"
+        } else if ft.is_symlink() {
+            "symlink"
+        } else if ft.is_file() {
+            "regular"
+        } else {
+            "unknown"
+        };
+        entries.push((name, kind.to_owned()));
+    }
+    entries.sort_unstable();
+    Ok(entries)
+}
+
 /// Normalize a POSIX/Nix path (resolves `.` and `..`, collapses redundant slashes).
 #[inline]
 fn is_clean_abs_path(s: &str) -> bool {
@@ -4905,7 +5279,7 @@ fn is_clean_abs_path(s: &str) -> bool {
 }
 
 #[inline]
-fn is_immutable_store_path(p: &Path) -> bool {
+pub(crate) fn is_immutable_store_path(p: &Path) -> bool {
     p.to_str()
         .is_some_and(|s| s.starts_with("/nix/store/") && !s.contains(".."))
 }
@@ -5647,5 +6021,249 @@ mod tests {
         assert_eq!(parsed["d"]["line"], 5);
         assert_eq!(parsed["e"]["file"], "/tmp/zfs-curpos-test.nix");
         assert_eq!(parsed["e"]["line"], 6);
+    }
+
+    #[test]
+    fn jit_filter_all_any_and_parallel_json() {
+        let mut vm = Vm::new();
+        let src = r#"
+          let
+            xs = builtins.genList (i: i) 64;
+            cutoff = 40;
+            filtered = builtins.filter (x: x >= cutoff && x != 50) xs;
+            allPos = builtins.all (x: x >= 0 && x < 100) xs;
+            allSmall = builtins.all (x: x < 30) xs;
+            anyHit = builtins.any (x: x == 57) xs;
+            anyMiss = builtins.any (x: x == 999) xs;
+            mixed = builtins.filter (x: builtins.isInt x && x > 1) (xs ++ [ "str" true ]);
+          in builtins.toJSON {
+            count = builtins.length filtered;
+            first = builtins.head filtered;
+            inherit allPos allSmall anyHit anyMiss;
+            mixedLen = builtins.length mixed;
+            xsSum = builtins.foldl' (a: b: a + b) 0 xs;
+          }
+        "#;
+        let val = vm.eval_str(src).unwrap();
+        let (json_id, _) = vm.expect_string(val, Span::default(), 0).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(vm.interner.resolve(json_id)).unwrap();
+        assert_eq!(parsed["count"], 23); // 40..63 excluding 50 -> 24 - 1 = 23
+        assert_eq!(parsed["first"], 40);
+        assert_eq!(parsed["allPos"], true);
+        assert_eq!(parsed["allSmall"], false);
+        assert_eq!(parsed["anyHit"], true);
+        assert_eq!(parsed["anyMiss"], false);
+        assert_eq!(parsed["mixedLen"], 62); // 2..63 -> 62
+        assert_eq!(parsed["xsSum"], 2016);
+    }
+
+    #[test]
+    fn drv_modulo_cache_preserves_exact_parent_drv_hash_across_daemon_resets() {
+        let dir = std::env::temp_dir().join(format!(
+            "jix_drv_mod_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("drvs.nix");
+        std::fs::write(
+            &file,
+            r#"let
+              child = derivation { name = "child-dep"; builder = "/bin/sh"; system = "x86_64-linux"; };
+              parent = derivation { name = "parent-app"; builder = "/bin/sh"; system = "x86_64-linux"; dep = "${child}"; };
+            in { inherit child parent; }"#,
+        )
+        .unwrap();
+
+        // Reference: fresh single-shot VM
+        let mut fresh = Vm::new();
+        let ref_expr = format!("(import {}).parent.drvPath", file.display());
+        let ref_val = fresh.eval_str(&ref_expr).unwrap();
+        let (ref_sid, _) = fresh.expect_string(ref_val, Span::default(), 0).unwrap();
+        let ref_drv = fresh.interner.resolve(ref_sid).to_owned();
+
+        // Daemon scenario: Request 1 forces `child`, then resets (clearing pending_drvs) while
+        // keeping `import_cache` warm; Request 2 forces `parent` depending on cached `child`.
+        let mut daemon = Vm::new();
+        let req1 = format!("(import {}).child.drvPath", file.display());
+        let _ = daemon.eval_str(&req1).unwrap();
+        daemon.reset_for_next_request_keep_mutable(dir.clone());
+        assert!(daemon.pending_drvs.is_empty());
+
+        let req2_val = daemon.eval_str(&ref_expr).unwrap();
+        let (req2_sid, _) = daemon.expect_string(req2_val, Span::default(), 0).unwrap();
+        let req2_drv = daemon.interner.resolve(req2_sid).to_owned();
+
+        assert_eq!(
+            req2_drv, ref_drv,
+            "parent drvPath MUST match bit-for-bit across daemon resets!"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filtered_pending_store_path_preserves_filter_across_repath_readdir_and_probes() {
+        let dir = std::env::temp_dir().join(format!(
+            "jix_filtered_pending_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".direnv")).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        std::fs::write(dir.join("README.md"), "# demo\n").unwrap();
+        std::fs::write(dir.join("sub/mod.nix"), "42\n").unwrap();
+        std::fs::write(dir.join("sub/ignored.txt"), "nope\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "/nonexistent/sandbox-missing/python",
+            dir.join(".direnv/python"),
+        )
+        .unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(dir.join(".direnv/python"), "ignored").unwrap();
+
+        let expr = format!(
+            r#"
+            let
+              root = {root};
+              src1 = builtins.path {{
+                path = root;
+                name = "source";
+                filter = p: _t:
+                  let b = builtins.baseNameOf p; in
+                  b == "uv.lock" || b == "pyproject.toml" || b == "README.md" || b == "sub" || b == "mod.nix";
+              }};
+              src2 = builtins.path {{
+                path = src1;
+                name = "source";
+              }};
+              src3 = builtins.path {{
+                path = src1;
+                name = "filtered2";
+                filter = p: _t: builtins.baseNameOf p != "README.md";
+              }};
+              src4 = builtins.filterSource (_p: _t: true) src1;
+              srcSub = builtins.path {{
+                path = "${{src1}}/sub";
+                name = "sub-only";
+              }};
+            in {{
+              inherit src1 src2 src3 src4 srcSub;
+              sameRepath = src1 == src2;
+              dir1 = builtins.readDir src1;
+              dirSub = builtins.readDir "${{src1}}/sub";
+              hasLock = builtins.pathExists "${{src1}}/uv.lock";
+              hasDirenv = builtins.pathExists "${{src1}}/.direnv";
+              hasDirenvPy = builtins.pathExists "${{src1}}/.direnv/python";
+              hasIgnored = builtins.pathExists "${{src1}}/sub/ignored.txt";
+              importedMod = import "${{src1}}/sub/mod.nix";
+              dirSubRepath = builtins.readDir srcSub;
+            }}
+            "#,
+            root = dir.display(),
+        );
+
+        let mut vm = Vm::new();
+        vm.enable_vfs_tracing();
+        let val = vm.eval_str(&expr).unwrap();
+        let json_str = vm.format_json(val).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        assert_eq!(
+            parsed["sameRepath"], true,
+            "re-pathing a filtered pending store path must produce the exact same store path"
+        );
+        assert_eq!(parsed["hasLock"], true);
+        assert_eq!(parsed["hasDirenv"], false);
+        assert_eq!(parsed["hasDirenvPy"], false);
+        assert_eq!(parsed["hasIgnored"], false);
+        assert_eq!(parsed["importedMod"], 42);
+
+        // Filtered-out subpaths must fail with IoError across readFile, readFileType, builtins.path, and import
+        let sp1 = parsed["src1"].as_str().unwrap();
+        for bad_expr in [
+            format!(r#"builtins.readFile "{sp1}/.direnv/python""#),
+            format!(r#"builtins.readFileType "{sp1}/.direnv""#),
+            format!(r#"builtins.readDir "{sp1}/.direnv""#),
+            format!(r#"builtins.path {{ path = "{sp1}/.direnv"; name = "bad"; }}"#),
+            format!(r#"import "{sp1}/.direnv""#),
+        ] {
+            let err = vm
+                .eval_str(&bad_expr)
+                .expect_err(&format!("expected IoError for `{bad_expr}`"));
+            assert!(
+                matches!(
+                    err,
+                    EvalError::Runtime {
+                        kind: RuntimeErrorKind::IoError,
+                        ..
+                    }
+                ),
+                "expected IoError for `{bad_expr}`, got: {err:?}"
+            );
+        }
+
+        // `readDir` on the pending filtered store path must ONLY expose allowed entries
+        let dir1 = parsed["dir1"].as_object().unwrap();
+        assert!(dir1.contains_key("uv.lock"));
+        assert!(dir1.contains_key("pyproject.toml"));
+        assert!(dir1.contains_key("README.md"));
+        assert!(dir1.contains_key("sub"));
+        assert!(!dir1.contains_key(".direnv"));
+
+        let dir_sub = parsed["dirSub"].as_object().unwrap();
+        assert_eq!(dir_sub.len(), 1);
+        assert!(dir_sub.contains_key("mod.nix"));
+        assert_eq!(parsed["dirSubRepath"], parsed["dirSub"]);
+
+        // Pending store path entries for src1/src2/src3/src4 must ALL retain allowed_files excluding `.direnv`
+        let direnv_host = dir.join(".direnv");
+        let direnv_py_host = dir.join(".direnv/python");
+        for key in ["src1", "src2", "src3", "src4"] {
+            let sp = parsed[key].as_str().unwrap();
+            let pending = vm
+                .pending_store_paths
+                .get(sp)
+                .unwrap_or_else(|| panic!("missing pending_store_paths entry for {key} ({sp})"));
+            let allowed = pending
+                .allowed_files
+                .as_ref()
+                .unwrap_or_else(|| panic!("{key} must preserve allowed_files"));
+            assert!(!allowed.contains(&direnv_host), "{key} leaked .direnv");
+            assert!(
+                !allowed.contains(&direnv_py_host),
+                "{key} leaked .direnv/python"
+            );
+            assert!(allowed.contains(&dir.join("uv.lock")));
+        }
+
+        // src3 additionally excluded README.md
+        let sp3 = parsed["src3"].as_str().unwrap();
+        let allowed3 = vm.pending_store_paths[sp3].allowed_files.as_ref().unwrap();
+        assert!(!allowed3.contains(&dir.join("README.md")));
+
+        // VFS trace must record the hashed local files (`uv.lock`, etc.) for L2 cache / direnv watch_file
+        let vfs = vm.take_vfs_trace().unwrap();
+        assert!(
+            vfs.file_hashes
+                .contains_key(&dir.join("uv.lock").to_string_lossy().into_owned()),
+            "filtered builtins.path must record local regular files in vfs_trace"
+        );
+        assert!(
+            !vfs.file_hashes
+                .contains_key(&direnv_py_host.to_string_lossy().into_owned()),
+            "filtered-out files must not be recorded in vfs_trace"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

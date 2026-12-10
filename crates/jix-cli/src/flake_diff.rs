@@ -16,7 +16,9 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jix_value::Value;
-use jix_vm::{Vm, detect_current_system, diff_derivations, eval_flake};
+use jix_vm::{
+    Vm, build_derivations_with_store, detect_current_system, diff_derivations, eval_flake,
+};
 use serde::Serialize;
 
 const DEFAULT_SECTIONS: &[&str] = &[
@@ -35,6 +37,10 @@ pub struct FlakeDiffOptions {
     pub only: Option<String>,
     pub why: bool,
     pub max_why: usize,
+    pub uncached: bool,
+    pub build: bool,
+    pub extra_substituters: Vec<String>,
+    pub store_override: Option<String>,
     pub json: bool,
 }
 
@@ -45,6 +51,8 @@ pub struct FlakeOutputRef {
     pub attr_path: String,
     pub drv_path: String,
     pub out_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -58,6 +66,8 @@ pub struct ChangedFlakeOutput {
     pub new_out: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -69,7 +79,13 @@ pub struct FlakeDiffReport {
     pub removed: Vec<FlakeOutputRef>,
     pub changed: Vec<ChangedFlakeOutput>,
     pub unchanged_count: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cached_skipped_count: usize,
     pub affected_attrs: Vec<String>,
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 struct TempDirGuard(PathBuf);
@@ -263,6 +279,7 @@ fn collect_flake_outputs(
                     attr_path,
                     drv_path,
                     out_path,
+                    cached_by: None,
                 },
             );
         }
@@ -310,6 +327,7 @@ pub fn compute_flake_diff(
                         old_out: b.out_path.clone(),
                         new_out: t.out_path.clone(),
                         why: None,
+                        cached_by: None,
                     });
                 } else {
                     unchanged_count += 1;
@@ -327,8 +345,55 @@ pub fn compute_flake_diff(
         removed,
         changed,
         unchanged_count,
+        cached_skipped_count: 0,
         affected_attrs,
     }
+}
+
+/// Filter `report` down to only added/changed outputs whose output store paths are NOT present
+/// in `cached_map` (`out_path -> "local" | "<substituter>"`), updating `cached_skipped_count`
+/// and `affected_attrs`.
+pub fn apply_uncached_filter(
+    report: &mut FlakeDiffReport,
+    cached_map: &std::collections::HashMap<String, String>,
+) {
+    let mut skipped = 0usize;
+    let mut new_added = Vec::with_capacity(report.added.len());
+    for mut item in std::mem::take(&mut report.added) {
+        if let Some(ref out) = item.out_path
+            && let Some(src) = cached_map.get(out)
+        {
+            item.cached_by = Some(src.clone());
+            skipped += 1;
+        } else {
+            new_added.push(item);
+        }
+    }
+    report.added = new_added;
+
+    let mut new_changed = Vec::with_capacity(report.changed.len());
+    for mut item in std::mem::take(&mut report.changed) {
+        if let Some(ref out) = item.new_out
+            && let Some(src) = cached_map.get(out)
+        {
+            item.cached_by = Some(src.clone());
+            skipped += 1;
+        } else {
+            new_changed.push(item);
+        }
+    }
+    report.changed = new_changed;
+    report.cached_skipped_count = skipped;
+
+    let mut attrs: Vec<String> = report
+        .added
+        .iter()
+        .map(|a| a.attr_path.clone())
+        .chain(report.changed.iter().map(|c| c.attr_path.clone()))
+        .collect();
+    attrs.sort();
+    attrs.dedup();
+    report.affected_attrs = attrs;
 }
 
 /// Format a human-readable flake diff report.
@@ -347,9 +412,17 @@ pub fn format_flake_diff(report: &FlakeDiffReport, use_color: bool) -> String {
         "{bold}jix flake diff{reset} {} → {} ({})",
         report.base, report.target, report.system
     );
+    let cached_note = if report.cached_skipped_count > 0 {
+        format!(
+            "  {dim}✓{} already cached{reset}",
+            report.cached_skipped_count
+        )
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "  {green}+{} added{reset}  {yellow}~{} changed{reset}  {red}-{} removed{reset}  {dim}={} unchanged{reset}",
+        "  {green}+{} added{reset}  {yellow}~{} changed{reset}  {red}-{} removed{reset}  {dim}={} unchanged{reset}{cached_note}",
         report.added.len(),
         report.changed.len(),
         report.removed.len(),
@@ -445,6 +518,28 @@ pub fn run_flake_diff(vm: &mut Vm, opts: &FlakeDiffOptions) -> ExitCode {
 
     let mut report = compute_flake_diff(&opts.base, &opts.target, &system, &base_map, &target_map);
 
+    if opts.uncached && (!report.added.is_empty() || !report.changed.is_empty()) {
+        let out_paths: Vec<String> = report
+            .added
+            .iter()
+            .filter_map(|a| a.out_path.clone())
+            .chain(report.changed.iter().filter_map(|c| c.new_out.clone()))
+            .collect();
+        if !opts.json {
+            eprintln!(
+                "jix flake diff: checking binary cache status for {} affected output(s)...",
+                out_paths.len()
+            );
+        }
+        let cached_map = crate::cache_status::find_cached_store_paths(
+            vm,
+            &out_paths,
+            opts.store_override.as_deref(),
+            &opts.extra_substituters,
+        );
+        apply_uncached_filter(&mut report, &cached_map);
+    }
+
     if opts.why && !report.changed.is_empty() {
         for c in report.changed.iter_mut().take(opts.max_why) {
             if let Ok(diff_text) = diff_derivations(vm, &c.old_drv, &c.new_drv, 6) {
@@ -466,6 +561,47 @@ pub fn run_flake_diff(vm: &mut Vm, opts: &FlakeDiffOptions) -> ExitCode {
         print!("{}", format_flake_diff(&report, use_color));
     }
 
+    if opts.build {
+        let drvs: Vec<(String, String, String)> = report
+            .added
+            .iter()
+            .map(|a| {
+                (
+                    a.drv_path.clone(),
+                    a.out_path.clone().unwrap_or_default(),
+                    a.attr_path.clone(),
+                )
+            })
+            .chain(report.changed.iter().map(|c| {
+                (
+                    c.new_drv.clone(),
+                    c.new_out.clone().unwrap_or_default(),
+                    c.attr_path.clone(),
+                )
+            }))
+            .collect();
+        if drvs.is_empty() {
+            if !opts.json {
+                eprintln!(
+                    "jix flake diff --build: nothing to build (0 affected uncached outputs)."
+                );
+            }
+        } else {
+            if !opts.json {
+                eprintln!(
+                    "jix flake diff --build: building {} affected derivation(s)...",
+                    drvs.len()
+                );
+            }
+            if let Err(e) =
+                build_derivations_with_store(vm, &drvs, opts.store_override.as_deref(), true)
+            {
+                eprintln!("error building affected derivations: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     ExitCode::SUCCESS
 }
 
@@ -482,6 +618,7 @@ mod tests {
                 attr_path: format!("{section}.x86_64-linux.{name}"),
                 drv_path: format!("/nix/store/{drv}.drv"),
                 out_path: Some(format!("/nix/store/{drv}")),
+                cached_by: None,
             },
         )
     }
@@ -535,5 +672,36 @@ mod tests {
             vec!["packages", "nixosConfigurations"]
         );
         assert!(parse_diff_sections(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn apply_uncached_filter_drops_cached_outputs_and_records_count() {
+        let base: BTreeMap<_, _> = [mk("packages", "changed", "ccc-v1")].into_iter().collect();
+        let target: BTreeMap<_, _> = [
+            mk("packages", "changed", "ccc-v2"),
+            mk("packages", "new-cached", "ddd-cached"),
+            mk("packages", "new-uncached", "eee-uncached"),
+        ]
+        .into_iter()
+        .collect();
+        let mut report = compute_flake_diff("main", ".", "x86_64-linux", &base, &target);
+        let mut cached = std::collections::HashMap::new();
+        cached.insert(
+            "/nix/store/ddd-cached".to_owned(),
+            "https://cache.g7c.us".to_owned(),
+        );
+        cached.insert("/nix/store/ccc-v2".to_owned(), "local".to_owned());
+
+        apply_uncached_filter(&mut report, &cached);
+        assert_eq!(report.cached_skipped_count, 2);
+        assert_eq!(report.changed.len(), 0);
+        assert_eq!(report.added.len(), 1);
+        assert_eq!(report.added[0].name, "new-uncached");
+        assert_eq!(
+            report.affected_attrs,
+            vec!["packages.x86_64-linux.new-uncached"]
+        );
+        let rendered = format_flake_diff(&report, false);
+        assert!(rendered.contains("✓2 already cached"), "{rendered}");
     }
 }

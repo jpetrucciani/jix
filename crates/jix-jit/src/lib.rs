@@ -155,6 +155,41 @@ impl JitEngine {
         result
     }
 
+    /// Fast, allocation-free check whether `chunk` matches the pure 1-arg integer/bool subset
+    /// (`x: body`, e.g. `filter`/`all`/`any` predicates) BEFORE paying `JitEngine::new()` cost.
+    pub fn is_int1_candidate(chunk: &Chunk) -> bool {
+        if !matches!(chunk.param, Some(ParamSpec::Simple(_))) || chunk.code.is_empty() {
+            return false;
+        }
+        chunk.code.iter().all(|op| match op {
+            Op::LoadConst { idx, .. } => {
+                matches!(chunk.constants.get(*idx as usize), Some(Constant::Int(_)))
+            }
+            Op::LoadInt { .. }
+            | Op::LoadBool { .. }
+            | Op::LoadUpvalue { .. }
+            | Op::Move { .. }
+            | Op::Force { .. }
+            | Op::Add { .. }
+            | Op::Sub { .. }
+            | Op::Mul { .. }
+            | Op::Div { .. }
+            | Op::Neg { .. }
+            | Op::Not { .. }
+            | Op::Eq { .. }
+            | Op::Neq { .. }
+            | Op::Lt { .. }
+            | Op::Le { .. }
+            | Op::Gt { .. }
+            | Op::Ge { .. }
+            | Op::Jump { .. }
+            | Op::JumpIfFalse { .. }
+            | Op::JumpIfTrue { .. }
+            | Op::Return { .. } => true,
+            _ => false,
+        })
+    }
+
     /// Fast, allocation-free check whether `outer` + its inner chunk match the pure integer/bool
     /// `a: b: body` subset BEFORE paying `JitEngine::new()` initialization cost.
     pub fn is_curried2_candidate(outer: &Chunk, chunks: &[Chunk]) -> bool {

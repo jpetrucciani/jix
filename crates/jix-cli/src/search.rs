@@ -730,7 +730,7 @@ fn fast_resolve_flake_path(flake_ref: &str, cfg: &JixConfig) -> Option<PathBuf> 
     None
 }
 
-/// Entry point for `jix search <query> [--flake <ref>] [--limit <N>] [--json] [--refresh]`.
+/// Entry point for `jix search [query] [--flake <ref>] [--limit <N>] [--json] [--refresh] [--tui]`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_search<ApplyOv, ApplyInc>(
     query: &str,
@@ -738,6 +738,7 @@ pub fn run_search<ApplyOv, ApplyInc>(
     limit: usize,
     json: bool,
     refresh: bool,
+    tui: bool,
     store_override: Option<&str>,
     cli_options: &[(String, String)],
     cli_override_inputs: &[(String, String)],
@@ -820,6 +821,69 @@ where
             }
         }
     };
+
+    if tui && !json {
+        match crate::tui_views::run_search_tui(
+            flake_ref.to_owned(),
+            content.clone(),
+            query.to_owned(),
+        ) {
+            Ok(Some(crate::tui_views::SearchTuiAction::Quit))
+            | Ok(Some(crate::tui_views::SearchTuiAction::Continue)) => return ExitCode::SUCCESS,
+            Ok(Some(crate::tui_views::SearchTuiAction::PrintPackage(hit))) => {
+                let use_color = std::io::stdout().is_terminal();
+                print!(
+                    "{}",
+                    format_search_hits(
+                        &[hit],
+                        flake_ref,
+                        1,
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        use_color
+                    )
+                );
+                return ExitCode::SUCCESS;
+            }
+            Ok(Some(crate::tui_views::SearchTuiAction::RunPackage(spec))) => {
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("jix"));
+                return match std::process::Command::new(exe)
+                    .args(["run", &spec])
+                    .status()
+                {
+                    Ok(st) if st.success() => ExitCode::SUCCESS,
+                    Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+                    Err(e) => {
+                        eprintln!("error launching `jix run {spec}`: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            Ok(Some(crate::tui_views::SearchTuiAction::ShellPackage(spec))) => {
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("jix"));
+                return match std::process::Command::new(exe)
+                    .args(["shell", &spec])
+                    .status()
+                {
+                    Ok(st) if st.success() => ExitCode::SUCCESS,
+                    Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+                    Err(e) => {
+                        eprintln!("error launching `jix shell {spec}`: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("error running search TUI: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if query.trim().is_empty() {
+        eprintln!("error: provide a search query to `jix search <query>` (or pass `--tui`)");
+        return ExitCode::FAILURE;
+    }
 
     let (mut hits, total_indexed) = search_index_content(&content, query, limit);
     annotate_local_store_hits(&mut hits, Path::new("/nix/store"));

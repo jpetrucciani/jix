@@ -12,8 +12,8 @@ A Nix evaluator, flake CLI, and dev-env tool written in Rust. `drvPath` and `out
 - **Nix-less locked-flake eval (`JIX_NO_NIX=1`):** Evaluates locked flakes and pinned `fetchTarball`/`fetchurl` without a local Nix install or external binaries (even `PATH=""`), using in-process Rust HTTP (`rustls`) + pure-Rust `.tar.zst`/`.tar.gz`/`.tar` unpacking and virtual `/nix/store/<hash>-source` mounts.
 - **`direnv` & dev shells:** `jix print-dev-env --cache` and `jix develop --cache` handle flakes, `shell.nix`, and `default.nix` (`mkShell` and `buildEnv`), pin indirect GC roots in `.direnv/jix-gcroots/`, and return cached shells in ~2 ms. `jix build --dev` and `jix push --dev` realize and cache a full devShell closure.
 - **Parallel builds, checks & pushing:** Multi-target `jix build` (with a live `nom`-style TUI, `--keep-going`, `-L`, `--dry-run`), parallel `jix flake check --no-build` and `jix eval-jobs`, `jix flake archive --to <uri>`, and parallel `jix push` to `s3://`, `file://`, `cachix://`, and `ssh-ng://` with live progress, `--json`, and Ed25519 `.narinfo` signing.
-- **System & store tools:** `jix rebuild` (NixOS and `nix-darwin`, local or `--target-host`, with `--plan`), multi-host `jix deploy`, `jix diff-closures`, `jix generations`, `jix gc --tui` / `jix size --tui` (`ncdu`-style store and GC-root explorers), `jix options` (NixOS/Darwin/HM option explorer), `jix graph` (`tree`/`mermaid`/`dot`/`json` drv & `--modules` graphs), `jix why-depends`, `jix cache-status`, `jix log`, `jix edit`, `jix search`, and `jix ,` (`jix-comma`).
-- **Debugging, profiling & editor tooling:** `jix eval --profile` / `--flamegraph` (folded or Speedscope JSON), `jix eval --debugger`, `jix why-changed` / `jix drv-diff`, `jix repl`, `jix lint`, `jix watch`, and `jix lsp` (`jix-lsp`) with diagnostics, semantic tokens, NixOS/Home Manager options, and live evaluated hover.
+- **System & store tools:** `jix rebuild` (NixOS and `nix-darwin`, local or `--target-host`, with `--plan`), `jix fleet` (Colmena-compatible `hive.nix` & flake `eval`/`build`/`apply`/`exec`/`status --tui`) & `jix deploy`, `jix diff-closures --tui`, `jix generations --tui`, `jix gc --tui` / `jix size --tui` (`ncdu`-style store and GC-root explorers with `why-depends` & reverse refs), `jix options --tui` (NixOS/Darwin/HM option explorer with `--daemon`), `jix sbom` (CycloneDX 1.5 / SPDX 2.3) & `jix audit` (live OSV.dev CVE scan), `jix graph` (`tree`/`mermaid`/`dot`/`json` drv & `--modules` graphs), `jix why-depends`, `jix cache-status`, `jix log --tui`, `jix edit`, `jix search --tui`, and `jix ,` (`jix-comma`).
+- **Debugging, profiling & editor tooling:** `jix fix-hash` (auto-patch FOD hashes in `.nix` files), `jix flake inputs --tui` (duplicate lockfile & `.follows` inspector), `jix eval --profile --tui` / `--flamegraph` (folded or Speedscope JSON), `jix eval --debugger`, `jix why-changed` / `jix drv-diff`, `jix repl`, `jix lint`, `jix watch`, and `jix lsp` (`jix-lsp`) with diagnostics, semantic tokens, NixOS/`nix-darwin`/Home Manager options, and live evaluated hover.
 - **Verification:** 498/498 upstream Lix + Snix/Tvix language conformance tests passing, differential tests against `nix-instantiate`, and 8 TLA+ state-machine specs checked with `everystate` ([docs/VERIFICATION.md](docs/VERIFICATION.md)).
 
 ## Benchmarks
@@ -110,16 +110,20 @@ jix options services.caddy --flake .#voyager
 jix graph .#default --format mermaid
 jix graph --modules .#nixosConfigurations.voyager --focus zfs
 jix cache-status .#default
-jix size --tui .#default
+jix bloat --tui                 # auto-resolves ./result, local flake, or /run/current-system
 jix gc --tui
-jix eval --profile .#myPkg.outPath
+jix generations --tui
+jix options --tui
+jix search --tui
+jix log --tui
+jix eval --profile --tui .#myPkg.outPath
 jix eval --debugger -E '...'
 jix lint --deny-warnings .
 jix watch check . --no-build -j 4
 
 # System management & comma
 jix rebuild switch --flake .#voyager --plan
-jix diff-closures /run/current-system ./result
+jix diff-closures --tui /run/current-system ./result
 jix , jq --version
 ```
 

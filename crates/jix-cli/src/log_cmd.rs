@@ -79,7 +79,7 @@ impl FailureSummary {
 }
 
 /// Detect whether a log line announces entering a Nix build phase.
-fn detect_phase_name(line: &str) -> Option<String> {
+pub(crate) fn detect_phase_name(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -570,12 +570,13 @@ where
     Ok(drv_path)
 }
 
-/// Entry point for `jix log <target> [--tail N] [--raw]`.
+/// Entry point for `jix log [target] [--tail N] [--raw] [--tui]`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_log<EvalFn, ExtractFn, ApplyOv, ApplyInc>(
-    target: &str,
+    target: Option<&str>,
     tail: Option<usize>,
     raw: bool,
+    tui: bool,
     use_daemon: bool,
     store_override: Option<&str>,
     cli_options: &[(String, String)],
@@ -594,6 +595,27 @@ where
     ApplyOv: FnOnce(&mut Vm, Option<&str>, &[(String, String)], &[(String, String)]),
     ApplyInc: FnOnce(&mut Vm, Vec<String>),
 {
+    if tui && target.is_none() {
+        return match crate::tui_views::run_log_tui(None) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => {
+                eprintln!("error: `jix log --tui` without a target requires an interactive TTY");
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("error running log TUI: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let Some(target) = target else {
+        eprintln!(
+            "error: provide a target to `jix log <target>` (or pass `--tui` to browse recent logs)"
+        );
+        return ExitCode::FAILURE;
+    };
+
     let drv_path = match resolve_target_to_drv(
         target,
         use_daemon,
@@ -620,6 +642,18 @@ where
             return ExitCode::FAILURE;
         }
     };
+
+    if tui {
+        let doc = crate::tui_views::LogViewerDoc::parse(target.to_owned(), &content);
+        match crate::tui_views::run_log_tui(Some(doc)) {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("error running log TUI: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     let use_color = !raw && std::io::stdout().is_terminal();
     print!("{}", format_log_output(&content, tail, raw, use_color));

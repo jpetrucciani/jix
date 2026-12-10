@@ -418,6 +418,78 @@ pub fn format_generations_table(
     out
 }
 
+/// Entry point for `jix generations --tui`.
+pub fn run_tui(
+    profile_override: Option<&Path>,
+    home_manager: bool,
+    dry_run: bool,
+    store_override: Option<&str>,
+) -> ExitCode {
+    let (profile_path, kind) = resolve_profile_path(profile_override, home_manager);
+    let gens = match list_profile_generations(&profile_path, kind) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let label = profile_path.display().to_string();
+    match crate::tui_views::run_generations_tui(label, gens.clone(), dry_run, store_override) {
+        Ok(Some(crate::tui_views::GenerationsTuiAction::Quit))
+        | Ok(Some(crate::tui_views::GenerationsTuiAction::Continue)) => ExitCode::SUCCESS,
+        Ok(Some(crate::tui_views::GenerationsTuiAction::Rollback(gen_num))) => run_rollback(
+            Some(gen_num),
+            dry_run,
+            profile_override,
+            home_manager,
+            false,
+            store_override,
+        ),
+        Ok(Some(crate::tui_views::GenerationsTuiAction::DeleteMarked(nums))) => {
+            let mut removed = 0usize;
+            for num in nums {
+                if let Some(entry) = gens.iter().find(|g| g.number == num && !g.is_current) {
+                    if dry_run {
+                        println!("[dry-run] would remove {}", entry.link_path.display());
+                        removed += 1;
+                    } else if let Err(e) = std::fs::remove_file(&entry.link_path) {
+                        // Fall back to `sudo rm -f` for root-owned system profile links
+                        if kind == ProfileKind::NixOsSystem && !is_running_as_root() {
+                            let st = Command::new("sudo")
+                                .args(["rm", "-f"])
+                                .arg(&entry.link_path)
+                                .status();
+                            if st.is_ok_and(|s| s.success()) {
+                                println!("Removed {}", entry.link_path.display());
+                                removed += 1;
+                                continue;
+                            }
+                        }
+                        eprintln!(
+                            "error: failed removing '{}': {e}",
+                            entry.link_path.display()
+                        );
+                        return ExitCode::FAILURE;
+                    } else {
+                        println!("Removed {}", entry.link_path.display());
+                        removed += 1;
+                    }
+                }
+            }
+            println!(
+                "jix generations: {} {removed} generation link(s).",
+                if dry_run { "would remove" } else { "removed" }
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(None) => run_list(profile_override, home_manager, false),
+        Err(e) => {
+            eprintln!("error running generations TUI: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Entry point for `jix generations list`.
 pub fn run_list(profile_override: Option<&Path>, home_manager: bool, json: bool) -> ExitCode {
     let (profile_path, kind) = resolve_profile_path(profile_override, home_manager);

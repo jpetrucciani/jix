@@ -59,14 +59,18 @@ jix eval --impure --argstr system x86_64-linux -f ./expr.nix
 
 ### Resident Warm Daemon (`jix daemon` / `jixd`)
 
-Even a brand-new, never-seen expression against `nixpkgs` normally pays an ~800–1,500 ms `nixpkgs` bootstrap tax on each process start. `jixd` keeps immutable `/nix/store/` imports, evaluated flakes, NAR hashes, and compiled bytecode warm in RAM across invocations while evicting mutable workspace files between requests.
+Even a brand-new, never-seen expression against `nixpkgs` normally pays an ~800–1,500 ms `nixpkgs` bootstrap tax on each process start. `jixd` keeps immutable `/nix/store/` imports, evaluated flakes, NAR hashes, and compiled bytecode warm in RAM across invocations — and uses VFS stat fingerprinting to **also keep local workspace flakes hot in RAM** whenever zero tracked local files changed, invalidating automatically on the next edit, file creation, or option change.
 
 ```bash
 # Start manually (optional — `--daemon` auto-spawns on demand)
 jix daemon start --prewarm
 
-# Run an uncached expression against warm RAM state (~3–5 ms)
+# Pre-warm a specific flake or NixOS option tree on startup so even the first query is instant
+jix daemon start --prewarm-flake .#nixosConfigurations.voyager.options
+
+# Run an uncached expression or option lookup against warm RAM state (~5–30 ms)
 jix eval --daemon --stats -E '(builtins.getFlake ".").legacyPackages.x86_64-linux.hello.outPath'
+jix options --daemon services.caddy
 
 # Inspect memory/cache stats or stop
 jix daemon status

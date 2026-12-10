@@ -17,6 +17,7 @@
 | **Gen 4 (Optional Cranelift JIT)**                           | Feature-gated Tier 1 Cranelift JIT (`jix-jit`, `--features jit`) compiling hot pure-integer/recursive closures (`HOT_JIT_THRESHOLD = 32`) to native x86_64 machine code (also callable from `rayon` workers), zero-clone `LoadConst`, pre-reserved `Ast` vectors, batch CLI fast-exit.                                                                                                                                                                                                                                                                                                                                      |
 | **Gen 5 (Cold `nixpkgs` Stack Opts)**                        | Zero-dependency `FxHasher`/`FxBuildHasher` on `ThreadedRodeo` (16k pre-sized) + compiler/VM maps, packed **40B `Thunk`** (56B→40B) & **24B `Closure`** (40B→24B), shared immutable `ArenaSlice<StringId>` keys (`MakeStaticAttrSet`, `mapAttrs`, key-preserving `//`), shared `with_stack` arena slices, `[Value; 4]` stack builtin args, zero-alloc scratch buffers (`//`, `++`, `intersectAttrs`, `removeAttrs`), zero-`String`-alloc `readDir`/`attrNames`/`attrValues`, `O(n+m)` `CheckNoExtraAttrs`, flat static attrset compilation + empty `{}`/`[]` WHNF elimination, `Arc<str>` source map, lazy `JitEngine` init. |
 | **v0.2.5 (Superinstructions + Lazy Flakes + Zero-Write L2)** | 13 data-driven bytecode superinstructions (`CallBuiltin1/2/3` + `O(1)` `BUILTIN_LUT`, `MakeThunk12`/`MakeClosure12`, `LoadUpvalueAttrSelect`, `AttrSelectForce`, `HasAttr`, `AllocThunks`), compact `codec` v5 L1.5 bytecode/readDir store, lock-free zero-write atomic L2 cache, lazy `flake.lock` input thunks (`BuiltinId::LazyFlakeInput`), direct `curl`+NAR virtual-store fetching, and 6-spec `everystate` TLA+ verified concurrency/isolation.                                                                                                                                                                      |
+| **v0.2.10 – v0.3.0 (Streaming Archives + Smart Scheduling + VM Scratch Pools)** | Pure-Rust pooled HTTP (`ureq 3` + `rustls`), zero-buffer single-pass streaming `file://` archives (5×–16× less RAM), `is_valid_path` fast path on `path:` flake roots (5.6× faster warm archive), persistent cache for immutable `rev`-pinned `fetchGit`, priority-scheduled & shared-`pkgs` batched `jix flake check`, `x86-64-v3` static musl PGO builds, and stack-array k-way `zipAttrsWith` + pooled VM scratch buffers. |
 
 ---
 
@@ -89,6 +90,21 @@ Evaluated against [`github:jpetrucciani/nix`](https://github.com/jpetrucciani/ni
 | Full NixOS `voyager` `toplevel.drvPath`       | 13,168.0 ms | **4,808.2 ms** (2.74×) | **4,421.2 ms** (2.98×) |                                — |      **3.68 ms** (3,578×) | EXACT  |
 | Nix-less `JIX_NO_NIX=1` (`cfg#hello.outPath`) |  1,276.5 ms |                      — |   **156.2 ms** (8.17×) |                                — |                         — | EXACT  |
 | Dev-env (`default.nix` vs `nix-shell`)        |  6,503.8 ms | **4,093.3 ms** (1.59×) |                      — |                                — |      **2.53 ms** (2,566×) |   —    |
+
+---
+
+## Table 5: Real-World Flake Check, Archive & Parity Benchmarks (`v0.2.10+` vs Nix 2.34.9)
+
+Measured on `voyager` (`x86_64-linux`) against `~/cfg` (`150` flake outputs across `10` NixOS hosts, `117` custom packages including `uv2nix`, and `22` locked archive inputs):
+
+| Workload | Nix 2.34.9 | `jix` (`0.2.10+`) | Speedup vs Nix | Notes / Parity |
+| :-- | --: | --: | --: | :-- |
+| `nixosConfigurations.terra` `.drv` (GRUB + ZFS) | 11.33s | **4.82s** | **2.35×** | 100% byte-for-byte `.drv` match |
+| `nixosConfigurations.polaris` `.drv` | 14.89s | **3.72s** (warm L1.5) | **4.00×** | 100% byte-for-byte `.drv` match |
+| `lib.customPackageDrvPaths` (117 pkgs, warm L1.5) | 9.17s | **1.76s** (`0.004s` L2) | **5.21×** (>2,200× L2) | 117/117 exact `.drv` match |
+| `flake check --no-build` (150 outputs) | 10.89s (warm) | **6.64s** (warm) / **7.06s** (cold) | **1.64×** | 150/150 PASS |
+| `flake archive --to file://` (`path:`, 22 paths, 142 MB) | 2.80s cold / 0.53s warm | **1.00s** cold / **0.11s** warm | **2.80× cold / 4.8× warm** | 78 MB / 21 MB peak RSS, 22/22 narinfos |
+| `flake archive --to file://` (`.`, Git-filtered, 97 MB) | 2.14s cold / 0.055s warm | **0.87s** cold / **0.014s** warm | **2.46× cold / 3.9× warm** | 69 MB / 19 MB peak RSS |
 
 ---
 

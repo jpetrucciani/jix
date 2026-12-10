@@ -4,6 +4,58 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-09
+
+### Added
+
+- **Zero-Migration Colmena-Compatible Fleet Manager (`jix fleet`)** (`crates/jix-cli/src/fleet.rs`):
+  - Evaluates existing Colmena `hive.nix` files unmodified (`meta.nixpkgs`, `meta.nodeNixpkgs`, `meta.specialArgs`, `defaults`, per-node modules, lazy cross-node `nodes`, and `deployment.{targetHost, targetUser, targetPort, buildOnTarget, tags, allowLocalDeployment, privilegeEscalationCommand, keys}`) alongside flake `nixosConfigurations` / `darwinConfigurations`, all inside a single shared `Vm`.
+  - Lazy `--on` subset selection supporting names, globs (`*`/`?`), `@tags`, and `!` negations (unselected nodes are never evaluated when no `@tag` selector is present; with `@tag`, only `deployment.tags` is evaluated before forcing `system.build.toplevel`).
+  - Five subcommands:
+    - `jix fleet eval` — evaluates selected nodes and shows targets, build mode (`remote`/`local`), tags, and `.drv` paths (`--json`).
+    - `jix fleet build` — honors `deployment.buildOnTarget = true` via parallel native `ssh-ng://` remote daemon builds or batched local builds (`--dry-run`, `--local-build`, `--build-on-target`).
+    - `jix fleet apply` — Terraform-style workflow: probes remote `/run/current-system` closures in parallel, prints the `nvd`-style `diff-closures` matrix, prompts `[y/N/d(iff)]` (or skips with `-y` / `--auto-approve` / `--yes`), pipelines parallel builds + streaming SSH activation/health checks + `--rollback-on-fail` inside a Colmena-style live multi-line progress view (`FleetProgress` with sticky summary header, permanent `✓`/`✗` milestones, and live spinning per-host systemd lines).
+    - `jix fleet exec -- <cmd...>` — parallel SSH execution with color-coded `[host]` prefixes (`--json`) using a fast metadata-only eval that skips `system.build.toplevel`.
+    - `jix fleet status [--tui]` — live fleet drift, reboot-needed (booted vs current kernel), uptime, and store free-space dashboard with an interactive `--tui` (`j`/`k`, `f` filter `all`/`drifted`/`reboot-needed`, `/` search, `d` full `nvd` diff, `a` apply selected host, `r` refresh).
+- **Seven New & Upgraded Interactive TUIs (`#![forbid(unsafe_code)]`, zero new crates)** (`crates/jix-cli/src/tui_views.rs`, `crates/jix-cli/src/tui_explore.rs`, `crates/jix-vm/src/profiler.rs`):
+  - `jix generations --tui [--dry-run]` — generation time-machine with live `diff-closures` preview, rollback (`r`), and multi-select pruning (`Space` + `d`).
+  - `jix diff-closures --tui <A> <B>` — upgrade auditor with size-delta/name sort (`s`), change filter (`f`), live search (`/`), and inline runtime `why-depends` chain (`w`).
+  - `jix eval --profile --tui` — in-terminal flame explorer across Files / Functions / Derivations (`Tab`), sort (`s`), search (`/`), and `$EDITOR` jump (`e`) to the exact `file:line`.
+  - `jix search --tui [query]` — `<5 ms` fuzzy package browser with split-pane preview, `/nix/store` badge, run (`r`), shell (`s`), and print (`Enter`).
+  - `jix log --tui [target]` — build-failure post-mortem browser over `/nix/var/log/nix/drvs/` (with `.bz2` support), phase filter (`f`), error-line jump (`e`/`n`), raw/parsed toggle (`p`), and search (`/`).
+  - `jix options --tui` — fuzzy NixOS / `nix-darwin` / Home Manager option explorer with split-pane preview (`/` search, `e` open in `$EDITOR`, `Enter` print) and `--daemon` support for ~6 ms repeat queries.
+  - `jix flake inputs [--tui]` (`crates/jix-cli/src/flake_inputs.rs`) — `<5 ms` `flake.lock` inspector that detects duplicate revisions (including `releases.nixos.org` tarballs vs `github:NixOS/nixpkgs`), shows input ages, generates copy-pastable `.follows` fixes (`f`), filters duplicates (`d`), and updates selected root inputs (`u`).
+  - Upgraded `jix bloat --tui` / `jix size --tui` with inline shortest `why-depends` chain (`w`), reverse references (`r`), and live search (`/`).
+- **Automatic FOD Hash Updater (`jix fix-hash`)** (`crates/jix-cli/src/fix_hash.rs`, `crates/jix-vm/src/daemon.rs`):
+  - Builds via native `nix-daemon`, captures fixed-output derivation hash mismatches (`specified:`/`wanted:` + `got:`), locates the exact `.nix` file & line via `--path` → `meta.position` → `TracedVfs`, patches it atomically in place (handling literal hashes, `lib.fakeHash`, `lib.fakeSha256`, `""`, `cargoHash`, `vendorHash`, `npmDepsHash`, `pnpmDepsHash`, `outputHash`), and loops cleanly for chained FODs (`--dry-run`, `--max-rounds`, `--json`).
+- **Instant SBOM & Live CVE Scanner (`jix sbom` & `jix audit`)** (`crates/jix-cli/src/sbom.rs`, `crates/jix-vm/src/http.rs`):
+  - Generates valid **CycloneDX 1.5** and **SPDX 2.3** JSON SBOMs (with deduplicated multi-output components and dependency graphs) or a terminal table from realized store closures or pre-build `.drv` DAGs.
+  - `jix audit` scans closures against **OSV.dev** (`/v1/querybatch` + parallel `/v1/vulns/<id>`) over in-process `rustls` HTTPS, deduplicates `GHSA`/`PYSEC` aliases by CVE, reports `SEVERITY` and `FIXED IN` versions, and supports `--fail-on low|medium|high|critical`, `--offline`, and `--json`.
+- **Zero-Waste PR/CI Flake Diff (`jix flake diff --uncached [--build]`)** (`crates/jix-cli/src/flake_diff.rs`, `crates/jix-cli/src/cache_status.rs`):
+  - Probes `/nix/store` and configured binary caches in parallel to filter added/changed outputs down to only uncached derivations, with `--build` to build only what isn't cached.
+- **`jix size` / `jix bloat` / `jix sbom` / `jix audit` Auto-Resolution & Direct Store Paths** (`crates/jix-cli/src/bloat.rs`, `crates/jix-cli/src/main.rs`):
+  - Automatically resolves `./result` → local flake/`default.nix` → `/run/current-system` when no target is passed, resolves explicit symlink targets (`./result/`, `/run/current-system`, profiles) directly without invoking Nix, and supports realized `/nix/store/...` runtime closures across `--tui`, table, and `--json`.
+- **`jix lsp` `darwinConfigurations` Support** (`crates/jix-cli/src/lsp.rs`):
+  - Added `darwinConfigurations` option completion, hover documentation, and declaration go-to-definition alongside `nixosConfigurations` and `homeConfigurations`.
+
+### Changed
+
+- **Warm Persistent `jixd` Local-Flake Caching & `--prewarm-flake`** (`crates/jix-cli/src/eval_daemon.rs`, `crates/jix-vm/src/vm.rs`):
+  - Tracks mutable workspace paths via `TracedVfs` stat fingerprints (`MutableCacheState`) to keep local `flake_cache` & `import_cache` hot in RAM across requests whenever zero tracked files or options changed (invalidating immediately on any edit, creation, deletion, or flag change).
+  - Added `--prewarm-flake <REF>` to `jix daemon start` and `--daemon` to `jix options` (repeat `jix options --daemon` drops from ~687 ms to ~6.3 ms; repeat NixOS `voyager` eval without L2 drops from 3.66 s to ~9.3 ms).
+- **VM & Cranelift JIT Performance** (`crates/jix-jit/src/lib.rs`, `crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-vm/src/format.rs`):
+  - Extended 1-arg int/bool Cranelift JIT compilation (`is_int1_candidate` + `try_get_int1_jit`) to `builtins.filter`, `builtins.all`, and `builtins.any` (3.9× faster than upstream Nix on 100k-int predicates).
+  - Added VM scratch-buffer pooling (`ConcatLists`, `GenList`, `Filter`, `Map`, `MapAttrs`) and stack-array k-way `zipAttrsWith` (~91k fewer arena allocations on full NixOS `voyager` evaluation: `4.23 s → 3.58 s`).
+
+### Fixed
+
+- **Exact `.drv` Hash Preservation Across `jixd` Resets (`drv_modulo_cache`)** (`crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/exec_builtin.rs`):
+  - Added an immutable content-addressed `drv_path -> modulo_hash` cache on `Vm` that persists across `jixd` request resets so derivations depending on already-forced cached derivations always compute bit-for-bit identical `drvPath` hashes.
+- **Relative Flake Resolution Against `vm.base_dir` in `jixd`** (`crates/jix-vm/src/flake.rs`):
+  - `resolve_local_dir` now joins relative paths (like `.` or `./sub`) against `vm.base_dir` instead of the daemon process's startup working directory.
+- **`jix options` Derivation Check** (`crates/jix-cli/src/options_cmd.rs`):
+  - Replaced non-existent `builtins.isDerivation` with `builtins.isAttrs v && (v.type or null) == "derivation"`.
+
 ## [0.2.10] - 2026-12-09
 
 ### Changed

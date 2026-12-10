@@ -71,6 +71,9 @@ fn format_nix_rec(
                 return Ok(());
             }
             let items: Vec<Value> = vm.heap.list(lid).to_vec();
+            if strict && items.len() >= 64 {
+                vm.speculative_parallel_force_values(&items, 64);
+            }
             out.push('[');
             for item in items {
                 out.push(' ');
@@ -381,8 +384,8 @@ pub fn value_to_json(
         }
         ValueTag::AttrSet => {
             let aid = val.as_attrset().unwrap();
-            let out_path_sym = vm.interner.intern("outPath");
-            let to_string_sym = vm.interner.intern("__toString");
+            let out_path_sym = vm.syms.out_path;
+            let to_string_sym = vm.syms.to_string;
             if vm.heap.attrset_get(aid, out_path_sym).is_some()
                 || vm.heap.attrset_get(aid, to_string_sym).is_some()
             {

@@ -5,8 +5,10 @@
 //! Even brand-new, uncached expressions against `nixpkgs` evaluate in tens of milliseconds
 //! instead of re-bootstrapping `nixpkgs` (~850 ms) on every command.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +119,136 @@ pub fn default_socket_path() -> PathBuf {
     dir.join("jixd.sock")
 }
 
+/// Fast filesystem stat fingerprint used by `jixd` to keep local workspace `flake_cache`
+/// and `import_cache` entries warm in RAM across requests whenever zero mutable files changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MutableStamp {
+    exists: bool,
+    is_dir: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    dir_entries_hash: u64,
+}
+
+type DaemonEnvKey = (Vec<(String, String)>, Vec<(String, String)>, Vec<String>);
+
+#[derive(Default, Debug)]
+pub(crate) struct MutableCacheState {
+    stamps: HashMap<PathBuf, MutableStamp>,
+    last_env_key: Option<DaemonEnvKey>,
+    /// Set if a large mutable directory tree (> 512 entries) was hashed into `nar_path_cache`,
+    /// forcing a conservative mutable cache clear on the next request to guarantee zero staleness.
+    tainted_large_dir: bool,
+}
+
+impl MutableCacheState {
+    pub(crate) fn clear(&mut self) {
+        self.stamps.clear();
+        self.last_env_key = None;
+        self.tainted_large_dir = false;
+    }
+
+    pub(crate) fn stamp_path(path: &Path) -> MutableStamp {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let is_dir = meta.is_dir();
+                let dir_entries_hash = if is_dir {
+                    let mut names = Vec::new();
+                    if let Ok(rd) = std::fs::read_dir(path) {
+                        for entry in rd.flatten() {
+                            names.push(entry.file_name().to_string_lossy().into_owned());
+                        }
+                    }
+                    names.sort_unstable();
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    names.hash(&mut hasher);
+                    hasher.finish()
+                } else {
+                    0
+                };
+                MutableStamp {
+                    exists: true,
+                    is_dir,
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    dir_entries_hash,
+                }
+            }
+            Err(_) => MutableStamp {
+                exists: false,
+                is_dir: false,
+                len: 0,
+                modified: None,
+                dir_entries_hash: 0,
+            },
+        }
+    }
+
+    pub(crate) fn can_reuse(&self, env_key: &DaemonEnvKey) -> bool {
+        if self.tainted_large_dir
+            || self.stamps.is_empty()
+            || self.last_env_key.as_ref() != Some(env_key)
+        {
+            return false;
+        }
+        self.stamps
+            .iter()
+            .all(|(path, prev)| Self::stamp_path(path) == *prev)
+    }
+
+    pub(crate) fn record_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for p in paths {
+            if p.starts_with("/nix/store/") || p.as_os_str().is_empty() {
+                continue;
+            }
+            self.stamps
+                .entry(p.clone())
+                .or_insert_with(|| Self::stamp_path(&p));
+        }
+    }
+
+    /// Track mutable paths cached in `nar_path_cache` (recursively stamping small directories
+    /// up to 512 entries, or tainting if a huge directory tree was hashed).
+    pub(crate) fn record_nar_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        const MAX_DIR_ENTRIES: usize = 512;
+        for root in paths {
+            if root.starts_with("/nix/store/") || root.as_os_str().is_empty() {
+                continue;
+            }
+            let st = Self::stamp_path(&root);
+            let is_dir = st.is_dir;
+            self.stamps.entry(root.clone()).or_insert(st);
+            if is_dir {
+                let mut stack = vec![root];
+                let mut seen = 0usize;
+                while let Some(dir) = stack.pop() {
+                    let Ok(rd) = std::fs::read_dir(&dir) else {
+                        self.tainted_large_dir = true;
+                        return;
+                    };
+                    for entry in rd.flatten() {
+                        seen += 1;
+                        if seen > MAX_DIR_ENTRIES {
+                            self.tainted_large_dir = true;
+                            return;
+                        }
+                        let p = entry.path();
+                        let s = Self::stamp_path(&p);
+                        if s.is_dir {
+                            stack.push(p.clone());
+                        }
+                        self.stamps.entry(p).or_insert(s);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_env_key(&mut self, env_key: DaemonEnvKey) {
+        self.last_env_key = Some(env_key);
+    }
+}
+
 #[cfg(unix)]
 pub mod unix {
     use super::*;
@@ -178,6 +310,7 @@ pub mod unix {
     pub fn run_server(
         sock: &Path,
         prewarm: bool,
+        prewarm_flake: Option<String>,
         max_rss_mb: u64,
         cache_path: &Path,
         apply_overrides_fn: impl Fn(&mut Vm, Option<&str>, &[(String, String)], &[(String, String)]),
@@ -211,24 +344,45 @@ pub mod unix {
         let started = Instant::now();
         let mut requests_served: u64 = 0;
         let mut vm_recycles: u64 = 0;
+        let mut mutable_cache = MutableCacheState::default();
 
         let cfg = JixConfig::load();
-        let make_fresh_vm = |do_prewarm: bool| -> Vm {
-            let mut v = Vm::new();
-            if let Ok(db) = EvalCache::open(cache_path)
-                && cfg.enable_l15_cache
-            {
-                v.attach_l15_cache(&db);
-                if do_prewarm && let Some(np) = v.default_nixpkgs_path() {
-                    let expr = format!("import {} {{}}", np.display());
-                    let _ = v.eval_str(&expr);
-                    v.flush_l15_cache(&db);
+        let make_fresh_vm =
+            |do_prewarm: bool, flake_opt: Option<&str>, mcache: &mut MutableCacheState| -> Vm {
+                mcache.clear();
+                let mut v = Vm::new();
+                if let Ok(db) = EvalCache::open(cache_path)
+                    && cfg.enable_l15_cache
+                {
                     v.attach_l15_cache(&db);
+                    if do_prewarm && let Some(np) = v.default_nixpkgs_path() {
+                        let expr = format!("import {} {{}}", np.display());
+                        let _ = v.eval_str(&expr);
+                        v.flush_l15_cache(&db);
+                        v.attach_l15_cache(&db);
+                    }
                 }
-            }
-            v
-        };
-        let mut vm = make_fresh_vm(prewarm);
+                if let Some(fref) = flake_opt {
+                    v.enable_vfs_tracing();
+                    if let Some(inst) = parse_installable(fref) {
+                        let _ = eval_installable(&mut v, &inst, false);
+                    } else {
+                        let _ = jix_vm::eval_flake(&mut v, fref, jix_syntax::Span::default(), 0);
+                    }
+                    if let Some(vfs) = v.take_vfs_trace() {
+                        mcache.record_paths(crate::watch::collect_mutable_paths(&vfs));
+                        mcache.record_nar_paths(v.mutable_nar_paths());
+                        mcache.set_env_key((Vec::new(), Vec::new(), Vec::new()));
+                    }
+                    if let Ok(db) = EvalCache::open(cache_path)
+                        && cfg.enable_l15_cache
+                    {
+                        v.flush_l15_cache(&db);
+                    }
+                }
+                v
+            };
+        let mut vm = make_fresh_vm(prewarm, prewarm_flake.as_deref(), &mut mutable_cache);
 
         for stream_res in listener.incoming() {
             let Ok(stream) = stream_res else {
@@ -291,9 +445,17 @@ pub mod unix {
                 } => {
                     requests_served += 1;
                     let t0 = Instant::now();
-                    vm.reset_for_next_request(PathBuf::from(&cwd));
+                    let env_key = (options.clone(), override_inputs.clone(), include.clone());
+                    if mutable_cache.can_reuse(&env_key) {
+                        vm.reset_for_next_request_keep_mutable(PathBuf::from(&cwd));
+                    } else {
+                        vm.reset_for_next_request(PathBuf::from(&cwd));
+                        mutable_cache.clear();
+                    }
+                    mutable_cache.set_env_key(env_key);
                     apply_overrides_fn(&mut vm, None, &options, &override_inputs);
                     apply_includes_fn(&mut vm, include);
+                    vm.enable_vfs_tracing();
 
                     let val_res = if let Some(ref e) = expr {
                         vm.eval_str(e)
@@ -362,12 +524,16 @@ pub mod unix {
                             }
                         }
                     };
+                    if let Some(vfs) = vm.take_vfs_trace() {
+                        mutable_cache.record_paths(crate::watch::collect_mutable_paths(&vfs));
+                    }
+                    mutable_cache.record_nar_paths(vm.mutable_nar_paths());
                     if let Ok(s) = serde_json::to_string(&resp) {
                         let _ = writeln!(writer, "{s}");
                     }
                     // Auto-recycle the append-only VM arena cleanly between requests if RSS exceeds cap!
                     if max_rss_mb > 0 && current_rss_mb() >= max_rss_mb as f64 {
-                        vm = make_fresh_vm(false);
+                        vm = make_fresh_vm(false, None, &mut mutable_cache);
                         vm_recycles += 1;
                     }
                 }
@@ -387,6 +553,7 @@ pub mod unix {
                     requests_served += 1;
                     let t0 = Instant::now();
                     let cwd_path = PathBuf::from(&cwd);
+                    mutable_cache.clear();
                     vm.reset_for_next_request(cwd_path.clone());
                     apply_overrides_fn(
                         &mut vm,
@@ -445,7 +612,7 @@ pub mod unix {
                         let _ = writeln!(writer, "{s}");
                     }
                     if max_rss_mb > 0 && current_rss_mb() >= max_rss_mb as f64 {
-                        vm = make_fresh_vm(false);
+                        vm = make_fresh_vm(false, None, &mut mutable_cache);
                         vm_recycles += 1;
                     }
                 }
@@ -462,7 +629,14 @@ pub mod unix {
                 } => {
                     requests_served += 1;
                     let t0 = Instant::now();
-                    vm.reset_for_next_request(PathBuf::from(&cwd));
+                    let env_key = (options.clone(), override_inputs.clone(), include.clone());
+                    if mutable_cache.can_reuse(&env_key) {
+                        vm.reset_for_next_request_keep_mutable(PathBuf::from(&cwd));
+                    } else {
+                        vm.reset_for_next_request(PathBuf::from(&cwd));
+                        mutable_cache.clear();
+                    }
+                    mutable_cache.set_env_key(env_key);
                     apply_overrides_fn(&mut vm, None, &options, &override_inputs);
                     apply_includes_fn(&mut vm, include);
                     vm.enable_vfs_tracing();
@@ -485,15 +659,16 @@ pub mod unix {
                         vm.eval_file(&PathBuf::from(&cwd).join("default.nix"))
                     };
 
-                    let mutable_paths: Vec<String> = vm
-                        .take_vfs_trace()
-                        .map(|vfs| {
-                            crate::watch::collect_mutable_paths(&vfs)
-                                .into_iter()
-                                .map(|p| p.to_string_lossy().into_owned())
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let mut collected_mutable = Vec::new();
+                    if let Some(vfs) = vm.take_vfs_trace() {
+                        collected_mutable.extend(crate::watch::collect_mutable_paths(&vfs));
+                    }
+                    let mutable_paths: Vec<String> = collected_mutable
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    mutable_cache.record_paths(collected_mutable);
+                    mutable_cache.record_nar_paths(vm.mutable_nar_paths());
 
                     let resp = match val_res {
                         Err(e) => DaemonResponse::WatchEvalResult {
@@ -552,12 +727,72 @@ pub mod unix {
                         let _ = writeln!(writer, "{s}");
                     }
                     if max_rss_mb > 0 && current_rss_mb() >= max_rss_mb as f64 {
-                        vm = make_fresh_vm(false);
+                        vm = make_fresh_vm(false, None, &mut mutable_cache);
                         vm_recycles += 1;
                     }
                 }
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutable_cache_invalidates_on_edit_delete_dir_change_and_env_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "jix_daemon_mcache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("flake.nix");
+        std::fs::write(&f, "{ outputs = _: {}; }\n").unwrap();
+
+        let env_a: DaemonEnvKey = (vec![], vec![], vec![]);
+        let env_b: DaemonEnvKey = (
+            vec![("system".into(), "aarch64-linux".into())],
+            vec![],
+            vec![],
+        );
+
+        let mut cache = MutableCacheState::default();
+        assert!(!cache.can_reuse(&env_a));
+
+        cache.record_paths([f.clone(), dir.clone()]);
+        cache.set_env_key(env_a.clone());
+        assert!(cache.can_reuse(&env_a));
+        assert!(!cache.can_reuse(&env_b));
+
+        // Modify file length -> must invalidate immediately
+        std::fs::write(&f, "{ outputs = _: { x = 1; }; }\n").unwrap();
+        assert!(!cache.can_reuse(&env_a));
+
+        // Re-record clean state
+        cache.clear();
+        cache.record_paths([f.clone(), dir.clone()]);
+        cache.set_env_key(env_a.clone());
+        assert!(cache.can_reuse(&env_a));
+
+        // Adding a new file in the tracked directory -> dir_entries_hash changes -> invalidates!
+        let extra = dir.join("new.nix");
+        std::fs::write(&extra, "1\n").unwrap();
+        assert!(!cache.can_reuse(&env_a));
+
+        // Re-record and delete -> must invalidate!
+        cache.clear();
+        cache.record_paths([extra.clone()]);
+        cache.set_env_key(env_a.clone());
+        assert!(cache.can_reuse(&env_a));
+        std::fs::remove_file(&extra).unwrap();
+        assert!(!cache.can_reuse(&env_a));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

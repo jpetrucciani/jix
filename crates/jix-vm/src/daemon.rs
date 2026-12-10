@@ -729,6 +729,7 @@ impl NixDaemonClient {
                 });
             }
 
+            let mut recent_stderr: Vec<String> = Vec::new();
             let res: Result<(), String> = (|| loop {
                 let msg = match self.r_u64() {
                     Ok(m) => m,
@@ -752,6 +753,10 @@ impl NixDaemonClient {
                     }
                     STDERR_NEXT => {
                         let line = self.r_string()?;
+                        if recent_stderr.len() >= 64 {
+                            recent_stderr.remove(0);
+                        }
+                        recent_stderr.push(line.clone());
                         shared
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -822,11 +827,31 @@ impl NixDaemonClient {
                                 }
                                 let _tmsg = self.r_string()?;
                             }
-                            return Err(format!("nix-daemon error: {err_msg}"));
+                            let err_out = if !err_msg.contains("got:")
+                                && recent_stderr.iter().any(|l| {
+                                    l.contains("hash mismatch")
+                                        || l.contains("specified:")
+                                        || l.contains("got:")
+                                }) {
+                                format!("nix-daemon error: {err_msg}\n{}", recent_stderr.join("\n"))
+                            } else {
+                                format!("nix-daemon error: {err_msg}")
+                            };
+                            return Err(err_out);
                         } else {
                             let err_msg = self.r_string()?;
                             let _status = self.r_u64()?;
-                            return Err(format!("nix-daemon error: {err_msg}"));
+                            let err_out = if !err_msg.contains("got:")
+                                && recent_stderr.iter().any(|l| {
+                                    l.contains("hash mismatch")
+                                        || l.contains("specified:")
+                                        || l.contains("got:")
+                                }) {
+                                format!("nix-daemon error: {err_msg}\n{}", recent_stderr.join("\n"))
+                            } else {
+                                format!("nix-daemon error: {err_msg}")
+                            };
+                            return Err(err_out);
                         }
                     }
                     other => {

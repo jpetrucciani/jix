@@ -19,8 +19,13 @@ pub struct OptionsQueryArgs {
     pub flake: Option<String>,
     pub value_only: bool,
     pub edit: bool,
+    pub tui: bool,
+    pub daemon: bool,
     pub limit: usize,
     pub json: bool,
+    pub include: Vec<String>,
+    pub options: Vec<(String, String)>,
+    pub override_inputs: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,11 +181,11 @@ pub fn build_options_eval_expr(
         if builtins.isString v then builtins.toJSON v
         else if builtins.isBool v || builtins.isInt v || builtins.isFloat v || v == null then builtins.toJSON v
         else if builtins.isPath v then toString v
-        else if builtins.isDerivation v then "<derivation ${{v.name or "?"}}>"
+        else if builtins.isAttrs v && (v.type or null) == "derivation" then "<derivation ${{v.name or "?"}}>"
         else if builtins.isFunction v then "<function>"
         else if builtins.isList v then
           if builtins.length v > 6 then "[ <${{toString (builtins.length v)}} items> ]"
-          else builtins.toJSON (map (x: if builtins.isDerivation x then "<drv:${{x.name or "?"}}>" else if builtins.isFunction x then "<fn>" else if builtins.isAttrs x then "<attrs>" else x) v)
+          else builtins.toJSON (map (x: if builtins.isAttrs x && (x.type or null) == "derivation" then "<drv:${{x.name or "?"}}>" else if builtins.isFunction x then "<fn>" else if builtins.isAttrs x then "<attrs>" else x) v)
         else if builtins.isAttrs v then
           let ks = builtins.attrNames v; in
           if builtins.length ks > 8 then "{{ <${{toString (builtins.length ks)}} attrs> }}"
@@ -348,10 +353,49 @@ pub fn format_options_report(matches: &[OptionMatch], use_color: bool) -> String
     out
 }
 
+fn open_option_in_editor(opt: &OptionMatch) -> ExitCode {
+    let target_pos = opt
+        .position
+        .as_deref()
+        .or_else(|| opt.declarations.first().map(String::as_str));
+    let Some(pos) = target_pos else {
+        eprintln!("error: option '{}' has no declaration path", opt.path);
+        return ExitCode::FAILURE;
+    };
+    let (file, line) = match pos.rsplit_once(':') {
+        Some((f, l)) if l.bytes().all(|b| b.is_ascii_digit()) => {
+            (f, l.parse::<usize>().unwrap_or(1))
+        }
+        _ => (pos, 1),
+    };
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".to_owned());
+    let mut cmd = std::process::Command::new(&editor);
+    if editor.contains("code") || editor.contains("zed") || editor.contains("cursor") {
+        cmd.args(["-g", &format!("{file}:{line}")]);
+    } else {
+        cmd.args([&format!("+{line}"), file]);
+    }
+    match cmd.status() {
+        Ok(st) if st.success() => ExitCode::SUCCESS,
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!("error launching editor '{editor}': {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 pub fn run_options(vm: &mut Vm, opts: &OptionsQueryArgs) -> ExitCode {
     let (flake_ref, attr_opt) = resolve_options_flake_target(opts.flake.as_deref());
     let hostname = current_hostname();
-    let max_collect = opts.limit.saturating_mul(8).max(160);
+    let effective_limit = if opts.tui {
+        opts.limit.max(250)
+    } else {
+        opts.limit
+    };
+    let max_collect = effective_limit.saturating_mul(8).max(160);
     let expr = build_options_eval_expr(
         &flake_ref,
         attr_opt.as_deref(),
@@ -360,22 +404,59 @@ pub fn run_options(vm: &mut Vm, opts: &OptionsQueryArgs) -> ExitCode {
         max_collect,
     );
 
-    let val = match vm.eval_str(&expr) {
-        Ok(v) => v,
-        Err(e) => {
-            crate::diagnostics::render_error(vm, &e);
-            return ExitCode::FAILURE;
+    let json_owned: String = 'eval: {
+        #[cfg(unix)]
+        if opts.daemon {
+            let sock = crate::eval_daemon::default_socket_path();
+            if crate::eval_daemon::unix::ensure_daemon_running(&sock).is_ok() {
+                let cwd = std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| ".".to_owned());
+                let req = crate::eval_daemon::DaemonRequest::Eval {
+                    cwd,
+                    target: None,
+                    expr: Some(expr.clone()),
+                    strict: false,
+                    json: false,
+                    raw: true,
+                    include: opts.include.clone(),
+                    nix_args: Vec::new(),
+                    nix_argstrs: Vec::new(),
+                    options: opts.options.clone(),
+                    override_inputs: opts.override_inputs.clone(),
+                };
+                if let Ok(crate::eval_daemon::DaemonResponse::EvalResult {
+                    ok,
+                    stdout,
+                    stderr,
+                    ..
+                }) = crate::eval_daemon::unix::send_request(&sock, &req)
+                {
+                    if ok {
+                        break 'eval stdout;
+                    }
+                    eprint!("{stderr}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
+        let val = match vm.eval_str(&expr) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::diagnostics::render_error(vm, &e);
+                return ExitCode::FAILURE;
+            }
+        };
+        let (json_id, _) = match vm.expect_string(val, jix_syntax::Span::default(), 0) {
+            Ok(s) => s,
+            Err(e) => {
+                crate::diagnostics::render_error(vm, &e);
+                return ExitCode::FAILURE;
+            }
+        };
+        vm.interner.resolve(json_id).to_owned()
     };
-    let (json_id, _) = match vm.expect_string(val, jix_syntax::Span::default(), 0) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::diagnostics::render_error(vm, &e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let json_str = vm.interner.resolve(json_id);
-    let raw_items: Vec<OptionMatch> = match serde_json::from_str(json_str) {
+    let raw_items: Vec<OptionMatch> = match serde_json::from_str(&json_owned) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error parsing evaluated options JSON: {e}");
@@ -383,44 +464,42 @@ pub fn run_options(vm: &mut Vm, opts: &OptionsQueryArgs) -> ExitCode {
         }
     };
 
-    let matches = filter_and_rank_options(raw_items, &opts.query, opts.limit);
+    let matches = filter_and_rank_options(raw_items, &opts.query, effective_limit);
+
+    if opts.tui && !opts.json {
+        let title = attr_opt
+            .as_deref()
+            .map(|a| format!("{flake_ref}#{a}"))
+            .unwrap_or_else(|| format!("{flake_ref}#{hostname}"));
+        match crate::tui_explore::run_options_tui(title, matches.clone(), String::new()) {
+            Ok(Some(crate::tui_explore::OptionsTuiAction::Quit))
+            | Ok(Some(crate::tui_explore::OptionsTuiAction::Continue)) => {
+                return ExitCode::SUCCESS;
+            }
+            Ok(Some(crate::tui_explore::OptionsTuiAction::EditSelected(sel))) => {
+                return open_option_in_editor(&sel);
+            }
+            Ok(Some(crate::tui_explore::OptionsTuiAction::PrintSelected(sel))) => {
+                let use_color = std::io::stdout().is_terminal();
+                print!("{}", format_options_report(&[sel], use_color));
+                return ExitCode::SUCCESS;
+            }
+            Ok(None) => {
+                // Non-TTY fallback: print standard formatted output below
+            }
+            Err(e) => {
+                eprintln!("error running options TUI: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     if opts.edit {
         let Some(first) = matches.first() else {
             eprintln!("error: no matching option found for '{}'", opts.query);
             return ExitCode::FAILURE;
         };
-        let target_pos = first
-            .position
-            .as_deref()
-            .or_else(|| first.declarations.first().map(String::as_str));
-        let Some(pos) = target_pos else {
-            eprintln!("error: option '{}' has no declaration path", first.path);
-            return ExitCode::FAILURE;
-        };
-        let (file, line) = match pos.rsplit_once(':') {
-            Some((f, l)) if l.bytes().all(|b| b.is_ascii_digit()) => {
-                (f, l.parse::<usize>().unwrap_or(1))
-            }
-            _ => (pos, 1),
-        };
-        let editor = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| "vi".to_owned());
-        let mut cmd = std::process::Command::new(&editor);
-        if editor.contains("code") || editor.contains("zed") || editor.contains("cursor") {
-            cmd.args(["-g", &format!("{file}:{line}")]);
-        } else {
-            cmd.args([&format!("+{line}"), file]);
-        }
-        return match cmd.status() {
-            Ok(st) if st.success() => ExitCode::SUCCESS,
-            Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
-            Err(e) => {
-                eprintln!("error launching editor '{editor}': {e}");
-                ExitCode::FAILURE
-            }
-        };
+        return open_option_in_editor(first);
     }
 
     if opts.value_only {

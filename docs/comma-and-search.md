@@ -44,9 +44,14 @@ programs.jix = {
 
 ## `jix search`
 
-Sub-15 ms fuzzy package search backed by a persistent locked-flake index with instant `/nix/store` presence indicators:
+Sub-15 ms fuzzy package search backed by a persistent locked-flake index with instant `/nix/store` presence indicators and an interactive split-pane TUI:
 
 ```bash
+# Interactive <5ms fuzzy browser (`/` or type to filter, `r` run, `s` shell, `Enter` print)
+jix search --tui
+jix search --tui ripgrep
+
+# Non-interactive CLI search
 jix search ripgrep
 jix search --flake .# zaddy
 jix search --refresh --limit 25 postgres

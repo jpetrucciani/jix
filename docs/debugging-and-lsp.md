@@ -20,6 +20,9 @@ jix drv-diff /nix/store/aaa-foo.drv /nix/store/bbb-foo.drv
 Zero runtime overhead when disabled; full visibility when tracking down slow NixOS modules or quadratic list folds:
 
 ```bash
+# Interactive in-terminal flame explorer (`Tab` Files/Functions/Derivations, `s` sort self/total/calls, `/` search, `e` jump to $EDITOR)
+jix eval --profile --tui .#myPkg.outPath
+
 # Top 20 slowest files, thunks/functions, and derivations in your terminal
 jix eval --profile .#myPkg.outPath
 
@@ -28,6 +31,19 @@ jix eval --flamegraph eval.folded .#myPkg.outPath
 
 # Export native Speedscope JSON (drag-and-drop into https://www.speedscope.app)
 jix eval --flamegraph eval.json .#myPkg.outPath
+```
+
+## Build Failure Post-Mortem Browser (`jix log --tui`)
+
+Browse recent local derivation build logs from `/nix/var/log/nix/drvs/` (decompressing `.bz2` logs transparently) with phase filtering and direct error jumps:
+
+```bash
+# Browse recent build logs interactively (`f` cycle phase, `e`/`n` jump to next error, `/` live search, `p` toggle raw/parsed)
+jix log --tui
+
+# Jump straight into a specific package or .drv build log
+jix log --tui .#myPkg
+jix log .#myPkg --errors-only
 ```
 
 ## Interactive Post-Mortem Debugger (`jix eval --debugger`)
@@ -92,7 +108,7 @@ jix watch check . --no-build -j 4
 
 - **Diagnostics & quick-fixes:** Real-time parse, compile, `jix lint`, and missing/unexpected/misspelled function call-argument diagnostics with one-click `codeAction` quick-fixes.
 - **Semantic tokens (`semanticTokens/full`):** Full semantic highlighting that preserves sub-language syntax injections (e.g., bash, YAML, Python) inside indented `'' ... ''` strings while highlighting `${ ... }` Nix interpolations.
-- **NixOS & Home Manager options:** Autocomplete and hover documentation for NixOS and Home Manager module options.
+- **NixOS, `nix-darwin` & Home Manager options:** Autocomplete, hover documentation, and declaration go-to-definition across `nixosConfigurations`, `darwinConfigurations`, and `homeConfigurations`.
 - **Live evaluated hover & `jpetrucciani/hex` support:** Evaluates hover previews via warm `jixd` (15 s TTL cache + `$/cancelRequest`), resolves `{ hex, ... }:` spells via flake inputs or `.jix-lsp.toml`, chases local `let` aliases, completes call-site `{ ... }` args via `builtins.functionArgs`, jumps to definitions via `unsafeGetAttrPos`, and renders **live Kubernetes YAML hover previews** on `hex` `.build { ... }` / `toYAMLDoc` calls.
 - **Refactoring & navigation:** Workspace-wide cross-file `references` and `rename` (with safe `inherit` expansion), `inlayHint`, `flake.nix` ↔ `flake.lock` input go-to-definition, document formatting, and workspace symbols.
 
