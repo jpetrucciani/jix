@@ -1233,9 +1233,7 @@ fn spawn_autostart_jixd_with_progress(
             JIXD_LSP_IDLE_TIMEOUT_SECS,
         );
 
-        if client_supports_progress
-            && let Some(ref w) = writer
-        {
+        if client_supports_progress && let Some(ref w) = writer {
             if spawned {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while Instant::now() < deadline {
@@ -1416,7 +1414,13 @@ pub fn run_lsp() -> ExitCode {
 
 #[cfg(test)]
 fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
-    run_lsp_io_with_options(reader, writer, LspOptions { auto_start_daemon: false })
+    run_lsp_io_with_options(
+        reader,
+        writer,
+        LspOptions {
+            auto_start_daemon: false,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1566,7 +1570,9 @@ impl LspServerState {
                     .and_then(Json::as_bool)
                     .unwrap_or(false);
                 self.client_supports_watched_files_reg = msg
-                    .pointer("/params/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
+                    .pointer(
+                        "/params/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration",
+                    )
                     .and_then(Json::as_bool)
                     .unwrap_or(false);
 
@@ -6740,19 +6746,13 @@ fn find_attr_binding_in_attrset(
                 if names.is_empty() {
                     continue;
                 }
-                if names.len() == segs.len()
-                    && names.iter().zip(segs).all(|((n, _), s)| n == s)
-                {
+                if names.len() == segs.len() && names.iter().zip(segs).all(|((n, _), s)| n == s) {
                     return Some((names.last()?.1, Some(value)));
                 }
-                if names.len() > segs.len()
-                    && names.iter().zip(segs).all(|((n, _), s)| n == s)
-                {
+                if names.len() > segs.len() && names.iter().zip(segs).all(|((n, _), s)| n == s) {
                     return Some((names[segs.len() - 1].1, None));
                 }
-                if names.len() < segs.len()
-                    && names.iter().zip(segs).all(|((n, _), s)| n == s)
-                {
+                if names.len() < segs.len() && names.iter().zip(segs).all(|((n, _), s)| n == s) {
                     let mut cur = value;
                     for _ in 0..4 {
                         match ast.expr(cur) {
@@ -6779,8 +6779,7 @@ fn find_attr_binding_in_attrset(
             }
             Binding::Inherit { attrs, .. } if segs.len() == 1 => {
                 for &seg in ast.attr_segments(attrs) {
-                    if attr_segment_static_name(ast, seg, src).as_deref()
-                        == Some(segs[0].as_str())
+                    if attr_segment_static_name(ast, seg, src).as_deref() == Some(segs[0].as_str())
                     {
                         return Some((seg.span(), None));
                     }
@@ -6930,8 +6929,8 @@ fn find_static_attr_target_at(
             };
             prefix_names.push(name);
             let sp = seg.span();
-            let hit = (off_u32 >= sp.start && off_u32 < sp.end)
-                || (off_u32 == sp.end && !sp.is_empty());
+            let hit =
+                (off_u32 >= sp.start && off_u32 < sp.end) || (off_u32 == sp.end && !sp.is_empty());
             if hit {
                 let span_len = ast.spans[idx].end.saturating_sub(ast.spans[idx].start);
                 if best_select
@@ -7221,9 +7220,7 @@ fn compute_hover_with_docs(
         let scopes = analyze_scopes(&ast, text);
 
         // 5a. Static local attrset member or cross-file `import ./rel.nix` member hover
-        if let Some(target) =
-            find_static_attr_target_at(uri, &ast, text, off, &scopes, open_docs)
-        {
+        if let Some(target) = find_static_attr_target_at(uri, &ast, text, off, &scopes, open_docs) {
             return Some(json!({
                 "contents": {
                     "kind": "markdown",
@@ -7277,7 +7274,10 @@ fn compute_hover_with_docs(
             }
 
             if let Some(formals) = extract_local_lambda_formals(text, &sym.name)
-                && matches!(sym.kind, LocalBindingKind::LetAttr | LocalBindingKind::RecAttr)
+                && matches!(
+                    sym.kind,
+                    LocalBindingKind::LetAttr | LocalBindingKind::RecAttr
+                )
             {
                 let sig: Vec<String> = formals
                     .iter()
@@ -7296,8 +7296,10 @@ fn compute_hover_with_docs(
                 md.push_str(&format!("\n\n```nix\n{snippet}\n```"));
             }
 
-            if matches!(sym.kind, LocalBindingKind::LetAttr | LocalBindingKind::RecAttr)
-                && let Some(rhs_expr) = find_binding_rhs_expr(&ast, text, &sym.name)
+            if matches!(
+                sym.kind,
+                LocalBindingKind::LetAttr | LocalBindingKind::RecAttr
+            ) && let Some(rhs_expr) = find_binding_rhs_expr(&ast, text, &sym.name)
                 && let Some(preview) = try_jixd_eval_preview_cached(cache, uri, &rhs_expr, 1000)
             {
                 md.push_str(&format!("\n\n**Live (`jixd`):** {preview}"));
@@ -7341,8 +7343,7 @@ fn compute_hover_with_docs(
                     if let Some(snippet) = format_nix_hover_snippet(&rhs_expr) {
                         md.push_str(&format!("\n\n```nix\n{snippet}\n```"));
                     }
-                    if let Some(preview) =
-                        try_jixd_eval_preview_cached(cache, uri, &rhs_expr, 1000)
+                    if let Some(preview) = try_jixd_eval_preview_cached(cache, uri, &rhs_expr, 1000)
                     {
                         md.push_str(&format!("\n\n**Live (`jixd`):** {preview}"));
                     }
@@ -13431,7 +13432,9 @@ m.foo + direct + foo + other + (shadow { foo = 1; })
             "method": "initialize",
             "params": {}
         })));
-        input.extend(frame(json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown" })));
+        input.extend(frame(
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown" }),
+        ));
         input.extend(frame(json!({ "jsonrpc": "2.0", "method": "exit" })));
 
         let mut reader = io::Cursor::new(input);
@@ -13474,7 +13477,8 @@ m.foo + direct + foo + other + (shadow { foo = 1; })
 }
 "#;
         let mut cache = JixdEvalCache::with_default_ttl();
-        let diags = collect_diagnostics_for_doc(&mut cache, &main_uri, &[dir.clone()], src);
+        let diags =
+            collect_diagnostics_for_doc(&mut cache, &main_uri, std::slice::from_ref(&dir), src);
         let codes: Vec<&str> = diags
             .iter()
             .filter_map(|d| d.get("code").and_then(Json::as_str))
@@ -13534,28 +13538,45 @@ in
 
         // 1. Hover on `cfg` shows doc comment, inferred type `AttrSet`, and snippet
         let h_cfg = compute_hover(&app_uri, app_src, 11, 7).unwrap();
-        let h_cfg_md = h_cfg.pointer("/contents/value").and_then(Json::as_str).unwrap();
-        assert!(h_cfg_md.contains("Primary server configuration"), "got:\n{h_cfg_md}");
+        let h_cfg_md = h_cfg
+            .pointer("/contents/value")
+            .and_then(Json::as_str)
+            .unwrap();
+        assert!(
+            h_cfg_md.contains("Primary server configuration"),
+            "got:\n{h_cfg_md}"
+        );
         assert!(h_cfg_md.contains("**Type:** `AttrSet`"), "got:\n{h_cfg_md}");
 
         // 2. Hover on pattern formal parameter `port` shows default `8080` and inferred `Int`
         let h_port = compute_hover(&app_uri, app_src, 4, 20).unwrap();
-        let h_port_md = h_port.pointer("/contents/value").and_then(Json::as_str).unwrap();
+        let h_port_md = h_port
+            .pointer("/contents/value")
+            .and_then(Json::as_str)
+            .unwrap();
         assert!(h_port_md.contains("pattern parameter"), "got:\n{h_port_md}");
         assert!(h_port_md.contains("**Type:** `Int`"), "got:\n{h_port_md}");
         assert!(h_port_md.contains("8080"), "got:\n{h_port_md}");
 
         // 3. Hover on cross-file `helper.mkPort` shows `lib.nix`, doc comment, and lambda type
         let h_xfile = compute_hover(&app_uri, app_src, 12, 15).unwrap();
-        let h_xfile_md = h_xfile.pointer("/contents/value").and_then(Json::as_str).unwrap();
+        let h_xfile_md = h_xfile
+            .pointer("/contents/value")
+            .and_then(Json::as_str)
+            .unwrap();
         assert!(h_xfile_md.contains("lib.nix"), "got:\n{h_xfile_md}");
-        assert!(h_xfile_md.contains("Compute a port offset"), "got:\n{h_xfile_md}");
+        assert!(
+            h_xfile_md.contains("Compute a port offset"),
+            "got:\n{h_xfile_md}"
+        );
         assert!(h_xfile_md.contains("base -> Int"), "got:\n{h_xfile_md}");
 
         // 4. Go-to-def on shadowed `port` (line 7, `in port`) jumps to inner `let port = 9090;` (line 7), NOT param (line 0)!
         let def_shadow = compute_definition(&app_uri, app_src, 7, 33).unwrap();
         assert_eq!(
-            def_shadow.pointer("/range/start/line").and_then(Json::as_u64),
+            def_shadow
+                .pointer("/range/start/line")
+                .and_then(Json::as_u64),
             Some(7),
             "expected shadowed inner port on line 7: {def_shadow}"
         );
@@ -13563,7 +13584,9 @@ in
         // 5. Go-to-def on lambda param `pkgs` (line 15, `inherit pkgs;`) jumps to line 0 param!
         let def_param = compute_definition(&app_uri, app_src, 15, 12).unwrap();
         assert_eq!(
-            def_param.pointer("/range/start/line").and_then(Json::as_u64),
+            def_param
+                .pointer("/range/start/line")
+                .and_then(Json::as_u64),
             Some(0),
             "expected lambda param `pkgs` on line 0: {def_param}"
         );
@@ -13575,7 +13598,9 @@ in
             Some(app_uri.as_str())
         );
         assert_eq!(
-            def_nested.pointer("/range/start/line").and_then(Json::as_u64),
+            def_nested
+                .pointer("/range/start/line")
+                .and_then(Json::as_u64),
             Some(4),
             "expected `server.port` on line 4: {def_nested}"
         );
@@ -13587,7 +13612,9 @@ in
             Some(lib_uri.as_str())
         );
         assert_eq!(
-            def_xfile.pointer("/range/start/line").and_then(Json::as_u64),
+            def_xfile
+                .pointer("/range/start/line")
+                .and_then(Json::as_u64),
             Some(2),
             "expected `mkPort` on line 2 of lib.nix: {def_xfile}"
         );
@@ -13599,7 +13626,9 @@ in
             Some(lib_uri.as_str())
         );
         assert_eq!(
-            def_inherit.pointer("/range/start/line").and_then(Json::as_u64),
+            def_inherit
+                .pointer("/range/start/line")
+                .and_then(Json::as_u64),
             Some(2),
             "expected `mkPort` on line 2 of lib.nix: {def_inherit}"
         );
@@ -13622,10 +13651,11 @@ in
         assert_eq!(cache.len(), 0);
 
         // 2. Immediately retrying once daemon is warm succeeds!
-        let r2 = cache.get_or_eval_outcome_at("pkgs.hello", t0 + Duration::from_millis(200), || {
-            calls += 1;
-            JixdQueryOutcome::Value("derivation `hello`".to_owned())
-        });
+        let r2 =
+            cache.get_or_eval_outcome_at("pkgs.hello", t0 + Duration::from_millis(200), || {
+                calls += 1;
+                JixdQueryOutcome::Value("derivation `hello`".to_owned())
+            });
         assert_eq!(r2.as_deref(), Some("derivation `hello`"));
         assert_eq!(calls, 2);
         assert_eq!(cache.len(), 1);

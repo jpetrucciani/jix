@@ -65,14 +65,17 @@ pub(super) fn parse_lsp_settings_json(raw: &Json) -> LspRuntimeSettings {
     if let Some(b) = obj
         .get("inlayHints")
         .or_else(|| obj.get("inlay_hints"))
-        .and_then(|v| v.as_bool().or_else(|| v.get("enable").and_then(Json::as_bool)))
+        .and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.get("enable").and_then(Json::as_bool))
+        })
     {
         out.inlay_hints = Some(b);
     }
-    if let Some(b) = obj
-        .get("lint")
-        .and_then(|v| v.as_bool().or_else(|| v.get("enable").and_then(Json::as_bool)))
-    {
+    if let Some(b) = obj.get("lint").and_then(|v| {
+        v.as_bool()
+            .or_else(|| v.get("enable").and_then(Json::as_bool))
+    }) {
         out.lint = Some(b);
     }
     if let Some(b) = obj
@@ -107,7 +110,10 @@ pub(super) fn merge_lsp_config(mut file_cfg: LspConfig, runtime: &LspRuntimeSett
         file_cfg.home_user = runtime.home_user.clone();
     }
     for (k, v) in &runtime.bindings {
-        file_cfg.bindings.entry(k.clone()).or_insert_with(|| v.clone());
+        file_cfg
+            .bindings
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
     }
     file_cfg
 }
@@ -296,9 +302,7 @@ fn visit_undef_recursive_bindings<'a>(
                 for seg in ast.attr_segments(attrs) {
                     if let AttrSegment::Ident(sp) = *seg {
                         let name = sp.slice(src);
-                        if from.is_none()
-                            && with_depth == 0
-                            && !is_defined_in_scopes(scopes, name)
+                        if from.is_none() && with_depth == 0 && !is_defined_in_scopes(scopes, name)
                         {
                             report_undef_ident(scopes, sp, name, out);
                         }
@@ -495,12 +499,9 @@ pub(super) fn collect_static_type_findings(ast: &Ast, src: &str) -> Vec<ExtraDia
                 match op {
                     BinaryOp::Add => {
                         if let (Some(l), Some(r)) = (lt.as_deref(), rt.as_deref()) {
-                            let ok =
-                                (is_num(l) && is_num(r)) || (is_str_or_path(l) && is_str_or_path(r));
-                            if !ok
-                                && !l.contains("->")
-                                && !r.contains("->")
-                            {
+                            let ok = (is_num(l) && is_num(r))
+                                || (is_str_or_path(l) && is_str_or_path(r));
+                            if !ok && !l.contains("->") && !r.contains("->") {
                                 let hint = if l == "List" && r == "List" {
                                     " — use `++` to concatenate lists"
                                 } else if l == "AttrSet" && r == "AttrSet" {
@@ -628,10 +629,7 @@ pub(super) fn collect_missing_flake_input_findings(
     let Some(cur_path) = uri_to_path(uri) else {
         return Vec::new();
     };
-    let is_flake_nix = cur_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        == Some("flake.nix");
+    let is_flake_nix = cur_path.file_name().and_then(|n| n.to_str()) == Some("flake.nix");
     let declared: Vec<String> = if is_flake_nix {
         find_flake_input_decls(ast, src)
             .into_iter()
@@ -689,8 +687,7 @@ pub(super) fn collect_missing_flake_input_findings(
                             format!("flake input `{name}` is not declared in `flake.nix`")
                         }
                     };
-                    let quickfix =
-                        fuzzy.map(|m| (format!("Replace `{name}` with `{m}`"), isp, m));
+                    let quickfix = fuzzy.map(|m| (format!("Replace `{name}` with `{m}`"), isp, m));
                     out.push(ExtraDiagFinding {
                         code: "missing-flake-input",
                         severity: 2,
@@ -880,13 +877,17 @@ pub(super) fn collect_style_and_hint_findings(ast: &Ast, src: &str) -> Vec<Extra
                 lhs,
                 rhs,
             } => {
-                let pair = match (is_bool_literal(ast, src, lhs), is_bool_literal(ast, src, rhs)) {
+                let pair = match (
+                    is_bool_literal(ast, src, lhs),
+                    is_bool_literal(ast, src, rhs),
+                ) {
                     (Some(b), None) => Some((rhs, b)),
                     (None, Some(b)) => Some((lhs, b)),
                     _ => None,
                 };
                 if let Some((other, bval)) = pair {
-                    let keep_positive = (op == BinaryOp::Eq && bval) || (op == BinaryOp::Neq && !bval);
+                    let keep_positive =
+                        (op == BinaryOp::Eq && bval) || (op == BinaryOp::Neq && !bval);
                     let replacement = if keep_positive {
                         ast.span(other).slice(src).to_owned()
                     } else {
@@ -900,11 +901,7 @@ pub(super) fn collect_style_and_hint_findings(ast: &Ast, src: &str) -> Vec<Extra
                             "redundant boolean comparison — simplify to `{replacement}`"
                         ),
                         tags: Vec::new(),
-                        quickfix: Some((
-                            format!("Simplify to `{replacement}`"),
-                            span,
-                            replacement,
-                        )),
+                        quickfix: Some((format!("Simplify to `{replacement}`"), span, replacement)),
                     });
                 }
             }
@@ -1009,7 +1006,14 @@ fn walk_module_bindings(
     if depth > 6 || out.len() >= 40 {
         return;
     }
-    const META_KEYS: &[&str] = &["imports", "options", "meta", "_file", "key", "disabledModules"];
+    const META_KEYS: &[&str] = &[
+        "imports",
+        "options",
+        "meta",
+        "_file",
+        "key",
+        "disabledModules",
+    ];
     for b in ast.bindings(bindings) {
         let Binding::Attr { path, value, .. } = *b else {
             continue;
@@ -1042,15 +1046,7 @@ fn walk_module_bindings(
                 ..
             } => {
                 if !ast.bindings(inner).is_empty() {
-                    walk_module_bindings(
-                        ast,
-                        src,
-                        inner,
-                        &full_raw,
-                        local_types,
-                        out,
-                        depth + 1,
-                    );
+                    walk_module_bindings(ast, src, inner, &full_raw, local_types, out, depth + 1);
                 }
             }
             _ => {
@@ -1174,7 +1170,12 @@ pub(super) fn validate_option_entry_against_assignment(
         return;
     }
 
-    if status != "ok" || !entry.get("isOption").and_then(Json::as_bool).unwrap_or(false) {
+    if status != "ok"
+        || !entry
+            .get("isOption")
+            .and_then(Json::as_bool)
+            .unwrap_or(false)
+    {
         return;
     }
 
@@ -1222,7 +1223,9 @@ pub(super) fn validate_option_entry_against_assignment(
             Some(ref m) => format!(
                 "invalid value `\"{lit}\"` for `{full_path}` (expected one of {allowed}) — did you mean `\"{m}\"`?"
             ),
-            None => format!("invalid value `\"{lit}\"` for `{full_path}` (expected one of {allowed})"),
+            None => {
+                format!("invalid value `\"{lit}\"` for `{full_path}` (expected one of {allowed})")
+            }
         };
         let quickfix = fuzzy.map(|m| {
             (
@@ -1252,7 +1255,11 @@ pub(super) fn validate_option_entry_against_assignment(
         _ => false,
     };
     if mismatch && !vt.contains("->") {
-        let expected = if !ty_desc.is_empty() { ty_desc } else { ty_name };
+        let expected = if !ty_desc.is_empty() {
+            ty_desc
+        } else {
+            ty_name
+        };
         out.push(ExtraDiagFinding {
             code: "option-type-mismatch",
             severity: 1,
@@ -1446,7 +1453,13 @@ pub(super) fn compute_signature_help(
         {
             let param_labels: Vec<String> = list
                 .iter()
-                .map(|(n, opt)| if *opt { format!("{n} ? ...") } else { n.clone() })
+                .map(|(n, opt)| {
+                    if *opt {
+                        format!("{n} ? ...")
+                    } else {
+                        n.clone()
+                    }
+                })
                 .collect();
             let sig_label = format!("{callee_display} {{ {} }}", param_labels.join(", "));
             let params_json: Vec<Json> = param_labels
@@ -1572,13 +1585,12 @@ pub(super) fn compute_signature_help(
     } else if trailing_ws {
         arg_count.min(param_types.len().saturating_sub(1))
     } else {
-        arg_count.saturating_sub(1).min(param_types.len().saturating_sub(1))
+        arg_count
+            .saturating_sub(1)
+            .min(param_types.len().saturating_sub(1))
     };
 
-    let params_json: Vec<Json> = param_types
-        .iter()
-        .map(|p| json!({ "label": p }))
-        .collect();
+    let params_json: Vec<Json> = param_types.iter().map(|p| json!({ "label": p })).collect();
     Some(json!({
         "signatures": [{
             "label": doc.signature,
@@ -1617,7 +1629,9 @@ pub(super) fn complete_relative_path(uri: &str, text: &str, off: usize) -> Optio
     let mut entries: Vec<(String, bool)> = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if should_skip_workspace_dir(&name) || (!typed_prefix.is_empty() && !name.starts_with(typed_prefix)) {
+        if should_skip_workspace_dir(&name)
+            || (!typed_prefix.is_empty() && !name.starts_with(typed_prefix))
+        {
             continue;
         }
         let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
@@ -1626,14 +1640,21 @@ pub(super) fn complete_relative_path(uri: &str, text: &str, off: usize) -> Optio
     entries.sort_by(|a, b| {
         let a_nix = !a.1 && a.0.ends_with(".nix");
         let b_nix = !b.1 && b.0.ends_with(".nix");
-        b_nix.cmp(&a_nix).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0))
+        b_nix
+            .cmp(&a_nix)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
     });
 
     let items: Vec<Json> = entries
         .into_iter()
         .take(100)
         .map(|(name, is_dir)| {
-            let label = if is_dir { format!("{name}/") } else { name.clone() };
+            let label = if is_dir {
+                format!("{name}/")
+            } else {
+                name.clone()
+            };
             let kind = if is_dir { 19 } else { 17 }; // Folder / File
             let detail = if is_dir {
                 "directory"
@@ -1688,8 +1709,7 @@ pub(super) fn complete_module_option_value(
         &lsp_config,
         config_dir.as_deref(),
     )?;
-    let opts_root =
-        build_options_root_expr(&fref, &lsp_config, file_path.as_deref(), prefer_home);
+    let opts_root = build_options_root_expr(&fref, &lsp_config, file_path.as_deref(), prefer_home);
     let query = build_option_hover_expr(&opts_root, &opt_segs);
     let val = try_jixd_eval_json_cached(cache, uri, &query, 1500)?;
     format_option_value_completions(&val, after_eq.trim_start())
@@ -1708,7 +1728,10 @@ pub(super) fn format_option_value_completions(val: &Json, typed: &str) -> Option
     if !enum_vals.is_empty() {
         for ev in enum_vals {
             let quoted = format!("\"{}\"", nix_escape_string(&ev));
-            if !typed.is_empty() && !quoted.starts_with(typed) && !ev.starts_with(typed.trim_matches('"')) {
+            if !typed.is_empty()
+                && !quoted.starts_with(typed)
+                && !ev.starts_with(typed.trim_matches('"'))
+            {
                 continue;
             }
             let detail = if default_val == Some(quoted.as_str()) {
@@ -1769,7 +1792,9 @@ pub(super) fn extract_doc_comment_or_rfc145_above(text: &str, decl_start: usize)
             .lines()
             .map(|l| {
                 let t = l.trim_start();
-                let stripped = t.strip_prefix('*').map(|r| r.strip_prefix(' ').unwrap_or(r));
+                let stripped = t
+                    .strip_prefix('*')
+                    .map(|r| r.strip_prefix(' ').unwrap_or(r));
                 stripped.unwrap_or(l).trim_end().to_owned()
             })
             .collect();
@@ -2208,13 +2233,13 @@ pub(super) fn execute_fix_hash_command(args: Option<&[Json]>) -> (u8, String) {
         cmd.current_dir(dir);
     }
     match cmd.output() {
-        Ok(out) if out.status.success() => (
-            3,
-            format!("jix fix-hash updated {}", path.display()),
-        ),
+        Ok(out) if out.status.success() => (3, format!("jix fix-hash updated {}", path.display())),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let first_line = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("fix-hash failed");
+            let first_line = stderr
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("fix-hash failed");
             (1, format!("jix fix-hash failed: {first_line}"))
         }
         Err(e) => (1, format!("jix fix-hash failed to start: {e}")),
@@ -2284,9 +2309,9 @@ fn symbol_kind_for_expr(ast: &Ast, src: &str, mut expr_id: ExprId) -> u8 {
             Expr::LetIn { body, .. } | Expr::With { body, .. } | Expr::Assert { body, .. } => {
                 expr_id = body;
             }
-            Expr::Lambda { .. } => return 12, // Function
-            Expr::AttrSet { .. } => return 2, // Module
-            Expr::List(_) => return 18,       // Array
+            Expr::Lambda { .. } => return 12,            // Function
+            Expr::AttrSet { .. } => return 2,            // Module
+            Expr::List(_) => return 18,                  // Array
             Expr::String(_) | Expr::Uri(_) => return 15, // String
             Expr::Int(_) | Expr::Float(_) => return 16,  // Number
             Expr::Path { .. } | Expr::SearchPath(_) => return 14, // Constant
@@ -2387,9 +2412,7 @@ fn collect_symbols_from_bindings(
                 out.push(sym);
             }
             Binding::Inherit {
-                attrs,
-                span: bspan,
-                ..
+                attrs, span: bspan, ..
             } => {
                 let segs = ast.attr_segments(attrs);
                 let use_full = segs.len() == 1;
@@ -2537,7 +2560,11 @@ fn close_unclosed_delimiters_at_eof(src: &str) -> String {
     out
 }
 
-fn repair_nix_for_parse_at(src: &str, off: usize, blank_range: Option<(usize, usize)>) -> Option<(Ast, String)> {
+fn repair_nix_for_parse_at(
+    src: &str,
+    off: usize,
+    blank_range: Option<(usize, usize)>,
+) -> Option<(Ast, String)> {
     let mut base = src.to_owned();
     if let Some((s, e)) = blank_range {
         let s = s.min(base.len());
@@ -2567,11 +2594,7 @@ fn completion_kind_for_expr(ast: &Ast, src: &str, mut expr_id: ExprId) -> u8 {
             }
             Expr::Lambda { .. } => return 3,  // Function
             Expr::AttrSet { .. } => return 9, // Module
-            Expr::Int(_)
-            | Expr::Float(_)
-            | Expr::String(_)
-            | Expr::Uri(_)
-            | Expr::Path { .. } => {
+            Expr::Int(_) | Expr::Float(_) | Expr::String(_) | Expr::Uri(_) | Expr::Path { .. } => {
                 return 12; // Value
             }
             Expr::Ident(sp) if matches!(sp.slice(src), "true" | "false" | "null") => return 12,
@@ -2652,10 +2675,7 @@ fn collect_static_attrset_entries(
                     }
                     out.push(item);
                 } else if names.len() > path_prefix.len()
-                    && names
-                        .iter()
-                        .zip(path_prefix)
-                        .all(|((n, _), p)| n == p)
+                    && names.iter().zip(path_prefix).all(|((n, _), p)| n == p)
                 {
                     let (key, key_span) = &names[path_prefix.len()];
                     if !typed_prefix.is_empty() && !key.starts_with(typed_prefix) {
@@ -2701,10 +2721,7 @@ fn collect_static_attrset_entries(
                     }
                     out.push(item);
                 } else if names.len() <= path_prefix.len()
-                    && names
-                        .iter()
-                        .zip(path_prefix)
-                        .all(|((n, _), p)| n == p)
+                    && names.iter().zip(path_prefix).all(|((n, _), p)| n == p)
                 {
                     let mut cur = value;
                     for _ in 0..4 {
@@ -2951,11 +2968,7 @@ pub(super) fn complete_static_dotted_attr(
         None,
         open_docs,
     );
-    if items.is_empty() {
-        None
-    } else {
-        Some(items)
-    }
+    if items.is_empty() { None } else { Some(items) }
 }
 
 // --- `with pkgs;` Hover, Go-to-Definition & Completions ---
@@ -3188,8 +3201,7 @@ pub(super) fn compute_with_hover(
                 let mut attr_segs: Vec<String> = resolved_env[1..].to_vec();
                 attr_segs.push(word.to_owned());
                 let target_expr = nix_select_path(&root_expr, &attr_segs);
-                if let Some(preview) =
-                    try_jixd_eval_preview_cached(cache, uri, &target_expr, 1000)
+                if let Some(preview) = try_jixd_eval_preview_cached(cache, uri, &target_expr, 1000)
                 {
                     let mut md = format!(
                         "**`{word}`** *(via `with {env_label};`)*\n\n**Live (`jixd`):** {preview}"
@@ -3490,7 +3502,8 @@ in [ a b c d ok1 ok2 ]
         let mod_uri = path_to_uri(&mod_path);
 
         let mut cache = JixdEvalCache::with_default_ttl();
-        let m_diags = collect_diagnostics_for_doc(&mut cache, &mod_uri, &[dir.clone()], mod_src);
+        let m_diags =
+            collect_diagnostics_for_doc(&mut cache, &mod_uri, std::slice::from_ref(&dir), mod_src);
         assert!(
             m_diags.iter().any(|d| {
                 d.get("code").and_then(Json::as_str) == Some("missing-flake-input")
@@ -3537,25 +3550,35 @@ in
                 .count()
                 == 2
         );
-        assert!(diags
-            .iter()
-            .any(|d| d.get("code").and_then(Json::as_str) == Some("bool-comparison")));
-        assert!(diags
-            .iter()
-            .any(|d| d.get("code").and_then(Json::as_str) == Some("redundant-if-bool")));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.get("code").and_then(Json::as_str) == Some("bool-comparison"))
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.get("code").and_then(Json::as_str) == Some("redundant-if-bool"))
+        );
 
         let actions = compute_code_actions("file:///tmp/style.nix", src, 0, src.len());
         let titles: Vec<&str> = actions
             .iter()
             .filter_map(|a| a.get("title").and_then(Json::as_str))
             .collect();
-        assert!(titles.contains(&"Replace with `inherit a;`"), "titles: {titles:?}");
+        assert!(
+            titles.contains(&"Replace with `inherit a;`"),
+            "titles: {titles:?}"
+        );
         assert!(
             titles.contains(&"Replace with `inherit (pkgs) git;`"),
             "titles: {titles:?}"
         );
         assert!(titles.contains(&"Simplify to `flag`"), "titles: {titles:?}");
-        assert!(titles.contains(&"Simplify to `!flag`"), "titles: {titles:?}");
+        assert!(
+            titles.contains(&"Simplify to `!flag`"),
+            "titles: {titles:?}"
+        );
     }
 
     #[test]
@@ -3705,7 +3728,10 @@ in
 "#;
         let my_map_off = rfc_src.find("myMap =").unwrap();
         let doc = extract_doc_comment_or_rfc145_above(rfc_src, my_map_off).unwrap();
-        assert!(doc.contains("Map a function over an attribute set."), "got:\n{doc}");
+        assert!(
+            doc.contains("Map a function over an attribute set."),
+            "got:\n{doc}"
+        );
         assert!(doc.contains("# Type"), "got:\n{doc}");
         assert!(!doc.contains("/**"), "got:\n{doc}");
 
@@ -3744,7 +3770,10 @@ in
             lam_sig_src.len(),
         )
         .unwrap();
-        assert_eq!(lam_sig.get("activeParameter").and_then(Json::as_u64), Some(1));
+        assert_eq!(
+            lam_sig.get("activeParameter").and_then(Json::as_u64),
+            Some(1)
+        );
 
         // 4. Relative path completions, document links, folding, selection ranges, flake lock hints & fix-hash action
         let dir = std::env::temp_dir().join(format!("jix-lsp-2b-{}", std::process::id()));
@@ -3814,13 +3843,24 @@ in
 
         // Folding ranges (attrsets, indented string, block comment)
         let folds = compute_folding_ranges(flake_src);
-        assert!(folds.iter().any(|f| f.get("kind").and_then(Json::as_str) == Some("comment")));
-        assert!(folds.iter().any(|f| f.get("kind").and_then(Json::as_str) == Some("region")));
+        assert!(
+            folds
+                .iter()
+                .any(|f| f.get("kind").and_then(Json::as_str) == Some("comment"))
+        );
+        assert!(
+            folds
+                .iter()
+                .any(|f| f.get("kind").and_then(Json::as_str) == Some("region"))
+        );
 
         // Selection ranges (nested parent chain)
         let sels = compute_selection_ranges(flake_src, &[(4, 10)]);
         assert_eq!(sels.len(), 1);
-        assert!(sels[0].get("parent").is_some(), "expected nested parent range: {sels:#?}");
+        assert!(
+            sels[0].get("parent").is_some(),
+            "expected nested parent range: {sels:#?}"
+        );
 
         // Flake lock inlay hints
         let lock_hints = compute_flake_lock_inlay_hints(&flake_uri, flake_src, 0, flake_src.len());
@@ -3837,16 +3877,13 @@ in
         // `jix.fixHash` code action on `hash = lib.fakeHash;`
         let hash_off = flake_src.find("hash = lib.fakeHash;").unwrap();
         let ast = parse(flake_src).unwrap();
-        let fix_actions = collect_fix_hash_code_actions(
-            &flake_uri,
-            &ast,
-            flake_src,
-            hash_off,
-            hash_off + 20,
-        );
+        let fix_actions =
+            collect_fix_hash_code_actions(&flake_uri, &ast, flake_src, hash_off, hash_off + 20);
         assert_eq!(fix_actions.len(), 1);
         assert_eq!(
-            fix_actions[0].pointer("/command/command").and_then(Json::as_str),
+            fix_actions[0]
+                .pointer("/command/command")
+                .and_then(Json::as_str),
             Some("jix.fixHash")
         );
 
@@ -3935,7 +3972,9 @@ in
             "method": "textDocument/documentHighlight",
             "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 4 } }
         })));
-        input.extend(frame(json!({ "jsonrpc": "2.0", "id": 6, "method": "shutdown" })));
+        input.extend(frame(
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "shutdown" }),
+        ));
         input.extend(frame(json!({ "jsonrpc": "2.0", "method": "exit" })));
 
         let mut reader = io::Cursor::new(input);
@@ -3968,9 +4007,18 @@ in
                 .and_then(Json::as_bool),
             Some(true)
         );
-        assert!(init.pointer("/result/capabilities/signatureHelpProvider").is_some());
-        assert!(init.pointer("/result/capabilities/documentLinkProvider").is_some());
-        assert!(init.pointer("/result/capabilities/executeCommandProvider").is_some());
+        assert!(
+            init.pointer("/result/capabilities/signatureHelpProvider")
+                .is_some()
+        );
+        assert!(
+            init.pointer("/result/capabilities/documentLinkProvider")
+                .is_some()
+        );
+        assert!(
+            init.pointer("/result/capabilities/executeCommandProvider")
+                .is_some()
+        );
 
         // Dynamic `client/registerCapability` sent on `initialized`
         assert!(messages.iter().any(|m| {
@@ -3982,19 +4030,32 @@ in
             .iter()
             .find(|m| m.get("id").and_then(Json::as_i64) == Some(2))
             .unwrap();
-        assert!(ih2.pointer("/result").and_then(Json::as_array).unwrap().is_empty());
+        assert!(
+            ih2.pointer("/result")
+                .and_then(Json::as_array)
+                .unwrap()
+                .is_empty()
+        );
         let ih3 = messages
             .iter()
             .find(|m| m.get("id").and_then(Json::as_i64) == Some(3))
             .unwrap();
-        assert!(!ih3.pointer("/result").and_then(Json::as_array).unwrap().is_empty());
+        assert!(
+            !ih3.pointer("/result")
+                .and_then(Json::as_array)
+                .unwrap()
+                .is_empty()
+        );
 
         // Cancelled id 4 returns -32800
         let cancel4 = messages
             .iter()
             .find(|m| m.get("id").and_then(Json::as_i64) == Some(4))
             .unwrap();
-        assert_eq!(cancel4.pointer("/error/code").and_then(Json::as_i64), Some(-32800));
+        assert_eq!(
+            cancel4.pointer("/error/code").and_then(Json::as_i64),
+            Some(-32800)
+        );
 
         // Document highlight on id 5 returns 2 occurrences of `x`
         let hl5 = messages
@@ -4002,7 +4063,10 @@ in
             .find(|m| m.get("id").and_then(Json::as_i64) == Some(5))
             .unwrap();
         assert_eq!(
-            hl5.pointer("/result").and_then(Json::as_array).unwrap().len(),
+            hl5.pointer("/result")
+                .and_then(Json::as_array)
+                .unwrap()
+                .len(),
             2
         );
         // Verify incremental sync capability (`change: 2`)
@@ -4097,7 +4161,9 @@ in
                 "position": { "line": 0, "character": 20 }
             }
         })));
-        input.extend(frame(json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" })));
+        input.extend(frame(
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" }),
+        ));
         input.extend(frame(json!({ "jsonrpc": "2.0", "method": "exit" })));
 
         let mut reader = io::Cursor::new(input);
@@ -4170,15 +4236,24 @@ in
             .and_then(Json::as_array)
             .expect("nginx children");
         assert_eq!(
-            find_sym(nginx_children, "port").unwrap().get("kind").and_then(Json::as_u64),
+            find_sym(nginx_children, "port")
+                .unwrap()
+                .get("kind")
+                .and_then(Json::as_u64),
             Some(16)
         );
         assert_eq!(
-            find_sym(nginx_children, "name").unwrap().get("kind").and_then(Json::as_u64),
+            find_sym(nginx_children, "name")
+                .unwrap()
+                .get("kind")
+                .and_then(Json::as_u64),
             Some(15)
         );
         assert_eq!(
-            find_sym(nginx_children, "tags").unwrap().get("kind").and_then(Json::as_u64),
+            find_sym(nginx_children, "tags")
+                .unwrap()
+                .get("kind")
+                .and_then(Json::as_u64),
             Some(18)
         );
 
@@ -4193,16 +4268,43 @@ in
         // Strictly validate LSP invariant: range contains selectionRange on every symbol recursively
         fn check_invariants(list: &[Json]) {
             for s in list {
-                let r_sl = s.pointer("/range/start/line").and_then(Json::as_u64).unwrap();
-                let r_sc = s.pointer("/range/start/character").and_then(Json::as_u64).unwrap();
+                let r_sl = s
+                    .pointer("/range/start/line")
+                    .and_then(Json::as_u64)
+                    .unwrap();
+                let r_sc = s
+                    .pointer("/range/start/character")
+                    .and_then(Json::as_u64)
+                    .unwrap();
                 let r_el = s.pointer("/range/end/line").and_then(Json::as_u64).unwrap();
-                let r_ec = s.pointer("/range/end/character").and_then(Json::as_u64).unwrap();
-                let s_sl = s.pointer("/selectionRange/start/line").and_then(Json::as_u64).unwrap();
-                let s_sc = s.pointer("/selectionRange/start/character").and_then(Json::as_u64).unwrap();
-                let s_el = s.pointer("/selectionRange/end/line").and_then(Json::as_u64).unwrap();
-                let s_ec = s.pointer("/selectionRange/end/character").and_then(Json::as_u64).unwrap();
-                assert!((r_sl, r_sc) <= (s_sl, s_sc), "selectionRange starts before range: {s:#?}");
-                assert!((s_el, s_ec) <= (r_el, r_ec), "selectionRange ends after range: {s:#?}");
+                let r_ec = s
+                    .pointer("/range/end/character")
+                    .and_then(Json::as_u64)
+                    .unwrap();
+                let s_sl = s
+                    .pointer("/selectionRange/start/line")
+                    .and_then(Json::as_u64)
+                    .unwrap();
+                let s_sc = s
+                    .pointer("/selectionRange/start/character")
+                    .and_then(Json::as_u64)
+                    .unwrap();
+                let s_el = s
+                    .pointer("/selectionRange/end/line")
+                    .and_then(Json::as_u64)
+                    .unwrap();
+                let s_ec = s
+                    .pointer("/selectionRange/end/character")
+                    .and_then(Json::as_u64)
+                    .unwrap();
+                assert!(
+                    (r_sl, r_sc) <= (s_sl, s_sc),
+                    "selectionRange starts before range: {s:#?}"
+                );
+                assert!(
+                    (s_el, s_ec) <= (r_el, r_ec),
+                    "selectionRange ends after range: {s:#?}"
+                );
                 if let Some(ch) = s.get("children").and_then(Json::as_array) {
                     check_invariants(ch);
                 }
@@ -4220,7 +4322,10 @@ in
             .iter()
             .filter_map(|i| i.get("label").and_then(Json::as_str))
             .collect();
-        assert!(labels.contains(&"server"), "expected `server` in {labels:?}");
+        assert!(
+            labels.contains(&"server"),
+            "expected `server` in {labels:?}"
+        );
         assert!(labels.contains(&"debug"), "expected `debug` in {labels:?}");
 
         // 2. Deeper dotted path `cfg.server.` with prefix `p`
@@ -4270,7 +4375,7 @@ in
         let imp_items = build_completions_for_doc_with_settings(
             &mut cache,
             &main_uri,
-            &[dir.clone()],
+            std::slice::from_ref(&dir),
             &LspRuntimeSettings::default(),
             &HashMap::new(),
             Some(main_src),
@@ -4305,10 +4410,7 @@ in
         assert!(!in_list2);
 
         let (envs3, _) = enclosing_with_envs_lexical("with pkgs; with lib; mkIf", 25);
-        assert_eq!(
-            envs3,
-            vec![vec!["lib".to_owned()], vec!["pkgs".to_owned()]]
-        );
+        assert_eq!(envs3, vec![vec!["lib".to_owned()], vec!["pkgs".to_owned()]]);
 
         // 2. Static local `with` hover, go-to-definition, and completions
         let src = "let\n  tools = {\n    # Fast search tool\n    ripgrep = \"rg\";\n    fd = \"fd\";\n  };\nin\nwith tools; [ ripgrep ]\n";
@@ -4325,7 +4427,10 @@ in
 
         let def = compute_definition("file:///tmp/with-test.nix", src, 7, 16)
             .expect("definition of `ripgrep` via `with tools;`");
-        assert_eq!(def.pointer("/range/start/line").and_then(Json::as_u64), Some(3));
+        assert_eq!(
+            def.pointer("/range/start/line").and_then(Json::as_u64),
+            Some(3)
+        );
 
         // Mid-edit unclosed list completion inside `with tools; [ rip`
         let mid_edit = "let\n  tools = {\n    ripgrep = \"rg\";\n    fd = \"fd\";\n  };\nin\nwith tools; [ rip";
@@ -4343,7 +4448,8 @@ in
         );
 
         // 3. Lexical shadowing takes precedence over `with` (matches Nix semantics!)
-        let shadowed = "let\n  tools = { foo = \"from-with\"; };\n  foo = 42;\nin\nwith tools; foo\n";
+        let shadowed =
+            "let\n  tools = { foo = \"from-with\"; };\n  foo = 42;\nin\nwith tools; foo\n";
         let sh_hover = compute_hover("file:///tmp/shadow.nix", shadowed, 4, 13).unwrap();
         let sh_md = sh_hover
             .pointer("/contents/value")
