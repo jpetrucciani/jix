@@ -83,7 +83,7 @@ jix flake diff origin/main . --only packages,nixosConfigurations --uncached --js
 
 ## `jix flake inputs` & `jix flake inputs --tui` (Duplicate Input & `.follows` Inspector)
 
-Inspects `flake.lock` in `<5 ms` (zero Nix eval), highlights duplicate revisions (such as multiple `nixpkgs` or `flake-utils` nodes), shows input ages, and generates copy-pastable `.follows` fixes:
+Inspects `flake.lock` in `<5 ms` (zero Nix eval), detects duplicate revisions (including `releases.nixos.org` tarballs vs `github:NixOS/nixpkgs`), shows input ages, and generates copy-pastable `.follows` fixes:
 
 ```bash
 # Interactive TUI (`d` duplicates-only, `s` sort by name/age/duplicates, `/` search, `f` `.follows` fixes, `u` update input)
@@ -97,7 +97,12 @@ jix flake inputs --json
 
 ## `jix fix-hash` (Automatic FOD Hash Updater)
 
-Eliminates the manual `lib.fakeHash` → build → copy → paste cycle. `jix fix-hash` builds via native `nix-daemon`, parses fixed-output derivation hash mismatches (`specified:` / `got:`), locates the exact `.nix` file & line via `meta.position` and `TracedVfs`, patches it in place, and loops automatically for chained FODs (e.g. `src.hash` followed by `cargoHash` or `vendorHash`):
+Eliminates the manual `lib.fakeHash` → build → copy → paste cycle:
+
+1. Evaluates the target with `TracedVfs` enabled (recording every local `.nix` file involved + `meta.position`).
+2. Builds via native `nix-daemon` and parses fixed-output derivation hash mismatches (`specified:`/`wanted:` + `got:`).
+3. Locates the exact `.nix` file & line (prioritizing `--path` → `-f` → `meta.position` → traced `.nix` files, and matching FOD names like `-cargo-vendor` → `cargoHash`, `-vendor` → `vendorHash`, `-npm-deps` → `npmDepsHash`, `-source` → `hash`/`sha256`/`outputHash`).
+4. Handles literal hashes as well as `lib.fakeHash`, `pkgs.lib.fakeHash`, `lib.fakeSha256`, and `""`, patches atomically in place, and loops automatically for chained FODs (`src.hash` → `cargoHash` / `vendorHash`) until the build passes.
 
 ```bash
 # Auto-patch hash mismatches and verify the build passes
@@ -107,8 +112,9 @@ jix fix-hash -f ./pkg.nix
 # Preview the exact line diff without editing files
 jix fix-hash --dry-run .#myPkg
 
-# Point explicitly at a file or cap chained rounds
+# Point explicitly at a file, cap chained rounds, or emit JSON
 jix fix-hash --path pkgs/my-pkg.nix --max-rounds 5 .#myPkg
+jix fix-hash --dry-run --json .#myPkg
 ```
 
 ## `jix eval-jobs` (`nix-eval-jobs` Built-In)

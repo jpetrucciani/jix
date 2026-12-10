@@ -107,7 +107,7 @@ jix rebuild test --flake .#voyager
 
 ## `jix fleet` & `jix deploy` (Colmena-Compatible `hive.nix` & Flake Fleet Manager)
 
-Zero-migration fleet manager that evaluates existing Colmena `hive.nix` files unmodified (`meta.nixpkgs`, `defaults`, per-node modules, `deployment.{targetHost, targetUser, targetPort, buildOnTarget, tags, allowLocalDeployment, privilegeEscalationCommand}`) as well as flake `nixosConfigurations` / `darwinConfigurations`, all inside a single shared `Vm`:
+Zero-migration fleet manager that evaluates existing Colmena `hive.nix` files unmodified (`meta.nixpkgs`, `defaults`, per-node modules, `deployment.{targetHost, targetUser, targetPort, buildOnTarget, tags, allowLocalDeployment, privilegeEscalationCommand}`) as well as flake `nixosConfigurations` / `darwinConfigurations`, all inside a single shared `Vm`. See the dedicated [Fleet Manager Guide](/fleet) for full `hive.nix` schema, `--on` syntax, Terraform-style confirm flow, and TUI keybindings.
 
 ```bash
 # Evaluate selected hosts (`--on` supports names, globs, `@tags`, and `!` negations)
@@ -197,6 +197,9 @@ jix generations rollback
 ## `jix sbom` & `jix audit` (CycloneDX/SPDX SBOM & Live OSV.dev CVE Scan)
 
 Walk any realized store closure (via native `nix-daemon`) or pre-build `.drv` DAG — auto-resolving `./result` → local flake → `/run/current-system` when no target is passed — to generate industry-standard SBOMs or scan for live vulnerabilities via OSV.dev:
+
+- **Deduplicated components & PURLs:** Parses Nix store names, collapses multi-output splits (`-bin`, `-lib`, `-dev`, `-man`) into one component per `(pname, version)`, builds `pkg:pypi/...`, `pkg:gem/...`, `pkg:generic/linux@...`, and `pkg:nix/...` PURLs, and includes component dependency graphs.
+- **Fast batch OSV.dev scanning (`jix audit`):** Sends chunked `POST /v1/querybatch` requests (up to 500 packages per POST) over in-process `rustls` HTTPS, fetches advisory details in parallel, deduplicates `GHSA`/`PYSEC` aliases by canonical `CVE-*` ID, displays `SEVERITY` and `FIXED IN` versions, and supports `--fail-on` for CI gates.
 
 ```bash
 # Generate CycloneDX 1.5 or SPDX 2.3 JSON SBOM (table on TTY, CycloneDX when piped or `-o`)

@@ -35,6 +35,7 @@ export default defineConfig({
       {
         text: 'Daily Driver & Tooling',
         items: [
+          { text: 'Fleet Manager (hive.nix & Flakes)', link: '/fleet' },
           { text: 'System, Store & GC TUI', link: '/system-and-store' },
           { text: 'Comma, Which & Search', link: '/comma-and-search' },
           { text: 'Debugging, Profiling & LSP', link: '/debugging-and-lsp' },

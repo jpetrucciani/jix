@@ -49,6 +49,65 @@ pub fn nix_store_usable() -> bool {
     !no_nix_mode() && Path::new("/nix/store").is_dir() && command_in_path("nix")
 }
 
+/// Nix output selector parsed from a trailing `^<outputs>` suffix (e.g. `^out`, `^bin,lib`, `^*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputSpec {
+    /// No explicit `^...` selector — build the derivation's default output (`outputName` or `"out"`).
+    Default,
+    /// Explicit comma-separated output names (`^out`, `^bin,lib`, `^dev`).
+    Names(Vec<String>),
+    /// All outputs declared on the derivation (`^*`).
+    All,
+}
+
+fn is_valid_output_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+}
+
+/// Split an optional trailing Nix output selector (`^out`, `^bin,lib`, `^*`) from an
+/// installable, attribute path, or `/nix/store/*.drv` path.
+///
+/// Ignores `^` characters inside quoted attribute segments (e.g. `.#"foo^bar"`).
+pub fn split_output_spec(spec: &str) -> (&str, OutputSpec) {
+    let bytes = spec.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut last_caret: Option<usize> = None;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b'^' if !in_quotes => last_caret = Some(i),
+            _ => {}
+        }
+    }
+
+    let Some(idx) = last_caret else {
+        return (spec, OutputSpec::Default);
+    };
+    let base = &spec[..idx];
+    let suffix = &spec[idx + 1..];
+    if base.is_empty() || suffix.is_empty() {
+        return (spec, OutputSpec::Default);
+    }
+    if suffix == "*" {
+        return (base, OutputSpec::All);
+    }
+    let parts: Vec<String> = suffix.split(',').map(str::to_owned).collect();
+    if parts.iter().all(|p| is_valid_output_name(p)) {
+        (base, OutputSpec::Names(parts))
+    } else {
+        (spec, OutputSpec::Default)
+    }
+}
+
 /// Parsed Nix installable (`<flake-ref>#<attr-path>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installable {
@@ -56,9 +115,11 @@ pub struct Installable {
     pub attr_path: Option<String>,
 }
 
-/// Parse an installable string containing `#` (e.g. `.#default`, `nixpkgs#hello.outPath`).
+/// Parse an installable string containing `#` (e.g. `.#default`, `nixpkgs#hello.outPath`, `.#skopeo^out`).
+/// Strips any trailing `^<outputs>` selector (use `split_output_spec` to inspect the requested outputs).
 pub fn parse_installable(spec: &str) -> Option<Installable> {
-    let (fref, attr) = spec.split_once('#')?;
+    let (base, _) = split_output_spec(spec);
+    let (fref, attr) = base.split_once('#')?;
     let flake_ref = if fref.is_empty() {
         ".".to_owned()
     } else {

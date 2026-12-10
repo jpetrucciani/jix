@@ -1961,9 +1961,151 @@ fn select_dotted_attr(vm: &mut Vm, root: Value, attr_path: &str) -> Result<Value
 /// Extract one or more `(drv_path, output_name, out_path)` build targets from a Nix value
 /// (supports a single derivation, a nested list of derivations like `buildInputs`/`paths`,
 /// `{ path = drv; }` `buildEnv` entries, or an attrset of derivations like `scripts`).
+fn resolve_single_drv_output(
+    vm: &mut Vm,
+    aid: jix_value::AttrSetId,
+    drv_path: &str,
+    out_name: &str,
+) -> Result<String, String> {
+    // 1. Standard nixpkgs multi-output attr on the derivation attrset (e.g. `openssl.dev.outPath`)
+    let sym = vm.interner.intern(out_name);
+    if let Some(sub_v) = vm.heap.attrset_get(aid, sym)
+        && let Ok(sub_forced) = vm.force(sub_v)
+    {
+        if let Some((sid, _)) = vm.heap.get_string(sub_forced) {
+            return Ok(vm.interner.resolve(sid).to_owned());
+        }
+        if let Some(sub_aid) = sub_forced.as_attrset() {
+            let out_sym = vm.interner.intern("outPath");
+            if let Some(op_v) = vm.heap.attrset_get(sub_aid, out_sym)
+                && let Ok(op_forced) = vm.force(op_v)
+                && let Some((sid, _)) = vm.heap.get_string(op_forced)
+            {
+                return Ok(vm.interner.resolve(sid).to_owned());
+            }
+        }
+    }
+    // 2. Recorded in-memory PendingDrv outputs map
+    if let Some(pending) = vm.pending_drvs.get(drv_path)
+        && let Some(op) = pending.outputs.get(out_name)
+    {
+        return Ok(op.clone());
+    }
+    // 3. Fallback: parse `/nix/store/*.drv` ATerm
+    if let Ok(parsed) = jix_vm::load_drv(vm, drv_path)
+        && let Some((op, _, _)) = parsed.outputs.get(out_name)
+    {
+        return Ok(op.clone());
+    }
+    // Build a helpful error listing available outputs
+    let mut avail: Vec<String> = Vec::new();
+    if let Some(pending) = vm.pending_drvs.get(drv_path) {
+        avail.extend(pending.outputs.keys().cloned());
+    } else if let Ok(parsed) = jix_vm::load_drv(vm, drv_path) {
+        avail.extend(parsed.outputs.keys().cloned());
+    }
+    avail.sort();
+    if avail.is_empty() {
+        Err(format!(
+            "derivation '{drv_path}' has no output '{out_name}'"
+        ))
+    } else {
+        Err(format!(
+            "derivation '{drv_path}' has no output '{out_name}' (available: {})",
+            avail.join(", ")
+        ))
+    }
+}
+
+fn collect_all_drv_output_names(
+    vm: &mut Vm,
+    aid: jix_value::AttrSetId,
+    drv_path: &str,
+) -> Vec<String> {
+    let outs_sym = vm.interner.intern("outputs");
+    if let Some(ov) = vm.heap.attrset_get(aid, outs_sym)
+        && let Ok(forced) = vm.force(ov)
+        && let Some(lid) = forced.as_list()
+    {
+        let items: Vec<_> = vm.heap.list(lid).to_vec();
+        let names: Vec<String> = items
+            .into_iter()
+            .filter_map(|it| {
+                let f = vm.force(it).ok()?;
+                let (sid, _) = vm.heap.get_string(f)?;
+                Some(vm.interner.resolve(sid).to_owned())
+            })
+            .collect();
+        if !names.is_empty() {
+            return names;
+        }
+    }
+    if let Some(pending) = vm.pending_drvs.get(drv_path)
+        && !pending.outputs.is_empty()
+    {
+        let mut names: Vec<String> = pending.outputs.keys().cloned().collect();
+        names.sort();
+        return names;
+    }
+    if let Ok(parsed) = jix_vm::load_drv(vm, drv_path)
+        && !parsed.outputs.is_empty()
+    {
+        return parsed.outputs.keys().cloned().collect();
+    }
+    vec!["out".to_owned()]
+}
+
+fn collect_drv_path_with_outputs(
+    vm: &Vm,
+    drv_path: &str,
+    output_spec: &jix_vm::OutputSpec,
+    dst: &mut Vec<(String, String, String)>,
+) -> Result<(), String> {
+    let parsed = jix_vm::load_drv(vm, drv_path)?;
+    match output_spec {
+        jix_vm::OutputSpec::Default => {
+            if let Some((op, _, _)) = parsed.outputs.get("out") {
+                dst.push((drv_path.to_owned(), "out".to_owned(), op.clone()));
+            } else if let Some((name, (op, _, _))) = parsed.outputs.iter().next() {
+                dst.push((drv_path.to_owned(), name.clone(), op.clone()));
+            } else {
+                dst.push((drv_path.to_owned(), "out".to_owned(), String::new()));
+            }
+        }
+        jix_vm::OutputSpec::Names(names) => {
+            for name in names {
+                let Some((op, _, _)) = parsed.outputs.get(name) else {
+                    let avail: Vec<&str> = parsed.outputs.keys().map(String::as_str).collect();
+                    return Err(format!(
+                        "derivation '{drv_path}' has no output '{name}' (available: {})",
+                        avail.join(", ")
+                    ));
+                };
+                dst.push((drv_path.to_owned(), name.clone(), op.clone()));
+            }
+        }
+        jix_vm::OutputSpec::All => {
+            for (name, (op, _, _)) in &parsed.outputs {
+                dst.push((drv_path.to_owned(), name.clone(), op.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_build_targets_from_value(
     vm: &mut Vm,
     val: Value,
+    dst: &mut Vec<(String, String, String)>,
+    depth: usize,
+) -> Result<(), String> {
+    collect_build_targets_with_outputs(vm, val, &jix_vm::OutputSpec::Default, dst, depth)
+}
+
+fn collect_build_targets_with_outputs(
+    vm: &mut Vm,
+    val: Value,
+    output_spec: &jix_vm::OutputSpec,
     dst: &mut Vec<(String, String, String)>,
     depth: usize,
 ) -> Result<(), String> {
@@ -1979,7 +2121,7 @@ fn collect_build_targets_from_value(
     if let Some(lid) = v.as_list() {
         let items: Vec<_> = vm.heap.list(lid).to_vec();
         for item in items {
-            collect_build_targets_from_value(vm, item, dst, depth + 1)?;
+            collect_build_targets_with_outputs(vm, item, output_spec, dst, depth + 1)?;
         }
         return Ok(());
     }
@@ -1987,21 +2129,38 @@ fn collect_build_targets_from_value(
         let drv_sym = vm.interner.intern("drvPath");
         if vm.heap.attrset_get(aid, drv_sym).is_some() {
             let (drv_path, out_path, _) = extract_drv_paths(vm, v)?;
-            let on_sym = vm.interner.intern("outputName");
-            let out_name = vm
-                .heap
-                .attrset_get(aid, on_sym)
-                .and_then(|ov| vm.force(ov).ok())
-                .and_then(|ov| vm.heap.get_string(ov))
-                .map(|(sid, _)| vm.interner.resolve(sid).to_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "out".to_owned());
-            dst.push((drv_path, out_name, out_path));
+            match output_spec {
+                jix_vm::OutputSpec::Default => {
+                    let on_sym = vm.interner.intern("outputName");
+                    let out_name = vm
+                        .heap
+                        .attrset_get(aid, on_sym)
+                        .and_then(|ov| vm.force(ov).ok())
+                        .and_then(|ov| vm.heap.get_string(ov))
+                        .map(|(sid, _)| vm.interner.resolve(sid).to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "out".to_owned());
+                    dst.push((drv_path, out_name, out_path));
+                }
+                jix_vm::OutputSpec::Names(names) => {
+                    for out_name in names {
+                        let op = resolve_single_drv_output(vm, aid, &drv_path, out_name)?;
+                        dst.push((drv_path.clone(), out_name.clone(), op));
+                    }
+                }
+                jix_vm::OutputSpec::All => {
+                    let names = collect_all_drv_output_names(vm, aid, &drv_path);
+                    for out_name in names {
+                        let op = resolve_single_drv_output(vm, aid, &drv_path, &out_name)?;
+                        dst.push((drv_path.clone(), out_name, op));
+                    }
+                }
+            }
             return Ok(());
         }
         let path_sym = vm.interner.intern("path");
         if let Some(pv) = vm.heap.attrset_get(aid, path_sym) {
-            return collect_build_targets_from_value(vm, pv, dst, depth + 1);
+            return collect_build_targets_with_outputs(vm, pv, output_spec, dst, depth + 1);
         }
         // Plain attrset of derivations (e.g. `jix build -f . scripts`)
         let keys: Vec<_> = vm.heap.attrset_keys(aid).to_vec();
@@ -2011,7 +2170,7 @@ fn collect_build_targets_from_value(
                     .force(kv)
                     .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
                 if forced.as_attrset().is_some() || forced.as_list().is_some() {
-                    collect_build_targets_from_value(vm, forced, dst, depth + 1)?;
+                    collect_build_targets_with_outputs(vm, forced, output_spec, dst, depth + 1)?;
                 }
             }
         }
@@ -2676,16 +2835,21 @@ fn main() -> ExitCode {
                     }
                 } else {
                     for attr in &targets {
-                        let sub = match select_dotted_attr(&mut vm, root, attr) {
+                        let (attr_base, out_spec) = jix_vm::split_output_spec(attr);
+                        let sub = match select_dotted_attr(&mut vm, root, attr_base) {
                             Ok(v) => v,
                             Err(msg) => {
                                 eprintln!("error: {msg}");
                                 return ExitCode::FAILURE;
                             }
                         };
-                        if let Err(msg) =
-                            collect_build_targets_from_value(&mut vm, sub, &mut resolved_targets, 0)
-                        {
+                        if let Err(msg) = collect_build_targets_with_outputs(
+                            &mut vm,
+                            sub,
+                            &out_spec,
+                            &mut resolved_targets,
+                            0,
+                        ) {
                             eprintln!("error: {attr}: {msg}");
                             return ExitCode::FAILURE;
                         }
@@ -2709,7 +2873,20 @@ fn main() -> ExitCode {
                 }
             } else {
                 for target in &targets {
-                    let val = match eval_build_target(&mut vm, Some(target.as_str()), None)
+                    let (base, out_spec) = jix_vm::split_output_spec(target);
+                    if base.starts_with("/nix/store/") && base.ends_with(".drv") {
+                        if let Err(msg) = collect_drv_path_with_outputs(
+                            &vm,
+                            base,
+                            &out_spec,
+                            &mut resolved_targets,
+                        ) {
+                            eprintln!("error: {target}: {msg}");
+                            return ExitCode::FAILURE;
+                        }
+                        continue;
+                    }
+                    let val = match eval_build_target(&mut vm, Some(base), None)
                         .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
                     {
                         Ok(v) => v,
@@ -2718,9 +2895,13 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     };
-                    if let Err(msg) =
-                        collect_build_targets_from_value(&mut vm, val, &mut resolved_targets, 0)
-                    {
+                    if let Err(msg) = collect_build_targets_with_outputs(
+                        &mut vm,
+                        val,
+                        &out_spec,
+                        &mut resolved_targets,
+                        0,
+                    ) {
                         eprintln!("error: {target}: {msg}");
                         return ExitCode::FAILURE;
                     }
@@ -4107,16 +4288,21 @@ fn main() -> ExitCode {
                     }
                 } else {
                     for attr in &eval_targets {
-                        let sub = match select_dotted_attr(&mut vm, root, attr) {
+                        let (attr_base, out_spec) = jix_vm::split_output_spec(attr);
+                        let sub = match select_dotted_attr(&mut vm, root, attr_base) {
                             Ok(v) => v,
                             Err(msg) => {
                                 eprintln!("error: {msg}");
                                 return ExitCode::FAILURE;
                             }
                         };
-                        if let Err(msg) =
-                            collect_build_targets_from_value(&mut vm, sub, &mut drvs_to_push, 0)
-                        {
+                        if let Err(msg) = collect_build_targets_with_outputs(
+                            &mut vm,
+                            sub,
+                            &out_spec,
+                            &mut drvs_to_push,
+                            0,
+                        ) {
                             eprintln!("error: {attr}: {msg}");
                             return ExitCode::FAILURE;
                         }
@@ -4140,10 +4326,16 @@ fn main() -> ExitCode {
                 }
             } else {
                 for t in &eval_targets {
-                    if t.starts_with("/nix/store/") && t.ends_with(".drv") {
-                        drvs_to_push.push((t.clone(), "out".to_owned(), String::new()));
+                    let (base, out_spec) = jix_vm::split_output_spec(t);
+                    if base.starts_with("/nix/store/") && base.ends_with(".drv") {
+                        if let Err(msg) =
+                            collect_drv_path_with_outputs(&vm, base, &out_spec, &mut drvs_to_push)
+                        {
+                            eprintln!("error: {t}: {msg}");
+                            return ExitCode::FAILURE;
+                        }
                     } else {
-                        let val = match eval_build_target(&mut vm, Some(t.as_str()), None)
+                        let val = match eval_build_target(&mut vm, Some(base), None)
                             .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
                         {
                             Ok(v) => v,
@@ -4152,9 +4344,13 @@ fn main() -> ExitCode {
                                 return ExitCode::FAILURE;
                             }
                         };
-                        if let Err(msg) =
-                            collect_build_targets_from_value(&mut vm, val, &mut drvs_to_push, 0)
-                        {
+                        if let Err(msg) = collect_build_targets_with_outputs(
+                            &mut vm,
+                            val,
+                            &out_spec,
+                            &mut drvs_to_push,
+                            0,
+                        ) {
                             eprintln!("error: {t}: {msg}");
                             return ExitCode::FAILURE;
                         }
@@ -5965,5 +6161,82 @@ mod tests {
             }
             _ => panic!("expected Graph"),
         }
+    }
+
+    #[test]
+    fn output_selector_parsing_and_multi_output_collection() {
+        use jix_vm::{OutputSpec, split_output_spec};
+
+        assert_eq!(
+            split_output_spec(".#skopeo^out"),
+            (".#skopeo", OutputSpec::Names(vec!["out".into()]))
+        );
+        assert_eq!(
+            split_output_spec("nixpkgs#openssl^bin,dev,lib"),
+            (
+                "nixpkgs#openssl",
+                OutputSpec::Names(vec!["bin".into(), "dev".into(), "lib".into()])
+            )
+        );
+        assert_eq!(
+            split_output_spec("/nix/store/aaaa-foo.drv^*"),
+            ("/nix/store/aaaa-foo.drv", OutputSpec::All)
+        );
+        assert_eq!(
+            split_output_spec(".#\"quoted^attr\""),
+            (".#\"quoted^attr\"", OutputSpec::Default)
+        );
+        assert_eq!(
+            parse_installable(".#skopeo^out")
+                .unwrap()
+                .attr_path
+                .as_deref(),
+            Some("skopeo")
+        );
+
+        let mut vm = Vm::new();
+        let val = vm
+            .eval_str(
+                r#"derivation {
+                    name = "multi-demo";
+                    system = "x86_64-linux";
+                    builder = "/bin/sh";
+                    outputs = [ "out" "bin" "dev" ];
+                }"#,
+            )
+            .unwrap();
+
+        let mut out_only = Vec::new();
+        collect_build_targets_with_outputs(
+            &mut vm,
+            val,
+            &OutputSpec::Names(vec!["bin".into(), "dev".into()]),
+            &mut out_only,
+            0,
+        )
+        .unwrap();
+        assert_eq!(out_only.len(), 2);
+        assert_eq!(out_only[0].1, "bin");
+        assert!(out_only[0].2.ends_with("-multi-demo-bin"));
+        assert_eq!(out_only[1].1, "dev");
+        assert!(out_only[1].2.ends_with("-multi-demo-dev"));
+
+        let mut all_outs = Vec::new();
+        collect_build_targets_with_outputs(&mut vm, val, &OutputSpec::All, &mut all_outs, 0)
+            .unwrap();
+        assert_eq!(all_outs.len(), 3);
+        let names: Vec<&str> = all_outs.iter().map(|(_, n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["out", "bin", "dev"]);
+
+        let mut bad = Vec::new();
+        let err = collect_build_targets_with_outputs(
+            &mut vm,
+            val,
+            &OutputSpec::Names(vec!["nonexistent".into()]),
+            &mut bad,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.contains("no output 'nonexistent'"), "got: {err}");
     }
 }

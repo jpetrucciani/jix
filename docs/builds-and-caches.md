@@ -8,8 +8,16 @@
 # Single or multiple flake targets (writes ./result, ./result-1, ./result-2, ...)
 jix build .#pkgA .#pkgB .#pkgC
 
+# Nix output selectors (`^out`, `^bin,lib`, `^*`) on flakes, `-f` attrs, or `.drv` paths
+jix build .#skopeo^out
+jix build nixpkgs#openssl^bin,dev
+jix build .#myPkg^*
+jix build /nix/store/...-skopeo.drv^out
+jix push .#skopeo^out --to s3://my-bucket
+
 # Classic Nix file (automatically unpacks lists and attrsets of derivations)
 jix build -f default.nix buildInputs
+jix build -f default.nix skopeo^out
 
 # Realize an entire devShell / default.nix closure into ./result
 jix build --dev

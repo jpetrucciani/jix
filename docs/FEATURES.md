@@ -530,3 +530,42 @@ use-daemon = false
 # comma-flake = github:jpetrucciani/nix
 # default-nixpkgs = /nix/store/...-source
 ```
+
+---
+
+## 20. Fleet Manager, Interactive TUIs, `fix-hash`, `sbom`/`audit`, & `^out` Output Selectors (`v0.3.x`)
+
+```bash
+# Colmena-compatible hive.nix & flake fleet manager (eval, build, Terraform-style apply, exec, status --tui)
+jix fleet eval -f ./hive.nix --on avalon,estero
+jix fleet build -f ./hive.nix --on @home --dry-run
+jix fleet apply -f ./hive.nix --on avalon --rollback-on-fail   # diff-closures matrix + [y/N/d] + live streaming UI
+jix fleet apply -f ./hive.nix --on @home -y --action switch    # non-interactive auto-approve
+jix fleet exec -f ./hive.nix --on avalon,estero -- uptime      # fast metadata-only parallel SSH exec
+jix fleet status -f ./hive.nix --tui                           # live drift, reboot-needed & health TUI
+
+# Interactive TUIs (zero external deps, #![forbid(unsafe_code)])
+jix generations --tui [--dry-run]
+jix diff-closures --tui /run/current-system ./result
+jix eval --profile --tui .#myPkg.outPath
+jix search --tui [query]
+jix log --tui [target]
+jix options --tui [--daemon]
+jix flake inputs --tui                                         # duplicate input & `.follows` inspector
+jix bloat --tui                                                # auto-resolves ./result, flake, or /run/current-system
+
+# Automatic FOD hash updater (chains src.hash -> cargoHash / vendorHash)
+jix fix-hash .#myPkg
+jix fix-hash --dry-run -f ./pkg.nix
+
+# CycloneDX 1.5 / SPDX 2.3 SBOM & live OSV.dev CVE scanner
+jix sbom /run/current-system --format cyclonedx -o system.cdx.json
+jix audit /run/current-system --fail-on high
+
+# Nix ^out / ^bin,lib / ^* output selectors on build & push
+jix build .#skopeo^out nixpkgs#openssl^bin,dev .#myPkg^*
+jix push .#skopeo^out --to s3://my-bucket
+
+# Zero-waste PR/CI diff (only uncached changed outputs)
+jix flake diff origin/main . --uncached --build
+```

@@ -4,6 +4,17 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-09
+
+### Added
+
+- **Nix Output Selector Support (`^out`, `^bin,lib`, `^*`)** (`crates/jix-vm/src/flake.rs`, `crates/jix-cli/src/main.rs`):
+  - Added `OutputSpec` (`Default`, `Names(Vec<String>)`, `All`) and `split_output_spec` (preserving quoted attribute names containing `^`, e.g. `.#"foo^bar"`), and updated `parse_installable` to strip trailing `^<outputs>` selectors cleanly.
+  - Full support across `jix build` and `jix push` for flake installables (`.#skopeo^out`, `nixpkgs#openssl^bin,dev`, `.#myPkg^*`), `-f <file>` attribute targets (`jix build -f . skopeo^out`), and direct `/nix/store/<hash>-<name>.drv^out` paths.
+- **Expanded VitePress & Markdown Documentation** (`docs/fleet.md`, `docs/.vitepress/config.mts`, `docs/builds-and-caches.md`, `docs/flakes-and-ci.md`, `docs/system-and-store.md`, `docs/FEATURES.md`):
+  - Added a dedicated [Fleet Manager Guide](docs/fleet.md) in the VitePress sidebar covering zero-migration Colmena `hive.nix` compatibility, `--on` selectors, Terraform-style `apply` confirm flow, live streaming UI, `exec`, and `status --tui`.
+  - Expanded documentation for `jix fix-hash`, `jix flake inputs --tui`, `jix sbom` / `jix audit`, `^out` output selectors, and the full `v0.3.x` tour in `docs/FEATURES.md`.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added
