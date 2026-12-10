@@ -170,6 +170,7 @@ pub struct FlakeSourceInfo {
     pub path: PathBuf,
     pub original_ref: String,
     pub rev: Option<String>,
+    pub dirty_rev: Option<String>,
     pub nar_hash: Option<String>,
     pub last_modified: i64,
 }
@@ -209,6 +210,8 @@ struct RegistryTo {
     path: Option<String>,
     owner: Option<String>,
     repo: Option<String>,
+    host: Option<String>,
+    dir: Option<String>,
     #[serde(rename = "ref")]
     git_ref: Option<String>,
     rev: Option<String>,
@@ -333,7 +336,7 @@ fn extract_tar_reader<R: std::io::Read>(reader: R, extract_dir: &Path) -> Result
 /// completely in-process with zero external `tar`/`zstd`/`gzip` subprocesses so `jix-static`
 /// works in minimal containers without system archive tools on `PATH`. Falls back to `unzip`
 /// or `tar -xf` only for `.zip`, `.tar.xz`, and `.tar.bz2`.
-fn extract_archive_to_dir(
+pub fn extract_archive_to_dir(
     url: &str,
     archive_path: &Path,
     extract_dir: &Path,
@@ -925,6 +928,7 @@ impl LockedSpec {
                 path: logical_path,
                 original_ref: self.to_flake_url().unwrap_or_default(),
                 rev: self.rev.clone(),
+                dirty_rev: None,
                 nar_hash,
                 last_modified: self.last_modified.unwrap_or(0),
             });
@@ -943,6 +947,7 @@ impl LockedSpec {
                 path: logical_path,
                 original_ref: self.to_flake_url().unwrap_or_default(),
                 rev: self.rev.clone(),
+                dirty_rev: None,
                 nar_hash,
                 last_modified: self.last_modified.unwrap_or(0),
             });
@@ -1120,6 +1125,7 @@ impl LockedSpec {
             path: logical_path,
             original_ref: self.to_flake_url().unwrap_or_default(),
             rev: self.rev.clone(),
+            dirty_rev: None,
             nar_hash: self.nar_hash.clone(),
             last_modified: self.last_modified.unwrap_or(0),
         }))
@@ -1245,12 +1251,19 @@ pub fn resolve_flake_source(
     source_id: SourceId,
 ) -> Result<FlakeSourceInfo, EvalError> {
     let trimmed = raw_ref.trim();
-    // Strip optional query params for local path refs (`path:/foo?narHash=...`)
-    let (base_ref, _query) = trimmed.split_once('?').unwrap_or((trimmed, ""));
+    // Strip optional query params for local path / registry refs (`path:/foo?narHash=...`)
+    let (base_ref, query) = trimmed.split_once('?').unwrap_or((trimmed, ""));
+    let query_opt = (!query.is_empty()).then_some(query);
 
-    // 1. Explicit `path:` or filesystem paths (`.`, `./...`, `../...`, `/...`)
+    // 1. Explicit `path:` or filesystem paths (`.`, `./...`, `../...`, `/...`, `git+file://...`)
     if let Some(rest) = base_ref.strip_prefix("path:") {
-        return resolve_local_dir(vm, Path::new(rest), raw_ref, span, source_id);
+        return resolve_local_dir(vm, Path::new(rest), raw_ref, true, span, source_id);
+    }
+    if let Some(rest) = base_ref.strip_prefix("git+file://") {
+        let local = rest.strip_prefix("localhost").unwrap_or(rest);
+        if Path::new(local).exists() {
+            return resolve_local_dir(vm, Path::new(local), raw_ref, false, span, source_id);
+        }
     }
     if base_ref == "."
         || base_ref == ".."
@@ -1258,11 +1271,12 @@ pub fn resolve_flake_source(
         || base_ref.starts_with("../")
         || base_ref.starts_with('/')
     {
-        return resolve_local_dir(vm, Path::new(base_ref), raw_ref, span, source_id);
+        return resolve_local_dir(vm, Path::new(base_ref), raw_ref, false, span, source_id);
     }
 
-    // 2. Default `nixpkgs` resolution via `NIX_PATH`'s `nixpkgs=` entry!
+    // 2. Default `nixpkgs` resolution via `NIX_PATH`'s `nixpkgs=` entry (only when no `/<ref>` override)!
     if base_ref == "nixpkgs"
+        && query_opt.is_none()
         && !no_nix_mode()
         && let Some(np) = vm.default_nixpkgs_path()
         && np.exists()
@@ -1271,15 +1285,21 @@ pub fn resolve_flake_source(
             path: np,
             original_ref: raw_ref.to_owned(),
             rev: None,
+            dirty_rev: None,
             nar_hash: None,
             last_modified: 0,
         });
     }
 
-    // 3. Flake registries (`~/.config/nix/registry.json`, then `/etc/nix/registry.json`)
+    // 3. Flake registries (`~/.config/nix/registry.json`, `/etc/nix/registry.json`,
+    //    `~/.cache/nix/flake-registry.json`, and well-known global defaults), preserving `/<ref>`
+    //    and `?query` overrides!
     if !base_ref.contains(':') {
-        let (reg_id, _sub_ref) = base_ref.split_once('/').unwrap_or((base_ref, ""));
-        if let Some(resolved) = lookup_registry(reg_id) {
+        let (reg_id, sub_ref) = match base_ref.split_once('/') {
+            Some((id, r)) if !r.is_empty() => (id, Some(r)),
+            _ => (base_ref, None),
+        };
+        if let Some(resolved) = lookup_registry_target(reg_id, sub_ref, query_opt) {
             return resolve_flake_source(vm, &resolved, span, source_id);
         }
     }
@@ -1306,10 +1326,80 @@ pub fn resolve_flake_source(
     }
 }
 
+/// Check if `dir` (or any ancestor directory) contains a `.git` entry so we never spawn `git`
+/// on `/nix/store/...` or plain non-Git directories.
+fn has_git_ancestor(dir: &Path) -> bool {
+    if dir.starts_with("/nix/store") {
+        return false;
+    }
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.join(".git").exists() {
+            return true;
+        }
+        cur = d.parent();
+    }
+    false
+}
+
+/// Probe a local Git working tree for upstream-Nix-compatible `self` metadata:
+/// - Clean tree: `(Some(head_sha), None, head_commit_timestamp)`
+/// - Dirty tree: `(None, Some("<head_sha>-dirty"), head_commit_timestamp)`
+fn probe_local_git_metadata(dir: &Path) -> Option<(Option<String>, Option<String>, i64)> {
+    if !has_git_ancestor(dir) {
+        return None;
+    }
+    let log_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["log", "-1", "--format=%H%n%ct", "HEAD"])
+        .output()
+        .ok()?;
+    if !log_out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&log_out.stdout);
+    let mut lines = text.lines();
+    let head_rev = lines.next()?.trim().to_owned();
+    if head_rev.len() != 40 || !head_rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let commit_ts = lines
+        .next()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+
+    let is_dirty = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .output()
+        .ok()
+        .is_some_and(|st| st.status.success() && !st.stdout.is_empty());
+
+    if is_dirty {
+        Some((None, Some(format!("{head_rev}-dirty")), commit_ts))
+    } else {
+        Some((Some(head_rev), None, commit_ts))
+    }
+}
+
+fn dir_flake_mtime(dir: &Path) -> i64 {
+    let probe = dir.join("flake.nix");
+    std::fs::metadata(&probe)
+        .or_else(|_| std::fs::metadata(dir))
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn resolve_local_dir(
     vm: &Vm,
     path: &Path,
     original_ref: &str,
+    is_explicit_path: bool,
     span: Span,
     source_id: SourceId,
 ) -> Result<FlakeSourceInfo, EvalError> {
@@ -1326,21 +1416,124 @@ fn resolve_local_dir(
             span,
         )
     })?;
+    let (rev, dirty_rev, last_modified) =
+        if !is_explicit_path && let Some((r, dr, ts)) = probe_local_git_metadata(&canon) {
+            (r, dr, ts)
+        } else {
+            (None, None, dir_flake_mtime(&canon))
+        };
     Ok(FlakeSourceInfo {
         path: canon,
         original_ref: original_ref.to_owned(),
-        rev: None,
+        rev,
+        dirty_rev,
         nar_hash: None,
-        last_modified: 0,
+        last_modified,
     })
 }
 
-fn lookup_registry(id: &str) -> Option<String> {
+fn format_registry_target(
+    entry: &RegistryTo,
+    id: &str,
+    sub_ref: Option<&str>,
+    query: Option<&str>,
+) -> Option<String> {
+    let base = match entry.kind.as_deref()? {
+        "path" => {
+            // A local `path:` registry entry cannot accept a `/<branch-or-rev>` override;
+            // fall through to later registries (e.g. global `github:NixOS/nixpkgs`) when `sub_ref` is given.
+            if sub_ref.is_some() {
+                return None;
+            }
+            format!("path:{}", entry.path.as_deref()?)
+        }
+        kind @ ("github" | "gitlab" | "sourcehut") => {
+            let owner = entry.owner.as_deref()?;
+            let repo = entry.repo.as_deref()?;
+            let effective_ref = sub_ref
+                .or(entry.rev.as_deref())
+                .or(entry.git_ref.as_deref());
+            let mut url = match effective_ref {
+                Some(r) if !r.is_empty() => format!("{kind}:{owner}/{repo}/{r}"),
+                _ => format!("{kind}:{owner}/{repo}"),
+            };
+            let mut extra_q: Vec<String> = Vec::new();
+            if let Some(ref h) = entry.host {
+                extra_q.push(format!("host={h}"));
+            }
+            if let Some(ref d) = entry.dir {
+                extra_q.push(format!("dir={d}"));
+            }
+            if !extra_q.is_empty() {
+                url.push('?');
+                url.push_str(&extra_q.join("&"));
+            }
+            url
+        }
+        "git" => {
+            let mut url = entry.url.clone()?;
+            if let Some(sr) = sub_ref {
+                let param = if sr.len() == 40 && sr.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    format!("rev={sr}")
+                } else {
+                    format!("ref={sr}")
+                };
+                url.push(if url.contains('?') { '&' } else { '?' });
+                url.push_str(&param);
+            }
+            url
+        }
+        "tarball" => {
+            let url = entry.url.as_deref()?;
+            if let Some(sr) = sub_ref {
+                if id == "nixpkgs" && url.contains("channels.nixos.org/") {
+                    let ext = if url.ends_with(".tar.zst") {
+                        ".tar.zst"
+                    } else {
+                        ".tar.xz"
+                    };
+                    format!("https://channels.nixos.org/{sr}/nixexprs{ext}")
+                } else {
+                    // Tarball URL doesn't support arbitrary ref override; let later registries handle it.
+                    return None;
+                }
+            } else {
+                url.to_owned()
+            }
+        }
+        _ => return None,
+    };
+
+    if let Some(q) = query
+        && !q.is_empty()
+    {
+        let sep = if base.contains('?') { '&' } else { '?' };
+        Some(format!("{base}{sep}{q}"))
+    } else {
+        Some(base)
+    }
+}
+
+/// Resolve an indirect flake registry identifier (with optional `/<sub_ref>` and `?query`)
+/// across:
+/// 1. User registry (`~/.config/nix/registry.json`)
+/// 2. System registry (`/etc/nix/registry.json`)
+/// 3. Cached global Nix registry (`~/.cache/nix/flake-registry.json`)
+/// 4. Well-known upstream global registry defaults (`nixpkgs`, `flake-utils`, `home-manager`, etc.)
+pub fn lookup_registry_target(
+    id: &str,
+    sub_ref: Option<&str>,
+    query: Option<&str>,
+) -> Option<String> {
     let mut candidates = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
-        candidates.push(PathBuf::from(home).join(".config/nix/registry.json"));
+        let home_path = PathBuf::from(&home);
+        candidates.push(home_path.join(".config/nix/registry.json"));
+        candidates.push(PathBuf::from("/etc/nix/registry.json"));
+        candidates.push(home_path.join(".cache/nix/flake-registry.json"));
+    } else {
+        candidates.push(PathBuf::from("/etc/nix/registry.json"));
     }
-    candidates.push(PathBuf::from("/etc/nix/registry.json"));
 
     for reg_path in candidates {
         let Ok(text) = std::fs::read_to_string(&reg_path) else {
@@ -1349,31 +1542,40 @@ fn lookup_registry(id: &str) -> Option<String> {
         let Ok(reg) = serde_json::from_str::<RegistryFile>(&text) else {
             continue;
         };
-        for entry in reg.flakes {
-            if entry.from.id.as_deref() == Some(id) {
-                match entry.to.kind.as_deref() {
-                    Some("path") => {
-                        if let Some(p) = entry.to.path {
-                            return Some(format!("path:{p}"));
-                        }
-                    }
-                    Some("github") => {
-                        if let (Some(owner), Some(repo)) = (entry.to.owner, entry.to.repo) {
-                            if let Some(rev) = entry.to.rev.or(entry.to.git_ref) {
-                                return Some(format!("github:{owner}/{repo}/{rev}"));
-                            }
-                            return Some(format!("github:{owner}/{repo}"));
-                        }
-                    }
-                    Some("git") | Some("tarball") => {
-                        if let Some(u) = entry.to.url {
-                            return Some(u);
-                        }
-                    }
-                    _ => {}
-                }
+        for entry in &reg.flakes {
+            if entry.from.id.as_deref() == Some(id)
+                && let Some(resolved) = format_registry_target(&entry.to, id, sub_ref, query)
+            {
+                return Some(resolved);
             }
         }
+    }
+
+    // Built-in fallback for common global flake-registry entries (useful on fresh CI runners
+    // without a cached `~/.cache/nix/flake-registry.json`!).
+    let builtin_to = match id {
+        "nixpkgs" => Some(("NixOS", "nixpkgs", None)),
+        "nixpkgs-darwin" => Some(("NixOS", "nixpkgs", Some("nixpkgs-25.05-darwin"))),
+        "flake-utils" => Some(("numtide", "flake-utils", None)),
+        "home-manager" => Some(("nix-community", "home-manager", None)),
+        "flake-compat" => Some(("edolstra", "flake-compat", None)),
+        "darwin" | "nix-darwin" => Some(("LnL7", "nix-darwin", None)),
+        "systems" => Some(("nix-systems", "default", None)),
+        _ => None,
+    };
+    if let Some((owner, repo, default_ref)) = builtin_to {
+        let entry = RegistryTo {
+            kind: Some("github".to_owned()),
+            path: None,
+            owner: Some(owner.to_owned()),
+            repo: Some(repo.to_owned()),
+            host: None,
+            dir: None,
+            git_ref: default_ref.map(str::to_owned),
+            rev: None,
+            url: None,
+        };
+        return format_registry_target(&entry, id, sub_ref, query);
     }
     None
 }
@@ -1484,6 +1686,7 @@ fn try_load_cached_prefetch(vm: &Vm, url: &str) -> Option<FlakeSourceInfo> {
         path: store_path,
         original_ref: url.to_owned(),
         rev: entry.rev,
+        dirty_rev: None,
         nar_hash: entry.nar_hash,
         last_modified: entry.last_modified,
     };
@@ -1582,6 +1785,7 @@ fn prefetch_flake_url(
         path: PathBuf::from(parsed.store_path),
         original_ref: url.to_owned(),
         rev,
+        dirty_rev: None,
         nar_hash,
         last_modified,
     };
@@ -1651,6 +1855,18 @@ fn build_source_info_attrset(vm: &mut Vm, info: &FlakeSourceInfo) -> Value {
         entries.push(AttrEntry {
             key: vm.interner.intern("shortRev"),
             value: Value::string_plain(vm.interner.intern(short)),
+        });
+    }
+    if let Some(ref dirty_rev) = info.dirty_rev {
+        entries.push(AttrEntry {
+            key: vm.interner.intern("dirtyRev"),
+            value: Value::string_plain(vm.interner.intern(dirty_rev)),
+        });
+        let base = dirty_rev.strip_suffix("-dirty").unwrap_or(dirty_rev);
+        let short_dirty = format!("{}-dirty", &base[..base.len().min(7)]);
+        entries.push(AttrEntry {
+            key: vm.interner.intern("dirtyShortRev"),
+            value: Value::string_plain(vm.interner.intern(&short_dirty)),
         });
     }
     if let Some(ref nh) = info.nar_hash {
@@ -1775,7 +1991,14 @@ pub(crate) fn eval_locked_node_by_id(
                 span,
             )
         })?;
-        resolve_local_dir(vm, Path::new(p), &format!("path:{p}"), span, source_id)?
+        resolve_local_dir(
+            vm,
+            Path::new(p),
+            &format!("path:{p}"),
+            true,
+            span,
+            source_id,
+        )?
     } else {
         // Tier 2: fast direct curl+tar+NAR-verify fetch into `<cache_dir>/flake-sources/`
         // (avoids per-input `nix flake prefetch` startup & daemon overhead on cold Linux/macOS CI
@@ -2645,5 +2868,127 @@ mod tests {
         assert!(!is_immutable_prefetch_url(
             "git+https://example.com/repo?rev=main"
         ));
+    }
+
+    #[test]
+    fn registry_lookup_preserves_sub_ref_and_query_and_skips_path_on_ref_override() {
+        // `path:` entry cannot carry a `/<sub_ref>` override -> returns None so global fallback handles it.
+        let path_entry = RegistryTo {
+            kind: Some("path".to_owned()),
+            path: Some("/nix/store/aaaa-source".to_owned()),
+            owner: None,
+            repo: None,
+            host: None,
+            dir: None,
+            git_ref: None,
+            rev: None,
+            url: None,
+        };
+        assert_eq!(
+            format_registry_target(&path_entry, "nixpkgs", None, None).as_deref(),
+            Some("path:/nix/store/aaaa-source")
+        );
+        assert_eq!(
+            format_registry_target(&path_entry, "nixpkgs", Some("nixos-25.05"), None),
+            None
+        );
+
+        // `github:` entry preserves `/<sub_ref>` and `?dir=...` query params.
+        let gh_entry = RegistryTo {
+            kind: Some("github".to_owned()),
+            path: None,
+            owner: Some("NixOS".to_owned()),
+            repo: Some("nixpkgs".to_owned()),
+            host: None,
+            dir: None,
+            git_ref: None,
+            rev: None,
+            url: None,
+        };
+        assert_eq!(
+            format_registry_target(&gh_entry, "nixpkgs", Some("nixos-25.05"), Some("dir=sub"))
+                .as_deref(),
+            Some("github:NixOS/nixpkgs/nixos-25.05?dir=sub")
+        );
+
+        // End-to-end `lookup_registry_target` resolves `nixpkgs/nixos-25.05` cleanly even when
+        // `/etc/nix/registry.json` maps `nixpkgs` to a local `path:/nix/store/...`.
+        let resolved = lookup_registry_target("nixpkgs", Some("nixos-25.05"), None).unwrap();
+        assert!(
+            resolved.contains("nixos-25.05"),
+            "expected sub_ref preserved in '{resolved}'"
+        );
+        assert!(
+            !resolved.starts_with("path:"),
+            "must not drop sub_ref onto a path: target: '{resolved}'"
+        );
+    }
+
+    #[test]
+    fn local_git_flake_metadata_distinguishes_clean_dirty_and_explicit_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "jix-git-meta-test-{}-{}",
+            std::process::id(),
+            NIXLESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "jix-test")
+                .env("GIT_AUTHOR_EMAIL", "jix@example.invalid")
+                .env("GIT_COMMITTER_NAME", "jix-test")
+                .env("GIT_COMMITTER_EMAIL", "jix@example.invalid")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        std::fs::write(
+            dir.join("flake.nix"),
+            "{ outputs = { self }: { rev = self.rev or null; dirtyRev = self.dirtyRev or null; dirtyShortRev = self.dirtyShortRev or null; lm = self.lastModified; }; }\n",
+        )
+        .unwrap();
+        run_git(&["add", "flake.nix"]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+
+        // 1. Clean Git repo -> `rev` populated, `dirty_rev` None, `last_modified` > 0.
+        let (rev_clean, dirty_clean, ts_clean) = probe_local_git_metadata(&dir).unwrap();
+        let sha = rev_clean.expect("clean git repo must expose rev");
+        assert_eq!(sha.len(), 40);
+        assert!(dirty_clean.is_none());
+        assert!(ts_clean > 1_500_000_000);
+
+        // 2. Dirty tracked file -> `rev` None, `dirty_rev` == "<sha>-dirty".
+        std::fs::write(
+            dir.join("flake.nix"),
+            "{ outputs = { self }: { rev = self.rev or null; dirtyRev = self.dirtyRev or null; dirtyShortRev = self.dirtyShortRev or null; lm = self.lastModified; }; } # edited\n",
+        )
+        .unwrap();
+        let (rev_dirty, dirty_rev, ts_dirty) = probe_local_git_metadata(&dir).unwrap();
+        assert!(rev_dirty.is_none(), "dirty git repo must omit `rev`");
+        assert_eq!(dirty_rev.as_deref(), Some(format!("{sha}-dirty").as_str()));
+        assert_eq!(ts_dirty, ts_clean);
+
+        // 3. Explicit `path:` ref omits both `rev` and `dirty_rev`, while still setting `last_modified > 0`.
+        let mut vm = Vm::new();
+        let src_id = vm.sources.add("<test>", None, String::new());
+        let path_info = resolve_flake_source(
+            &mut vm,
+            &format!("path:{}", dir.display()),
+            Span::new(0, 0),
+            src_id,
+        )
+        .unwrap();
+        assert!(path_info.rev.is_none());
+        assert!(path_info.dirty_rev.is_none());
+        assert!(path_info.last_modified > 1_500_000_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

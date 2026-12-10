@@ -30,8 +30,9 @@ pub use drv_diff::{ParsedDrv, collect_drv_closure, diff_derivations, load_drv, p
 pub use error::{EvalError, RuntimeErrorKind, StackFrameInfo};
 pub use flake::{
     FlakeArchiveNode, FlakeArchiveTree, FlakeMetadata, FlakeSourceInfo, Installable, OutputSpec,
-    eval_flake, eval_installable, format_flake_show, inspect_flake_metadata, parse_installable,
-    resolve_flake_archive_tree, resolve_flake_source, split_attr_path, split_output_spec,
+    eval_flake, eval_installable, extract_archive_to_dir, format_flake_show,
+    inspect_flake_metadata, lookup_registry_target, parse_installable, resolve_flake_archive_tree,
+    resolve_flake_source, split_attr_path, split_output_spec,
 };
 pub use format::{format_nix_value, json_to_value, value_to_json};
 pub use profiler::{EvalProfiler, ProfileRow, ProfileSnapshot};

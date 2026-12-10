@@ -4,6 +4,22 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-10
+
+### Fixed
+
+- **Upstream-Nix Parity for `jix flake update` & `jix flake lock`** (`crates/jix-cli/src/flake_update.rs`, `crates/jix-vm/src/http.rs`):
+  - **Child `flake.lock` transitive preservation:** `jix flake update` (and `jix flake update -i`) now updates only `root`'s direct non-follows inputs instead of re-resolving transitive child dependencies against upstream HEAD. Unchanged/pinned parents (e.g. `nix2container`, `pog`) keep their transitive pins untouched; when a direct input *does* update, `sync_child_flake_lock` reads that child flake's own `flake.lock` straight from its archive and recursively syncs non-follows children (preserving `follows` overrides, forking shared nodes instead of mutating untouched parents, and supporting explicit slash-paths like `jix flake update nix2container/nixpkgs`).
+  - **Channel & tarball `rev` / `Last-Modified` preservation:** Added manual redirect-chain HTTP helpers (`head_with_metadata`, `get_to_file_with_metadata_retry`) and RFC 8288 `parse_link_immutable` to capture intermediate `302` `Link: <...>; rel="immutable"` headers (`channels.nixos.org` → `releases.nixos.org`), extract `rev` & `lastModified`, parse RFC 7231/850/asctime `Last-Modified` headers (with archive mtime fallback), short-circuit unchanged channel tarballs via `HEAD` with zero download, and never drop `rev` or overwrite `lastModified` when unchanged.
+  - **`flake.nix` edit/removal sync & pure-Rust unpack:** Syncs edited input URLs (e.g. branch bumps or pinned revs), `follows` changes, `flake = false` toggles, and removed inputs from `flake.nix` into `flake.lock` (pruning unreachable nodes), resolves brand-new indirect registry inputs natively, and unpacks `.tar.zst`/`.tar.gz`/`.tar` archives via pure-Rust `extract_archive_to_dir`.
+  - **Canonical `flake.lock` JSON key ordering:** Recursively sorts all `flake.lock` JSON object keys alphabetically (`lastModified`, `narHash`, `owner`, `repo`, `rev`, `type`, `url`, ...) to match upstream Nix and eliminate diff noise on untouched nodes.
+- **Flake Registry `/<ref>` Preservation & Global Fallback** (`crates/jix-vm/src/flake.rs`, `crates/jix-vm/src/lib.rs`):
+  - `lookup_registry_target` now preserves `/<ref>` and `?query` overrides across user (`~/.config/nix/registry.json`), system (`/etc/nix/registry.json`), cached global (`~/.cache/nix/flake-registry.json`), and built-in global registry defaults — skipping local `path:` entries when a `/<ref>` override is explicitly requested (e.g. `nixpkgs/nixos-25.05`).
+- **Local Git Flake `self` Metadata (`rev`, `shortRev`, `dirtyRev`, `dirtyShortRev`, `lastModified`)** (`crates/jix-vm/src/flake.rs`):
+  - Local Git flake directories (`.` / `git+file://`) now populate `rev` + `shortRev` + commit `lastModified` on clean working trees, and omit `rev` while exposing `dirtyRev` (`<sha>-dirty`) + `dirtyShortRev` (`<sha7>-dirty`) on dirty working trees, matching upstream Nix 2.19+. Explicit `path:` refs continue to omit Git revisions while setting `lastModified` from the directory/flake mtime instead of `0` (`19700101000000`).
+- **CI Formatting & Clippy Fixes** (`crates/jix-cli/src/lsp.rs`, `crates/jix-cli/src/lsp_extras.rs`):
+  - Fixed `rustfmt` diffs and `clippy::cloned_ref_to_slice_refs` errors on Rust 1.100+.
+
 ## [0.3.4] - 2026-12-10
 
 ### Added
