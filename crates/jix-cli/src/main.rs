@@ -824,6 +824,10 @@ enum DaemonCommands {
         #[arg(long, default_value_t = 2048)]
         max_rss_mb: u64,
 
+        /// Automatically exit after this many idle seconds with no requests (0 disables)
+        #[arg(long, default_value_t = 0)]
+        idle_timeout: u64,
+
         /// Custom Unix socket path
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -3290,6 +3294,7 @@ fn main() -> ExitCode {
                         prewarm,
                         prewarm_flake,
                         max_rss_mb,
+                        idle_timeout,
                         socket,
                     } => {
                         let sock = socket.unwrap_or_else(eval_daemon::default_socket_path);
@@ -3299,6 +3304,7 @@ fn main() -> ExitCode {
                                 prewarm,
                                 prewarm_flake,
                                 max_rss_mb,
+                                idle_timeout,
                                 &cache_db_path(&cfg),
                                 apply_cli_overrides_pairs,
                                 apply_includes,
@@ -3326,6 +3332,8 @@ fn main() -> ExitCode {
                                 "--foreground",
                                 "--max-rss-mb",
                                 &max_rss_mb.to_string(),
+                                "--idle-timeout",
+                                &idle_timeout.to_string(),
                                 "--socket",
                             ])
                             .arg(&sock);

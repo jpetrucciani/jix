@@ -4,6 +4,33 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-10
+
+### Added
+
+- **Full-Featured `jix lsp` Diagnostics, Type & Module Validation, and Quick-Fixes** (`crates/jix-cli/src/lsp.rs`, `crates/jix-cli/src/lsp_extras.rs`):
+  - Multi-error `undefined-variable` detection across the entire file with Damerau–Levenshtein fuzzy `"did you mean ..."` quick-fixes.
+  - Static operator/condition `type-mismatch` checks, `duplicate-attr` key detection, `missing-path` broken relative path checks, and `missing-flake-input` validation against `flake.nix` with fuzzy quick-fixes.
+  - Live batched NixOS / `nix-darwin` / Home Manager module option validation via `jixd` (`unknown-option` with fuzzy suggestions, `option-type-mismatch` against NixOS module option types, and `deprecated-option` with LSP `Deprecated` strikethrough tag, cleanly skipping dynamic `attrsOf`/submodule entries).
+  - Statix/deadnix-style LSP hints and quick-fixes: `unused-ellipsis-param` (Hint), `manual-inherit`, `bool-comparison`, and `redundant-if-bool`, plus LSP `Unnecessary` (faded) tags on unused bindings/parameters.
+  - One-click **`Fix with jix fix-hash`** code action and `workspace/executeCommand` (`jix.fixHash`) handler on placeholder hashes (`lib.fakeHash`, `sha256-AAAA...`, `""`).
+- **Rich Hover, `with pkgs;`, Offline Dotted Completions & IDE Navigation in `jix lsp`** (`crates/jix-cli/src/lsp.rs`, `crates/jix-cli/src/lsp_extras.rs`):
+  - Full **`with <env>;` support** for hover, go-to-definition, and completions (both static local/imported attrsets, `with builtins;`, and live `jixd` scopes like `with pkgs; [ rip<Tab> ]` with lexical-shadowing accuracy and mid-edit unclosed-list fallback).
+  - **Offline static dotted completions** for local nested attrsets (`cfg.`, `cfg.server.`), formal parameter defaults, and cross-file `import ./lib.nix` exports — repairing trailing `.` syntax mid-edit without shifting offsets.
+  - **Hierarchical `textDocument/documentSymbol`** outline and breadcrumbs with nested `children`, accurate `SymbolKind`s, inferred type `detail`, and `lib.mkIf`/`lib.mkMerge` unwrapping.
+  - Rich static hover with inferred types, `#` and RFC 145 `/** ... */` docblocks (both local and upstream `nixpkgs.lib.*` via `unsafeGetAttrPos`), RHS snippets, parameter defaults, and cross-file `import ./lib.nix` member hover & go-to-definition.
+  - Added `textDocument/documentHighlight`, `textDocument/signatureHelp` (curried builtins & pattern lambdas), relative filesystem path completions (`./<Tab>`, `../<Tab>`), NixOS/HM option value completions (`bool`, `enum`, `nullOr`), clickable `documentLink`s, `foldingRange`, `selectionRange`, and `flake.nix` lock-revision inlay hints.
+- **LSP Protocol Polish & Automatic Idle-Timed `jixd` Auto-Start** (`crates/jix-cli/src/lsp.rs`, `crates/jix-cli/src/lsp_extras.rs`, `crates/jix-cli/src/eval_daemon.rs`, `crates/jix-cli/src/main.rs`):
+  - Added `--idle-timeout <SECS>` to `jix daemon start` and non-blocking `jixd` auto-start on `jix lsp` initialization (30-minute idle timeout, `JIX_LSP_NO_DAEMON=1` opt-out, zero duplicate spawns during warmup).
+  - Upgraded to **incremental document sync** (`textDocumentSync.change: 2`) with sequential UTF-16 ranged edit application (plus full-doc fallback).
+  - Added async stdin dispatch with true `$/cancelRequest` (`-32800 RequestCancelled`), debounced (200 ms) background live diagnostics on edits, `$/progress` warmup reporting, dynamic `workspace/didChangeWatchedFiles` registration on `initialized`, `workspace.workspaceFolders` capability, and `initializationOptions` / `workspace/didChangeConfiguration` runtime settings (`flake`, `host`, `homeUser`, `bindings`, `formatter`, `inlayHints`, `lint`, `autoStartDaemon`).
+
+### Fixed
+
+- **LSP Warmup Cache Reliability & Documentation** (`crates/jix-cli/src/lsp.rs`, `docs/debugging-and-lsp.md`):
+  - Split `jixd` query outcomes into `Value` / `EvalEmpty` / `Unavailable` so daemon warmup or transient timeouts are never negative-cached for 15 seconds.
+  - Updated `docs/debugging-and-lsp.md` with Zed (`!nil` override), auto-started `jixd` behavior, and the `[bindings]` `.jix-lsp.toml` schema.
+
 ## [0.3.3] - 2026-12-10
 
 ### Added

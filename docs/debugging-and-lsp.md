@@ -104,17 +104,17 @@ jix watch check . --no-build -j 4
 
 ## Integrated Nix Language Server (`jix lsp` / `jix-lsp`)
 
-`jix lsp` (also installed as a `jix-lsp` symlink in Nix packages) is a JSON-RPC 2.0 Nix Language Server over stdio powered by `jix-syntax`, `jix-ir`, and warm `jixd`:
+`jix lsp` (also installed as a `jix-lsp` symlink in Nix packages) is a JSON-RPC 2.0 Nix Language Server over stdio powered by `jix-syntax`, `jix-ir`, and warm `jixd` (auto-started in the background with a 30-minute idle timeout when an editor launches `jix lsp`; set `JIX_LSP_NO_DAEMON=1` to disable):
 
-- **Diagnostics & quick-fixes:** Real-time parse, compile, `jix lint`, and missing/unexpected/misspelled function call-argument diagnostics with one-click `codeAction` quick-fixes.
+- **Diagnostics & quick-fixes:** Real-time parse, multi-error `undefined-variable` (with fuzzy "did you mean" fixes), static operator/condition `type-mismatch`, `missing-flake-input`, `duplicate-attr`, `missing-path`, `jix lint` + statix/deadnix-style hints (`unused-ellipsis-param`, `manual-inherit`, `bool-comparison`, `redundant-if-bool`) with faded `Unnecessary` tags, live batched NixOS/`nix-darwin`/Home Manager option validation (`unknown-option`, `option-type-mismatch`, `deprecated-option` with strikethrough), missing/unexpected/misspelled call-site argument diagnostics, and one-click `codeAction` quick-fixes including **`Fix with jix fix-hash`** (`jix.fixHash`).
 - **Semantic tokens (`semanticTokens/full`):** Full semantic highlighting that preserves sub-language syntax injections (e.g., bash, YAML, Python) inside indented `'' ... ''` strings while highlighting `${ ... }` Nix interpolations.
-- **NixOS, `nix-darwin` & Home Manager options:** Autocomplete, hover documentation, and declaration go-to-definition across `nixosConfigurations`, `darwinConfigurations`, and `homeConfigurations`.
-- **Live evaluated hover & `jpetrucciani/hex` support:** Evaluates hover previews via warm `jixd` (15 s TTL cache + `$/cancelRequest`), resolves `{ hex, ... }:` spells via flake inputs or `.jix-lsp.toml`, chases local `let` aliases, completes call-site `{ ... }` args via `builtins.functionArgs`, jumps to definitions via `unsafeGetAttrPos`, and renders **live Kubernetes YAML hover previews** on `hex` `.build { ... }` / `toYAMLDoc` calls.
-- **Refactoring & navigation:** Workspace-wide cross-file `references` and `rename` (with safe `inherit` expansion), `inlayHint`, `flake.nix` ↔ `flake.lock` input go-to-definition, document formatting, and workspace symbols.
+- **NixOS, `nix-darwin` & Home Manager options:** Autocomplete (including `bool`, `enum`, and `nullOr` option values), hover documentation, declaration go-to-definition, and live option validation across `nixosConfigurations`, `darwinConfigurations`, and `homeConfigurations`.
+- **Rich static + live hover, `with pkgs;` & `jpetrucciani/hex` support:** Static hover & completions work offline for local nested attrsets (`cfg.`, `cfg.server.`), cross-file `import ./lib.nix` exports, `with` scopes, relative `./` / `../` paths, `#` and RFC 145 `/** ... */` docblocks, inferred types, RHS snippets, and parameter defaults. With `jixd`, evaluates live hover previews (15 s TTL cache without negative-caching warmup timeouts), enriches `nixpkgs.lib.*` / `with pkgs;` hovers with upstream RFC 145 docblocks, resolves `{ hex, ... }:` spells via flake inputs or `.jix-lsp.toml`, chases local `let` aliases, completes call-site `{ ... }` args via `builtins.functionArgs`, jumps to definitions via `unsafeGetAttrPos`, and renders **live Kubernetes YAML hover previews** on `hex` `.build { ... }` / `toYAMLDoc` calls.
+- **IDE navigation, refactoring & protocol polish:** Lexically scoped local, `with`, nested attrset, cross-file `import ./lib.nix`, and `flake.nix` ↔ `flake.lock` go-to-definition; workspace-wide cross-file `references` and `rename` (with safe `inherit` expansion); `documentHighlight`; `signatureHelp`; hierarchical `documentSymbol` outline & breadcrumbs; `foldingRange`; `selectionRange`; clickable `documentLink`s; `inlayHint` (including `flake.nix` lock-revision hints); incremental sync (`change: 2`); async `$/cancelRequest` + debounced background diagnostics; `$/progress` warmup reporting; dynamic `didChangeWatchedFiles` registration; `initializationOptions` / `didChangeConfiguration` settings; and document formatting.
 
 ### Editor setup
 
-**VS Code** (with Nix IDE extension):
+**VS Code & Cursor** (with `jnoortheen.nix-ide`):
 
 ```json
 {
@@ -127,10 +127,16 @@ jix watch check . --no-build -j 4
 
 ```json
 {
+  "languages": {
+    "Nix": {
+      "language_servers": ["nixd", "!nil"]
+    }
+  },
   "lsp": {
-    "nil": {
+    "nixd": {
       "binary": {
-        "path": "jix-lsp"
+        "path": "jix",
+        "arguments": ["lsp"]
       }
     }
   }
@@ -150,9 +156,12 @@ vim.lsp.enable('jix_lsp')
 
 ### Optional `.jix-lsp.toml`
 
-Override flake or `hex` resolution per repository if needed:
+Override flake, host, or custom parameter bindings per repository if needed:
 
 ```toml
-[hex]
-flake = "github:jpetrucciani/hex"
+flake = "."
+host = "voyager"
+
+[bindings]
+hex = "github:jpetrucciani/hex#packages.<sys>.deps.hex"
 ```

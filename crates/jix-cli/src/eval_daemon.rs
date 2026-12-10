@@ -305,6 +305,40 @@ pub mod unix {
         ))
     }
 
+    /// Fire-and-forget non-blocking auto-start for `jix lsp`.
+    /// Checks socket connectability in ~10 µs (safe even while an existing daemon is busy warming
+    /// a flake) and spawns `jix daemon start --foreground --idle-timeout <secs>` if none is listening.
+    /// Returns `true` if a new daemon was spawned.
+    pub fn spawn_daemon_background(
+        sock: &Path,
+        prewarm_flake: Option<&str>,
+        idle_timeout_secs: u64,
+    ) -> bool {
+        if sock.exists() && UnixStream::connect(sock).is_ok() {
+            return false;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "daemon",
+            "start",
+            "--foreground",
+            "--idle-timeout",
+            &idle_timeout_secs.to_string(),
+            "--socket",
+        ])
+        .arg(sock);
+        if let Some(fref) = prewarm_flake {
+            cmd.args(["--prewarm-flake", fref]);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().is_ok()
+    }
+
     /// Run the resident eval daemon loop in the foreground.
     #[allow(clippy::too_many_arguments)]
     pub fn run_server(
@@ -312,6 +346,7 @@ pub mod unix {
         prewarm: bool,
         prewarm_flake: Option<String>,
         max_rss_mb: u64,
+        idle_timeout_secs: u64,
         cache_path: &Path,
         apply_overrides_fn: impl Fn(&mut Vm, Option<&str>, &[(String, String)], &[(String, String)]),
         apply_includes_fn: impl Fn(&mut Vm, Vec<String>),
@@ -341,6 +376,9 @@ pub mod unix {
 
         let listener = UnixListener::bind(sock)
             .map_err(|e| format!("failed to bind '{}': {e}", sock.display()))?;
+        if idle_timeout_secs > 0 {
+            let _ = listener.set_nonblocking(true);
+        }
         let started = Instant::now();
         let mut requests_served: u64 = 0;
         let mut vm_recycles: u64 = 0;
@@ -383,11 +421,27 @@ pub mod unix {
                 v
             };
         let mut vm = make_fresh_vm(prewarm, prewarm_flake.as_deref(), &mut mutable_cache);
+        let mut last_activity = Instant::now();
 
-        for stream_res in listener.incoming() {
-            let Ok(stream) = stream_res else {
-                continue;
+        loop {
+            let stream = match listener.accept() {
+                Ok((s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    s
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if idle_timeout_secs > 0
+                        && last_activity.elapsed() >= Duration::from_secs(idle_timeout_secs)
+                    {
+                        let _ = std::fs::remove_file(sock);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                Err(_) => continue,
             };
+            last_activity = Instant::now();
             let mut reader = BufReader::new(match stream.try_clone() {
                 Ok(s) => s,
                 Err(_) => continue,
@@ -732,6 +786,7 @@ pub mod unix {
                     }
                 }
             }
+            last_activity = Instant::now();
         }
         Ok(())
     }
@@ -792,6 +847,63 @@ mod tests {
         assert!(cache.can_reuse(&env_a));
         std::fs::remove_file(&extra).unwrap();
         assert!(!cache.can_reuse(&env_a));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_idle_timeout_exits_and_removes_socket() {
+        let dir = std::env::temp_dir().join(format!(
+            "jix_daemon_idle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("jixd.sock");
+        let cache_db = dir.join("eval.redb");
+
+        let sock_srv = sock.clone();
+        let cache_srv = cache_db.clone();
+        let handle = std::thread::spawn(move || {
+            unix::run_server(
+                &sock_srv,
+                false,
+                None,
+                0,
+                1, // 1-second idle timeout
+                &cache_srv,
+                |_, _, _, _| {},
+                |_, _| {},
+                |_, v, _, _| Ok(v),
+                |_, _| Err("unused".into()),
+            )
+        });
+
+        // Wait briefly for socket bind, send a Ping, then let it idle out.
+        let mut pinged = false;
+        for _ in 0..40 {
+            if matches!(
+                unix::send_request(&sock, &DaemonRequest::Ping),
+                Ok(DaemonResponse::Pong { .. })
+            ) {
+                pinged = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(pinged, "daemon never became ready at {}", sock.display());
+
+        let res = handle.join().expect("daemon thread panicked");
+        assert!(res.is_ok(), "daemon exited with error: {res:?}");
+        assert!(
+            !sock.exists(),
+            "socket should be cleaned up on idle exit: {}",
+            sock.display()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

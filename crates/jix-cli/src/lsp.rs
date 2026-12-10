@@ -13,10 +13,14 @@
 //! - In-memory TTL cache for `jixd` queries with automatic invalidation on `flake.nix` / `flake.lock` / `.jix-lsp.toml` save
 //! - Document formatting (`textDocument/formatting`) via `nixfmt`/`nixpkgs-fmt`/`alejandra` or safe built-in formatter
 
+#[path = "lsp_extras.rs"]
+mod extras;
+
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use jix_arena::Interner;
@@ -38,6 +42,8 @@ const JIXD_MAX_CACHE_ENTRIES: usize = 512;
 const JIXD_MAX_TIMEOUT_MS: u64 = 2000;
 const JIXD_DIAG_TIMEOUT_MS: u64 = 800;
 const JIXD_INLAY_TIMEOUT_MS: u64 = 500;
+#[cfg(unix)]
+const JIXD_LSP_IDLE_TIMEOUT_SECS: u64 = 1800;
 const HEX_YAML_PREVIEW_MAX_LINES: usize = 60;
 
 #[derive(Clone, Copy, Debug)]
@@ -1039,6 +1045,15 @@ fn format_builtin_markdown(doc: &BuiltinDoc, qualified: bool) -> String {
     )
 }
 
+/// Distinguishes deterministic Nix evaluation failures (safe to negative-cache) from
+/// transient daemon unavailability / warmup timeouts (never negative-cached).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JixdQueryOutcome {
+    Value(String),
+    EvalEmpty,
+    Unavailable,
+}
+
 /// In-memory TTL cache for `jixd` evaluation results so repeated hover, completion,
 /// inlay-hint, and call-argument diagnostic queries respond in sub-millisecond time.
 #[derive(Debug)]
@@ -1081,6 +1096,7 @@ impl JixdEvalCache {
         self.entries.insert(key, (now, val));
     }
 
+    #[cfg(test)]
     fn get_or_eval_at<F>(&mut self, key: &str, now: Instant, eval_fn: F) -> Option<String>
     where
         F: FnOnce() -> Option<String>,
@@ -1093,12 +1109,32 @@ impl JixdEvalCache {
         val
     }
 
-    #[cfg(unix)]
-    fn get_or_eval<F>(&mut self, key: &str, eval_fn: F) -> Option<String>
+    fn get_or_eval_outcome_at<F>(&mut self, key: &str, now: Instant, eval_fn: F) -> Option<String>
     where
-        F: FnOnce() -> Option<String>,
+        F: FnOnce() -> JixdQueryOutcome,
     {
-        self.get_or_eval_at(key, Instant::now(), eval_fn)
+        if let Some(hit) = self.get_at(key, now) {
+            return hit;
+        }
+        match eval_fn() {
+            JixdQueryOutcome::Value(v) => {
+                self.insert_at(key.to_owned(), Some(v.clone()), now);
+                Some(v)
+            }
+            JixdQueryOutcome::EvalEmpty => {
+                self.insert_at(key.to_owned(), None, now);
+                None
+            }
+            JixdQueryOutcome::Unavailable => None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn get_or_eval_outcome<F>(&mut self, key: &str, eval_fn: F) -> Option<String>
+    where
+        F: FnOnce() -> JixdQueryOutcome,
+    {
+        self.get_or_eval_outcome_at(key, Instant::now(), eval_fn)
     }
 
     fn invalidate_all(&mut self) {
@@ -1111,6 +1147,141 @@ impl JixdEvalCache {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LspOptions {
+    auto_start_daemon: bool,
+}
+
+fn lsp_auto_daemon_enabled_from_val(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn lsp_auto_daemon_enabled() -> bool {
+    let val = std::env::var("JIX_LSP_NO_DAEMON").ok();
+    lsp_auto_daemon_enabled_from_val(val.as_deref())
+}
+
+#[cfg(unix)]
+fn spawn_autostart_jixd_with_progress(
+    workspace_roots: &[PathBuf],
+    runtime_settings: &extras::LspRuntimeSettings,
+    writer: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
+    client_supports_progress: bool,
+) -> Option<String> {
+    let sock = crate::eval_daemon::default_socket_path();
+    if sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+        return None;
+    }
+    let (file_cfg, config_dir) = load_lsp_config(None, workspace_roots);
+    let lsp_config = extras::merge_lsp_config(file_cfg, runtime_settings);
+    let flake_ref = discover_flake_ref(None, workspace_roots, &lsp_config, config_dir.as_deref());
+    let summary = match flake_ref.as_deref() {
+        Some(fref) => format!(
+            "jix-lsp: auto-starting jixd (idle timeout: {}m, prewarming {fref})",
+            JIXD_LSP_IDLE_TIMEOUT_SECS / 60
+        ),
+        None => format!(
+            "jix-lsp: auto-starting jixd (idle timeout: {}m)",
+            JIXD_LSP_IDLE_TIMEOUT_SECS / 60
+        ),
+    };
+    let sock_bg = sock;
+    let flake_bg = flake_ref;
+    std::thread::spawn(move || {
+        let token = "jixd-warmup";
+        if client_supports_progress
+            && let Some(ref w) = writer
+            && let Ok(mut guard) = w.lock()
+        {
+            let _ = write_rpc_message(
+                &mut *guard,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "jix-progress-create",
+                    "method": "window/workDoneProgress/create",
+                    "params": { "token": token }
+                }),
+            );
+            let title = if flake_bg.is_some() {
+                "Warming flake in jixd"
+            } else {
+                "Starting jixd"
+            };
+            let _ = write_rpc_message(
+                &mut *guard,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/progress",
+                    "params": {
+                        "token": token,
+                        "value": {
+                            "kind": "begin",
+                            "title": title,
+                            "cancellable": false
+                        }
+                    }
+                }),
+            );
+        }
+
+        let spawned = crate::eval_daemon::unix::spawn_daemon_background(
+            &sock_bg,
+            flake_bg.as_deref(),
+            JIXD_LSP_IDLE_TIMEOUT_SECS,
+        );
+
+        if client_supports_progress
+            && let Some(ref w) = writer
+        {
+            if spawned {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    if matches!(
+                        crate::eval_daemon::unix::send_request(
+                            &sock_bg,
+                            &crate::eval_daemon::DaemonRequest::Ping,
+                        ),
+                        Ok(crate::eval_daemon::DaemonResponse::Pong { .. })
+                    ) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+            if let Ok(mut guard) = w.lock() {
+                let _ = write_rpc_message(
+                    &mut *guard,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "$/progress",
+                        "params": {
+                            "token": token,
+                            "value": {
+                                "kind": "end",
+                                "message": "jixd ready"
+                            }
+                        }
+                    }),
+                );
+            }
+        }
+    });
+    Some(summary)
+}
+
+#[cfg(not(unix))]
+fn spawn_autostart_jixd_with_progress(
+    _workspace_roots: &[PathBuf],
+    _runtime_settings: &extras::LspRuntimeSettings,
+    _writer: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
+    _client_supports_progress: bool,
+) -> Option<String> {
+    None
+}
+
 fn should_invalidate_cache_for_uri(uri: &str) -> bool {
     let fname = uri_to_path(uri)
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -1121,27 +1292,284 @@ fn should_invalidate_cache_for_uri(uri: &str) -> bool {
     )
 }
 
-pub fn run_lsp() -> ExitCode {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
-    run_lsp_io(&mut reader, &mut writer)
+struct LiveDiagJob {
+    uri: String,
+    version: u64,
+    text: String,
+    workspace_roots: Vec<PathBuf>,
+    runtime_settings: extras::LspRuntimeSettings,
 }
 
-fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
-    let mut docs: HashMap<String, String> = HashMap::new();
-    let mut workspace_roots: Vec<PathBuf> = Vec::new();
-    let mut jixd_cache = JixdEvalCache::with_default_ttl();
-    let mut shutdown_requested = false;
+fn canonical_rpc_id(id: &Json) -> String {
+    id.to_string()
+}
 
+pub fn run_lsp() -> ExitCode {
+    let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(io::stdout())));
+    let cancelled_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let doc_versions: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    // Dedicated stdin reader thread: intercepts `$/cancelRequest` immediately and bumps
+    // document versions so queued `jixd` requests & debounced diagnostics can bail early.
+    let (msg_tx, msg_rx) = mpsc::channel::<Json>();
+    let cancel_reader = Arc::clone(&cancelled_ids);
+    let versions_reader = Arc::clone(&doc_versions);
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        while let Some(msg) = read_rpc_message(&mut reader) {
+            let method = msg.get("method").and_then(Json::as_str).unwrap_or("");
+            if method == "$/cancelRequest"
+                && let Some(cid) = msg.pointer("/params/id")
+                && let Ok(mut set) = cancel_reader.lock()
+            {
+                set.insert(canonical_rpc_id(cid));
+            }
+            if matches!(
+                method,
+                "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose"
+            ) && let Some(uri) = msg
+                .pointer("/params/textDocument/uri")
+                .and_then(Json::as_str)
+                && let Ok(mut map) = versions_reader.lock()
+            {
+                let entry = map.entry(uri.to_owned()).or_insert(0);
+                *entry = entry.wrapping_add(1);
+            }
+            if msg_tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Dedicated debounced live-diagnostics worker thread (keeps `didChange` typing instant!).
+    let (diag_tx, diag_rx) = mpsc::channel::<LiveDiagJob>();
+    let writer_diag = Arc::clone(&writer);
+    let versions_diag = Arc::clone(&doc_versions);
+    std::thread::spawn(move || {
+        let mut bg_cache = JixdEvalCache::with_default_ttl();
+        while let Ok(mut job) = diag_rx.recv() {
+            // Debounce 200ms and coalesce bursts of rapid edits to the latest version.
+            std::thread::sleep(Duration::from_millis(200));
+            while let Ok(newer) = diag_rx.try_recv() {
+                job = newer;
+            }
+            let current_ver = versions_diag
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&job.uri).copied())
+                .unwrap_or(0);
+            if current_ver != job.version {
+                continue;
+            }
+            let diags = collect_diagnostics_for_doc_with_settings(
+                &mut bg_cache,
+                &job.uri,
+                &job.workspace_roots,
+                &job.runtime_settings,
+                &job.text,
+                true,
+            );
+            let after_ver = versions_diag
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&job.uri).copied())
+                .unwrap_or(0);
+            if after_ver != job.version {
+                continue;
+            }
+            if let Ok(mut guard) = writer_diag.lock() {
+                let _ = write_rpc_message(
+                    &mut *guard,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/publishDiagnostics",
+                        "params": { "uri": job.uri, "diagnostics": diags }
+                    }),
+                );
+            }
+        }
+    });
+
+    let opts = LspOptions {
+        auto_start_daemon: lsp_auto_daemon_enabled(),
+    };
+    let mut state = LspServerState::new(opts);
+    state.shared_writer = Some(Arc::clone(&writer));
+    state.cancelled_ids = Some(Arc::clone(&cancelled_ids));
+    state.doc_versions = Some(Arc::clone(&doc_versions));
+    state.live_diag_tx = Some(diag_tx);
+
+    while let Ok(msg) = msg_rx.recv() {
+        let exit = {
+            let Ok(mut guard) = writer.lock() else {
+                break;
+            };
+            state.handle_message(&msg, &mut *guard)
+        };
+        if let Some(code) = exit {
+            return code;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
+    run_lsp_io_with_options(reader, writer, LspOptions { auto_start_daemon: false })
+}
+
+#[cfg(test)]
+fn run_lsp_io_with_options(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    opts: LspOptions,
+) -> ExitCode {
+    let mut state = LspServerState::new(opts);
     while let Some(msg) = read_rpc_message(reader) {
+        if let Some(code) = state.handle_message(&msg, writer) {
+            return code;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+struct LspServerState {
+    opts: LspOptions,
+    docs: HashMap<String, String>,
+    workspace_roots: Vec<PathBuf>,
+    runtime_settings: extras::LspRuntimeSettings,
+    jixd_cache: JixdEvalCache,
+    shutdown_requested: bool,
+    client_supports_progress: bool,
+    client_supports_watched_files_reg: bool,
+    shared_writer: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
+    cancelled_ids: Option<Arc<Mutex<HashSet<String>>>>,
+    sync_cancelled_ids: HashSet<String>,
+    doc_versions: Option<Arc<Mutex<HashMap<String, u64>>>>,
+    live_diag_tx: Option<mpsc::Sender<LiveDiagJob>>,
+}
+
+impl LspServerState {
+    fn new(opts: LspOptions) -> Self {
+        Self {
+            opts,
+            docs: HashMap::new(),
+            workspace_roots: Vec::new(),
+            runtime_settings: extras::LspRuntimeSettings::default(),
+            jixd_cache: JixdEvalCache::with_default_ttl(),
+            shutdown_requested: false,
+            client_supports_progress: false,
+            client_supports_watched_files_reg: false,
+            shared_writer: None,
+            cancelled_ids: None,
+            sync_cancelled_ids: HashSet::new(),
+            doc_versions: None,
+            live_diag_tx: None,
+        }
+    }
+
+    fn take_cancelled(&mut self, id: &Json) -> bool {
+        let key = canonical_rpc_id(id);
+        if self.sync_cancelled_ids.remove(&key) {
+            return true;
+        }
+        if let Some(ref set) = self.cancelled_ids
+            && let Ok(mut guard) = set.lock()
+        {
+            return guard.remove(&key);
+        }
+        false
+    }
+
+    fn publish_doc_diagnostics(&mut self, writer: &mut dyn Write, uri: &str, text: &str) {
+        if let Some(ref tx) = self.live_diag_tx {
+            // Instant static diagnostics on the main loop (<1ms), followed by debounced live `jixd` checks.
+            let static_diags = collect_diagnostics_for_doc_with_settings(
+                &mut self.jixd_cache,
+                uri,
+                &self.workspace_roots,
+                &self.runtime_settings,
+                text,
+                false,
+            );
+            let _ = write_rpc_message(
+                writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": { "uri": uri, "diagnostics": static_diags }
+                }),
+            );
+            let version = self
+                .doc_versions
+                .as_ref()
+                .and_then(|m| m.lock().ok())
+                .and_then(|m| m.get(uri).copied())
+                .unwrap_or(0);
+            let _ = tx.send(LiveDiagJob {
+                uri: uri.to_owned(),
+                version,
+                text: text.to_owned(),
+                workspace_roots: self.workspace_roots.clone(),
+                runtime_settings: self.runtime_settings.clone(),
+            });
+        } else {
+            let diags = collect_diagnostics_for_doc_with_settings(
+                &mut self.jixd_cache,
+                uri,
+                &self.workspace_roots,
+                &self.runtime_settings,
+                text,
+                true,
+            );
+            let _ = write_rpc_message(
+                writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": { "uri": uri, "diagnostics": diags }
+                }),
+            );
+        }
+    }
+
+    fn handle_message(&mut self, msg: &Json, writer: &mut dyn Write) -> Option<ExitCode> {
         let method = msg.get("method").and_then(Json::as_str).unwrap_or("");
         let id = msg.get("id").cloned();
 
+        // Respond immediately with LSP RequestCancelled (-32800) if cancelled in flight.
+        if method != "initialize"
+            && method != "shutdown"
+            && let Some(ref req_id) = id
+            && self.take_cancelled(req_id)
+        {
+            let _ = write_rpc_message(
+                writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32800, "message": "request cancelled" }
+                }),
+            );
+            return None;
+        }
+
         match method {
             "initialize" => {
-                workspace_roots = extract_workspace_roots(&msg);
+                self.workspace_roots = extract_workspace_roots(msg);
+                if let Some(init_opts) = msg.pointer("/params/initializationOptions") {
+                    self.runtime_settings = extras::parse_lsp_settings_json(init_opts);
+                }
+                self.client_supports_progress = msg
+                    .pointer("/params/capabilities/window/workDoneProgress")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                self.client_supports_watched_files_reg = msg
+                    .pointer("/params/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+
                 let resp = json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -1153,12 +1581,30 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         "capabilities": {
                             "textDocumentSync": {
                                 "openClose": true,
-                                "change": 1,
+                                "change": 2,
                                 "save": true
+                            },
+                            "workspace": {
+                                "workspaceFolders": {
+                                    "supported": true,
+                                    "changeNotifications": true
+                                }
                             },
                             "hoverProvider": true,
                             "definitionProvider": true,
                             "referencesProvider": true,
+                            "documentHighlightProvider": true,
+                            "signatureHelpProvider": {
+                                "triggerCharacters": [" ", "("]
+                            },
+                            "foldingRangeProvider": true,
+                            "selectionRangeProvider": true,
+                            "documentLinkProvider": {
+                                "resolveProvider": false
+                            },
+                            "executeCommandProvider": {
+                                "commands": ["jix.fixHash"]
+                            },
                             "renameProvider": {
                                 "prepareProvider": true
                             },
@@ -1169,14 +1615,51 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                             "codeActionProvider": true,
                             "semanticTokensProvider": semantic_tokens_provider_json(),
                             "completionProvider": {
-                                "triggerCharacters": [".", ":"]
+                                "triggerCharacters": [".", ":", "/"]
                             }
                         }
                     }
                 });
                 let _ = write_rpc_message(writer, &resp);
+
+                let should_autostart = self.opts.auto_start_daemon
+                    && self.runtime_settings.auto_start_daemon != Some(false);
+                if should_autostart
+                    && let Some(log_msg) = spawn_autostart_jixd_with_progress(
+                        &self.workspace_roots,
+                        &self.runtime_settings,
+                        self.shared_writer.clone(),
+                        self.client_supports_progress,
+                    )
+                {
+                    let notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "window/logMessage",
+                        "params": { "type": 3, "message": log_msg }
+                    });
+                    let _ = write_rpc_message(writer, &notif);
+                }
             }
-            "initialized" | "$/cancelRequest" | "$/setTrace" => {}
+            "initialized" => {
+                if self.client_supports_watched_files_reg {
+                    let _ = write_rpc_message(
+                        writer,
+                        &extras::make_watch_files_registration_request("jix-watch-files"),
+                    );
+                }
+            }
+            "$/cancelRequest" => {
+                if let Some(cid) = msg.pointer("/params/id") {
+                    self.sync_cancelled_ids.insert(canonical_rpc_id(cid));
+                }
+            }
+            "$/setTrace" => {}
+            "workspace/didChangeConfiguration" => {
+                if let Some(settings) = msg.pointer("/params/settings") {
+                    self.runtime_settings = extras::parse_lsp_settings_json(settings);
+                    self.jixd_cache.invalidate_all();
+                }
+            }
             "workspace/didChangeWorkspaceFolders" => {
                 if let Some(removed) = msg
                     .pointer("/params/event/removed")
@@ -1187,19 +1670,19 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .filter_map(|f| f.get("uri").and_then(Json::as_str))
                         .filter_map(uri_to_path)
                         .collect();
-                    workspace_roots.retain(|p| !removed_paths.contains(p));
+                    self.workspace_roots.retain(|p| !removed_paths.contains(p));
                 }
                 if let Some(added) = msg.pointer("/params/event/added").and_then(Json::as_array) {
                     for f in added {
                         if let Some(uri) = f.get("uri").and_then(Json::as_str)
                             && let Some(p) = uri_to_path(uri)
-                            && !workspace_roots.contains(&p)
+                            && !self.workspace_roots.contains(&p)
                         {
-                            workspace_roots.push(p);
+                            self.workspace_roots.push(p);
                         }
                     }
                 }
-                jixd_cache.invalidate_all();
+                self.jixd_cache.invalidate_all();
             }
             "workspace/didChangeWatchedFiles" => {
                 if let Some(changes) = msg.pointer("/params/changes").and_then(Json::as_array)
@@ -1209,11 +1692,11 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                             .is_some_and(should_invalidate_cache_for_uri)
                     })
                 {
-                    jixd_cache.invalidate_all();
+                    self.jixd_cache.invalidate_all();
                 }
             }
             "shutdown" => {
-                shutdown_requested = true;
+                self.shutdown_requested = true;
                 if let Some(req_id) = id {
                     let _ = write_rpc_message(
                         writer,
@@ -1222,11 +1705,11 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                 }
             }
             "exit" => {
-                return if shutdown_requested {
+                return Some(if self.shutdown_requested {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::FAILURE
-                };
+                });
             }
             "textDocument/didOpen" => {
                 if let Some(td) = msg.pointer("/params/textDocument")
@@ -1235,14 +1718,8 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         td.get("text").and_then(Json::as_str),
                     )
                 {
-                    docs.insert(uri.to_owned(), text.to_owned());
-                    publish_diagnostics_for_doc(
-                        writer,
-                        &mut jixd_cache,
-                        uri,
-                        &workspace_roots,
-                        text,
-                    );
+                    self.docs.insert(uri.to_owned(), text.to_owned());
+                    self.publish_doc_diagnostics(writer, uri, text);
                 }
             }
             "textDocument/didChange" => {
@@ -1252,17 +1729,12 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                     && let Some(changes) = msg
                         .pointer("/params/contentChanges")
                         .and_then(Json::as_array)
-                    && let Some(last) = changes.last()
-                    && let Some(text) = last.get("text").and_then(Json::as_str)
+                    && !changes.is_empty()
                 {
-                    docs.insert(uri.to_owned(), text.to_owned());
-                    publish_diagnostics_for_doc(
-                        writer,
-                        &mut jixd_cache,
-                        uri,
-                        &workspace_roots,
-                        text,
-                    );
+                    let current = self.docs.get(uri).map(String::as_str).unwrap_or("");
+                    let updated = extras::apply_content_changes(current, changes);
+                    self.docs.insert(uri.to_owned(), updated.clone());
+                    self.publish_doc_diagnostics(writer, uri, &updated);
                 }
             }
             "textDocument/didSave" => {
@@ -1271,17 +1743,11 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                     .and_then(Json::as_str)
                 {
                     if should_invalidate_cache_for_uri(uri) {
-                        jixd_cache.invalidate_all();
+                        self.jixd_cache.invalidate_all();
                     }
                     if let Some(text) = msg.pointer("/params/text").and_then(Json::as_str) {
-                        docs.insert(uri.to_owned(), text.to_owned());
-                        publish_diagnostics_for_doc(
-                            writer,
-                            &mut jixd_cache,
-                            uri,
-                            &workspace_roots,
-                            text,
-                        );
+                        self.docs.insert(uri.to_owned(), text.to_owned());
+                        self.publish_doc_diagnostics(writer, uri, text);
                     }
                 }
             }
@@ -1290,7 +1756,7 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                     .pointer("/params/textDocument/uri")
                     .and_then(Json::as_str)
                 {
-                    docs.remove(uri);
+                    self.docs.remove(uri);
                     let notif = json!({
                         "jsonrpc": "2.0",
                         "method": "textDocument/publishDiagnostics",
@@ -1305,7 +1771,8 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/textDocument/uri")
                         .and_then(Json::as_str)
                         .unwrap_or("");
-                    let symbols = docs
+                    let symbols = self
+                        .docs
                         .get(uri)
                         .map(|t| collect_document_symbols(t))
                         .unwrap_or_default();
@@ -1321,7 +1788,8 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/query")
                         .and_then(Json::as_str)
                         .unwrap_or("");
-                    let symbols = collect_workspace_symbols(&workspace_roots, &docs, query);
+                    let symbols =
+                        collect_workspace_symbols(&self.workspace_roots, &self.docs, query);
                     let _ = write_rpc_message(
                         writer,
                         &json!({ "jsonrpc": "2.0", "id": req_id, "result": symbols }),
@@ -1334,9 +1802,15 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/textDocument/uri")
                         .and_then(Json::as_str)
                         .unwrap_or("");
-                    let edits = docs
+                    let edits = self
+                        .docs
                         .get(uri)
-                        .map(|t| format_document_edits(t))
+                        .map(|t| {
+                            extras::format_document_with_setting(
+                                t,
+                                self.runtime_settings.formatter.as_deref(),
+                            )
+                        })
                         .unwrap_or_default();
                     let _ = write_rpc_message(
                         writer,
@@ -1358,11 +1832,13 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/position/character")
                         .and_then(Json::as_u64)
                         .map(|n| n as usize);
-                    let items = build_completions_for_doc_cached(
-                        &mut jixd_cache,
+                    let items = build_completions_for_doc_with_settings(
+                        &mut self.jixd_cache,
                         uri,
-                        &workspace_roots,
-                        docs.get(uri).map(String::as_str),
+                        &self.workspace_roots,
+                        &self.runtime_settings,
+                        &self.docs,
+                        self.docs.get(uri).map(String::as_str),
                         line,
                         col,
                     );
@@ -1386,13 +1862,16 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/position/character")
                         .and_then(Json::as_u64)
                         .unwrap_or(0) as usize;
-                    let hover = docs
+                    let hover = self
+                        .docs
                         .get(uri)
                         .and_then(|t| {
-                            compute_hover_with_cache(
-                                &mut jixd_cache,
+                            compute_hover_with_docs(
+                                &mut self.jixd_cache,
                                 uri,
-                                &workspace_roots,
+                                &self.workspace_roots,
+                                &self.runtime_settings,
+                                &self.docs,
                                 t,
                                 line,
                                 col,
@@ -1419,13 +1898,16 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/position/character")
                         .and_then(Json::as_u64)
                         .unwrap_or(0) as usize;
-                    let loc = docs
+                    let loc = self
+                        .docs
                         .get(uri)
                         .and_then(|t| {
-                            compute_definition_with_cache(
-                                &mut jixd_cache,
+                            compute_definition_with_docs(
+                                &mut self.jixd_cache,
                                 uri,
-                                &workspace_roots,
+                                &self.workspace_roots,
+                                &self.runtime_settings,
+                                &self.docs,
                                 t,
                                 line,
                                 col,
@@ -1435,6 +1917,157 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                     let _ = write_rpc_message(
                         writer,
                         &json!({ "jsonrpc": "2.0", "id": req_id, "result": loc }),
+                    );
+                }
+            }
+            "textDocument/documentHighlight" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let line = msg
+                        .pointer("/params/position/line")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let col = msg
+                        .pointer("/params/position/character")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let highlights = self
+                        .docs
+                        .get(uri)
+                        .map(|t| extras::compute_document_highlights(t, line, col))
+                        .unwrap_or_default();
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": highlights }),
+                    );
+                }
+            }
+            "textDocument/signatureHelp" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let line = msg
+                        .pointer("/params/position/line")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let col = msg
+                        .pointer("/params/position/character")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0) as usize;
+                    let sig = self
+                        .docs
+                        .get(uri)
+                        .and_then(|t| {
+                            extras::compute_signature_help(
+                                &mut self.jixd_cache,
+                                uri,
+                                &self.workspace_roots,
+                                &self.runtime_settings,
+                                t,
+                                line,
+                                col,
+                            )
+                        })
+                        .unwrap_or(Json::Null);
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": sig }),
+                    );
+                }
+            }
+            "textDocument/foldingRange" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let ranges = self
+                        .docs
+                        .get(uri)
+                        .map(|t| extras::compute_folding_ranges(t))
+                        .unwrap_or_default();
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": ranges }),
+                    );
+                }
+            }
+            "textDocument/selectionRange" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let positions: Vec<(usize, usize)> = msg
+                        .pointer("/params/positions")
+                        .and_then(Json::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|p| {
+                                    (
+                                        p.get("line").and_then(Json::as_u64).unwrap_or(0) as usize,
+                                        p.get("character").and_then(Json::as_u64).unwrap_or(0)
+                                            as usize,
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let ranges = self
+                        .docs
+                        .get(uri)
+                        .map(|t| extras::compute_selection_ranges(t, &positions))
+                        .unwrap_or_default();
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": ranges }),
+                    );
+                }
+            }
+            "textDocument/documentLink" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let links = self
+                        .docs
+                        .get(uri)
+                        .map(|t| extras::compute_document_links(uri, t))
+                        .unwrap_or_default();
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": links }),
+                    );
+                }
+            }
+            "workspace/executeCommand" => {
+                if let Some(req_id) = id {
+                    let cmd = msg
+                        .pointer("/params/command")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let args = msg.pointer("/params/arguments").and_then(Json::as_array);
+                    if cmd == "jix.fixHash" {
+                        let (msg_type, message) =
+                            extras::execute_fix_hash_command(args.map(Vec::as_slice));
+                        let _ = write_rpc_message(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "window/showMessage",
+                                "params": { "type": msg_type, "message": message }
+                            }),
+                        );
+                    }
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": Json::Null }),
                     );
                 }
             }
@@ -1456,7 +2089,8 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/context/includeDeclaration")
                         .and_then(Json::as_bool)
                         .unwrap_or(true);
-                    let refs = docs
+                    let refs = self
+                        .docs
                         .get(uri)
                         .map(|t| {
                             compute_references_in_workspace(
@@ -1465,8 +2099,8 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                                 line,
                                 col,
                                 include_declaration,
-                                &workspace_roots,
-                                &docs,
+                                &self.workspace_roots,
+                                &self.docs,
                             )
                         })
                         .unwrap_or_default();
@@ -1490,7 +2124,8 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/position/character")
                         .and_then(Json::as_u64)
                         .unwrap_or(0) as usize;
-                    let prep = docs
+                    let prep = self
+                        .docs
                         .get(uri)
                         .and_then(|t| compute_prepare_rename(t, line, col))
                         .unwrap_or(Json::Null);
@@ -1518,15 +2153,15 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/newName")
                         .and_then(Json::as_str)
                         .unwrap_or("");
-                    let resp = match docs.get(uri).map(|t| {
+                    let resp = match self.docs.get(uri).map(|t| {
                         compute_rename_in_workspace(
                             uri,
                             t,
                             line,
                             col,
                             new_name,
-                            &workspace_roots,
-                            &docs,
+                            &self.workspace_roots,
+                            &self.docs,
                         )
                     }) {
                         Some(Ok(Some(edit))) => {
@@ -1568,21 +2203,26 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/range/end/character")
                         .and_then(Json::as_u64)
                         .unwrap_or(start_col as u64) as usize;
-                    let hints = docs
-                        .get(uri)
-                        .map(|t| {
-                            let s_off = line_col_to_offset(t, start_line, start_col);
-                            let e_off = line_col_to_offset(t, end_line, end_col);
-                            compute_inlay_hints_for_doc(
-                                &mut jixd_cache,
-                                uri,
-                                &workspace_roots,
-                                t,
-                                s_off,
-                                e_off,
-                            )
-                        })
-                        .unwrap_or_default();
+                    let hints = if self.runtime_settings.inlay_hints == Some(false) {
+                        Vec::new()
+                    } else {
+                        self.docs
+                            .get(uri)
+                            .map(|t| {
+                                let s_off = line_col_to_offset(t, start_line, start_col);
+                                let e_off = line_col_to_offset(t, end_line, end_col);
+                                compute_inlay_hints_for_doc_with_settings(
+                                    &mut self.jixd_cache,
+                                    uri,
+                                    &self.workspace_roots,
+                                    &self.runtime_settings,
+                                    t,
+                                    s_off,
+                                    e_off,
+                                )
+                            })
+                            .unwrap_or_default()
+                    };
                     let _ = write_rpc_message(
                         writer,
                         &json!({ "jsonrpc": "2.0", "id": req_id, "result": hints }),
@@ -1611,15 +2251,17 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/range/end/character")
                         .and_then(Json::as_u64)
                         .unwrap_or(start_col as u64) as usize;
-                    let actions = docs
+                    let actions = self
+                        .docs
                         .get(uri)
                         .map(|t| {
                             let s_off = line_col_to_offset(t, start_line, start_col);
                             let e_off = line_col_to_offset(t, end_line, end_col);
-                            compute_code_actions_for_doc(
-                                &mut jixd_cache,
+                            compute_code_actions_for_doc_with_settings(
+                                &mut self.jixd_cache,
                                 uri,
-                                &workspace_roots,
+                                &self.workspace_roots,
+                                &self.runtime_settings,
                                 t,
                                 s_off,
                                 e_off,
@@ -1638,7 +2280,8 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                         .pointer("/params/textDocument/uri")
                         .and_then(Json::as_str)
                         .unwrap_or("");
-                    let data = docs
+                    let data = self
+                        .docs
                         .get(uri)
                         .map(|t| compute_semantic_tokens_full(t))
                         .unwrap_or_default();
@@ -1661,8 +2304,8 @@ fn run_lsp_io(reader: &mut impl BufRead, writer: &mut impl Write) -> ExitCode {
                 }
             }
         }
+        None
     }
-    ExitCode::SUCCESS
 }
 
 fn extract_workspace_roots(init_msg: &Json) -> Vec<PathBuf> {
@@ -1759,7 +2402,7 @@ fn read_rpc_message(reader: &mut impl BufRead) -> Option<Json> {
     serde_json::from_slice(&body).ok()
 }
 
-fn write_rpc_message(writer: &mut impl Write, val: &Json) -> io::Result<()> {
+fn write_rpc_message(writer: &mut (impl Write + ?Sized), val: &Json) -> io::Result<()> {
     let body = serde_json::to_string(val).unwrap_or_default();
     write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
     writer.flush()
@@ -1771,11 +2414,59 @@ fn collect_diagnostics(text: &str) -> Vec<Json> {
     collect_diagnostics_for_doc(&mut cache, "", &[], text)
 }
 
+#[cfg(test)]
 fn collect_diagnostics_for_doc(
     cache: &mut JixdEvalCache,
     uri: &str,
     workspace_roots: &[PathBuf],
     text: &str,
+) -> Vec<Json> {
+    collect_diagnostics_for_doc_with_settings(
+        cache,
+        uri,
+        workspace_roots,
+        &extras::LspRuntimeSettings::default(),
+        text,
+        true,
+    )
+}
+
+fn collect_extra_findings_for_doc(
+    cache: &mut JixdEvalCache,
+    uri: &str,
+    workspace_roots: &[PathBuf],
+    runtime_settings: &extras::LspRuntimeSettings,
+    text: &str,
+    ast: &Ast,
+    include_live: bool,
+) -> Vec<extras::ExtraDiagFinding> {
+    let mut extra = Vec::new();
+    extra.extend(extras::collect_undefined_var_findings(ast, text));
+    extra.extend(extras::collect_static_type_findings(ast, text));
+    extra.extend(extras::collect_missing_flake_input_findings(uri, ast, text));
+    if runtime_settings.lint != Some(false) {
+        extra.extend(extras::collect_style_and_hint_findings(ast, text));
+    }
+    if include_live {
+        extra.extend(extras::collect_live_option_diagnostics(
+            cache,
+            uri,
+            workspace_roots,
+            runtime_settings,
+            text,
+            ast,
+        ));
+    }
+    extra
+}
+
+fn collect_diagnostics_for_doc_with_settings(
+    cache: &mut JixdEvalCache,
+    uri: &str,
+    workspace_roots: &[PathBuf],
+    runtime_settings: &extras::LspRuntimeSettings,
+    text: &str,
+    include_live: bool,
 ) -> Vec<Json> {
     let mut diags = Vec::new();
     match parse(text) {
@@ -1783,40 +2474,186 @@ fn collect_diagnostics_for_doc(
             diags.push(make_diag(text, err.span, &err.to_string(), 1));
         }
         Ok(ast) => {
+            let extra_findings = collect_extra_findings_for_doc(
+                cache,
+                uri,
+                workspace_roots,
+                runtime_settings,
+                text,
+                &ast,
+                include_live,
+            );
+            let undef_spans: HashSet<Span> = extra_findings
+                .iter()
+                .filter(|f| f.code == "undefined-variable")
+                .map(|f| f.span)
+                .collect();
+
             let interner = Interner::new();
+            let mut compile_err_span: Option<Span> = None;
             if let Err(cerr) = compile(&ast, text, &interner, 0, 0, &[]) {
-                diags.push(make_diag(text, cerr.span, &cerr.message, 1));
+                compile_err_span = Some(cerr.span);
+                // Avoid duplicating an undefined-variable error already reported (with fuzzy quick-fix) above.
+                if !undef_spans.contains(&cerr.span) {
+                    diags.push(make_diag(text, cerr.span, &cerr.message, 1));
+                }
             }
-            for finding in crate::lint::lint_source(text) {
-                diags.push(make_lint_diag(text, &finding));
+            if runtime_settings.lint != Some(false) {
+                for finding in crate::lint::lint_source(text) {
+                    diags.push(make_lint_diag(text, &finding));
+                }
             }
-            for finding in
-                collect_call_arg_findings_for_doc(cache, uri, workspace_roots, text, &ast)
-            {
-                diags.push(make_call_arg_diag(text, &finding));
+            diags.extend(collect_static_doc_diagnostics(
+                uri,
+                text,
+                &ast,
+                compile_err_span,
+            ));
+            for finding in &extra_findings {
+                diags.push(extras::make_extra_diag_json(text, finding));
+            }
+            if include_live {
+                for finding in
+                    collect_call_arg_findings_for_doc(cache, uri, workspace_roots, text, &ast)
+                {
+                    diags.push(make_call_arg_diag(text, &finding));
+                }
+            } else {
+                // Fast zero-daemon local lambda call-arg checks only during instant static pass.
+                let mut noop = |_: &[String]| None;
+                for finding in collect_call_arg_findings_with_resolver(&ast, text, &mut noop) {
+                    diags.push(make_call_arg_diag(text, &finding));
+                }
             }
         }
     }
     diags
 }
 
-fn publish_diagnostics_for_doc(
-    writer: &mut impl Write,
-    cache: &mut JixdEvalCache,
+/// Fast zero-daemon static checks for editor diagnostics:
+/// - `duplicate-attr`: duplicate static attribute/let keys in the same scope
+/// - `missing-path`: relative `./...` or `../...` path literals whose target doesn't exist on disk
+fn collect_static_doc_diagnostics(
     uri: &str,
-    workspace_roots: &[PathBuf],
     text: &str,
-) {
-    let diags = collect_diagnostics_for_doc(cache, uri, workspace_roots, text);
-    let notif = json!({
-        "jsonrpc": "2.0",
-        "method": "textDocument/publishDiagnostics",
-        "params": {
-            "uri": uri,
-            "diagnostics": diags
+    ast: &Ast,
+    compile_err_span: Option<Span>,
+) -> Vec<Json> {
+    let mut diags = Vec::new();
+
+    // 1. Duplicate static leaf attribute keys inside `let ... in` and `{ ... }`
+    for expr in &ast.exprs {
+        let bindings = match *expr {
+            Expr::LetIn { bindings, .. } | Expr::AttrSet { bindings, .. } => bindings,
+            _ => continue,
+        };
+        let mut seen: HashMap<Vec<String>, Span> = HashMap::new();
+        for b in ast.bindings(bindings) {
+            match *b {
+                Binding::Attr { path, .. } => {
+                    let segs = ast.attr_segments(path);
+                    let mut key_path = Vec::with_capacity(segs.len());
+                    let mut all_static = true;
+                    for &seg in segs {
+                        if let Some(name) = attr_segment_static_name(ast, seg, text) {
+                            key_path.push(name);
+                        } else {
+                            all_static = false;
+                            break;
+                        }
+                    }
+                    if !all_static || key_path.is_empty() {
+                        continue;
+                    }
+                    let key_span = Span::new(segs[0].span().start, segs[segs.len() - 1].span().end);
+                    if let Some(&first_span) = seen.get(&key_path) {
+                        if compile_err_span != Some(key_span) {
+                            let (first_line, _) =
+                                offset_to_line_col(text, first_span.start as usize);
+                            diags.push(make_lsp_diag(
+                                text,
+                                key_span,
+                                1,
+                                "duplicate-attr",
+                                &format!(
+                                    "duplicate attribute `{}` (first defined at line {})",
+                                    key_path.join("."),
+                                    first_line + 1
+                                ),
+                            ));
+                        }
+                    } else {
+                        seen.insert(key_path, key_span);
+                    }
+                }
+                Binding::Inherit { attrs, .. } => {
+                    for &seg in ast.attr_segments(attrs) {
+                        if let Some(name) = attr_segment_static_name(ast, seg, text) {
+                            let key_path = vec![name];
+                            let key_span = seg.span();
+                            if let Some(&first_span) = seen.get(&key_path) {
+                                if compile_err_span != Some(key_span) {
+                                    let (first_line, _) =
+                                        offset_to_line_col(text, first_span.start as usize);
+                                    diags.push(make_lsp_diag(
+                                        text,
+                                        key_span,
+                                        1,
+                                        "duplicate-attr",
+                                        &format!(
+                                            "duplicate attribute `{}` (first defined at line {})",
+                                            key_path[0],
+                                            first_line + 1
+                                        ),
+                                    ));
+                                }
+                            } else {
+                                seen.insert(key_path, key_span);
+                            }
+                        }
+                    }
+                }
+            }
         }
-    });
-    let _ = write_rpc_message(writer, &notif);
+    }
+
+    // 2. Broken relative path literals (`./foo.nix`, `../bar.nix`)
+    if let Some(doc_dir) = uri_to_path(uri).and_then(|p| p.parent().map(PathBuf::from))
+        && doc_dir.is_dir()
+    {
+        for idx in 0..ast.exprs.len() {
+            let expr_id = ExprId(idx as u32);
+            if let Some(rel) = static_relative_path_literal(ast, expr_id) {
+                let target = doc_dir.join(&rel);
+                if !target.exists() {
+                    diags.push(make_lsp_diag(
+                        text,
+                        ast.span(expr_id),
+                        2,
+                        "missing-path",
+                        &format!("relative path `{rel}` does not exist"),
+                    ));
+                }
+            }
+        }
+    }
+
+    diags
+}
+
+fn make_lsp_diag(text: &str, span: Span, severity: u8, code: &str, msg: &str) -> Json {
+    let (sl, sc) = offset_to_line_col(text, span.start as usize);
+    let (el, ec) = offset_to_line_col(text, span.end as usize);
+    json!({
+        "range": {
+            "start": { "line": sl, "character": sc },
+            "end": { "line": el, "character": ec }
+        },
+        "severity": severity,
+        "code": code,
+        "source": "jix-lsp",
+        "message": msg
+    })
 }
 
 fn make_diag(text: &str, span: Span, msg: &str, severity: u8) -> Json {
@@ -1837,7 +2674,7 @@ fn make_lint_diag(text: &str, finding: &crate::lint::LintFinding) -> Json {
     let (sl, sc) = offset_to_line_col(text, finding.span.start as usize);
     let (el, ec) = offset_to_line_col(text, finding.span.end as usize);
     let severity = if finding.severity == "error" { 1 } else { 2 };
-    json!({
+    let mut obj = json!({
         "range": {
             "start": { "line": sl, "character": sc },
             "end": { "line": el, "character": ec }
@@ -1846,7 +2683,13 @@ fn make_lint_diag(text: &str, finding: &crate::lint::LintFinding) -> Json {
         "code": finding.rule,
         "source": "jix-lint",
         "message": finding.message
-    })
+    });
+    if matches!(finding.rule, "unused-let-binding" | "unused-lambda-param")
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("tags".to_owned(), json!([1])); // DiagnosticTag::Unnecessary
+    }
+    obj
 }
 
 fn make_call_arg_diag(text: &str, finding: &CallArgFinding) -> Json {
@@ -1958,13 +2801,22 @@ fn find_redundant_rec_delete_span(text: &str, expr_span: Span) -> Option<(usize,
 #[cfg(test)]
 fn compute_code_actions(uri: &str, text: &str, req_start: usize, req_end: usize) -> Vec<Json> {
     let mut cache = JixdEvalCache::with_default_ttl();
-    compute_code_actions_for_doc(&mut cache, uri, &[], text, req_start, req_end)
+    compute_code_actions_for_doc_with_settings(
+        &mut cache,
+        uri,
+        &[],
+        &extras::LspRuntimeSettings::default(),
+        text,
+        req_start,
+        req_end,
+    )
 }
 
-fn compute_code_actions_for_doc(
+fn compute_code_actions_for_doc_with_settings(
     cache: &mut JixdEvalCache,
     uri: &str,
     workspace_roots: &[PathBuf],
+    runtime_settings: &extras::LspRuntimeSettings,
     text: &str,
     req_start: usize,
     req_end: usize,
@@ -1973,7 +2825,49 @@ fn compute_code_actions_for_doc(
         return Vec::new();
     };
     let call_findings = collect_call_arg_findings_for_doc(cache, uri, workspace_roots, text, &ast);
-    compute_code_actions_with_call_findings(uri, text, &ast, req_start, req_end, &call_findings)
+    let mut actions = compute_code_actions_with_call_findings(
+        uri,
+        text,
+        &ast,
+        req_start,
+        req_end,
+        &call_findings,
+    );
+
+    let extra_findings = collect_extra_findings_for_doc(
+        cache,
+        uri,
+        workspace_roots,
+        runtime_settings,
+        text,
+        &ast,
+        true,
+    );
+    for ef in &extra_findings {
+        let f_start = ef.span.start as usize;
+        let f_end = ef.span.end as usize;
+        if f_end < req_start || f_start > req_end {
+            continue;
+        }
+        if let Some((ref title, edit_span, ref replacement)) = ef.quickfix {
+            let diag = extras::make_extra_diag_json(text, ef);
+            actions.push(make_quickfix_action(
+                uri,
+                text,
+                title.clone(),
+                &diag,
+                (edit_span.start as usize, edit_span.end as usize),
+                replacement,
+                true,
+            ));
+        }
+    }
+
+    actions.extend(extras::collect_fix_hash_code_actions(
+        uri, &ast, text, req_start, req_end,
+    ));
+
+    actions
 }
 
 #[cfg(test)]
@@ -2272,21 +3166,7 @@ fn collect_bindings(ast: &Ast, src: &str) -> Vec<(String, Span)> {
 }
 
 fn collect_document_symbols(text: &str) -> Vec<Json> {
-    let Ok(ast) = parse(text) else {
-        return Vec::new();
-    };
-    collect_bindings(&ast, text)
-        .into_iter()
-        .map(|(name, span)| {
-            let range = span_to_range_json(text, span.start as usize, span.end as usize);
-            json!({
-                "name": name,
-                "kind": 13,
-                "range": range,
-                "selectionRange": range
-            })
-        })
-        .collect()
+    extras::collect_hierarchical_document_symbols(text)
 }
 
 // --- Workspace-wide symbol search (`workspace/symbol`) ---
@@ -4564,17 +5444,31 @@ fn build_completions_for_doc(
     col: Option<usize>,
 ) -> Vec<Json> {
     let mut cache = JixdEvalCache::with_default_ttl();
-    build_completions_for_doc_cached(&mut cache, uri, workspace_roots, text, line, col)
+    let empty_docs = HashMap::new();
+    build_completions_for_doc_with_settings(
+        &mut cache,
+        uri,
+        workspace_roots,
+        &extras::LspRuntimeSettings::default(),
+        &empty_docs,
+        text,
+        line,
+        col,
+    )
 }
 
-fn build_completions_for_doc_cached(
+#[allow(clippy::too_many_arguments)]
+fn build_completions_for_doc_with_settings(
     cache: &mut JixdEvalCache,
     uri: &str,
     workspace_roots: &[PathBuf],
+    runtime_settings: &extras::LspRuntimeSettings,
+    open_docs: &HashMap<String, String>,
     text: Option<&str>,
     line: Option<usize>,
     col: Option<usize>,
 ) -> Vec<Json> {
+    let mut with_items: Vec<Json> = Vec::new();
     if let (Some(src), Some(l), Some(c)) = (text, line, col) {
         let off = line_col_to_offset(src, l, c);
         if is_after_builtins_dot(src, off) {
@@ -4585,8 +5479,26 @@ fn build_completions_for_doc_cached(
                 .collect();
         }
 
+        // 0. Relative filesystem path completions (`import ./<Tab>`, `../<Tab>`)
+        if let Some(path_items) = extras::complete_relative_path(uri, src, off) {
+            return path_items;
+        }
+
+        // 0b. NixOS / HM option value completions (`services.nginx.enable = <Tab>`, enums, nullOr)
+        if let Some(val_items) = extras::complete_module_option_value(
+            cache,
+            uri,
+            workspace_roots,
+            runtime_settings,
+            src,
+            off,
+        ) {
+            return val_items;
+        }
+
         let file_path = uri_to_path(uri);
-        let (lsp_config, config_dir) = load_lsp_config(file_path.as_deref(), workspace_roots);
+        let (file_cfg, config_dir) = load_lsp_config(file_path.as_deref(), workspace_roots);
+        let lsp_config = extras::merge_lsp_config(file_cfg, runtime_settings);
         let flake_ref = discover_flake_ref(
             file_path.as_deref(),
             workspace_roots,
@@ -4596,8 +5508,14 @@ fn build_completions_for_doc_cached(
         let top_params = extract_top_level_params(src);
         let aliases = extract_local_aliases(src);
 
-        // 1. Live attrset completions for flake / `hex` / `pkgs` / `lib` / `config` / aliased paths (`g.http.<Tab>`)
+        // 1. Dotted attrset completions: first static local attrsets & `import ./lib.nix`
+        //    (works offline without `jixd`), then live flake / `pkgs` / `lib` / `config` / aliased paths.
         if let Some(dot_ctx) = extract_dotted_completion_context(src, off) {
+            if let Some(static_items) =
+                extras::complete_static_dotted_attr(uri, src, off, &dot_ctx, open_docs)
+            {
+                return static_items;
+            }
             let resolved = resolve_alias_chain(&dot_ctx.base_segments, &aliases);
             if let Some(root_param) = resolved.first()
                 && let Some(root_expr) = build_param_root_expr(
@@ -4694,10 +5612,32 @@ fn build_completions_for_doc_cached(
                 }
             }
         }
+
+        // 4. `with <env>;` scoped completions (static local/imported attrsets, `with builtins;`, and live `jixd`)
+        with_items = extras::collect_with_completions(
+            cache,
+            uri,
+            src,
+            off,
+            open_docs,
+            &top_params,
+            &aliases,
+            flake_ref.as_deref(),
+            &lsp_config,
+            file_path.as_deref(),
+        );
     }
 
     let mut items = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+
+    for item in with_items {
+        if let Some(lbl) = item.get("label").and_then(Json::as_str)
+            && seen.insert(lbl.to_owned())
+        {
+            items.push(item);
+        }
+    }
 
     if let Some(src) = text {
         for p in extract_top_level_params(src) {
@@ -4866,13 +5806,13 @@ fn try_jixd_eval_on_socket(
     json_mode: bool,
     raw_mode: bool,
     timeout_ms: u64,
-) -> Option<String> {
+) -> JixdQueryOutcome {
     use std::os::unix::net::UnixStream;
 
     use crate::eval_daemon::{DaemonRequest, DaemonResponse};
 
     if !sock.exists() {
-        return None;
+        return JixdQueryOutcome::Unavailable;
     }
 
     // Bound socket read/write timeout so a slow cold flake can never hang typing.
@@ -4892,12 +5832,12 @@ fn try_jixd_eval_on_socket(
         serde_json::from_str(&resp_line).ok()
     };
 
-    // Non-spawning liveness check first so we fail instantaneously if socket is stale
+    // Non-spawning liveness check first so we fail instantaneously if socket is stale or warming up
     if !matches!(
         send_quick(&DaemonRequest::Ping, Duration::from_millis(100)),
         Some(DaemonResponse::Pong { .. })
     ) {
-        return None;
+        return JixdQueryOutcome::Unavailable;
     }
 
     let req = DaemonRequest::Eval {
@@ -4920,12 +5860,13 @@ fn try_jixd_eval_on_socket(
         }) => {
             let trimmed = stdout.trim();
             if trimmed.is_empty() {
-                None
+                JixdQueryOutcome::EvalEmpty
             } else {
-                Some(trimmed.to_owned())
+                JixdQueryOutcome::Value(trimmed.to_owned())
             }
         }
-        _ => None,
+        Some(DaemonResponse::EvalResult { ok: false, .. }) => JixdQueryOutcome::EvalEmpty,
+        _ => JixdQueryOutcome::Unavailable,
     }
 }
 
@@ -4951,7 +5892,7 @@ fn try_jixd_eval_json_cached(
     }
     let cwd = uri_to_cwd(uri);
     let key = jixd_cache_key(&cwd, true, false, expr);
-    let out = cache.get_or_eval(&key, || {
+    let out = cache.get_or_eval_outcome(&key, || {
         try_jixd_eval_on_socket(&sock, cwd.clone(), expr, true, false, timeout_ms)
     })?;
     serde_json::from_str(&out).ok()
@@ -4981,7 +5922,7 @@ fn try_jixd_eval_preview_cached(
     let expr = build_live_preview_expr(value_expr);
     let cwd = uri_to_cwd(uri);
     let key = jixd_cache_key(&cwd, false, true, &expr);
-    let out = cache.get_or_eval(&key, || {
+    let out = cache.get_or_eval_outcome(&key, || {
         try_jixd_eval_on_socket(&sock, cwd.clone(), &expr, false, true, timeout_ms)
     })?;
     let preview: String = out.chars().take(240).collect();
@@ -5691,18 +6632,422 @@ fn format_hex_yaml_hover_markdown(
     ))
 }
 
+// --- Static Doc-Comment, Snippet & Cross-File Attrset Helpers ---
+
+fn extract_doc_comment_above(text: &str, decl_start: usize) -> Option<String> {
+    extras::extract_doc_comment_or_rfc145_above(text, decl_start)
+}
+
+fn format_nix_hover_snippet(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const MAX_LINES: usize = 6;
+    const MAX_CHARS: usize = 280;
+    let mut out = String::new();
+    let mut truncated = false;
+    for (idx, line) in trimmed.lines().enumerate() {
+        if idx >= MAX_LINES {
+            truncated = true;
+            break;
+        }
+        if idx > 0 {
+            out.push('\n');
+        }
+        let remaining = MAX_CHARS.saturating_sub(out.len());
+        if line.chars().count() > remaining {
+            let take = remaining.saturating_sub(1);
+            out.extend(line.chars().take(take));
+            truncated = true;
+            break;
+        }
+        out.push_str(line);
+    }
+    if truncated {
+        out.push('…');
+    }
+    Some(out)
+}
+
+fn build_local_type_map(ast: &Ast, src: &str) -> HashMap<String, String> {
+    let mut local_types = HashMap::new();
+    for expr in &ast.exprs {
+        if let Expr::LetIn { bindings, .. } = *expr {
+            for b in ast.bindings(bindings) {
+                if let Binding::Attr { path, value, .. } = *b {
+                    let segs = ast.attr_segments(path);
+                    if segs.len() == 1
+                        && let AttrSegment::Ident(sp) = segs[0]
+                        && let Some(ty) = infer_expr_type_hint(ast, src, value, &local_types, 0)
+                    {
+                        local_types.insert(sp.slice(src).to_owned(), ty);
+                    }
+                }
+            }
+        }
+    }
+    local_types
+}
+
+fn find_formal_param_default(ast: &Ast, name_span: Span) -> Option<ExprId> {
+    for expr in &ast.exprs {
+        if let Expr::Lambda {
+            param: Param::Pattern { formals, .. },
+            ..
+        } = *expr
+        {
+            for fp in ast.formal_params(formals) {
+                if fp.name == name_span {
+                    return fp.default;
+                }
+            }
+        }
+    }
+    None
+}
+
+struct StaticAttrTarget {
+    uri: String,
+    src: String,
+    key_span: Span,
+    value_span: Option<Span>,
+    inferred_type: Option<String>,
+    display_name: String,
+    is_external: bool,
+}
+
+fn find_attr_binding_in_attrset(
+    ast: &Ast,
+    src: &str,
+    bindings: jix_syntax::Range,
+    segs: &[String],
+) -> Option<(Span, Option<ExprId>)> {
+    if segs.is_empty() {
+        return None;
+    }
+    for b in ast.bindings(bindings) {
+        match *b {
+            Binding::Attr { path, value, .. } => {
+                let psegs = ast.attr_segments(path);
+                let mut names = Vec::with_capacity(psegs.len());
+                for &seg in psegs {
+                    let Some(name) = attr_segment_static_name(ast, seg, src) else {
+                        break;
+                    };
+                    names.push((name, seg.span()));
+                }
+                if names.is_empty() {
+                    continue;
+                }
+                if names.len() == segs.len()
+                    && names.iter().zip(segs).all(|((n, _), s)| n == s)
+                {
+                    return Some((names.last()?.1, Some(value)));
+                }
+                if names.len() > segs.len()
+                    && names.iter().zip(segs).all(|((n, _), s)| n == s)
+                {
+                    return Some((names[segs.len() - 1].1, None));
+                }
+                if names.len() < segs.len()
+                    && names.iter().zip(segs).all(|((n, _), s)| n == s)
+                {
+                    let mut cur = value;
+                    for _ in 0..4 {
+                        match ast.expr(cur) {
+                            Expr::LetIn { body, .. }
+                            | Expr::With { body, .. }
+                            | Expr::Assert { body, .. } => cur = body,
+                            Expr::AttrSet {
+                                bindings: inner, ..
+                            } => {
+                                if let Some(found) = find_attr_binding_in_attrset(
+                                    ast,
+                                    src,
+                                    inner,
+                                    &segs[names.len()..],
+                                ) {
+                                    return Some(found);
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            Binding::Inherit { attrs, .. } if segs.len() == 1 => {
+                for &seg in ast.attr_segments(attrs) {
+                    if attr_segment_static_name(ast, seg, src).as_deref()
+                        == Some(segs[0].as_str())
+                    {
+                        return Some((seg.span(), None));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn load_nix_doc_text(
+    target_path: &Path,
+    open_docs: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    let target_uri = path_to_uri(target_path);
+    if let Some(buf) = open_docs.get(&target_uri) {
+        return Some((target_uri, buf.clone()));
+    }
+    let meta = std::fs::metadata(target_path).ok()?;
+    if meta.len() > MAX_WORKSPACE_FILE_BYTES {
+        return None;
+    }
+    let content = std::fs::read_to_string(target_path).ok()?;
+    Some((target_uri, content))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_expr_to_attr_target(
+    uri: &str,
+    ast: &Ast,
+    src: &str,
+    scopes: &ScopeAnalysis,
+    base_expr: ExprId,
+    segs: &[String],
+    display_name: String,
+    open_docs: &HashMap<String, String>,
+) -> Option<StaticAttrTarget> {
+    if segs.is_empty() {
+        return None;
+    }
+    let cur_dir = uri_to_path(uri).and_then(|p| p.parent().map(PathBuf::from));
+    let mut cur = base_expr;
+    let mut pending: Vec<String> = segs.iter().rev().cloned().collect();
+    let mut visited_syms: HashSet<usize> = HashSet::new();
+
+    for _ in 0..16 {
+        // Check if `cur` is `import ./rel.nix` (or `import ./rel.nix { ... }`)
+        if let Some(ref dir) = cur_dir
+            && let Some(target_path) = resolve_import_target_in_expr(ast, src, cur, dir)
+            && let Some((target_uri, target_src)) = load_nix_doc_text(&target_path, open_docs)
+            && let Ok(target_ast) = parse(&target_src)
+            && let Some((bindings, _)) = find_top_level_exported_attrset(&target_ast)
+        {
+            let target_segs: Vec<String> = pending.iter().rev().cloned().collect();
+            if let Some((key_span, val_id)) =
+                find_attr_binding_in_attrset(&target_ast, &target_src, bindings, &target_segs)
+            {
+                let local_types = build_local_type_map(&target_ast, &target_src);
+                let inferred_type = val_id.and_then(|vid| {
+                    infer_expr_type_hint(&target_ast, &target_src, vid, &local_types, 0)
+                });
+                return Some(StaticAttrTarget {
+                    uri: target_uri,
+                    src: target_src,
+                    key_span,
+                    value_span: val_id.map(|vid| target_ast.span(vid)),
+                    inferred_type,
+                    display_name,
+                    is_external: true,
+                });
+            }
+            return None;
+        }
+
+        match ast.expr(cur) {
+            Expr::AttrSet { bindings, .. } => {
+                let target_segs: Vec<String> = pending.iter().rev().cloned().collect();
+                let (key_span, val_id) =
+                    find_attr_binding_in_attrset(ast, src, bindings, &target_segs)?;
+                let local_types = build_local_type_map(ast, src);
+                let inferred_type =
+                    val_id.and_then(|vid| infer_expr_type_hint(ast, src, vid, &local_types, 0));
+                return Some(StaticAttrTarget {
+                    uri: uri.to_owned(),
+                    src: src.to_owned(),
+                    key_span,
+                    value_span: val_id.map(|vid| ast.span(vid)),
+                    inferred_type,
+                    display_name,
+                    is_external: false,
+                });
+            }
+            Expr::Ident(sp) => {
+                let &sym_id = scopes.ident_resolutions.get(&sp)?;
+                if !visited_syms.insert(sym_id) {
+                    return None;
+                }
+                cur = scopes.symbols[sym_id].rhs_expr?;
+            }
+            Expr::Select {
+                target,
+                path,
+                default: None,
+            } => {
+                let psegs = ast.attr_segments(path);
+                let mut names = Vec::with_capacity(psegs.len());
+                for &seg in psegs {
+                    names.push(attr_segment_static_name(ast, seg, src)?);
+                }
+                for n in names.into_iter().rev() {
+                    pending.push(n);
+                }
+                cur = target;
+            }
+            Expr::LetIn { body, .. } | Expr::With { body, .. } | Expr::Assert { body, .. } => {
+                cur = body;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn find_static_attr_target_at(
+    uri: &str,
+    ast: &Ast,
+    src: &str,
+    off: usize,
+    scopes: &ScopeAnalysis,
+    open_docs: &HashMap<String, String>,
+) -> Option<StaticAttrTarget> {
+    let off_u32 = off as u32;
+
+    // 1. Attribute selection (`m.foo`, `cfg.server.port`, `(import ./lib.nix).foo`, `m ? foo`)
+    let mut best_select: Option<(u32, ExprId, Vec<String>)> = None;
+    for (idx, expr) in ast.exprs.iter().enumerate() {
+        let (target, path) = match *expr {
+            Expr::Select { target, path, .. } | Expr::HasAttr { target, path } => (target, path),
+            _ => continue,
+        };
+        let psegs = ast.attr_segments(path);
+        let mut prefix_names = Vec::new();
+        for &seg in psegs {
+            let Some(name) = attr_segment_static_name(ast, seg, src) else {
+                break;
+            };
+            prefix_names.push(name);
+            let sp = seg.span();
+            let hit = (off_u32 >= sp.start && off_u32 < sp.end)
+                || (off_u32 == sp.end && !sp.is_empty());
+            if hit {
+                let span_len = ast.spans[idx].end.saturating_sub(ast.spans[idx].start);
+                if best_select
+                    .as_ref()
+                    .is_none_or(|(best_len, _, _)| span_len < *best_len)
+                {
+                    best_select = Some((span_len, target, prefix_names.clone()));
+                }
+                break;
+            }
+        }
+    }
+    if let Some((_, target, segs)) = best_select {
+        let display_name = dotted_expr_at(src, off)
+            .map(str::to_owned)
+            .unwrap_or_else(|| segs.join("."));
+        if let Some(found) = resolve_expr_to_attr_target(
+            uri,
+            ast,
+            src,
+            scopes,
+            target,
+            &segs,
+            display_name,
+            open_docs,
+        ) {
+            return Some(found);
+        }
+    }
+
+    // 2. Qualified inherit (`inherit (import ./lib.nix) foo;` or `inherit (m) foo;`)
+    for b in &ast.bindings {
+        if let Binding::Inherit {
+            from: Some(from_expr),
+            attrs,
+            ..
+        } = *b
+        {
+            for &seg in ast.attr_segments(attrs) {
+                let sp = seg.span();
+                let hit = (off_u32 >= sp.start && off_u32 < sp.end)
+                    || (off_u32 == sp.end && !sp.is_empty());
+                if hit
+                    && let Some(name) = attr_segment_static_name(ast, seg, src)
+                    && let Some(found) = resolve_expr_to_attr_target(
+                        uri,
+                        ast,
+                        src,
+                        scopes,
+                        from_expr,
+                        std::slice::from_ref(&name),
+                        name.clone(),
+                        open_docs,
+                    )
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn format_static_attr_target_hover(target: &StaticAttrTarget) -> String {
+    let (line, _) = offset_to_line_col(&target.src, target.key_span.start as usize);
+    let mut md = if target.is_external {
+        let fname = uri_to_path(&target.uri)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| target.uri.clone());
+        format!(
+            "`{}` — defined in `{fname}` at line {}",
+            target.display_name,
+            line + 1
+        )
+    } else {
+        format!("`{}` — defined at line {}", target.display_name, line + 1)
+    };
+    if let Some(ref ty) = target.inferred_type {
+        md.push_str(&format!("\n\n**Type:** `{ty}`"));
+    }
+    if let Some(doc) = extract_doc_comment_above(&target.src, target.key_span.start as usize) {
+        md.push_str(&format!("\n\n{doc}"));
+    }
+    if let Some(vspan) = target.value_span
+        && let Some(snippet) = format_nix_hover_snippet(vspan.slice(&target.src))
+    {
+        md.push_str(&format!("\n\n```nix\n{snippet}\n```"));
+    }
+    md
+}
+
 // --- Hover ---
 
 #[cfg(test)]
 fn compute_hover(uri: &str, text: &str, line: usize, col: usize) -> Option<Json> {
     let mut cache = JixdEvalCache::with_default_ttl();
-    compute_hover_with_cache(&mut cache, uri, &[], text, line, col)
+    compute_hover_with_docs(
+        &mut cache,
+        uri,
+        &[],
+        &extras::LspRuntimeSettings::default(),
+        &HashMap::new(),
+        text,
+        line,
+        col,
+    )
 }
 
-fn compute_hover_with_cache(
+#[allow(clippy::too_many_arguments)]
+fn compute_hover_with_docs(
     cache: &mut JixdEvalCache,
     uri: &str,
     workspace_roots: &[PathBuf],
+    runtime_settings: &extras::LspRuntimeSettings,
+    open_docs: &HashMap<String, String>,
     text: &str,
     line: usize,
     col: usize,
@@ -5725,7 +7070,8 @@ fn compute_hover_with_cache(
     }
 
     let file_path = uri_to_path(uri);
-    let (lsp_config, config_dir) = load_lsp_config(file_path.as_deref(), workspace_roots);
+    let (file_cfg, config_dir) = load_lsp_config(file_path.as_deref(), workspace_roots);
+    let lsp_config = extras::merge_lsp_config(file_cfg, runtime_settings);
     let flake_ref = discover_flake_ref(
         file_path.as_deref(),
         workspace_roots,
@@ -5811,10 +7157,25 @@ fn compute_hover_with_cache(
                 } else {
                     format!("**`{expr_chain}`**")
                 };
+                let mut md = format!("{header}\n\n**Live (`jixd`):** {preview}");
+                // Enrich with upstream RFC 145 `/** ... */` docblock (e.g. `nixpkgs.lib.*`)
+                // when `unsafeGetAttrPos` resolves to a readable file on disk.
+                if let Some(attr_name) = resolved.last() {
+                    let parent_segs = &resolved[1..resolved.len() - 1];
+                    let pos_query = build_attr_pos_expr(&root_expr, parent_segs, attr_name);
+                    if let Some(pos_json) = try_jixd_eval_json_cached(cache, uri, &pos_query, 600)
+                        && let Some(file) = pos_json.get("file").and_then(Json::as_str)
+                    {
+                        let line_1 = pos_json.get("line").and_then(Json::as_u64).unwrap_or(1);
+                        if let Some(doc) = extras::read_doc_comment_at_file_line(file, line_1) {
+                            md.push_str(&format!("\n\n---\n\n{doc}"));
+                        }
+                    }
+                }
                 return Some(json!({
                     "contents": {
                         "kind": "markdown",
-                        "value": format!("{header}\n\n**Live (`jixd`):** {preview}")
+                        "value": md
                     }
                 }));
             }
@@ -5854,32 +7215,137 @@ fn compute_hover_with_cache(
         }));
     }
 
-    // 5. Local binding (with alias target, local lambda signature, and optional live `jixd` preview)
+    // 5. Rich static hover (cross-file imports, local attrset members, lexically-scoped bindings,
+    //    lambda parameters, `#` doc comments, inferred types, RHS snippets, and live `jixd` preview)
     if let Ok(ast) = parse(text) {
+        let scopes = analyze_scopes(&ast, text);
+
+        // 5a. Static local attrset member or cross-file `import ./rel.nix` member hover
+        if let Some(target) =
+            find_static_attr_target_at(uri, &ast, text, off, &scopes, open_docs)
+        {
+            return Some(json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": format_static_attr_target_hover(&target)
+                }
+            }));
+        }
+
+        // 5b. Lexically-scoped local binding or lambda parameter
+        if let Some(occ) = scopes.find_occurrence_at(off) {
+            let sym = &scopes.symbols[occ.symbol_id];
+            let (bl, _) = offset_to_line_col(text, sym.decl_span.start as usize);
+            let mut md = format!("`{}` — defined at line {}", sym.name, bl + 1);
+            if let Some(target) = aliases.get(&sym.name) {
+                let resolved = resolve_alias_chain(target, &aliases);
+                md.push_str(&format!(" *(alias for `{}`)*", resolved.join(".")));
+            } else {
+                let role = match sym.kind {
+                    LocalBindingKind::LambdaIdent => Some("lambda parameter"),
+                    LocalBindingKind::LambdaFormal => Some("pattern parameter"),
+                    LocalBindingKind::LambdaBind => Some("`@` argument set"),
+                    LocalBindingKind::RecAttr => Some("`rec` attribute"),
+                    LocalBindingKind::LetInherit { .. } | LocalBindingKind::RecInherit { .. } => {
+                        Some("inherited binding")
+                    }
+                    LocalBindingKind::LetAttr => None,
+                };
+                if let Some(r) = role {
+                    md.push_str(&format!(" *({r})*"));
+                }
+            }
+
+            let local_types = build_local_type_map(&ast, text);
+            if let Some(rhs_id) = sym.rhs_expr {
+                if let Some(ty) = infer_expr_type_hint(&ast, text, rhs_id, &local_types, 0) {
+                    md.push_str(&format!("\n\n**Type:** `{ty}`"));
+                }
+            } else if sym.kind == LocalBindingKind::LambdaFormal
+                && let Some(def_id) = find_formal_param_default(&ast, sym.decl_span)
+            {
+                if let Some(ty) = infer_expr_type_hint(&ast, text, def_id, &local_types, 0) {
+                    md.push_str(&format!("\n\n**Type:** `{ty}`"));
+                }
+                if let Some(def_snip) = format_nix_hover_snippet(ast.span(def_id).slice(text)) {
+                    md.push_str(&format!("\n\n**Default:**\n```nix\n{def_snip}\n```"));
+                }
+            }
+
+            if let Some(doc) = extract_doc_comment_above(text, sym.decl_span.start as usize) {
+                md.push_str(&format!("\n\n{doc}"));
+            }
+
+            if let Some(formals) = extract_local_lambda_formals(text, &sym.name)
+                && matches!(sym.kind, LocalBindingKind::LetAttr | LocalBindingKind::RecAttr)
+            {
+                let sig: Vec<String> = formals
+                    .iter()
+                    .map(|(n, opt)| {
+                        if *opt {
+                            format!("{n} ? ...")
+                        } else {
+                            n.clone()
+                        }
+                    })
+                    .collect();
+                md.push_str(&format!("\n\n```nix\n{{ {} }}: ...\n```", sig.join(", ")));
+            } else if let Some(rhs_id) = sym.rhs_expr
+                && let Some(snippet) = format_nix_hover_snippet(ast.span(rhs_id).slice(text))
+            {
+                md.push_str(&format!("\n\n```nix\n{snippet}\n```"));
+            }
+
+            if matches!(sym.kind, LocalBindingKind::LetAttr | LocalBindingKind::RecAttr)
+                && let Some(rhs_expr) = find_binding_rhs_expr(&ast, text, &sym.name)
+                && let Some(preview) = try_jixd_eval_preview_cached(cache, uri, &rhs_expr, 1000)
+            {
+                md.push_str(&format!("\n\n**Live (`jixd`):** {preview}"));
+            }
+            return Some(json!({
+                "contents": { "kind": "markdown", "value": md }
+            }));
+        }
+
+        // 5b2. Enclosing `with <env>;` scope resolution (static local/imported attrsets,
+        //      `with builtins;`, and live `jixd` preview + RFC 145 docblocks).
+        if dotted == Some(word)
+            && let Some(with_hover) = extras::compute_with_hover(
+                cache,
+                uri,
+                &ast,
+                text,
+                off,
+                word,
+                &scopes,
+                open_docs,
+                &top_params,
+                &aliases,
+                flake_ref.as_deref(),
+                &lsp_config,
+                file_path.as_deref(),
+            )
+        {
+            return Some(with_hover);
+        }
+
+        // 5c. Non-rec attribute key under cursor (e.g. hovering `foo` in `{ foo = 1; }`)
         for (name, span) in collect_bindings(&ast, text) {
             if name == word {
                 let (bl, _) = offset_to_line_col(text, span.start as usize);
                 let mut md = format!("`{name}` — defined at line {}", bl + 1);
-                if let Some(target) = aliases.get(&name) {
-                    let resolved = resolve_alias_chain(target, &aliases);
-                    md.push_str(&format!(" *(alias for `{}`)*", resolved.join(".")));
-                } else if let Some(formals) = extract_local_lambda_formals(text, &name) {
-                    let sig: Vec<String> = formals
-                        .iter()
-                        .map(|(n, opt)| {
-                            if *opt {
-                                format!("{n} ? ...")
-                            } else {
-                                n.clone()
-                            }
-                        })
-                        .collect();
-                    md.push_str(&format!("\n\n```nix\n{{ {} }}: ...\n```", sig.join(", ")));
+                if let Some(doc) = extract_doc_comment_above(text, span.start as usize) {
+                    md.push_str(&format!("\n\n{doc}"));
                 }
-                if let Some(rhs_expr) = find_binding_rhs_expr(&ast, text, &name)
-                    && let Some(preview) = try_jixd_eval_preview_cached(cache, uri, &rhs_expr, 1000)
-                {
-                    md.push_str(&format!("\n\n**Live (`jixd`):** {preview}"));
+                if let Some(rhs_expr) = find_binding_rhs_expr(&ast, text, &name) {
+                    if let Some(snippet) = format_nix_hover_snippet(&rhs_expr) {
+                        md.push_str(&format!("\n\n```nix\n{snippet}\n```"));
+                    }
+                    if let Some(preview) =
+                        try_jixd_eval_preview_cached(cache, uri, &rhs_expr, 1000)
+                    {
+                        md.push_str(&format!("\n\n**Live (`jixd`):** {preview}"));
+                    }
                 }
                 return Some(json!({
                     "contents": { "kind": "markdown", "value": md }
@@ -6256,13 +7722,25 @@ fn compute_flake_input_definition(
 #[cfg(test)]
 fn compute_definition(uri: &str, text: &str, line: usize, col: usize) -> Option<Json> {
     let mut cache = JixdEvalCache::with_default_ttl();
-    compute_definition_with_cache(&mut cache, uri, &[], text, line, col)
+    compute_definition_with_docs(
+        &mut cache,
+        uri,
+        &[],
+        &extras::LspRuntimeSettings::default(),
+        &HashMap::new(),
+        text,
+        line,
+        col,
+    )
 }
 
-fn compute_definition_with_cache(
+#[allow(clippy::too_many_arguments)]
+fn compute_definition_with_docs(
     cache: &mut JixdEvalCache,
     uri: &str,
     workspace_roots: &[PathBuf],
+    runtime_settings: &extras::LspRuntimeSettings,
+    open_docs: &HashMap<String, String>,
     text: &str,
     line: usize,
     col: usize,
@@ -6301,26 +7779,42 @@ fn compute_definition_with_cache(
     let dotted = dotted_expr_at(text, off);
     let word = word_at(text, off);
 
-    // 3. Local binding jump-to-definition for bare (non-attr-selected) identifiers
-    //    (e.g. clicking `g` in `g.http.build` jumps to `let g = ...;`, while clicking `build`
-    //    proceeds to live flake/`hex`/`pkgs` attribute go-to-definition first).
-    if let (Some(w), Some(ast_ref)) = (word, ast.as_ref())
-        && dotted == Some(w)
-    {
-        for (name, span) in collect_bindings(ast_ref, text) {
-            if name == w {
-                return Some(json!({
-                    "uri": uri,
-                    "range": span_to_range_json(text, span.start as usize, span.end as usize)
-                }));
-            }
+    // 3. Static local attrset member & cross-file `import ./rel.nix` attribute jump-to-definition
+    //    (e.g. `cfg.server.port`, `m.helper`, `(import ./lib.nix).helper`, `inherit (import ./lib.nix) helper;`)
+    let scopes = ast.as_ref().map(|a| analyze_scopes(a, text));
+    if let (Some(ast_ref), Some(scopes_ref)) = (ast.as_ref(), scopes.as_ref()) {
+        if let Some(target) =
+            find_static_attr_target_at(uri, ast_ref, text, off, scopes_ref, open_docs)
+        {
+            return Some(json!({
+                "uri": target.uri,
+                "range": span_to_range_json(
+                    &target.src,
+                    target.key_span.start as usize,
+                    target.key_span.end as usize
+                )
+            }));
+        }
+
+        // 4. Lexically-scoped local definition (`let`, `rec`, `inherit`, lambda parameters `{ pkgs, lib }:`)
+        //    for bare (non-attr-selected) identifiers.
+        if let Some(w) = word
+            && dotted == Some(w)
+            && let Some(occ) = scopes_ref.find_occurrence_at(off)
+        {
+            let decl_span = scopes_ref.symbols[occ.symbol_id].decl_span;
+            return Some(json!({
+                "uri": uri,
+                "range": span_to_range_json(text, decl_span.start as usize, decl_span.end as usize)
+            }));
         }
     }
 
-    // 4. Live Go-to-Definition for flake / `hex` / `pkgs` / `lib` / aliased attributes via `jixd`
+    // 5. Live Go-to-Definition for flake / `hex` / `pkgs` / `lib` / aliased attributes via `jixd`
     //    (`builtins.unsafeGetAttrPos` / `meta.position` — jumps directly even into `/nix/store/...-source/`).
     let file_path = uri_to_path(uri);
-    let (lsp_config, config_dir) = load_lsp_config(file_path.as_deref(), workspace_roots);
+    let (file_cfg, config_dir) = load_lsp_config(file_path.as_deref(), workspace_roots);
+    let lsp_config = extras::merge_lsp_config(file_cfg, runtime_settings);
     let flake_ref = discover_flake_ref(
         file_path.as_deref(),
         workspace_roots,
@@ -6354,7 +7848,29 @@ fn compute_definition_with_cache(
         }
     }
 
-    // 5. Live Go-to-Definition for NixOS / Home-Manager option declarations via `jixd`
+    // 5b. Enclosing `with <env>;` go-to-definition (static local/imported attrsets & live `jixd`)
+    if let (Some(w), Some(ast_ref), Some(scopes_ref)) = (word, ast.as_ref(), scopes.as_ref())
+        && dotted == Some(w)
+        && let Some(loc) = extras::compute_with_definition(
+            cache,
+            uri,
+            ast_ref,
+            text,
+            off,
+            w,
+            scopes_ref,
+            open_docs,
+            &top_params,
+            &aliases,
+            flake_ref.as_deref(),
+            &lsp_config,
+            file_path.as_deref(),
+        )
+    {
+        return Some(loc);
+    }
+
+    // 6. Live Go-to-Definition for NixOS / Home-Manager option declarations via `jixd`
     if is_module_document(&top_params)
         && let Some(fref) = flake_ref.as_deref()
         && let Some((opt_segs, prefer_home)) = extract_module_option_path_for_hover(text, off)
@@ -6369,7 +7885,7 @@ fn compute_definition_with_cache(
         }
     }
 
-    // 6. Fallback local binding lookup
+    // 7. Fallback local binding lookup
     let w = word?;
     let ast_ref = ast.as_ref()?;
     for (name, span) in collect_bindings(ast_ref, text) {
@@ -6430,6 +7946,7 @@ enum LocalBindingKind {
 struct LocalSymbol {
     name: String,
     kind: LocalBindingKind,
+    decl_span: Span,
     rhs_expr: Option<ExprId>,
 }
 
@@ -6471,6 +7988,7 @@ impl ScopeAnalysis {
         self.symbols.push(LocalSymbol {
             name,
             kind,
+            decl_span,
             rhs_expr,
         });
         self.occurrences.push(SymbolOccurrence {
@@ -8334,16 +9852,18 @@ where
     hints
 }
 
-fn compute_inlay_hints_for_doc(
+fn compute_inlay_hints_for_doc_with_settings(
     cache: &mut JixdEvalCache,
     uri: &str,
     workspace_roots: &[PathBuf],
+    runtime_settings: &extras::LspRuntimeSettings,
     text: &str,
     req_start: usize,
     req_end: usize,
 ) -> Vec<Json> {
     let file_path = uri_to_path(uri);
-    let (lsp_config, config_dir) = load_lsp_config(file_path.as_deref(), workspace_roots);
+    let (file_cfg, config_dir) = load_lsp_config(file_path.as_deref(), workspace_roots);
+    let lsp_config = extras::merge_lsp_config(file_cfg, runtime_settings);
     let flake_ref = discover_flake_ref(
         file_path.as_deref(),
         workspace_roots,
@@ -8365,7 +9885,11 @@ fn compute_inlay_hints_for_doc(
         try_jixd_eval_preview_cached(cache, uri, &target_expr, JIXD_INLAY_TIMEOUT_MS)
     };
 
-    compute_inlay_hints_with_preview_fn(text, req_start, req_end, &mut preview_fn)
+    let mut hints = compute_inlay_hints_with_preview_fn(text, req_start, req_end, &mut preview_fn);
+    hints.extend(extras::compute_flake_lock_inlay_hints(
+        uri, text, req_start, req_end,
+    ));
+    hints
 }
 
 // --- Semantic Highlighting (`textDocument/semanticTokens/full`) ---
@@ -11892,5 +13416,240 @@ m.foo + direct + foo + other + (shadow { foo = 1; })
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initialize_advertises_workspace_folders_capability() {
+        let frame = |v: Json| -> Vec<u8> {
+            let s = serde_json::to_string(&v).unwrap();
+            format!("Content-Length: {}\r\n\r\n{}", s.len(), s).into_bytes()
+        };
+        let mut input = Vec::new();
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        })));
+        input.extend(frame(json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown" })));
+        input.extend(frame(json!({ "jsonrpc": "2.0", "method": "exit" })));
+
+        let mut reader = io::Cursor::new(input);
+        let mut output = Vec::new();
+        assert_eq!(run_lsp_io(&mut reader, &mut output), ExitCode::SUCCESS);
+
+        let mut out_reader = io::Cursor::new(output);
+        let init_resp = read_rpc_message(&mut out_reader).unwrap();
+        assert_eq!(
+            init_resp
+                .pointer("/result/capabilities/workspace/workspaceFolders/supported")
+                .and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            init_resp
+                .pointer("/result/capabilities/workspace/workspaceFolders/changeNotifications")
+                .and_then(Json::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn static_checks_report_duplicate_attrs_and_missing_relative_paths() {
+        let dir = std::env::temp_dir().join(format!("jix-lsp-static-chk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("exists.nix"), "{ }\n").unwrap();
+        let main_path = dir.join("main.nix");
+        let main_uri = path_to_uri(&main_path);
+
+        // 1. Valid dotted sibling paths must NOT trigger `duplicate-attr`; exact duplicates MUST.
+        let src = r#"{
+  a.b = 1;
+  a.c = 2;
+  dup = 1;
+  dup = 2;
+  good = import ./exists.nix;
+  bad = import ./missing.nix;
+}
+"#;
+        let mut cache = JixdEvalCache::with_default_ttl();
+        let diags = collect_diagnostics_for_doc(&mut cache, &main_uri, &[dir.clone()], src);
+        let codes: Vec<&str> = diags
+            .iter()
+            .filter_map(|d| d.get("code").and_then(Json::as_str))
+            .collect();
+        assert!(codes.contains(&"duplicate-attr"), "diags: {diags:#?}");
+        assert!(codes.contains(&"missing-path"), "diags: {diags:#?}");
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "duplicate-attr").count(),
+            1,
+            "dotted sibling keys `a.b` and `a.c` must not be flagged: {diags:#?}"
+        );
+        assert_eq!(
+            codes.iter().filter(|&&c| c == "missing-path").count(),
+            1,
+            "existing `./exists.nix` must not be flagged: {diags:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rich_static_hover_and_scoped_cross_file_definition_work_without_daemon() {
+        let dir = std::env::temp_dir().join(format!("jix-lsp-hover-def-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lib_path = dir.join("lib.nix");
+        let app_path = dir.join("app.nix");
+        let lib_src = r#"{
+  # Compute a port offset
+  mkPort = base: base + 80;
+}
+"#;
+        let app_src = r#"{ pkgs, port ? 8080, ... }:
+let
+  # Primary server configuration
+  cfg = {
+    server.port = port;
+  };
+  helper = import ./lib.nix;
+  shadow = let port = 9090; in port;
+  inherit (import ./lib.nix) mkPort;
+in
+{
+  p = cfg.server.port;
+  m = helper.mkPort 10;
+  s = shadow;
+  k = mkPort 1;
+  inherit pkgs;
+}
+"#;
+        std::fs::write(&lib_path, lib_src).unwrap();
+        std::fs::write(&app_path, app_src).unwrap();
+
+        let lib_uri = path_to_uri(&lib_path);
+        let app_uri = path_to_uri(&app_path);
+
+        // 1. Hover on `cfg` shows doc comment, inferred type `AttrSet`, and snippet
+        let h_cfg = compute_hover(&app_uri, app_src, 11, 7).unwrap();
+        let h_cfg_md = h_cfg.pointer("/contents/value").and_then(Json::as_str).unwrap();
+        assert!(h_cfg_md.contains("Primary server configuration"), "got:\n{h_cfg_md}");
+        assert!(h_cfg_md.contains("**Type:** `AttrSet`"), "got:\n{h_cfg_md}");
+
+        // 2. Hover on pattern formal parameter `port` shows default `8080` and inferred `Int`
+        let h_port = compute_hover(&app_uri, app_src, 4, 20).unwrap();
+        let h_port_md = h_port.pointer("/contents/value").and_then(Json::as_str).unwrap();
+        assert!(h_port_md.contains("pattern parameter"), "got:\n{h_port_md}");
+        assert!(h_port_md.contains("**Type:** `Int`"), "got:\n{h_port_md}");
+        assert!(h_port_md.contains("8080"), "got:\n{h_port_md}");
+
+        // 3. Hover on cross-file `helper.mkPort` shows `lib.nix`, doc comment, and lambda type
+        let h_xfile = compute_hover(&app_uri, app_src, 12, 15).unwrap();
+        let h_xfile_md = h_xfile.pointer("/contents/value").and_then(Json::as_str).unwrap();
+        assert!(h_xfile_md.contains("lib.nix"), "got:\n{h_xfile_md}");
+        assert!(h_xfile_md.contains("Compute a port offset"), "got:\n{h_xfile_md}");
+        assert!(h_xfile_md.contains("base -> Int"), "got:\n{h_xfile_md}");
+
+        // 4. Go-to-def on shadowed `port` (line 7, `in port`) jumps to inner `let port = 9090;` (line 7), NOT param (line 0)!
+        let def_shadow = compute_definition(&app_uri, app_src, 7, 33).unwrap();
+        assert_eq!(
+            def_shadow.pointer("/range/start/line").and_then(Json::as_u64),
+            Some(7),
+            "expected shadowed inner port on line 7: {def_shadow}"
+        );
+
+        // 5. Go-to-def on lambda param `pkgs` (line 15, `inherit pkgs;`) jumps to line 0 param!
+        let def_param = compute_definition(&app_uri, app_src, 15, 12).unwrap();
+        assert_eq!(
+            def_param.pointer("/range/start/line").and_then(Json::as_u64),
+            Some(0),
+            "expected lambda param `pkgs` on line 0: {def_param}"
+        );
+
+        // 6. Go-to-def on local nested attr `cfg.server.port` (line 11) jumps to `server.port` on line 4!
+        let def_nested = compute_definition(&app_uri, app_src, 11, 19).unwrap();
+        assert_eq!(
+            def_nested.get("uri").and_then(Json::as_str),
+            Some(app_uri.as_str())
+        );
+        assert_eq!(
+            def_nested.pointer("/range/start/line").and_then(Json::as_u64),
+            Some(4),
+            "expected `server.port` on line 4: {def_nested}"
+        );
+
+        // 7. Go-to-def on cross-file `helper.mkPort` (line 12) jumps to `mkPort` in `lib.nix` line 2!
+        let def_xfile = compute_definition(&app_uri, app_src, 12, 15).unwrap();
+        assert_eq!(
+            def_xfile.get("uri").and_then(Json::as_str),
+            Some(lib_uri.as_str())
+        );
+        assert_eq!(
+            def_xfile.pointer("/range/start/line").and_then(Json::as_u64),
+            Some(2),
+            "expected `mkPort` on line 2 of lib.nix: {def_xfile}"
+        );
+
+        // 8. Go-to-def on `inherit (import ./lib.nix) mkPort;` (line 8) jumps to `mkPort` in `lib.nix` line 2!
+        let def_inherit = compute_definition(&app_uri, app_src, 8, 31).unwrap();
+        assert_eq!(
+            def_inherit.get("uri").and_then(Json::as_str),
+            Some(lib_uri.as_str())
+        );
+        assert_eq!(
+            def_inherit.pointer("/range/start/line").and_then(Json::as_u64),
+            Some(2),
+            "expected `mkPort` on line 2 of lib.nix: {def_inherit}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jixd_unavailable_is_not_negative_cached_and_auto_daemon_flag_parses() {
+        let mut cache = JixdEvalCache::new(Duration::from_secs(15));
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        // 1. Transient `Unavailable` (e.g. daemon booting/warming) must NOT poison the cache!
+        let r1 = cache.get_or_eval_outcome_at("pkgs.hello", t0, || {
+            calls += 1;
+            JixdQueryOutcome::Unavailable
+        });
+        assert_eq!(r1, None);
+        assert_eq!(cache.len(), 0);
+
+        // 2. Immediately retrying once daemon is warm succeeds!
+        let r2 = cache.get_or_eval_outcome_at("pkgs.hello", t0 + Duration::from_millis(200), || {
+            calls += 1;
+            JixdQueryOutcome::Value("derivation `hello`".to_owned())
+        });
+        assert_eq!(r2.as_deref(), Some("derivation `hello`"));
+        assert_eq!(calls, 2);
+        assert_eq!(cache.len(), 1);
+
+        // 3. Deterministic `EvalEmpty` IS negative-cached within TTL.
+        let r3 = cache.get_or_eval_outcome_at("broken", t0, || {
+            calls += 1;
+            JixdQueryOutcome::EvalEmpty
+        });
+        assert_eq!(r3, None);
+        let r4 = cache.get_or_eval_outcome_at("broken", t0 + Duration::from_secs(2), || {
+            calls += 1;
+            JixdQueryOutcome::Value("should-not-run".to_owned())
+        });
+        assert_eq!(r4, None);
+        assert_eq!(calls, 3);
+
+        // 4. `JIX_LSP_NO_DAEMON` opt-out parsing
+        assert!(lsp_auto_daemon_enabled_from_val(None));
+        assert!(lsp_auto_daemon_enabled_from_val(Some("")));
+        assert!(lsp_auto_daemon_enabled_from_val(Some("0")));
+        assert!(lsp_auto_daemon_enabled_from_val(Some("false")));
+        assert!(!lsp_auto_daemon_enabled_from_val(Some("1")));
+        assert!(!lsp_auto_daemon_enabled_from_val(Some("true")));
+        assert!(!lsp_auto_daemon_enabled_from_val(Some("YES")));
     }
 }
