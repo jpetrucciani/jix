@@ -4,6 +4,20 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-09
+
+### Fixed
+
+- **C/C++, CMake & Nix Wrapper Parity in `jix print-dev-env` / `direnv`** (`crates/jix-cli/src/devenv.rs`):
+  - Extracted Nix wrapper host-role activation variables (`NIX_CC_WRAPPER_TARGET_HOST_*`, `NIX_BINTOOLS_WRAPPER_TARGET_HOST_*`, `NIX_PKG_CONFIG_WRAPPER_TARGET_HOST_*`) from `nix-support/setup-hook` so wrapped `clang`/`gcc`/`ld`/`pkg-config` actively consume `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, and `PKG_CONFIG_PATH`, and exported `NIX_BINTOOLS` and `NIX_STORE=/nix/store` (enabling automatic Nix store `rpath` injection on direct `.so` links) while preferring `clang`/`clang++` or `gcc`/`g++` paths for `CC`/`CXX`.
+  - Exported full CMake search paths (`NIXPKGS_CMAKE_PREFIX_PATH`, `CMAKE_INCLUDE_PATH`, `CMAKE_LIBRARY_PATH`, `CMAKE_FRAMEWORK_PATH`, plus `-iframework` in `NIX_CFLAGS_COMPILE` and non-symlink `lib64/` support) so both config-mode (`GTest`, `nlohmann_json`, `absl`, `protobuf`, etc.) and module-mode (`FindOpenSSL`, `FindZLIB`, etc.) CMake packages resolve cleanly, while filtering `lib/` directories to actual library artifacts.
+  - Traversed `propagated-host-host-deps`, `propagated-target-target-deps` (e.g. `clang-wrapper`'s `compiler-rt-libc-dev`), and `propagated-user-env-packages`, included `stdenv.cc` on `pkgs.mkShell` / `stdenv.mkDerivation` shells (when non-null, without pulling in `stdenv`'s `initialPath` `coreutils`), skipped leaking `mkShell`'s dummy `buildPhase`, and bumped `DEVENV_CACHE_KEY_PREFIX` to `jix-env:v4:`.
+
+### Changed
+
+- **Logo & VitePress Theme Refresh** (`docs/public/jix.svg`, `docs/.vitepress/theme/custom.css`, `README.md`):
+  - Updated the `jix` SVG logo, added the centered logo/links header to `README.md`, and refreshed the VitePress docs site palette to violet/indigo with gradient hero styling.
+
 ## [0.3.1] - 2026-12-09
 
 ### Added

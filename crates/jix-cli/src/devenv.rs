@@ -22,7 +22,7 @@ use jix_vm::{
 
 /// Versioned L2 cache key prefix for rendered dev-env scripts (bump whenever rendering/realization
 /// semantics change so stale entries from older `jix` versions automatically invalidate).
-pub const DEVENV_CACHE_KEY_PREFIX: &str = "jix-env:v3:";
+pub const DEVENV_CACHE_KEY_PREFIX: &str = "jix-env:v4:";
 
 /// Build a complete L2 cache key for a dev-env evaluation that distinguishes CLI overrides,
 /// `-p` packages, `-I` search paths, `--arg`/`--argstr`, `--impure`, and `NIX_PATH`.
@@ -122,6 +122,7 @@ const SKIP_ENV_KEYS: &[&str] = &[
     "args",
     "buildCommand",
     "buildInputs",
+    "buildPhase",
     "builder",
     "checkCollisionContents",
     "chosenOutputs",
@@ -399,9 +400,7 @@ fn extract_structured_attrs_env(
     }
 }
 
-/// Extract simple literal `export KEY=VAL` lines from a package's `nix-support/setup-hook`
-/// without executing stdenv-only shell helper functions (`addEnvHooks`, `addToSearchPath`, etc.).
-fn extract_safe_setup_hook_exports(hook_text: &str, exported_vars: &mut BTreeMap<String, String>) {
+fn is_allowed_setup_hook_var(key: &str) -> bool {
     const ALLOWED_HOOK_VARS: &[&str] = &[
         "JAVA_HOME",
         "SDKROOT",
@@ -416,6 +415,20 @@ fn extract_safe_setup_hook_exports(hook_text: &str, exported_vars: &mut BTreeMap
         "RUST_SRC_PATH",
         "GOROOT",
     ];
+    ALLOWED_HOOK_VARS.contains(&key)
+        || key.starts_with("NIX_CC_WRAPPER_TARGET_HOST_")
+        || key.starts_with("NIX_BINTOOLS_WRAPPER_TARGET_HOST_")
+        || key.starts_with("NIX_PKG_CONFIG_WRAPPER_TARGET_HOST_")
+}
+
+/// Extract simple literal `export KEY=VAL` lines from a package's `nix-support/setup-hook`
+/// without executing stdenv-only shell helper functions (`addEnvHooks`, `addToSearchPath`, etc.).
+///
+/// Crucially, this also extracts Nix wrapper role-activation exports
+/// (`NIX_CC_WRAPPER_TARGET_HOST_<salt>=1`, `NIX_BINTOOLS_WRAPPER_TARGET_HOST_<salt>=1`,
+/// `NIX_PKG_CONFIG_WRAPPER_TARGET_HOST_<salt>=1`) so wrapped `clang`/`gcc`/`ld`/`pkg-config`
+/// actually consume `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, and `PKG_CONFIG_PATH`.
+fn extract_safe_setup_hook_exports(hook_text: &str, exported_vars: &mut BTreeMap<String, String>) {
     for raw_line in hook_text.lines() {
         let line = raw_line.trim();
         let Some(rest) = line.strip_prefix("export ") else {
@@ -426,7 +439,7 @@ fn extract_safe_setup_hook_exports(hook_text: &str, exported_vars: &mut BTreeMap
             continue;
         };
         let key = k.trim();
-        if !ALLOWED_HOOK_VARS.contains(&key) || !is_valid_shell_ident(key) {
+        if !is_allowed_setup_hook_var(key) || !is_valid_shell_ident(key) {
             continue;
         }
         let val = v.trim().trim_end_matches(';').trim();
@@ -472,14 +485,39 @@ fn collect_watched_local_files(vm: &Vm) -> Vec<String> {
     files
 }
 
+/// Match Nixpkgs `binutils-wrapper` `bintoolsWrapper_addLDVars`: only treat a `lib/` directory
+/// as a linker/CMake library directory when it actually contains library artifacts (skipping
+/// `lib/cmake`, `lib/pkgconfig`, `lib/python3.*`, etc. that bloat `NIX_LDFLAGS`).
+fn dir_has_library_files(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("lib")
+            || s.ends_with(".a")
+            || s.ends_with(".so")
+            || s.contains(".so.")
+            || s.ends_with(".dylib")
+            || s.ends_with(".tbd")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 struct DevSearchPaths {
     bin_dirs: Vec<PathBuf>,
     pkg_config_dirs: Vec<PathBuf>,
     python_dirs: Vec<PathBuf>,
     include_dirs: Vec<PathBuf>,
+    framework_dirs: Vec<PathBuf>,
     lib_dirs: Vec<PathBuf>,
     cmake_prefix_dirs: Vec<PathBuf>,
+    nixpkgs_cmake_prefix_dirs: Vec<PathBuf>,
     xdg_data_dirs: Vec<PathBuf>,
     aclocal_dirs: Vec<PathBuf>,
     man_dirs: Vec<PathBuf>,
@@ -507,14 +545,27 @@ impl DevSearchPaths {
         if !self.python_dirs.is_empty() {
             m.insert("PYTHONPATH".to_owned(), join_colon(&self.python_dirs));
         }
+        if !self.include_dirs.is_empty() || !self.framework_dirs.is_empty() {
+            let mut flags = Vec::with_capacity(self.include_dirs.len() + self.framework_dirs.len());
+            for p in &self.include_dirs {
+                flags.push(format!("-isystem {}", p.display()));
+            }
+            for p in &self.framework_dirs {
+                flags.push(format!("-iframework {}", p.display()));
+            }
+            m.insert("NIX_CFLAGS_COMPILE".to_owned(), flags.join(" "));
+        }
         if !self.include_dirs.is_empty() {
-            let flags = self
-                .include_dirs
-                .iter()
-                .map(|p| format!("-isystem {}", p.display()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            m.insert("NIX_CFLAGS_COMPILE".to_owned(), flags);
+            m.insert(
+                "CMAKE_INCLUDE_PATH".to_owned(),
+                join_colon(&self.include_dirs),
+            );
+        }
+        if !self.framework_dirs.is_empty() {
+            m.insert(
+                "CMAKE_FRAMEWORK_PATH".to_owned(),
+                join_colon(&self.framework_dirs),
+            );
         }
         if !self.lib_dirs.is_empty() {
             let flags = self
@@ -524,11 +575,18 @@ impl DevSearchPaths {
                 .collect::<Vec<_>>()
                 .join(" ");
             m.insert("NIX_LDFLAGS".to_owned(), flags);
+            m.insert("CMAKE_LIBRARY_PATH".to_owned(), join_colon(&self.lib_dirs));
         }
         if !self.cmake_prefix_dirs.is_empty() {
             m.insert(
                 "CMAKE_PREFIX_PATH".to_owned(),
                 join_colon(&self.cmake_prefix_dirs),
+            );
+        }
+        if !self.nixpkgs_cmake_prefix_dirs.is_empty() {
+            m.insert(
+                "NIXPKGS_CMAKE_PREFIX_PATH".to_owned(),
+                join_colon(&self.nixpkgs_cmake_prefix_dirs),
             );
         }
         if !self.xdg_data_dirs.is_empty() {
@@ -842,6 +900,39 @@ pub fn compute_dev_env_in_vm(
             }
         }
 
+        // For `pkgs.mkShell` / `stdenv.mkDerivation` (not `mkShellNoCC` or `buildEnv`, where
+        // `stdenv.cc == null`), include `stdenv.cc` after user-declared inputs so an explicit
+        // compiler in `packages`/`buildInputs` always takes precedence, without pulling in
+        // `stdenv`'s `initialPath` (`coreutils`, `gnugrep`, etc.).
+        let stdenv_sym = vm.interner.intern("stdenv");
+        let stdenv_val = vm.heap.attrset_get(aid, stdenv_sym).or_else(|| {
+            let da_sym = vm.interner.intern("drvAttrs");
+            vm.heap
+                .attrset_get(aid, da_sym)
+                .and_then(|dav| vm.force(dav).ok())
+                .and_then(|dav| dav.as_attrset())
+                .and_then(|daid| vm.heap.attrset_get(daid, stdenv_sym))
+        });
+        if let Some(sv) = stdenv_val
+            && let Ok(sv) = vm.force(sv)
+            && let Some(said) = sv.as_attrset()
+        {
+            let cc_sym = vm.interner.intern("cc");
+            if let Some(ccv) = vm.heap.attrset_get(said, cc_sym)
+                && let Ok(ccv) = vm.force(ccv)
+                && ccv.as_attrset().is_some()
+            {
+                let _ = collect_drvs_from_value(
+                    vm,
+                    ccv,
+                    true,
+                    &mut input_drvs_to_realize,
+                    &extract_drv_fn,
+                    0,
+                );
+            }
+        }
+
         // Check `shellHook` (and realize any string-context deps like `${pkgs.busybox}/bin/tr` or `${_UV_SITE}`!)
         let hook_sym = vm.interner.intern("shellHook");
         if let Some(hv) = vm.heap.attrset_get(aid, hook_sym) {
@@ -1100,16 +1191,52 @@ pub fn compute_dev_env_in_vm(
             }
         }
         let inc = root.join("include");
-        if inc.exists() && !search.include_dirs.contains(&inc) {
-            search.include_dirs.push(inc);
+        if inc.exists() {
+            if !search.include_dirs.contains(&inc) {
+                search.include_dirs.push(inc);
+            }
+            if !search.nixpkgs_cmake_prefix_dirs.contains(&root) {
+                search.nixpkgs_cmake_prefix_dirs.push(root.clone());
+            }
+        }
+        let frameworks = root.join("Library/Frameworks");
+        if frameworks.exists() {
+            if !search.framework_dirs.contains(&frameworks) {
+                search.framework_dirs.push(frameworks);
+            }
+            if !search.nixpkgs_cmake_prefix_dirs.contains(&root) {
+                search.nixpkgs_cmake_prefix_dirs.push(root.clone());
+            }
+        }
+        let lib64 = root.join("lib64");
+        if std::fs::symlink_metadata(&lib64).is_ok_and(|m| m.is_dir()) {
+            if !search.lib_dirs.contains(&lib64) {
+                search.lib_dirs.push(lib64.clone());
+            }
+            if lib64.join("cmake").exists() && !search.cmake_prefix_dirs.contains(&root) {
+                search.cmake_prefix_dirs.push(root.clone());
+            }
+            if !search.nixpkgs_cmake_prefix_dirs.contains(&root) {
+                search.nixpkgs_cmake_prefix_dirs.push(root.clone());
+            }
         }
         let lib = root.join("lib");
         if lib.exists() {
-            if !search.lib_dirs.contains(&lib) {
-                search.lib_dirs.push(lib.clone());
+            if dir_has_library_files(&lib) {
+                if !search.lib_dirs.contains(&lib) {
+                    search.lib_dirs.push(lib.clone());
+                }
+                if !search.nixpkgs_cmake_prefix_dirs.contains(&root) {
+                    search.nixpkgs_cmake_prefix_dirs.push(root.clone());
+                }
             }
-            if lib.join("cmake").exists() && !search.cmake_prefix_dirs.contains(&root) {
-                search.cmake_prefix_dirs.push(root.clone());
+            if lib.join("cmake").exists() {
+                if !search.cmake_prefix_dirs.contains(&root) {
+                    search.cmake_prefix_dirs.push(root.clone());
+                }
+                if !search.nixpkgs_cmake_prefix_dirs.contains(&root) {
+                    search.nixpkgs_cmake_prefix_dirs.push(root.clone());
+                }
             }
             let gi = lib.join("girepository-1.0");
             if gi.exists() && !search.gi_typelib_dirs.contains(&gi) {
@@ -1130,8 +1257,13 @@ pub fn compute_dev_env_in_vm(
         }
         let share = root.join("share");
         if share.exists() {
-            if share.join("cmake").exists() && !search.cmake_prefix_dirs.contains(&root) {
-                search.cmake_prefix_dirs.push(root.clone());
+            if share.join("cmake").exists() {
+                if !search.cmake_prefix_dirs.contains(&root) {
+                    search.cmake_prefix_dirs.push(root.clone());
+                }
+                if !search.nixpkgs_cmake_prefix_dirs.contains(&root) {
+                    search.nixpkgs_cmake_prefix_dirs.push(root.clone());
+                }
             }
             let aclocal = share.join("aclocal");
             if aclocal.exists() && !search.aclocal_dirs.contains(&aclocal) {
@@ -1158,23 +1290,42 @@ pub fn compute_dev_env_in_vm(
             }
         }
 
-        // Detect cc-wrapper (`stdenv.cc`), JDK (`JAVA_HOME`), macOS SDK (`SDKROOT`), and safe `setup-hook` exports
+        // Detect cc-wrapper (`stdenv.cc`), binutils-wrapper, JDK (`JAVA_HOME`), macOS SDK (`SDKROOT`),
+        // and safe `setup-hook` exports
         if root.join("nix-support/orig-cc").exists() {
             exported_vars
                 .entry("NIX_CC".to_owned())
                 .or_insert_with(|| sp.clone());
-            let cc_bin = root.join("bin/cc");
-            if cc_bin.exists() {
-                exported_vars
-                    .entry("CC".to_owned())
-                    .or_insert_with(|| cc_bin.to_string_lossy().into_owned());
+            exported_vars
+                .entry("NIX_STORE".to_owned())
+                .or_insert_with(|| "/nix/store".to_owned());
+            for (cand_cc, cand_cxx) in [
+                ("bin/clang", "bin/clang++"),
+                ("bin/gcc", "bin/g++"),
+                ("bin/cc", "bin/c++"),
+            ] {
+                let cc_bin = root.join(cand_cc);
+                if cc_bin.exists() {
+                    exported_vars
+                        .entry("CC".to_owned())
+                        .or_insert_with(|| cc_bin.to_string_lossy().into_owned());
+                    let cxx_bin = root.join(cand_cxx);
+                    if cxx_bin.exists() {
+                        exported_vars
+                            .entry("CXX".to_owned())
+                            .or_insert_with(|| cxx_bin.to_string_lossy().into_owned());
+                    }
+                    break;
+                }
             }
-            let cxx_bin = root.join("bin/c++");
-            if cxx_bin.exists() {
-                exported_vars
-                    .entry("CXX".to_owned())
-                    .or_insert_with(|| cxx_bin.to_string_lossy().into_owned());
-            }
+        }
+        if root.join("nix-support/orig-bintools").exists() {
+            exported_vars
+                .entry("NIX_BINTOOLS".to_owned())
+                .or_insert_with(|| sp.clone());
+            exported_vars
+                .entry("NIX_STORE".to_owned())
+                .or_insert_with(|| "/nix/store".to_owned());
         }
         if root.join("lib/openjdk").exists() {
             exported_vars
@@ -1202,6 +1353,9 @@ pub fn compute_dev_env_in_vm(
         for prop_file in &[
             "nix-support/propagated-build-inputs",
             "nix-support/propagated-native-build-inputs",
+            "nix-support/propagated-host-host-deps",
+            "nix-support/propagated-target-target-deps",
+            "nix-support/propagated-user-env-packages",
         ] {
             if let Ok(txt) = std::fs::read_to_string(root.join(prop_file)) {
                 for tok in txt.split_whitespace() {
@@ -1691,6 +1845,10 @@ fn render_bash_dev_env(
         "PKG_CONFIG_PATH",
         "PYTHONPATH",
         "CMAKE_PREFIX_PATH",
+        "NIXPKGS_CMAKE_PREFIX_PATH",
+        "CMAKE_INCLUDE_PATH",
+        "CMAKE_LIBRARY_PATH",
+        "CMAKE_FRAMEWORK_PATH",
         "XDG_DATA_DIRS",
         "ACLOCAL_PATH",
         "MANPATH",
@@ -2232,5 +2390,119 @@ mod tests {
         );
         assert_eq!(sanitize_manifest_name(".#ci"), "jix-dev-env-ci");
         assert_eq!(sanitize_manifest_name(".#"), "jix-dev-env");
+    }
+
+    #[test]
+    fn wrapper_role_exports_and_cmake_search_paths_are_rendered() {
+        let mut exported = BTreeMap::new();
+        let hook = r#"
+function getTargetRoleWrapper() {
+    case $targetOffset in
+        -1)
+            export NIX_CC_WRAPPER_TARGET_BUILD_x86_64_unknown_linux_gnu=1
+            export NIX_BINTOOLS_WRAPPER_TARGET_BUILD_x86_64_unknown_linux_gnu=1
+            ;;
+        0)
+            export NIX_CC_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu=1
+            export NIX_BINTOOLS_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu=1
+            export NIX_PKG_CONFIG_WRAPPER_TARGET_HOST_arm64_apple_darwin=1
+            ;;
+        1)
+            export NIX_CC_WRAPPER_TARGET_TARGET_x86_64_unknown_linux_gnu=1
+            ;;
+    esac
+}
+"#;
+        extract_safe_setup_hook_exports(hook, &mut exported);
+        assert_eq!(
+            exported
+                .get("NIX_CC_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            exported
+                .get("NIX_BINTOOLS_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            exported
+                .get("NIX_PKG_CONFIG_WRAPPER_TARGET_HOST_arm64_apple_darwin")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!exported.contains_key("NIX_CC_WRAPPER_TARGET_BUILD_x86_64_unknown_linux_gnu"));
+        assert!(!exported.contains_key("NIX_CC_WRAPPER_TARGET_TARGET_x86_64_unknown_linux_gnu"));
+
+        let mut sp = DevSearchPaths::default();
+        sp.include_dirs
+            .push(PathBuf::from("/nix/store/aaa-openssl/include"));
+        sp.lib_dirs
+            .push(PathBuf::from("/nix/store/aaa-openssl/lib"));
+        sp.framework_dirs
+            .push(PathBuf::from("/nix/store/bbb-sdk/Library/Frameworks"));
+        sp.nixpkgs_cmake_prefix_dirs
+            .push(PathBuf::from("/nix/store/aaa-openssl"));
+        sp.cmake_prefix_dirs
+            .push(PathBuf::from("/nix/store/ccc-gtest"));
+
+        let path_vars = sp.to_prepend_map();
+        assert_eq!(
+            path_vars.get("CMAKE_INCLUDE_PATH").map(String::as_str),
+            Some("/nix/store/aaa-openssl/include")
+        );
+        assert_eq!(
+            path_vars.get("CMAKE_LIBRARY_PATH").map(String::as_str),
+            Some("/nix/store/aaa-openssl/lib")
+        );
+        assert_eq!(
+            path_vars.get("CMAKE_FRAMEWORK_PATH").map(String::as_str),
+            Some("/nix/store/bbb-sdk/Library/Frameworks")
+        );
+        assert_eq!(
+            path_vars
+                .get("NIXPKGS_CMAKE_PREFIX_PATH")
+                .map(String::as_str),
+            Some("/nix/store/aaa-openssl")
+        );
+        assert_eq!(
+            path_vars.get("NIX_CFLAGS_COMPILE").map(String::as_str),
+            Some(
+                "-isystem /nix/store/aaa-openssl/include -iframework /nix/store/bbb-sdk/Library/Frameworks"
+            )
+        );
+        assert_eq!(
+            path_vars.get("NIX_LDFLAGS").map(String::as_str),
+            Some("-L/nix/store/aaa-openssl/lib")
+        );
+
+        let bash = render_bash_dev_env(&path_vars, &exported, &[], None);
+        assert!(bash.contains("export NIXPKGS_CMAKE_PREFIX_PATH='/nix/store/aaa-openssl'${NIXPKGS_CMAKE_PREFIX_PATH:+:$NIXPKGS_CMAKE_PREFIX_PATH}"));
+        assert!(bash.contains("export CMAKE_INCLUDE_PATH='/nix/store/aaa-openssl/include'${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"));
+        assert!(bash.contains("export CMAKE_LIBRARY_PATH='/nix/store/aaa-openssl/lib'${CMAKE_LIBRARY_PATH:+:$CMAKE_LIBRARY_PATH}"));
+        assert!(bash.contains("export CMAKE_FRAMEWORK_PATH='/nix/store/bbb-sdk/Library/Frameworks'${CMAKE_FRAMEWORK_PATH:+:$CMAKE_FRAMEWORK_PATH}"));
+        assert!(bash.contains("export NIX_CC_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu='1'"));
+        assert!(
+            bash.contains("export NIX_BINTOOLS_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu='1'")
+        );
+    }
+
+    #[test]
+    fn dir_has_library_files_filters_non_library_dirs() {
+        let base = std::env::temp_dir().join(format!("jix-libdir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let py_only = base.join("py_only/lib");
+        std::fs::create_dir_all(py_only.join("python3.11")).unwrap();
+        std::fs::create_dir_all(py_only.join("pkgconfig")).unwrap();
+        std::fs::create_dir_all(py_only.join("cmake")).unwrap();
+        assert!(!dir_has_library_files(&py_only));
+
+        let with_lib = base.join("openssl/lib");
+        std::fs::create_dir_all(&with_lib).unwrap();
+        std::fs::write(with_lib.join("libcrypto.so.3"), b"").unwrap();
+        assert!(dir_has_library_files(&with_lib));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

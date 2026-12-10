@@ -1,15 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="-121 -121 242 242">
   <defs>
-    <linearGradient id="jix-bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#134e4a"/>
+    <linearGradient id="g-hi" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#9D7BFF"/>
+      <stop offset="100%" stop-color="#C4B5FD"/>
     </linearGradient>
-    <linearGradient id="jix-accent" x1="28" y1="20" x2="100" y2="108" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#5de4c7"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
+    <linearGradient id="g-hi-br" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C4B5FD"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
     </linearGradient>
+    <linearGradient id="g-mid" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="g-hook" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#A78BFA"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="g-sh" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#5B21B6"/>
+    </linearGradient>
+    <linearGradient id="g-deep" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6D28D9"/>
+      <stop offset="100%" stop-color="#4C1D95"/>
+    </linearGradient>
+    <g id="j-arm">
+      <polygon points="34.00,7.51 34.00,89.20 0.00,108.83 -34.00,89.20 -34.00,65.24 -16.00,54.85 -16.00,78.80 0.00,88.04 16.00,78.80 16.00,-2.89" fill="#7C3AED"/>
+      <polygon points="34.00,7.51 34.00,89.20 25.00,84.00 25.00,2.31" fill="url(#g-hi)"/>
+      <polygon points="25.00,2.31 25.00,84.00 16.00,78.80 16.00,-2.89" fill="url(#g-sh)"/>
+      <polygon points="34.00,89.20 0.00,108.83 0.00,98.43 25.00,84.00" fill="url(#g-hi-br)"/>
+      <polygon points="25.00,84.00 0.00,98.43 0.00,88.04 16.00,78.80" fill="url(#g-mid)"/>
+      <polygon points="0.00,108.83 -34.00,89.20 -25.00,84.00 0.00,98.43" fill="url(#g-deep)"/>
+      <polygon points="0.00,98.43 -25.00,84.00 -16.00,78.80 0.00,88.04" fill="url(#g-mid)"/>
+      <polygon points="-34.00,89.20 -34.00,65.24 -25.00,60.04 -25.00,84.00" fill="url(#g-hook)"/>
+      <polygon points="-25.00,84.00 -25.00,60.04 -16.00,54.85 -16.00,78.80" fill="url(#g-deep)"/>
+    </g>
   </defs>
-  <polygon points="64,6 114,35 114,93 64,122 14,93 14,35" fill="url(#jix-bg)" stroke="url(#jix-accent)" stroke-width="5" stroke-linejoin="round"/>
-  <path d="M64 24L88 38V66L64 80L40 66V38L64 24Z" stroke="#5de4c7" stroke-opacity="0.32" stroke-width="3" stroke-linejoin="round"/>
-  <path d="M72 24L44 68H63L56 104L84 60H65L72 24Z" fill="url(#jix-accent)"/>
+  <use href="#j-arm" xlink:href="#j-arm" transform="rotate(0)"/>
+  <use href="#j-arm" xlink:href="#j-arm" transform="rotate(60)"/>
+  <use href="#j-arm" xlink:href="#j-arm" transform="rotate(120)"/>
+  <use href="#j-arm" xlink:href="#j-arm" transform="rotate(180)"/>
+  <use href="#j-arm" xlink:href="#j-arm" transform="rotate(240)"/>
+  <use href="#j-arm" xlink:href="#j-arm" transform="rotate(300)"/>
 </svg>

@@ -1,10 +1,22 @@
-# jix
+<p align="center">
+  <img src="docs/public/jix.svg" alt="jix" width="140" />
+</p>
+
+<h1 align="center">jix</h1>
+
+<p align="center">
+  <a href="https://jix.gemologic.dev">Docs</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="docs/FEATURES.md">Features</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="docs/VERIFICATION.md">Verification</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
 A Nix evaluator, flake CLI, and dev-env tool written in Rust. `drvPath` and `outPath` match upstream Nix bit-for-bit, so it shares `/nix/store` and binary caches (`cache.nixos.org`, S3/R2, Cachix) with existing Nix installs.
 
 `jix` talks directly to your local or remote `nix-daemon` (`unix://`, `ssh-ng://`), enables `flakes` and `nix-command` by default, and includes an LSP, linter, binary-cache uploader, `direnv` integration, and store/GC TUI in a single binary.
-
-[Docs](https://jix.gemologic.dev) · [Install](#install) · [Benchmarks](#benchmarks) · [Features](docs/FEATURES.md) · [Architecture](docs/ARCHITECTURE.md) · [Verification](docs/VERIFICATION.md) · [Changelog](CHANGELOG.md)
 
 ## Overview
 
