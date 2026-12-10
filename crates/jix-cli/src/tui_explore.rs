@@ -86,6 +86,7 @@ pub fn detect_term_size() -> (usize, usize) {
             && let Ok(out) = std::process::Command::new("stty")
                 .arg("size")
                 .stdin(tty)
+                .stderr(std::process::Stdio::null())
                 .output()
             && out.status.success()
         {
@@ -141,16 +142,20 @@ pub(crate) mod raw_tty {
         }
 
         pub fn draw(&self, frame: &str) -> io::Result<()> {
-            let mut stdout = io::stdout();
-            stdout.write_all(b"\x1b[H\x1b[2J")?;
+            let mut buf = String::with_capacity(frame.len() + 256);
+            buf.push_str("\x1b[?2026h\x1b[H");
             let mut first = true;
             for line in frame.split('\n') {
                 if !first {
-                    stdout.write_all(b"\r\n")?;
+                    buf.push_str("\r\n");
                 }
                 first = false;
-                stdout.write_all(line.as_bytes())?;
+                buf.push_str("\x1b[2K");
+                buf.push_str(line);
             }
+            buf.push_str("\x1b[J\x1b[?2026l");
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(buf.as_bytes())?;
             stdout.flush()
         }
 

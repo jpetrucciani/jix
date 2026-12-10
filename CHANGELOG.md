@@ -4,6 +4,21 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-10
+
+### Added
+
+- **Live Per-Host Build Progress in `jix fleet build` & `jix fleet apply`** (`crates/jix-vm/src/daemon.rs`, `crates/jix-vm/src/lib.rs`, `crates/jix-cli/src/fleet.rs`):
+  - Added `track_only` compact status tracking (`BuildProgressRenderer::format_compact_status`) and `build_derivation_with_store_progress` / `build_derivations_with_store_progress` so each host row streams live Nix daemon build activity (`connecting to ssh-ng://...` → `checking store...` → `uploading derivations (N drvs, M sources)...` → `[2/5 built · 8/10 fetched] building <pkg> [phase] · <log>`, plus `(+N)` when multiple derivations build in parallel, and `Already built "..."` when cached).
+
+### Fixed
+
+- **Zero-Flicker Synchronized Output & Cursor Stability Across Fleet, Build, Push, Flake Check & TUIs** (`crates/jix-vm/src/daemon.rs`, `crates/jix-cli/src/fleet.rs`, `crates/jix-cli/src/tui_explore.rs`, `crates/jix-cli/src/push.rs`, `crates/jix-cli/src/ci_jobs.rs`, `crates/jix-cli/src/deploy.rs`):
+  - Piped `ssh-ng://` child `stderr` into a bounded background ring buffer instead of `Stdio::inherit()`, eliminating stranded/duplicate spinner blocks when SSH connects while surfacing captured SSH stderr in handshake/I/O errors.
+  - Switched `FleetProgress`, `BuildProgressRenderer` (`jix build`), and `RawTerminal::draw` (all 10 interactive TUIs) to single atomic **Synchronized Output** (`\x1b[?2026h` … `\x1b[?2026l`) writes with per-line `\x1b[2K` and trailing `\x1b[J`, eliminating blank-frame jiggle and keypress flash.
+  - Cached terminal width in `FleetProgress` (refreshed at most every 2s instead of forking `stty` 8×/sec), added `/dev/tty` `stty size` fallback in `jix build`'s `detect_terminal_width()`, sanitized ANSI/newlines out of status strings, and clamped single-line progress bars in `jix push` and `jix flake check` using UTF-8-safe width truncation.
+  - Added `push::run_push_runtime_closure_quiet` and wired it into parallel `jix fleet apply` and `jix deploy` closure pushes so concurrent hosts never fight over `stderr`, and emitted `jix fleet apply` eval status before starting the active spinner so NixOS module `warning:` traces never collide with it.
+
 ## [0.3.2] - 2026-12-09
 
 ### Fixed

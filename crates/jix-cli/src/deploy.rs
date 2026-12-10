@@ -662,7 +662,7 @@ where
             thread_vm.config = cfg_snapshot.clone();
             thread_vm.pending_drvs = pending_snapshot.clone();
 
-            let push_res = push::run_push_runtime_closure(
+            let push_res = push::run_push_runtime_closure_quiet(
                 &thread_vm,
                 &h.drv_path,
                 &h.out_path,

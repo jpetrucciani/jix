@@ -449,6 +449,7 @@ struct CheckProgressState {
 struct CheckProgress {
     enabled: bool,
     is_tty: bool,
+    term_cols: usize,
     total: usize,
     started_at: Instant,
     state: Mutex<CheckProgressState>,
@@ -460,10 +461,16 @@ impl CheckProgress {
             && io::stderr().is_terminal()
             && std::env::var_os("NO_COLOR").is_none()
             && std::env::var("TERM").ok().as_deref() != Some("dumb");
+        let term_cols = if is_tty {
+            crate::tui_explore::detect_term_size().0
+        } else {
+            100
+        };
         let now = Instant::now();
         Self {
             enabled,
             is_tty,
+            term_cols,
             total,
             started_at: now,
             state: Mutex::new(CheckProgressState {
@@ -548,20 +555,19 @@ impl CheckProgress {
             .active
             .first()
             .map(|a| {
-                let short = if a.len() > 42 {
-                    format!("{}…", &a[..41])
-                } else {
-                    a.clone()
-                };
+                let short = crate::tui_explore::truncate_chars(a, 42);
                 format!(" · ⚙ {short}")
             })
             .unwrap_or_default();
-        let mut stderr = io::stderr().lock();
-        let _ = write!(
-            stderr,
-            "\r\x1b[2K{frame} jix flake check [{elapsed:.1}s] · {}/{} · ✓ {} · ✗ {}{cur}",
+        let raw_line = format!(
+            "{frame} jix flake check [{elapsed:.1}s] · {}/{} · ✓ {} · ✗ {}{cur}",
             st.done, self.total, st.passed, st.failed,
         );
+        let clamped =
+            crate::tui_explore::truncate_chars(&raw_line, self.term_cols.saturating_sub(2).max(32));
+        let payload = format!("\x1b[?2026h\r\x1b[2K{clamped}\x1b[?2026l");
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(payload.as_bytes());
         let _ = stderr.flush();
         st.tty_drawn = true;
     }

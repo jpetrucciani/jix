@@ -508,6 +508,44 @@ pub fn run_push_runtime_closure(
     to_store: &str,
     local_store_override: Option<&str>,
 ) -> Result<String, String> {
+    run_push_runtime_closure_inner(
+        vm,
+        root_drv,
+        out_path,
+        to_store,
+        local_store_override,
+        PushProgressMode::Auto,
+    )
+}
+
+/// Like [`run_push_runtime_closure`], but disables `PushProgressTracker` stderr output so
+/// callers with their own multi-host renderer (e.g. `jix fleet apply`) retain sole control
+/// of stderr.
+pub fn run_push_runtime_closure_quiet(
+    vm: &Vm,
+    root_drv: &str,
+    out_path: &str,
+    to_store: &str,
+    local_store_override: Option<&str>,
+) -> Result<String, String> {
+    run_push_runtime_closure_inner(
+        vm,
+        root_drv,
+        out_path,
+        to_store,
+        local_store_override,
+        PushProgressMode::None,
+    )
+}
+
+fn run_push_runtime_closure_inner(
+    vm: &Vm,
+    root_drv: &str,
+    out_path: &str,
+    to_store: &str,
+    local_store_override: Option<&str>,
+    progress: PushProgressMode,
+) -> Result<String, String> {
     let paths: Vec<String> = if let Ok(mut local) =
         NixDaemonClient::connect_configured(local_store_override, &vm.config)
         && let Ok(infos) = local.query_closure(out_path)
@@ -520,18 +558,9 @@ pub fn run_push_runtime_closure(
             .map(|(p, _)| p)
             .collect()
     };
-    push_store_paths(&paths, to_store, &vm.config)
-}
-
-/// Push an explicit list of local `/nix/store/...` paths to `to_store` (`ssh-ng://...`,
-/// `unix://...`, etc.), skipping paths already valid on the remote store.
-pub fn push_store_paths(
-    paths: &[String],
-    to_store: &str,
-    cfg: &JixConfig,
-) -> Result<String, String> {
-    let opts = PushOptions::for_daemon(to_store.to_owned(), true);
-    push_store_paths_with_options(paths, &opts, cfg)
+    let mut opts = PushOptions::for_daemon(to_store.to_owned(), true);
+    opts.progress = progress;
+    push_store_paths_with_options(&paths, &opts, &vm.config)
 }
 
 /// Dispatch store path pushing to Nix daemon, S3 binary cache, `file://` binary cache, or Cachix.
@@ -671,6 +700,7 @@ impl Drop for ActiveUploadGuard<'_> {
 
 struct PushProgressTracker {
     mode: ResolvedProgressMode,
+    term_cols: usize,
     to_display: String,
     total_paths: usize,
     skipped_unbuilt: usize,
@@ -686,9 +716,15 @@ impl PushProgressTracker {
         skipped_unbuilt: usize,
     ) -> Self {
         let resolved = resolve_progress_mode(mode);
+        let term_cols = if resolved == ResolvedProgressMode::Tty {
+            crate::tui_explore::detect_term_size().0
+        } else {
+            100
+        };
         let now = Instant::now();
         let tracker = Self {
             mode: resolved,
+            term_cols,
             to_display,
             total_paths,
             skipped_unbuilt,
@@ -716,6 +752,7 @@ impl PushProgressTracker {
         let now = Instant::now();
         let tracker = Self {
             mode: ResolvedProgressMode::Json,
+            term_cols: 100,
             to_display,
             total_paths,
             skipped_unbuilt,
@@ -1001,25 +1038,25 @@ impl PushProgressTracker {
             .iter()
             .max_by_key(|a| a.file_size)
             .map(|a| {
-                let short = if a.name.len() > 28 {
-                    format!("{}…", &a.name[..27])
-                } else {
-                    a.name.clone()
-                };
+                let short = crate::tui_explore::truncate_chars(&a.name, 28);
                 format!(" · ⚙ {short} ({})", format_bytes_human(a.file_size))
             })
             .unwrap_or_default();
 
-        let mut stderr = io::stderr().lock();
-        let _ = write!(
-            stderr,
-            "\r\x1b[2K{frame} jix push [{elapsed:.1}s] · {}/{} · ↑ {} ({}{speed_str}) · ✓ {} cached{largest_active}",
+        let raw_line = format!(
+            "{frame} jix push [{elapsed:.1}s] · {}/{} · ↑ {} ({}{speed_str}) · ✓ {} cached{largest_active}",
             st.checked,
             self.total_paths,
             st.uploaded,
             format_bytes_human(st.bytes_uploaded),
             st.already_present,
         );
+        // Reserve 2 cells so wide glyphs (`⚙`) never wrap onto a second line.
+        let clamped =
+            crate::tui_explore::truncate_chars(&raw_line, self.term_cols.saturating_sub(2).max(32));
+        let payload = format!("\x1b[?2026h\r\x1b[2K{clamped}\x1b[?2026l");
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(payload.as_bytes());
         let _ = stderr.flush();
         st.tty_drawn = true;
     }

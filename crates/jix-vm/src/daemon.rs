@@ -9,10 +9,11 @@
 //! `wopCollectGarbage (20)`, and `wopQueryPathInfo (26)`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::io::{BufReader, BufWriter, IsTerminal, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::config::JixConfig;
 use crate::nar::write_nar_filtered;
@@ -237,6 +238,7 @@ pub struct NixDaemonClient {
     reader: BufReader<Box<dyn Read>>,
     writer: BufWriter<Box<dyn Write>>,
     child: Option<Child>,
+    ssh_stderr: Option<Arc<Mutex<Vec<String>>>>,
     proto: u64,
     print_build_logs: bool,
     pub daemon_nix_version: String,
@@ -319,7 +321,7 @@ impl NixDaemonClient {
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|e| {
             format!("failed to spawn ssh for remote nix-daemon 'ssh-ng://{target}': {e}")
@@ -332,7 +334,30 @@ impl NixDaemonClient {
             .stdout
             .take()
             .ok_or_else(|| "failed to acquire ssh stdout".to_owned())?;
-        Self::from_streams(Box::new(stdout), Box::new(stdin), Some(child))
+        let ssh_stderr = Arc::new(Mutex::new(Vec::<String>::new()));
+        if let Some(err_pipe) = child.stderr.take() {
+            let buf = Arc::clone(&ssh_stderr);
+            std::thread::spawn(move || {
+                for line in BufReader::new(err_pipe).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut guard) = buf.lock() {
+                        if guard.len() >= 32 {
+                            guard.remove(0);
+                        }
+                        guard.push(trimmed.to_owned());
+                    }
+                }
+            });
+        }
+        Self::from_streams_with_ssh_stderr(
+            Box::new(stdout),
+            Box::new(stdin),
+            Some(child),
+            Some(ssh_stderr),
+        )
     }
 
     /// Construct a client over arbitrary `Read`/`Write` streams and perform the Nix 1.35 handshake.
@@ -341,16 +366,44 @@ impl NixDaemonClient {
         writer: Box<dyn Write>,
         child: Option<Child>,
     ) -> Result<Self, String> {
+        Self::from_streams_with_ssh_stderr(reader, writer, child, None)
+    }
+
+    fn from_streams_with_ssh_stderr(
+        reader: Box<dyn Read>,
+        writer: Box<dyn Write>,
+        child: Option<Child>,
+        ssh_stderr: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> Result<Self, String> {
         let mut client = Self {
             reader: BufReader::new(reader),
             writer: BufWriter::new(writer),
             child,
+            ssh_stderr,
             proto: TARGET_PROTOCOL,
             print_build_logs: false,
             daemon_nix_version: String::new(),
         };
-        client.handshake()?;
+        if let Err(e) = client.handshake() {
+            let suffix = client.ssh_stderr_suffix();
+            return Err(format!("{e}{suffix}"));
+        }
         Ok(client)
+    }
+
+    fn ssh_stderr_suffix(&self) -> String {
+        let Some(ref buf) = self.ssh_stderr else {
+            return String::new();
+        };
+        // Give the background stderr reader a brief moment to collect SSH's final error line.
+        std::thread::sleep(Duration::from_millis(20));
+        let Ok(guard) = buf.lock() else {
+            return String::new();
+        };
+        if guard.is_empty() {
+            return String::new();
+        }
+        format!(" (ssh stderr: {})", guard.join(" | "))
     }
 
     fn handshake(&mut self) -> Result<(), String> {
@@ -616,11 +669,23 @@ impl NixDaemonClient {
     }
 
     pub fn build_paths(&mut self, derived_paths: &[String], verbose: bool) -> Result<(), String> {
+        self.build_paths_with_status(derived_paths, verbose, None)
+    }
+
+    /// Build `derived_paths` over the Nix worker protocol, optionally routing live compact
+    /// single-line progress updates to `on_status` (with `verbose = false` so callers such as
+    /// `jix fleet` retain sole ownership of stderr).
+    pub fn build_paths_with_status(
+        &mut self,
+        derived_paths: &[String],
+        verbose: bool,
+        on_status: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<(), String> {
         self.w_u64(WOP_BUILD_PATHS)?;
         self.w_strings(derived_paths)?;
         self.w_u64(0)?; // bmNormal
         self.flush()?;
-        self.process_stderr(verbose)?;
+        self.process_stderr_with_callback(verbose, on_status)?;
         let _res = self.r_u64()?;
         Ok(())
     }
@@ -697,6 +762,14 @@ impl NixDaemonClient {
     }
 
     fn process_stderr(&mut self, print_logs: bool) -> Result<(), String> {
+        self.process_stderr_with_callback(print_logs, None)
+    }
+
+    fn process_stderr_with_callback(
+        &mut self,
+        print_logs: bool,
+        mut on_status: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<(), String> {
         let is_tty = std::io::stderr().is_terminal();
         let mut renderer = BuildProgressRenderer::new(
             std::io::stderr(),
@@ -704,9 +777,35 @@ impl NixDaemonClient {
             is_tty,
             detect_terminal_width(),
         );
+        renderer.track_only = !print_logs && on_status.is_some();
         renderer.print_build_logs = self.print_build_logs;
         let shared = std::sync::Mutex::new((renderer, false));
         let cv = std::sync::Condvar::new();
+        let mut last_cb_status = String::new();
+        let mut last_log_emit = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+
+        let mut emit_status = |force: bool| {
+            let Some(cb) = on_status.as_deref_mut() else {
+                return;
+            };
+            if !force && last_log_emit.elapsed() < Duration::from_millis(60) {
+                return;
+            }
+            let status = shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .format_compact_status();
+            if let Some(s) = status
+                && s != last_cb_status
+            {
+                cb(&s);
+                last_cb_status = s;
+                last_log_emit = Instant::now();
+            }
+        };
 
         std::thread::scope(|scope| {
             // Keep the spinner & elapsed timers ticking smoothly during silent build phases
@@ -739,7 +838,8 @@ impl NixDaemonClient {
                             .unwrap_or_else(|e| e.into_inner())
                             .0
                             .on_finish(true);
-                        return Err(e);
+                        let suffix = self.ssh_stderr_suffix();
+                        return Err(format!("{e}{suffix}"));
                     }
                 };
                 match msg {
@@ -762,6 +862,7 @@ impl NixDaemonClient {
                             .unwrap_or_else(|e| e.into_inner())
                             .0
                             .on_stderr_next(&line);
+                        emit_status(false);
                     }
                     STDERR_START_ACTIVITY => {
                         let act = self.r_u64()?;
@@ -775,6 +876,7 @@ impl NixDaemonClient {
                             .unwrap_or_else(|e| e.into_inner())
                             .0
                             .on_start_activity(act, parent, typ, &text, &fields);
+                        emit_status(true);
                     }
                     STDERR_STOP_ACTIVITY => {
                         let act = self.r_u64()?;
@@ -783,6 +885,7 @@ impl NixDaemonClient {
                             .unwrap_or_else(|e| e.into_inner())
                             .0
                             .on_stop_activity(act);
+                        emit_status(true);
                     }
                     STDERR_RESULT => {
                         let act = self.r_u64()?;
@@ -793,6 +896,7 @@ impl NixDaemonClient {
                             .unwrap_or_else(|e| e.into_inner())
                             .0
                             .on_result(act, typ, &fields);
+                        emit_status(typ != RES_BUILD_LOG_LINE);
                     }
                     STDERR_WRITE => {
                         let _bytes = self.r_bytes()?;
@@ -1011,6 +1115,7 @@ struct ActiveTask {
 struct BuildProgressRenderer<W: Write> {
     writer: W,
     enabled: bool,
+    track_only: bool,
     is_tty: bool,
     print_build_logs: bool,
     max_width: usize,
@@ -1028,6 +1133,7 @@ struct BuildProgressRenderer<W: Write> {
     expected_download_bytes: u64,
     completed_download_bytes: u64,
     file_transfers: BTreeMap<u64, u64>,
+    last_generic_activity: Option<String>,
     had_activity: bool,
     rendered_lines: usize,
     spinner_tick: usize,
@@ -1038,6 +1144,7 @@ impl<W: Write> BuildProgressRenderer<W> {
         Self {
             writer,
             enabled,
+            track_only: false,
             is_tty,
             print_build_logs: false,
             max_width: max_width.max(40),
@@ -1055,17 +1162,137 @@ impl<W: Write> BuildProgressRenderer<W> {
             expected_download_bytes: 0,
             completed_download_bytes: 0,
             file_transfers: BTreeMap::new(),
+            last_generic_activity: None,
             had_activity: false,
             rendered_lines: 0,
             spinner_tick: 0,
         }
     }
 
+    /// Format a compact single-line live status string describing what this daemon connection
+    /// is currently building/fetching (for multi-host UIs like `jix fleet`).
+    fn format_compact_status(&self) -> Option<String> {
+        let (built_done, built_total, fetched_done, fetched_total, _, _) = self.progress_totals();
+
+        let mut counts: Vec<String> = Vec::new();
+        if let Some(tot) = built_total {
+            counts.push(format!("{built_done}/{tot} built"));
+        } else if built_done > 0 {
+            counts.push(format!("{built_done} built"));
+        }
+        if let Some(tot) = fetched_total {
+            if self.expected_download_bytes >= 1024 {
+                let dl_done = self
+                    .current_download_bytes()
+                    .min(self.expected_download_bytes);
+                counts.push(format!(
+                    "{fetched_done}/{tot} fetched ({}/{})",
+                    format_bytes(dl_done),
+                    format_bytes(self.expected_download_bytes)
+                ));
+            } else {
+                counts.push(format!("{fetched_done}/{tot} fetched"));
+            }
+        } else if fetched_done > 0 {
+            counts.push(format!("{fetched_done} fetched"));
+        }
+        let prefix = if counts.is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", counts.join(" · "))
+        };
+
+        let builds: Vec<&ActiveTask> = self
+            .active
+            .iter()
+            .filter(|t| t.kind == ActivityKind::Build)
+            .collect();
+        let fetches: Vec<&ActiveTask> = self
+            .active
+            .iter()
+            .filter(|t| t.kind == ActivityKind::Fetch)
+            .collect();
+
+        if let Some(primary) = builds.last() {
+            let extra = if builds.len() > 1 {
+                format!(" (+{})", builds.len() - 1)
+            } else {
+                String::new()
+            };
+            let phase = primary
+                .phase
+                .as_deref()
+                .map(|p| format!(" [{p}]"))
+                .unwrap_or_default();
+            let log = primary
+                .last_log
+                .as_deref()
+                .map(|l| format!(" · {l}"))
+                .unwrap_or_default();
+            return Some(format!(
+                "{prefix}building {}{extra}{phase}{log}",
+                primary.label
+            ));
+        }
+
+        if let Some(primary) = fetches.last() {
+            let extra = if fetches.len() > 1 {
+                format!(" (+{})", fetches.len() - 1)
+            } else {
+                String::new()
+            };
+            return Some(format!("{prefix}fetching {}{extra}", primary.label));
+        }
+
+        if let Some(ref msg) = self.last_generic_activity {
+            return Some(format!("{prefix}{msg}"));
+        }
+        if !prefix.is_empty() {
+            return Some(prefix.trim().to_owned());
+        }
+        None
+    }
+
     fn clear_dashboard(&mut self) {
         if self.is_tty && self.rendered_lines > 0 {
-            let _ = write!(self.writer, "\x1b[{}A\x1b[J", self.rendered_lines);
+            let buf = format!(
+                "\x1b[?2026h\r\x1b[{}A\x1b[J\x1b[?2026l",
+                self.rendered_lines
+            );
+            let _ = self.writer.write_all(buf.as_bytes());
             self.rendered_lines = 0;
         }
+    }
+
+    /// Atomically scroll a permanent completed/log line above the live dashboard and redraw
+    /// the remaining active rows in a single synchronized-output write (zero flicker).
+    fn emit_above_dashboard(&mut self, line: &str) {
+        if !self.enabled {
+            return;
+        }
+        if !self.is_tty {
+            let _ = writeln!(self.writer, "{line}");
+            return;
+        }
+        let lines = self.build_dashboard_lines();
+        let mut buf = String::with_capacity(256 + line.len() + lines.len() * 128);
+        buf.push_str("\x1b[?2026h");
+        if self.rendered_lines > 0 {
+            let _ = std::fmt::Write::write_fmt(
+                &mut buf,
+                format_args!("\r\x1b[{}A", self.rendered_lines),
+            );
+        } else {
+            buf.push('\r');
+        }
+        let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("\x1b[2K{line}\n"));
+        for l in &lines {
+            let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("\x1b[2K{l}\n"));
+        }
+        buf.push_str("\x1b[J\x1b[?2026l");
+        let _ = self.writer.write_all(buf.as_bytes());
+        let _ = self.writer.flush();
+        self.rendered_lines = lines.len();
     }
 
     fn progress_totals(
@@ -1133,13 +1360,38 @@ impl<W: Write> BuildProgressRenderer<W> {
         if !self.enabled || !self.is_tty {
             return;
         }
-        self.clear_dashboard();
-        if self.active.is_empty() {
+        let lines = self.build_dashboard_lines();
+        if lines.is_empty() {
+            self.clear_dashboard();
             let _ = self.writer.flush();
             return;
         }
+        let mut buf = String::with_capacity(256 + lines.len() * 128);
+        buf.push_str("\x1b[?2026h");
+        if self.rendered_lines > 0 {
+            let _ = std::fmt::Write::write_fmt(
+                &mut buf,
+                format_args!("\r\x1b[{}A", self.rendered_lines),
+            );
+        } else {
+            buf.push('\r');
+        }
+        for line in &lines {
+            let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("\x1b[2K{line}\n"));
+        }
+        buf.push_str("\x1b[J\x1b[?2026l");
+        let _ = self.writer.write_all(buf.as_bytes());
+        self.rendered_lines = lines.len();
+        let _ = self.writer.flush();
+    }
 
+    fn build_dashboard_lines(&mut self) -> Vec<String> {
+        if self.active.is_empty() {
+            return Vec::new();
+        }
         let mut lines: Vec<String> = Vec::with_capacity(1 + self.active.len() * 2);
+        // Reserve 2 columns so wide glyphs like `⚙` never trigger terminal auto-wrap.
+        let safe_width = self.max_width.saturating_sub(2).max(36);
 
         // Header line with animated braille spinner, elapsed time, active/done/total & remaining counts
         let frame = SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()];
@@ -1192,7 +1444,7 @@ impl<W: Write> BuildProgressRenderer<W> {
             "{frame} jix build [{elapsed}] · ⚙ active {active_n} · ✓ built {built_str} · ↓ fetched {fetched_str}{left_plain}{failed_plain}"
         );
 
-        if plain_full.chars().count() <= self.max_width {
+        if plain_full.chars().count() <= safe_width {
             let dl_ansi = if dl_suffix_plain.is_empty() {
                 String::new()
             } else {
@@ -1201,12 +1453,12 @@ impl<W: Write> BuildProgressRenderer<W> {
             lines.push(format!(
                 "\x1b[1;36m{frame}\x1b[0m \x1b[1mjix build\x1b[0m \x1b[2m[{elapsed}]\x1b[0m · \x1b[33m⚙ active {active_n}\x1b[0m · \x1b[32m✓ built {built_str}\x1b[0m · \x1b[36m↓ fetched {fetched_str}\x1b[0m{dl_ansi}{left_ansi}{failed_ansi}"
             ));
-        } else if plain_compact.chars().count() <= self.max_width {
+        } else if plain_compact.chars().count() <= safe_width {
             lines.push(format!(
                 "\x1b[1;36m{frame}\x1b[0m \x1b[1mjix build\x1b[0m \x1b[2m[{elapsed}]\x1b[0m · \x1b[33m⚙ active {active_n}\x1b[0m · \x1b[32m✓ built {built_str}\x1b[0m · \x1b[36m↓ fetched {fetched_str}\x1b[0m{left_ansi}{failed_ansi}"
             ));
         } else {
-            lines.push(truncate_to_width(&plain_compact, self.max_width));
+            lines.push(truncate_to_width(&plain_compact, safe_width));
         }
 
         // Tree of currently active derivations (builds & fetches)
@@ -1231,7 +1483,7 @@ impl<W: Write> BuildProgressRenderer<W> {
                 "  {branch} {icon_plain} {}{phase_plain} ({dur})",
                 task.label
             );
-            if plain_task.chars().count() <= self.max_width {
+            if plain_task.chars().count() <= safe_width {
                 let phase_ansi = task
                     .phase
                     .as_deref()
@@ -1242,12 +1494,12 @@ impl<W: Write> BuildProgressRenderer<W> {
                     task.label
                 ));
             } else {
-                lines.push(truncate_to_width(&plain_task, self.max_width));
+                lines.push(truncate_to_width(&plain_task, safe_width));
             }
 
             if let Some(ref log) = task.last_log {
                 let prefix = format!("  {sub} ↳ ");
-                let avail = self.max_width.saturating_sub(prefix.chars().count());
+                let avail = safe_width.saturating_sub(prefix.chars().count());
                 let trunc_log = truncate_to_width(log, avail);
                 lines.push(format!("  \x1b[2m{sub} ↳ {trunc_log}\x1b[0m"));
             }
@@ -1257,19 +1509,15 @@ impl<W: Write> BuildProgressRenderer<W> {
             let overflow = format!("  └─ … and {hidden} more active");
             lines.push(format!(
                 "\x1b[2m{}\x1b[0m",
-                truncate_to_width(&overflow, self.max_width)
+                truncate_to_width(&overflow, safe_width)
             ));
         }
 
-        for line in &lines {
-            let _ = writeln!(self.writer, "{line}");
-        }
-        self.rendered_lines = lines.len();
-        let _ = self.writer.flush();
+        lines
     }
 
     fn on_start_activity(&mut self, id: u64, parent: u64, typ: u64, text: &str, fields: &[String]) {
-        if !self.enabled {
+        if !self.enabled && !self.track_only {
             return;
         }
         let raw_label = if !text.is_empty() {
@@ -1297,10 +1545,12 @@ impl<W: Write> BuildProgressRenderer<W> {
                     phase: None,
                     last_log: None,
                 });
-                if self.is_tty {
-                    self.render_dashboard();
-                } else {
-                    let _ = writeln!(self.writer, "  ⚙ building {short}...");
+                if self.enabled {
+                    if self.is_tty {
+                        self.render_dashboard();
+                    } else {
+                        let _ = writeln!(self.writer, "  ⚙ building {short}...");
+                    }
                 }
             }
             ACT_SUBSTITUTE | ACT_COPY_PATH => {
@@ -1326,22 +1576,28 @@ impl<W: Write> BuildProgressRenderer<W> {
                     phase: None,
                     last_log: None,
                 });
-                if self.is_tty {
-                    self.render_dashboard();
-                } else {
-                    let _ = writeln!(self.writer, "  ↓ fetching {short}...");
+                if self.enabled {
+                    if self.is_tty {
+                        self.render_dashboard();
+                    } else {
+                        let _ = writeln!(self.writer, "  ↓ fetching {short}...");
+                    }
                 }
             }
             ACT_FILE_TRANSFER => {
                 self.file_transfers.insert(id, 0);
                 // Keep `.narinfo` / NAR transfer status clean when the TUI dashboard is active.
-                if !text.is_empty() && (!self.is_tty || self.active.is_empty()) {
-                    if self.is_tty {
-                        self.clear_dashboard();
-                        let _ = writeln!(self.writer, "  • {}", sanitize_single_line(text));
-                        self.render_dashboard();
-                    } else {
-                        let _ = writeln!(self.writer, "  • {text}");
+                if !text.is_empty() {
+                    let clean = sanitize_single_line(text);
+                    if !clean.is_empty() {
+                        self.last_generic_activity = Some(clean.clone());
+                    }
+                    if self.enabled && (!self.is_tty || self.active.is_empty()) {
+                        if self.is_tty {
+                            self.emit_above_dashboard(&format!("  • {clean}"));
+                        } else {
+                            let _ = writeln!(self.writer, "  • {text}");
+                        }
                     }
                 }
             }
@@ -1357,12 +1613,16 @@ impl<W: Write> BuildProgressRenderer<W> {
             }
             _ => {
                 if !text.is_empty() {
-                    if self.is_tty {
-                        self.clear_dashboard();
-                        let _ = writeln!(self.writer, "  • {}", sanitize_single_line(text));
-                        self.render_dashboard();
-                    } else {
-                        let _ = writeln!(self.writer, "  • {text}");
+                    let clean = sanitize_single_line(text);
+                    if !clean.is_empty() {
+                        self.last_generic_activity = Some(clean.clone());
+                    }
+                    if self.enabled {
+                        if self.is_tty {
+                            self.emit_above_dashboard(&format!("  • {clean}"));
+                        } else {
+                            let _ = writeln!(self.writer, "  • {text}");
+                        }
                     }
                 }
             }
@@ -1370,7 +1630,7 @@ impl<W: Write> BuildProgressRenderer<W> {
     }
 
     fn on_stop_activity(&mut self, id: u64) {
-        if !self.enabled {
+        if !self.enabled && !self.track_only {
             return;
         }
         if let Some(bytes) = self.file_transfers.remove(&id) {
@@ -1395,40 +1655,38 @@ impl<W: Write> BuildProgressRenderer<W> {
                 let cur_failed = self.builds_progress.map(|p| p.failed).unwrap_or(0);
                 if cur_failed > self.seen_build_failed {
                     self.seen_build_failed += 1;
-                    if self.is_tty {
-                        self.clear_dashboard();
-                        let _ = writeln!(
-                            self.writer,
-                            "\x1b[31m✗\x1b[0m failed {} \x1b[2m({secs:.2}s)\x1b[0m",
-                            task.label
-                        );
-                        self.render_dashboard();
-                    } else {
-                        let _ = writeln!(self.writer, "  ✗ failed {} ({secs:.2}s)", task.label);
+                    if self.enabled {
+                        if self.is_tty {
+                            self.emit_above_dashboard(&format!(
+                                "\x1b[31m✗\x1b[0m failed {} \x1b[2m({secs:.2}s)\x1b[0m",
+                                task.label
+                            ));
+                        } else {
+                            let _ = writeln!(self.writer, "  ✗ failed {} ({secs:.2}s)", task.label);
+                        }
                     }
                 } else {
                     self.built_count += 1;
-                    if self.is_tty {
-                        self.clear_dashboard();
-                        let _ = writeln!(
-                            self.writer,
-                            "\x1b[32m✓\x1b[0m built {} \x1b[2m({secs:.2}s)\x1b[0m",
-                            task.label
-                        );
-                        self.render_dashboard();
-                    } else {
-                        let (done, total, _, _, left, _) = self.progress_totals();
-                        let progress_tag = total
-                            .map(|tot| {
-                                let rem = left.unwrap_or_else(|| tot.saturating_sub(done));
-                                format!(" [{done}/{tot}, {rem} left]")
-                            })
-                            .unwrap_or_default();
-                        let _ = writeln!(
-                            self.writer,
-                            "  ✓ built {} ({secs:.2}s){progress_tag}",
-                            task.label
-                        );
+                    if self.enabled {
+                        if self.is_tty {
+                            self.emit_above_dashboard(&format!(
+                                "\x1b[32m✓\x1b[0m built {} \x1b[2m({secs:.2}s)\x1b[0m",
+                                task.label
+                            ));
+                        } else {
+                            let (done, total, _, _, left, _) = self.progress_totals();
+                            let progress_tag = total
+                                .map(|tot| {
+                                    let rem = left.unwrap_or_else(|| tot.saturating_sub(done));
+                                    format!(" [{done}/{tot}, {rem} left]")
+                                })
+                                .unwrap_or_default();
+                            let _ = writeln!(
+                                self.writer,
+                                "  ✓ built {} ({secs:.2}s){progress_tag}",
+                                task.label
+                            );
+                        }
                     }
                 }
             }
@@ -1436,41 +1694,42 @@ impl<W: Write> BuildProgressRenderer<W> {
                 let cur_failed = self.fetches_progress.map(|p| p.failed).unwrap_or(0);
                 if cur_failed > self.seen_fetch_failed {
                     self.seen_fetch_failed += 1;
-                    if self.is_tty {
-                        self.clear_dashboard();
-                        let _ = writeln!(
-                            self.writer,
-                            "\x1b[31m✗\x1b[0m failed fetch {} \x1b[2m({secs:.2}s)\x1b[0m",
-                            task.label
-                        );
-                        self.render_dashboard();
-                    } else {
-                        let _ =
-                            writeln!(self.writer, "  ✗ failed fetch {} ({secs:.2}s)", task.label);
+                    if self.enabled {
+                        if self.is_tty {
+                            self.emit_above_dashboard(&format!(
+                                "\x1b[31m✗\x1b[0m failed fetch {} \x1b[2m({secs:.2}s)\x1b[0m",
+                                task.label
+                            ));
+                        } else {
+                            let _ = writeln!(
+                                self.writer,
+                                "  ✗ failed fetch {} ({secs:.2}s)",
+                                task.label
+                            );
+                        }
                     }
                 } else {
                     self.fetched_count += 1;
-                    if self.is_tty {
-                        self.clear_dashboard();
-                        let _ = writeln!(
-                            self.writer,
-                            "\x1b[36m✓\x1b[0m fetched {} \x1b[2m({secs:.2}s)\x1b[0m",
-                            task.label
-                        );
-                        self.render_dashboard();
-                    } else {
-                        let (_, _, done, total, left, _) = self.progress_totals();
-                        let progress_tag = total
-                            .map(|tot| {
-                                let rem = left.unwrap_or_else(|| tot.saturating_sub(done));
-                                format!(" [{done}/{tot}, {rem} left]")
-                            })
-                            .unwrap_or_default();
-                        let _ = writeln!(
-                            self.writer,
-                            "  ✓ fetched {} ({secs:.2}s){progress_tag}",
-                            task.label
-                        );
+                    if self.enabled {
+                        if self.is_tty {
+                            self.emit_above_dashboard(&format!(
+                                "\x1b[36m✓\x1b[0m fetched {} \x1b[2m({secs:.2}s)\x1b[0m",
+                                task.label
+                            ));
+                        } else {
+                            let (_, _, done, total, left, _) = self.progress_totals();
+                            let progress_tag = total
+                                .map(|tot| {
+                                    let rem = left.unwrap_or_else(|| tot.saturating_sub(done));
+                                    format!(" [{done}/{tot}, {rem} left]")
+                                })
+                                .unwrap_or_default();
+                            let _ = writeln!(
+                                self.writer,
+                                "  ✓ fetched {} ({secs:.2}s){progress_tag}",
+                                task.label
+                            );
+                        }
                     }
                 }
             }
@@ -1478,7 +1737,7 @@ impl<W: Write> BuildProgressRenderer<W> {
     }
 
     fn on_result(&mut self, id: u64, typ: u64, fields: &[String]) {
-        if !self.enabled {
+        if !self.enabled && !self.track_only {
             return;
         }
         match typ {
@@ -1490,10 +1749,12 @@ impl<W: Write> BuildProgressRenderer<W> {
                     let clean_phase = sanitize_single_line(phase);
                     task.phase = Some(clean_phase.clone());
                     let label = task.label.clone();
-                    if self.is_tty {
-                        self.render_dashboard();
-                    } else {
-                        let _ = writeln!(self.writer, "    ↳ {label}: {clean_phase}");
+                    if self.enabled {
+                        if self.is_tty {
+                            self.render_dashboard();
+                        } else {
+                            let _ = writeln!(self.writer, "    ↳ {label}: {clean_phase}");
+                        }
                     }
                 }
             }
@@ -1524,14 +1785,14 @@ impl<W: Write> BuildProgressRenderer<W> {
                     let next = normalize_progress_update(self.builds_progress, raw);
                     let changed = self.builds_progress != Some(next);
                     self.builds_progress = Some(next);
-                    if changed && self.is_tty && !self.active.is_empty() {
+                    if changed && self.enabled && self.is_tty && !self.active.is_empty() {
                         self.render_dashboard();
                     }
                 } else if self.fetches_act_id == Some(id) {
                     let next = normalize_progress_update(self.fetches_progress, raw);
                     let changed = self.fetches_progress != Some(next);
                     self.fetches_progress = Some(next);
-                    if changed && self.is_tty && !self.active.is_empty() {
+                    if changed && self.enabled && self.is_tty && !self.active.is_empty() {
                         self.render_dashboard();
                     }
                 } else if let Some(slot) = self.file_transfers.get_mut(&id) {
@@ -1556,25 +1817,29 @@ impl<W: Write> BuildProgressRenderer<W> {
                     if let Some(task) = self.active.iter_mut().find(|t| t.id == id) {
                         let label = task.label.clone();
                         task.last_log = Some(clean.clone());
-                        if self.print_build_logs {
-                            if self.is_tty {
-                                self.clear_dashboard();
-                                let _ = writeln!(self.writer, "\x1b[2m{label}>\x1b[0m {clean}");
+                        if self.enabled {
+                            if self.print_build_logs {
+                                if self.is_tty {
+                                    self.clear_dashboard();
+                                    let _ = writeln!(self.writer, "\x1b[2m{label}>\x1b[0m {clean}");
+                                    self.render_dashboard();
+                                } else {
+                                    let _ = writeln!(self.writer, "{label}> {clean}");
+                                }
+                            } else if self.is_tty {
                                 self.render_dashboard();
                             } else {
-                                let _ = writeln!(self.writer, "{label}> {clean}");
+                                let _ = writeln!(self.writer, "    │ {clean}");
                             }
-                        } else if self.is_tty {
+                        }
+                    } else if self.enabled {
+                        if self.is_tty {
+                            self.clear_dashboard();
+                            let _ = writeln!(self.writer, "    │ {clean}");
                             self.render_dashboard();
                         } else {
                             let _ = writeln!(self.writer, "    │ {clean}");
                         }
-                    } else if self.is_tty {
-                        self.clear_dashboard();
-                        let _ = writeln!(self.writer, "    │ {clean}");
-                        self.render_dashboard();
-                    } else {
-                        let _ = writeln!(self.writer, "    │ {clean}");
                     }
                 }
             }
@@ -1583,7 +1848,17 @@ impl<W: Write> BuildProgressRenderer<W> {
     }
 
     fn on_stderr_next(&mut self, line: &str) {
-        if !self.enabled || line.is_empty() {
+        if line.is_empty() {
+            return;
+        }
+        if self.track_only && !self.enabled {
+            let clean = sanitize_single_line(line);
+            if !clean.is_empty() {
+                self.last_generic_activity = Some(clean);
+            }
+            return;
+        }
+        if !self.enabled {
             return;
         }
         if self.is_tty {
@@ -1629,11 +1904,32 @@ impl<W: Write> BuildProgressRenderer<W> {
 }
 
 fn detect_terminal_width() -> usize {
-    std::env::var("COLUMNS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|w| w.clamp(40, 200))
-        .unwrap_or(100)
+    if let Ok(s) = std::env::var("COLUMNS")
+        && let Ok(w) = s.trim().parse::<usize>()
+        && w >= 40
+    {
+        return w.clamp(40, 240);
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(tty) = std::fs::File::open("/dev/tty")
+            && let Ok(out) = Command::new("stty")
+                .arg("size")
+                .stdin(tty)
+                .stderr(Stdio::null())
+                .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if let Some(cols_s) = s.split_whitespace().nth(1)
+                && let Ok(cols) = cols_s.parse::<usize>()
+                && cols >= 40
+            {
+                return cols.clamp(40, 240);
+            }
+        }
+    }
+    100
 }
 
 fn format_elapsed(secs: f64) -> String {
@@ -1815,8 +2111,59 @@ pub fn build_derivation_with_store(
     store_override: Option<&str>,
     verbose: bool,
 ) -> Result<BuildOutcome, String> {
+    build_derivation_with_store_inner(
+        vm,
+        drv_path,
+        output,
+        expected_out_path,
+        store_override,
+        verbose,
+        None,
+    )
+}
+
+/// Like [`build_derivation_with_store`], but suppresses direct stderr TUI output and streams
+/// live single-line status updates (uploading `.drv`s, active builds/fetches, phases, counts,
+/// and latest build log lines) to `on_status`.
+pub fn build_derivation_with_store_progress(
+    vm: &Vm,
+    drv_path: &str,
+    output: &str,
+    expected_out_path: &str,
+    store_override: Option<&str>,
+    mut on_status: impl FnMut(&str),
+) -> Result<BuildOutcome, String> {
+    build_derivation_with_store_inner(
+        vm,
+        drv_path,
+        output,
+        expected_out_path,
+        store_override,
+        false,
+        Some(&mut on_status),
+    )
+}
+
+fn build_derivation_with_store_inner(
+    vm: &Vm,
+    drv_path: &str,
+    output: &str,
+    expected_out_path: &str,
+    store_override: Option<&str>,
+    verbose: bool,
+    mut on_status: Option<&mut dyn FnMut(&str)>,
+) -> Result<BuildOutcome, String> {
+    if let Some(cb) = on_status.as_deref_mut() {
+        let store_label = store_override
+            .or(vm.config.store.as_deref())
+            .unwrap_or("local daemon");
+        cb(&format!("connecting to {store_label}..."));
+    }
     let mut client = NixDaemonClient::connect_configured(store_override, &vm.config)?;
 
+    if let Some(cb) = on_status.as_deref_mut() {
+        cb("checking store...");
+    }
     // Fast path: if the target output path is already valid in `/nix/store`, skip uploading & building!
     if !expected_out_path.is_empty() && client.is_valid_path(expected_out_path)? {
         return Ok(BuildOutcome {
@@ -1831,7 +2178,11 @@ pub fn build_derivation_with_store(
     let mut visited: HashSet<String> = HashSet::new();
     let mut drvs_uploaded: usize = 0;
     let mut srcs_uploaded: usize = 0;
+    let mut last_upload_emit = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_drv(
         vm: &Vm,
         client: &mut NixDaemonClient,
@@ -1839,6 +2190,8 @@ pub fn build_derivation_with_store(
         visited: &mut HashSet<String>,
         drvs_uploaded: &mut usize,
         srcs_uploaded: &mut usize,
+        on_status: &mut Option<&mut dyn FnMut(&str)>,
+        last_upload_emit: &mut Instant,
     ) -> Result<String, String> {
         if !visited.insert(drv_path.to_owned()) {
             return Ok(drv_path.to_owned());
@@ -1854,16 +2207,45 @@ pub fn build_derivation_with_store(
 
         // Upload any missing referenced `builtins.toFile`, local NAR/flat `inputSrcs`, or virtual store mounts first!
         for r in &pending.refs {
+            let prev = *srcs_uploaded;
             ensure_pending_ref(vm, client, r, srcs_uploaded)?;
+            if *srcs_uploaded != prev
+                && last_upload_emit.elapsed() >= Duration::from_millis(120)
+                && let Some(cb) = on_status.as_deref_mut()
+            {
+                cb(&format!(
+                    "uploading inputs ({} drvs, {} sources)...",
+                    *drvs_uploaded, *srcs_uploaded
+                ));
+                *last_upload_emit = Instant::now();
+            }
         }
 
         // Recursively upload any missing child derivations first (post-order topological upload).
         for child in &pending.input_drvs {
-            ensure_drv(vm, client, child, visited, drvs_uploaded, srcs_uploaded)?;
+            ensure_drv(
+                vm,
+                client,
+                child,
+                visited,
+                drvs_uploaded,
+                srcs_uploaded,
+                on_status,
+                last_upload_emit,
+            )?;
         }
 
         let actual = client.add_text_to_store(&pending.suffix, &pending.aterm, &pending.refs)?;
         *drvs_uploaded += 1;
+        if (*drvs_uploaded == 1 || last_upload_emit.elapsed() >= Duration::from_millis(120))
+            && let Some(cb) = on_status.as_deref_mut()
+        {
+            cb(&format!(
+                "uploading derivations ({} drvs, {} sources)...",
+                *drvs_uploaded, *srcs_uploaded
+            ));
+            *last_upload_emit = Instant::now();
+        }
         Ok(actual)
     }
 
@@ -1874,9 +2256,15 @@ pub fn build_derivation_with_store(
         &mut visited,
         &mut drvs_uploaded,
         &mut srcs_uploaded,
+        &mut on_status,
+        &mut last_upload_emit,
     )?;
+    if let Some(cb) = on_status.as_deref_mut() {
+        let short = shorten_drv_label(&actual_drv);
+        cb(&format!("realising {short}..."));
+    }
     let derived = format!("{actual_drv}!{output}");
-    client.build_paths(&[derived], verbose)?;
+    client.build_paths_with_status(&[derived], verbose, on_status)?;
 
     Ok(BuildOutcome {
         drv_path: actual_drv,
@@ -1896,18 +2284,40 @@ pub fn build_derivations_with_store(
     store_override: Option<&str>,
     verbose: bool,
 ) -> Result<Vec<BuildOutcome>, String> {
+    build_derivations_with_store_inner(vm, targets, store_override, verbose, None)
+}
+
+/// Like [`build_derivations_with_store`], streaming compact live status lines to `on_status`
+/// without writing directly to stderr.
+pub fn build_derivations_with_store_progress(
+    vm: &Vm,
+    targets: &[(String, String, String)],
+    store_override: Option<&str>,
+    mut on_status: impl FnMut(&str),
+) -> Result<Vec<BuildOutcome>, String> {
+    build_derivations_with_store_inner(vm, targets, store_override, false, Some(&mut on_status))
+}
+
+fn build_derivations_with_store_inner(
+    vm: &Vm,
+    targets: &[(String, String, String)],
+    store_override: Option<&str>,
+    verbose: bool,
+    mut on_status: Option<&mut dyn FnMut(&str)>,
+) -> Result<Vec<BuildOutcome>, String> {
     if targets.is_empty() {
         return Ok(Vec::new());
     }
     if targets.len() == 1 {
         let (ref dp, ref out, ref exp) = targets[0];
-        return Ok(vec![build_derivation_with_store(
+        return Ok(vec![build_derivation_with_store_inner(
             vm,
             dp,
             out,
             exp,
             store_override,
             verbose,
+            on_status,
         )?]);
     }
 
@@ -1933,7 +2343,11 @@ pub fn build_derivations_with_store(
         let mut visited: HashSet<String> = HashSet::new();
         let mut drvs_uploaded: usize = 0;
         let mut srcs_uploaded: usize = 0;
+        let mut last_upload_emit = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
 
+        #[allow(clippy::too_many_arguments)]
         fn ensure_drv_multi(
             vm: &Vm,
             client: &mut NixDaemonClient,
@@ -1941,6 +2355,8 @@ pub fn build_derivations_with_store(
             visited: &mut HashSet<String>,
             drvs_uploaded: &mut usize,
             srcs_uploaded: &mut usize,
+            on_status: &mut Option<&mut dyn FnMut(&str)>,
+            last_upload_emit: &mut Instant,
         ) -> Result<String, String> {
             if !visited.insert(drv_path.to_owned()) {
                 return Ok(drv_path.to_owned());
@@ -1957,11 +2373,29 @@ pub fn build_derivations_with_store(
                 ensure_pending_ref(vm, client, r, srcs_uploaded)?;
             }
             for child in &pending.input_drvs {
-                ensure_drv_multi(vm, client, child, visited, drvs_uploaded, srcs_uploaded)?;
+                ensure_drv_multi(
+                    vm,
+                    client,
+                    child,
+                    visited,
+                    drvs_uploaded,
+                    srcs_uploaded,
+                    on_status,
+                    last_upload_emit,
+                )?;
             }
             let actual =
                 client.add_text_to_store(&pending.suffix, &pending.aterm, &pending.refs)?;
             *drvs_uploaded += 1;
+            if (*drvs_uploaded == 1 || last_upload_emit.elapsed() >= Duration::from_millis(120))
+                && let Some(cb) = on_status.as_deref_mut()
+            {
+                cb(&format!(
+                    "uploading derivations ({} drvs, {} sources)...",
+                    *drvs_uploaded, *srcs_uploaded
+                ));
+                *last_upload_emit = Instant::now();
+            }
             Ok(actual)
         }
 
@@ -1975,12 +2409,20 @@ pub fn build_derivations_with_store(
                 &mut visited,
                 &mut drvs_uploaded,
                 &mut srcs_uploaded,
+                &mut on_status,
+                &mut last_upload_emit,
             )?;
             derived_paths.push(format!("{actual_drv}!{out}"));
             resolved_builds.push((idx, actual_drv, exp));
         }
 
-        client.build_paths(&derived_paths, verbose)?;
+        if let Some(cb) = on_status.as_deref_mut() {
+            cb(&format!(
+                "realising {} derivation(s)...",
+                derived_paths.len()
+            ));
+        }
+        client.build_paths_with_status(&derived_paths, verbose, on_status)?;
 
         for (pos, (idx, actual_drv, exp)) in resolved_builds.into_iter().enumerate() {
             outcomes[idx] = Some(BuildOutcome {
@@ -2295,18 +2737,22 @@ mod tests {
         assert_eq!(r.rendered_lines, 0);
 
         let out = String::from_utf8(r.writer).unwrap();
-        // Verify ANSI clear sequence, braille spinner, phase, truncation, completed lines & summary
+        // Verify synchronized ANSI redraw sequence, braille spinner, phase, truncation, completed lines & summary
         assert!(
-            out.contains("\x1b[2A\x1b[J"),
-            "missing 2-line clear:\n{out}"
+            out.contains("\x1b[?2026h\r\x1b[2A"),
+            "missing 2-line synchronized redraw:\n{out}"
         );
         assert!(
-            out.contains("\x1b[3A\x1b[J"),
-            "missing 3-line clear:\n{out}"
+            out.contains("\x1b[?2026h\r\x1b[3A"),
+            "missing 3-line synchronized redraw:\n{out}"
         );
         assert!(
-            out.contains("\x1b[4A\x1b[J"),
-            "missing 4-line clear:\n{out}"
+            out.contains("\x1b[?2026h\r\x1b[4A"),
+            "missing 4-line synchronized redraw:\n{out}"
+        );
+        assert!(
+            out.contains("\x1b[J\x1b[?2026l"),
+            "missing trailing clear + sync end:\n{out}"
         );
         assert!(out.contains('⠋'), "missing braille spinner frame:\n{out}");
         assert!(out.contains("configurePhase"), "missing phase:\n{out}");
@@ -2705,5 +3151,54 @@ mod tests {
         assert!(text.contains("✗ failed broken-1.0"), "got:\n{text}");
         assert!(text.contains("✓ built ok-1.0"), "got:\n{text}");
         assert!(!text.contains("✓ built broken-1.0"), "got:\n{text}");
+    }
+
+    #[test]
+    fn renderer_track_only_formats_compact_status_without_writing_stderr() {
+        let mut r = BuildProgressRenderer::new(Vec::<u8>::new(), false, true, 100);
+        r.track_only = true;
+        r.on_start_activity(1, 0, ACT_BUILDS, "", &[]);
+        r.on_start_activity(2, 0, ACT_COPY_PATHS, "", &[]);
+        r.on_result(
+            1,
+            RES_PROGRESS,
+            &["2".into(), "5".into(), "1".into(), "0".into()],
+        );
+        r.on_result(
+            2,
+            RES_PROGRESS,
+            &["8".into(), "10".into(), "1".into(), "0".into()],
+        );
+        r.on_start_activity(
+            10,
+            1,
+            ACT_BUILD,
+            "building '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-linux-6.12.18.drv'",
+            &[],
+        );
+        r.on_result(10, RES_SET_PHASE, &["buildPhase".into()]);
+        r.on_result(10, RES_BUILD_LOG_LINE, &["  CC  drivers/net/veth.o".into()]);
+
+        let s = r.format_compact_status().unwrap();
+        assert_eq!(
+            s,
+            "[2/5 built · 8/10 fetched] building linux-6.12.18 [buildPhase] · CC  drivers/net/veth.o"
+        );
+
+        // Multiple active builds show `(+N)` count and never write to stderr in track_only mode.
+        r.on_start_activity(
+            11,
+            1,
+            ACT_BUILD,
+            "building '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-mesa-25.0.drv'",
+            &[],
+        );
+        let s2 = r.format_compact_status().unwrap();
+        assert!(s2.contains("building mesa-25.0 (+1)"), "got: {s2}");
+
+        assert!(
+            r.writer.is_empty(),
+            "track_only mode must never write directly to stderr"
+        );
     }
 }

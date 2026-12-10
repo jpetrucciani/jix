@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use jix_cache::EvalCache;
 use jix_vm::{
-    JixConfig, Vm, build_derivation_with_store, build_derivations_with_store, eval_flake,
+    JixConfig, Vm, build_derivation_with_store_progress, build_derivations_with_store_progress,
+    eval_flake,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1027,11 +1028,135 @@ struct FleetProgressInner {
     started: Instant,
     label_width: usize,
     is_tty: bool,
+    term_cols: usize,
+    last_size_check: Instant,
     succeeded: usize,
     failed: usize,
     active: Vec<ActiveFleetJob>,
     last_drawn_lines: usize,
     tick: usize,
+}
+
+/// Strip ANSI CSI/OSC escape sequences and collapse control characters / newlines into single
+/// spaces so no streamed status or log message can ever inject an unexpected line break or
+/// corrupt cursor row tracking.
+fn sanitize_status_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut last_was_space = true;
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if c == '\x1b' {
+                                let _ = chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_was_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Conservative terminal cell width for a single scalar value so active rows never wrap past the
+/// right margin (which would desynchronize `\x1b[NA` cursor movement).
+fn char_display_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        return usize::from(!ch.is_control());
+    }
+    let cp = ch as u32;
+    // Braille spinners, middle dot, arrows, check/cross, ellipsis, box drawing, Latin-1/Extended
+    if matches!(
+        cp,
+        0x00A0..=0x024F
+            | 0x2000..=0x206F
+            | 0x2190..=0x21FF
+            | 0x2500..=0x257F
+            | 0x2713..=0x2718
+            | 0x2800..=0x28FF
+    ) {
+        1
+    } else {
+        // Conservatively treat symbols/emoji/CJK as 2 cells so lines never wrap unexpectedly.
+        2
+    }
+}
+
+fn truncate_display_width(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    let total_width: usize = s.chars().map(char_display_width).sum();
+    if total_width <= max_cols {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let limit = max_cols.saturating_sub(1);
+    for ch in s.chars() {
+        let cw = char_display_width(ch);
+        if used + cw > limit {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Assemble a single atomic synchronized-output redraw payload so the terminal updates all
+/// active rows in-place with zero flicker, zero blank-frame jiggle, and zero orphaned lines.
+fn build_atomic_redraw(
+    last_drawn_lines: usize,
+    permanent_line: Option<&str>,
+    active_lines: &[String],
+) -> String {
+    let mut buf = String::with_capacity(256 + active_lines.len() * 128);
+    // Synchronized Output Begin (DEC private mode 2026; ignored cleanly by terminals without it).
+    buf.push_str("\x1b[?2026h");
+    if last_drawn_lines > 0 {
+        let _ = write!(buf, "\r\x1b[{last_drawn_lines}A");
+    } else {
+        buf.push('\r');
+    }
+    if let Some(line) = permanent_line {
+        let _ = write!(buf, "\x1b[2K{line}\r\n");
+    }
+    for l in active_lines {
+        let _ = write!(buf, "\x1b[2K{l}\r\n");
+    }
+    // Clear only any trailing lines left over when the active block shrinks.
+    buf.push_str("\x1b[J\x1b[?2026l");
+    buf
 }
 
 /// Thread-safe, Colmena-style live multi-line progress dashboard for `jix fleet apply` and
@@ -1040,8 +1165,9 @@ struct FleetProgressInner {
 /// - Top sticky summary line (`⠹ 75s 2 running, 5 succeeded`)
 /// - Permanent `✓` / `✗` milestone lines printed cleanly above the active block as each
 ///   phase completes (`cy1-d1-k8s-06 ✓ 45s Built "/nix/store/..." on target node`)
-/// - Live per-host spinning rows streaming real-time SSH activation / systemd lines
-///   (`cy1-d1-k8s-06 ⠦ 20s restarting the following units: dhcpcd.service, ...`)
+/// - Live per-host spinning rows streaming real-time remote/local Nix build activity and
+///   SSH activation / systemd lines
+/// - Single atomic synchronized-output write per frame (zero flicker / zero line jiggle)
 /// - Automatic clean non-TTY fallback for CI logs.
 pub(crate) struct FleetProgress {
     inner: Arc<Mutex<FleetProgressInner>>,
@@ -1053,6 +1179,11 @@ pub(crate) struct FleetProgress {
 impl FleetProgress {
     pub(crate) fn new(host_names: &[&str]) -> Self {
         let is_tty = std::io::stderr().is_terminal();
+        let (term_cols, _) = if is_tty {
+            detect_term_size()
+        } else {
+            (100, 28)
+        };
         let label_width = host_names
             .iter()
             .map(|h| h.chars().count())
@@ -1063,6 +1194,8 @@ impl FleetProgress {
             started: Instant::now(),
             label_width,
             is_tty,
+            term_cols,
+            last_size_check: Instant::now(),
             succeeded: 0,
             failed: 0,
             active: Vec::new(),
@@ -1110,7 +1243,7 @@ impl FleetProgress {
 
     pub(crate) fn start_job(&self, host: &str, msg: impl Into<String>) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let msg = msg.into();
+        let msg = sanitize_status_line(&msg.into());
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.is_tty {
             let w = guard.label_width;
@@ -1129,8 +1262,8 @@ impl FleetProgress {
     }
 
     pub(crate) fn update_job(&self, id: u64, msg: impl Into<String>) {
-        let msg = msg.into();
-        let cleaned = msg.trim();
+        let raw = msg.into();
+        let cleaned = sanitize_status_line(&raw);
         if cleaned.is_empty() {
             return;
         }
@@ -1140,7 +1273,7 @@ impl FleetProgress {
                 if job.message == cleaned {
                     return;
                 }
-                job.message = cleaned.to_owned();
+                job.message = cleaned.clone();
                 Some((job.host.clone(), job.started.elapsed().as_secs()))
             } else {
                 None
@@ -1162,7 +1295,7 @@ impl FleetProgress {
     }
 
     pub(crate) fn finish_job(&self, id: u64, ok: bool, final_msg: impl Into<String>) {
-        let final_msg = final_msg.into();
+        let final_msg = sanitize_status_line(&final_msg.into());
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let removed = guard
             .active
@@ -1213,8 +1346,9 @@ impl FleetProgress {
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_tty && guard.last_drawn_lines > 0 {
-            let mut stderr = io::stderr();
-            let _ = write!(stderr, "\x1b[{}A\x1b[J", guard.last_drawn_lines);
+            let buf = build_atomic_redraw(guard.last_drawn_lines, None, &[]);
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(buf.as_bytes());
             let _ = stderr.flush();
             guard.last_drawn_lines = 0;
         }
@@ -1225,55 +1359,81 @@ impl FleetProgress {
             return Vec::new();
         }
         let w = state.label_width;
+        let max_line = cols.saturating_sub(1).max(32);
         let spin = SPINNER_FRAMES[state.tick % SPINNER_FRAMES.len()];
         let total_secs = state.started.elapsed().as_secs();
+        let total_secs_str = format!("{total_secs:>2}s");
         let mut lines = Vec::with_capacity(state.active.len() + 1);
 
-        let failed_part = if state.failed > 0 {
-            format!(", \x1b[31m{} failed\x1b[0m", state.failed)
+        let header_plain = if state.failed > 0 {
+            format!(
+                "{:>w$} {spin} {total_secs_str} {} running, {} succeeded, {} failed",
+                "",
+                state.active.len(),
+                state.succeeded,
+                state.failed
+            )
         } else {
-            String::new()
+            format!(
+                "{:>w$} {spin} {total_secs_str} {} running, {} succeeded",
+                "",
+                state.active.len(),
+                state.succeeded
+            )
         };
-        lines.push(format!(
-            "{:>w$} \x1b[36m{spin}\x1b[0m \x1b[1m{:>2}s\x1b[0m {} running, \x1b[32m{} succeeded\x1b[0m{failed_part}",
-            "",
-            total_secs,
-            state.active.len(),
-            state.succeeded
-        ));
+        if header_plain.chars().map(char_display_width).sum::<usize>() <= max_line {
+            let failed_part = if state.failed > 0 {
+                format!(", \x1b[31m{} failed\x1b[0m", state.failed)
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "{:>w$} \x1b[36m{spin}\x1b[0m \x1b[1m{total_secs_str}\x1b[0m {} running, \x1b[32m{} succeeded\x1b[0m{failed_part}",
+                "",
+                state.active.len(),
+                state.succeeded
+            ));
+        } else {
+            lines.push(truncate_display_width(&header_plain, max_line));
+        }
 
-        let msg_budget = cols.saturating_sub(w + 9).max(20);
         for job in &state.active {
             let j_spin = SPINNER_FRAMES[(state.tick + job.id as usize) % SPINNER_FRAMES.len()];
             let secs = job.started.elapsed().as_secs();
+            let secs_str = format!("{secs:>2}s");
+            // Exact prefix cells: `<host:w> <spin:1> <secs_str> `
+            let prefix_cols = w + 1 + 1 + 1 + secs_str.len() + 1;
+            let msg_budget = max_line.saturating_sub(prefix_cols).max(12);
+            let clean_msg = truncate_display_width(&job.message, msg_budget);
             lines.push(format!(
-                "\x1b[1m{:>w$}\x1b[0m \x1b[33m{j_spin}\x1b[0m \x1b[2m{:>2}s\x1b[0m {}",
+                "\x1b[1m{:>w$}\x1b[0m \x1b[33m{j_spin}\x1b[0m \x1b[2m{secs_str}\x1b[0m {clean_msg}",
                 truncate_chars(&job.host, w),
-                secs,
-                truncate_chars(&job.message, msg_budget)
             ));
         }
         lines
     }
 
     fn redraw_locked(state: &mut FleetProgressInner, permanent_line: Option<&str>) {
-        let mut stderr = io::stderr();
-        if state.is_tty && state.last_drawn_lines > 0 {
-            let _ = write!(stderr, "\x1b[{}A\x1b[J", state.last_drawn_lines);
-            state.last_drawn_lines = 0;
-        }
-        if let Some(line) = permanent_line {
-            let _ = writeln!(stderr, "{line}");
-        }
-        if state.is_tty && !state.active.is_empty() {
-            let (cols, _) = detect_term_size();
-            let block = Self::format_active_block(state, cols);
-            for l in &block {
-                let _ = writeln!(stderr, "{l}");
+        if !state.is_tty {
+            if let Some(line) = permanent_line {
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(stderr, "{line}");
+                let _ = stderr.flush();
             }
-            state.last_drawn_lines = block.len();
+            return;
         }
+        // Refresh terminal width periodically (at most every 2s) instead of forking `stty` 8x/sec.
+        if state.last_size_check.elapsed() >= Duration::from_secs(2) {
+            let (cols, _) = detect_term_size();
+            state.term_cols = cols;
+            state.last_size_check = Instant::now();
+        }
+        let block = Self::format_active_block(state, state.term_cols);
+        let buf = build_atomic_redraw(state.last_drawn_lines, permanent_line, &block);
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(buf.as_bytes());
         let _ = stderr.flush();
+        state.last_drawn_lines = block.len();
     }
 }
 
@@ -1558,7 +1718,11 @@ fn build_fleet_nodes(vm: &Vm, nodes: &[FleetNode], store_override: Option<&str>)
             "(...)",
             format!("Building {} host(s) locally...", local_targets.len()),
         );
-        if let Err(e) = build_derivations_with_store(vm, &local_targets, store_override, false) {
+        if let Err(e) =
+            build_derivations_with_store_progress(vm, &local_targets, store_override, |status| {
+                progress.update_job(job, status);
+            })
+        {
             progress.finish_job(job, false, format!("Local build failed: {e}"));
             progress.finish_all();
             return ExitCode::FAILURE;
@@ -1581,14 +1745,31 @@ fn build_fleet_nodes(vm: &Vm, nodes: &[FleetNode], store_override: Option<&str>)
                     return true;
                 };
                 let uri = n.ssh_ng_uri();
-                let job = progress.start_job(&n.name, format!("Building on {uri}..."));
+                let job = progress.start_job(&n.name, format!("connecting to {uri}..."));
                 let thread_vm = snap.to_thread_vm();
-                let res =
-                    build_derivation_with_store(&thread_vm, drv, "out", out_p, Some(&uri), false);
+                let res = build_derivation_with_store_progress(
+                    &thread_vm,
+                    drv,
+                    "out",
+                    out_p,
+                    Some(&uri),
+                    |status| {
+                        progress.update_job(job, status);
+                    },
+                );
                 std::mem::forget(thread_vm);
                 match res {
-                    Ok(_) => {
-                        progress.finish_job(job, true, format!("Built \"{out_p}\" on target node"));
+                    Ok(outcome) => {
+                        let verb = if outcome.was_already_valid {
+                            "Already built"
+                        } else {
+                            "Built"
+                        };
+                        progress.finish_job(
+                            job,
+                            true,
+                            format!("{verb} \"{out_p}\" on target node"),
+                        );
                         true
                     }
                     Err(e) => {
@@ -1651,7 +1832,8 @@ pub fn run_fleet_apply(
 
     let prep_progress = FleetProgress::new(&["(...)"]);
     prep_progress.info(&format!("Using configuration: {}", source.display_label()));
-    let eval_job = prep_progress.start_job("(...)", "Evaluating selected hosts...");
+    prep_progress.info("Evaluating selected hosts...");
+    let eval_t0 = Instant::now();
     let mut nodes = match evaluate_fleet(
         &mut vm,
         &source,
@@ -1662,8 +1844,8 @@ pub fn run_fleet_apply(
     ) {
         Ok(n) => n,
         Err(e) => {
-            prep_progress.finish_job(eval_job, false, format!("Evaluation failed: {e}"));
             prep_progress.finish_all();
+            eprintln!("error: Evaluation failed: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -1682,7 +1864,10 @@ pub fn run_fleet_apply(
         .map(|n| n.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    prep_progress.finish_job(eval_job, true, format!("Evaluated {names_summary}"));
+    prep_progress.info(&format!(
+        "Evaluated {names_summary} ({:.1}s)",
+        eval_t0.elapsed().as_secs_f64()
+    ));
 
     let probe_job = prep_progress.start_job(
         "(...)",
@@ -1802,7 +1987,11 @@ fn execute_fleet_apply(
             "(...)",
             format!("Building {} local host(s)...", local_targets.len()),
         );
-        if let Err(e) = build_derivations_with_store(vm, &local_targets, store_override, false) {
+        if let Err(e) =
+            build_derivations_with_store_progress(vm, &local_targets, store_override, |status| {
+                progress.update_job(job, status);
+            })
+        {
             progress.finish_job(job, false, format!("Local build failed: {e}"));
             progress.finish_all();
             return ExitCode::FAILURE;
@@ -1896,19 +2085,36 @@ fn deploy_single_fleet_host(
     let pushed = if node.build_on_target {
         let drv_path = node.drv_path.as_deref().unwrap_or("");
         let uri = node.ssh_ng_uri();
-        let build_job = progress.start_job(&node.name, format!("Building on {uri}..."));
+        let build_job = progress.start_job(&node.name, format!("connecting to {uri}..."));
         let thread_vm = snap.to_thread_vm();
-        let res =
-            build_derivation_with_store(&thread_vm, drv_path, "out", out_path, Some(&uri), false);
+        let res = build_derivation_with_store_progress(
+            &thread_vm,
+            drv_path,
+            "out",
+            out_path,
+            Some(&uri),
+            |status| {
+                progress.update_job(build_job, status);
+            },
+        );
         std::mem::forget(thread_vm);
         match res {
-            Ok(_) => {
+            Ok(outcome) => {
+                let verb = if outcome.was_already_valid {
+                    "Already built"
+                } else {
+                    "Built"
+                };
                 progress.finish_job(
                     build_job,
                     true,
-                    format!("Built \"{out_path}\" on target node"),
+                    format!("{verb} \"{out_path}\" on target node"),
                 );
-                "built on target".to_owned()
+                if outcome.was_already_valid {
+                    "already built on target".to_owned()
+                } else {
+                    "built on target".to_owned()
+                }
             }
             Err(e) => {
                 progress.finish_job(build_job, false, format!("Build failed: {e}"));
@@ -1928,7 +2134,7 @@ fn deploy_single_fleet_host(
         let push_job = progress.start_job(&node.name, format!("Pushing closure to {dest_uri}..."));
         let thread_vm = snap.to_thread_vm();
         let drv_path = node.drv_path.as_deref().unwrap_or("");
-        let res = push::run_push_runtime_closure(
+        let res = push::run_push_runtime_closure_quiet(
             &thread_vm,
             drv_path,
             out_path,
@@ -2834,6 +3040,8 @@ mod tests {
             started: Instant::now(),
             label_width: 13,
             is_tty: true,
+            term_cols: 120,
+            last_size_check: Instant::now(),
             succeeded: 3,
             failed: 0,
             active: vec![
@@ -2861,6 +3069,27 @@ mod tests {
         assert!(block[1].contains("restarting the following units"));
         assert!(block[2].contains("cy1-d1-k8s-05"));
         assert!(block[2].contains("restarting systemd..."));
+
+        // Narrow terminal clamping + ANSI/newline sanitization prevent cursor drift.
+        assert_eq!(
+            sanitize_status_line("\x1b[32mbuilding\x1b[0m\n  foo\r\tbar"),
+            "building foo bar"
+        );
+        let narrow_block = FleetProgress::format_active_block(&inner, 50);
+        for row in &narrow_block {
+            let stripped = sanitize_status_line(row);
+            let width: usize = stripped.chars().map(char_display_width).sum();
+            assert!(
+                width < 50,
+                "active row must fit strictly inside terminal width to avoid wrapping: {stripped} ({width} cols)"
+            );
+        }
+
+        // Atomic synchronized redraw moves cursor up cleanly, clears per-line, and closes sync mode.
+        let payload = build_atomic_redraw(3, Some("avalon ✓ 12s Built"), &block);
+        assert!(payload.starts_with("\x1b[?2026h\r\x1b[3A"));
+        assert!(payload.contains("\x1b[2Kavalon ✓ 12s Built\r\n"));
+        assert!(payload.ends_with("\x1b[J\x1b[?2026l"));
 
         // Verify streaming command captures both stdout and stderr without deadlocking
         let mut seen = Vec::new();
