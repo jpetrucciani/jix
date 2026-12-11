@@ -6,7 +6,7 @@ This document records the implicit state machine audit, TLA+ models, broken-muta
 
 ## 1. Audited State Machines
 
-Two rounds of implicit state-machine audits identified seven concurrency / correctness-critical protocols across the evaluator, daemon, caches, and CLI:
+Implicit state-machine audits identified eleven concurrency / correctness-critical protocols across the evaluator, daemon, caches, fleet, and CLI:
 
 |  #  | State Machine                                                      | Crate / File                                                                          | Risk                                                                                          | Outcome                                                                                                                                                                                                                 |
 | :-: | :----------------------------------------------------------------- | :------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -19,6 +19,8 @@ Two rounds of implicit state-machine audits identified seven concurrency / corre
 |  7  | **Live `nix-daemon` `BuildProgressRenderer` State Machine**        | [`crates/jix-vm/src/daemon.rs`](../crates/jix-vm/src/daemon.rs)                       | **Medium** (failed `--keep-going` builds counted as `✓ built`; stale TUI rows on error)       | **Found 3 real accounting bugs**, fixed failed-build detection, `left` subtraction, duplicate-ID guard, and `on_finish` cleanup, verified in [`tla/BuildProgress.tla`](../tla/BuildProgress.tla).                       |
 |  8  | **Concurrent `JIX_L15_CACHE_URL` Remote Bootstrap**                | [`crates/jix-vm/src/vm.rs`](../crates/jix-vm/src/vm.rs), `jix-cache`                  | **High** (concurrent `redb` write lock races; marker written before valid DB commit)          | **Found concurrent bootstrap race**, fixed with exclusive `O_CREAT                                                                                                                                                      | O_EXCL` lockfile + commit-before-marker ordering, verified in [`tla/L15CacheBootstrap.tla`](../tla/L15CacheBootstrap.tla). |
 |  9  | **`PushProgressTracker` Concurrent Upload State Machine**          | [`crates/jix-cli/src/push.rs`](../crates/jix-cli/src/push.rs)                         | **Medium** (failed worker upload left ghost active row in TTY bar & missed `path_failed`)     | **Found active-upload leak on error**, fixed with RAII `ActiveUploadGuard` + `on_path_failed`, verified in [`tla/PushProgress.tla`](../tla/PushProgress.tla).                                                           |
+| 10  | **Fleet Per-Host Deploy, Health Check & Action-Aware Rollback**    | [`crates/jix-cli/src/fleet.rs`](../crates/jix-cli/src/fleet.rs), `deploy.rs`          | **High** (`--action test`/`boot` rollback mutated wrong target state; rollback ran unmutated) | **Found 3 real rollback bugs**, fixed via `build_rollback_commands_for_action` + `mutated` guard, verified in [`tla/FleetDeploy.tla`](../tla/FleetDeploy.tla).                                                         |
+| 11  | **Batched `nix-daemon` Closure Upload (`wopAddMultipleToStore`)**  | [`crates/jix-vm/src/daemon.rs`](../crates/jix-vm/src/daemon.rs), `push.rs`            | **High** (unsorted batch dependency violation; wrong source-hash registration on push)        | Verified topological batching, partial-drop retry convergence, and exact path preservation in [`tla/BatchStoreUpload.tla`](../tla/BatchStoreUpload.tla).                                                               |
 
 ---
 
@@ -200,13 +202,24 @@ Trace conforms: 7 observations matched; the recorded run is a behaviour of EvalC
 
 ---
 
-## 9. Assumptions, Bounds, and Scope
+## 9. Models 9 & 10: `tla/FleetDeploy.tla` & `tla/BatchStoreUpload.tla`
 
-- **Finite bounds:** `ThunkForce` was exhaustively verified up to 3 threads × 3 thunks × 1 catchable reset (3,024 distinct states); `EvalCache` up to 2 files × 2 versions (87 distinct states); `BinaryCachePush` up to 2 concurrent shards × 1 retry (1,273 distinct states); `FlakeSourceCache` up to 2 concurrent fetchers (157 distinct states); `DaemonSession` across all Eval/DevEnv flag combinations (312 distinct states); `BuildProgress` up to 2 concurrent builds + nested substitute/copy (59 distinct states).
+| Configuration                                                           | Bounds                           | Flags                                                                                  |  Exit  | States Generated | Distinct States | Depth | Verdict                                                                                                                    |
+| :---------------------------------------------------------------------- | :------------------------------- | :------------------------------------------------------------------------------------- | :----: | ---------------: | --------------: | :---: | :------------------------------------------------------------------------------------------------------------------------- |
+| [`tla/FleetDeploy.cfg`](../tla/FleetDeploy.cfg)                         | 2 concurrent hosts × 4 actions   | `GuardNonActivating=TRUE`, `ActionAwareRollback=TRUE`, `SkipRollbackIfUnmutated=TRUE`  | **0**  |            3,039 |           1,440 |  15   | **PASS (all 8 safety invariants + `EventuallyAllFinish` liveness)**                                                        |
+| [`tla/FleetDeployBroken.cfg`](../tla/FleetDeployBroken.cfg)             | Pre-v0.3.6 bug model             | All 3 flags `FALSE`                                                                    | **12** |              158 |             138 |   4   | **CAUGHT 3 REAL BUGS** (`NoRollbackWhenUnmutated`, `TestNeverTouchesBootProfile`, `BootNeverRestartsLiveSystem` — fixed in v0.3.6) |
+| [`tla/BatchStoreUpload.cfg`](../tla/BatchStoreUpload.cfg)               | 4-node DAG, `MaxBatch=2`, 2 retr | `TopoOrder=TRUE`, `PreserveInputAddressedPath=TRUE`                                    | **0**  |              186 |             123 |  12   | **PASS (all 6 safety invariants + `EventuallyTerminates` liveness)**                                                       |
+| [`tla/BatchStoreUploadBroken.cfg`](../tla/BatchStoreUploadBroken.cfg)   | Unsorted / `wopAddToStore` bug   | `TopoOrder=FALSE`, `PreserveInputAddressedPath=FALSE`                                  | **12** |               13 |              13 |   3   | **CAUGHT BUG: `NoBatchReferencesMissingDep` / `DoneImpliesTargetValid` violated**                                          |
+
+---
+
+## 10. Assumptions, Bounds, and Scope
+
+- **Finite bounds:** `ThunkForce` was exhaustively verified up to 3 threads × 3 thunks × 1 catchable reset (3,024 distinct states); `EvalCache` up to 2 files × 2 versions (87 distinct states); `BinaryCachePush` up to 2 concurrent shards × 1 retry (1,273 distinct states); `FlakeSourceCache` up to 2 concurrent fetchers (157 distinct states); `DaemonSession` across all Eval/DevEnv flag combinations (312 distinct states); `BuildProgress` up to 2 concurrent builds + nested substitute/copy (59 distinct states); `FleetDeploy` up to 2 concurrent hosts × 4 actions × health/rollback combinations (1,440 distinct states); `BatchStoreUpload` across a 4-node diamond DAG with all 6 closed initial remote states, `MaxBatch = 2`, and 2 retries (123 distinct states).
 - **Store path immutability assumption:** `EvalCache::lookup` assumes files under `/nix/store/` (and verified `<cache_dir>/flake-sources/<hash>-source` virtual mounts) are immutable once created (verified via existence check); all workspace files outside `/nix/store/` are re-hashed with SHA-256 on lookup.
 - **Not modeled in TLA+:** Weak memory reordering below C++11/Rust Acquire/Release (relied on Rust's `Ordering::AcqRel`/`Acquire`/`Release` memory model) and Cranelift JIT codegen correctness (covered by differential testing against `nix-instantiate` with `--features jit`).
 
-## 9. Rerun All Verification Checks
+## 11. Rerun All Verification Checks
 
 ```bash
 everystate tla/ThunkForce.tla
@@ -228,6 +241,10 @@ everystate tla/L15CacheBootstrap.tla
 everystate -config tla/L15CacheBootstrapBroken.cfg tla/L15CacheBootstrap.tla  # expected exit 12
 everystate tla/PushProgress.tla
 everystate -config tla/PushProgressBroken.cfg tla/PushProgress.tla            # expected exit 12
+everystate -workers auto tla/FleetDeploy.tla
+everystate -config tla/FleetDeployBroken.cfg tla/FleetDeploy.tla              # expected exit 12
+everystate -workers auto tla/BatchStoreUpload.tla
+everystate -config tla/BatchStoreUploadBroken.cfg tla/BatchStoreUpload.tla    # expected exit 12
 cargo test -p jix-value -p jix-cache -p jix-vm -p jix-cli
 everystate conform -trace tla/thunk_trace.jsonl tla/ThunkForce.tla
 everystate conform -trace tla/cache_trace.jsonl tla/EvalCache.tla

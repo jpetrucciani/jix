@@ -35,7 +35,8 @@ use crate::closure_diff::{
     format_size_delta, query_drv_dag_closure, query_runtime_closure,
 };
 use crate::deploy::{
-    HostDeployOutcome, build_health_check_command, build_rollback_commands, parse_host_maps,
+    HostDeployOutcome, build_health_check_command, build_rollback_commands_for_action,
+    parse_host_maps,
 };
 use crate::diagnostics;
 use crate::push;
@@ -697,14 +698,8 @@ impl HostStatusProbe {
 
 fn ssh_cmd_base(node: &FleetNode) -> Command {
     let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-    ]);
+    // BatchMode=yes prevents interactive `/dev/tty` prompts while honoring `~/.ssh/config`.
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
     if let Some(p) = node.target_port {
         cmd.args(["-p", &p.to_string()]);
     }
@@ -712,26 +707,78 @@ fn ssh_cmd_base(node: &FleetNode) -> Command {
     cmd
 }
 
+fn ssh_host_key_hint(stderr: &str, dest: &str, port: Option<u16>) -> Option<String> {
+    if stderr.contains("Host key verification failed") {
+        let cmd = match port {
+            Some(p) => format!("ssh -p {p} {dest}"),
+            None => format!("ssh {dest}"),
+        };
+        Some(format!(
+            "hint: verify host key with '{cmd}' once or configure StrictHostKeyChecking in ~/.ssh/config"
+        ))
+    } else {
+        None
+    }
+}
+
+fn parse_remote_closure_line(line: &str) -> Option<crate::closure_diff::ClosureEntry> {
+    let mut parts = line.split_whitespace();
+    let store_path = parts.next()?;
+    if !store_path.starts_with("/nix/store/") {
+        return None;
+    }
+    let nar_size = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some(crate::closure_diff::ClosureEntry {
+        store_path: store_path.to_owned(),
+        nar_size,
+    })
+}
+
 /// Probe a host's live system paths, reboot-needed status, uptime, store free space,
-/// and compute its exact `nvd`-style `ClosureDiffReport` against the evaluated target!
+/// and live runtime closure in a SINGLE SSH round-trip, then compute its exact `nvd`-style
+/// `ClosureDiffReport` against the evaluated target!
 fn probe_host_status(
     node: &FleetNode,
     target_closure: Option<Vec<crate::closure_diff::ClosureEntry>>,
     cfg: &JixConfig,
 ) -> HostStatusProbe {
-    // Single lightweight SSH round-trip to collect system, booted, uptime, and store free space
-    let probe_script = concat!(
-        "printf 'CUR=%s\\n' \"$(readlink -f /run/current-system 2>/dev/null || true)\"; ",
+    let want_closure = target_closure.is_some();
+    // Single lightweight SSH round-trip to collect system, booted, uptime, store free space,
+    // AND the full `/run/current-system` closure + NAR sizes (avoids opening a second `ssh-ng://`
+    // connection and hundreds of sequential `wopQueryPathInfo` RTTs over Tailscale/WAN!).
+    let base_script = concat!(
+        "cur=\"$(readlink -f /run/current-system 2>/dev/null || true)\"; ",
+        "printf 'CUR=%s\\n' \"$cur\"; ",
         "printf 'BOOT=%s\\n' \"$(readlink -f /run/booted-system 2>/dev/null || true)\"; ",
         "printf 'BOOTK=%s\\n' \"$(readlink -f /run/booted-system/kernel 2>/dev/null || true)\"; ",
         "printf 'CURK=%s\\n' \"$(readlink -f /run/current-system/kernel 2>/dev/null || true)\"; ",
         "printf 'UP=%s\\n' \"$(uptime -p 2>/dev/null || uptime | sed 's/.*up //; s/,.*//')\"; ",
         "printf 'DF=%s\\n' \"$(df -h /nix/store 2>/dev/null | awk 'NR==2{print $4 \" free (\" $5 \" used)\"}')\""
     );
-    let out = match ssh_cmd_base(node).arg(probe_script).output() {
+    let probe_script = if want_closure {
+        format!(
+            "{base_script}; if [ -n \"$cur\" ]; then printf 'CLOSURE_START\\n'; \
+             nix --extra-experimental-features nix-command path-info -r -s \"$cur\" 2>/dev/null \
+             || nix-store -qR \"$cur\" 2>/dev/null || true; \
+             printf 'CLOSURE_END\\n'; fi"
+        )
+    } else {
+        base_script.to_owned()
+    };
+    let out = match ssh_cmd_base(node).arg(&probe_script).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+            let note = if err.is_empty() {
+                format!("ssh exit {}", o.status.code().unwrap_or(1))
+            } else if let Some(hint) = ssh_host_key_hint(&err, &node.ssh_dest(), node.target_port) {
+                format!("{err}; {hint}")
+            } else {
+                err
+            };
             return HostStatusProbe {
                 node: node.clone(),
                 reachable: false,
@@ -741,11 +788,7 @@ fn probe_host_status(
                 uptime: None,
                 store_free: None,
                 diff: None,
-                note: Some(if err.is_empty() {
-                    format!("ssh exit {}", o.status.code().unwrap_or(1))
-                } else {
-                    err
-                }),
+                note: Some(note),
             };
         }
         Err(e) => {
@@ -769,7 +812,23 @@ fn probe_host_status(
     let mut curk = None;
     let mut uptime = None;
     let mut store_free = None;
+    let mut inline_closure: Vec<crate::closure_diff::ClosureEntry> = Vec::new();
+    let mut in_closure = false;
     for line in out.lines() {
+        if line == "CLOSURE_START" {
+            in_closure = true;
+            continue;
+        }
+        if line == "CLOSURE_END" {
+            in_closure = false;
+            continue;
+        }
+        if in_closure {
+            if let Some(entry) = parse_remote_closure_line(line) {
+                inline_closure.push(entry);
+            }
+            continue;
+        }
         if let Some(v) = line.strip_prefix("CUR=")
             && !v.is_empty()
         {
@@ -802,16 +861,22 @@ fn probe_host_status(
         _ => false,
     };
 
-    // Query live runtime closure over `ssh-ng://` for exact `nvd` diff
+    // Prefer the inline closure collected in the single probe SSH round-trip; fall back to
+    // pipelined `ssh-ng://` `query_closure` only if the remote shell didn't return any entries.
     let (diff, note) = if let (Some(cur_sys), Some(tgt_nodes)) = (&cur, target_closure) {
-        let store_uri = node.ssh_ng_uri();
-        match query_runtime_closure(cur_sys, Some(&store_uri), cfg) {
-            Ok((_resolved, old_nodes)) => {
-                let to_label = node.out_path.as_deref().unwrap_or(node.name.as_str());
-                let rep = compute_closure_diff(cur_sys, to_label, &old_nodes, &tgt_nodes);
-                (Some(rep), None)
+        let to_label = node.out_path.as_deref().unwrap_or(node.name.as_str());
+        if !inline_closure.is_empty() {
+            let rep = compute_closure_diff(cur_sys, to_label, &inline_closure, &tgt_nodes);
+            (Some(rep), None)
+        } else {
+            let store_uri = node.ssh_ng_uri();
+            match query_runtime_closure(cur_sys, Some(&store_uri), cfg) {
+                Ok((_resolved, old_nodes)) => {
+                    let rep = compute_closure_diff(cur_sys, to_label, &old_nodes, &tgt_nodes);
+                    (Some(rep), None)
+                }
+                Err(e) => (None, Some(format!("ssh-ng closure query failed: {e}"))),
             }
-            Err(e) => (None, Some(format!("ssh-ng closure query failed: {e}"))),
         }
     } else if cur.is_none() {
         (None, Some("no /run/current-system found".to_owned()))
@@ -1445,12 +1510,20 @@ impl Drop for FleetProgress {
 
 /// Spawn a subprocess and stream every stdout & stderr line concurrently (zero pipe deadlocks)
 /// to `on_line`, returning `(success, exit_code, last_lines)`.
+///
+/// For `ssh` invocations running concurrently under `FleetProgress`, enforces `BatchMode=yes` and
+/// `ConnectTimeout=15` so OpenSSH never opens `/dev/tty` to prompt interactively and corrupt the
+/// live multi-host spinner, while still honoring `~/.ssh/config` host-key policy.
 fn run_streaming_command(
     prog: &str,
     args: &[String],
     mut on_line: impl FnMut(&str),
 ) -> Result<(bool, i32, Vec<String>), String> {
-    let mut child = Command::new(prog)
+    let mut cmd = Command::new(prog);
+    if prog == "ssh" {
+        cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]);
+    }
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1681,6 +1754,7 @@ struct PendingBuildSnapshot {
     pending_drvs: jix_arena::FxHashMap<String, jix_vm::PendingDrv>,
     pending_text_files: jix_arena::FxHashMap<String, jix_vm::PendingTextFile>,
     pending_store_paths: jix_arena::FxHashMap<String, jix_vm::PendingStorePath>,
+    virtual_store_mounts: jix_arena::FxHashMap<String, jix_vm::VirtualStoreMount>,
 }
 
 impl PendingBuildSnapshot {
@@ -1690,6 +1764,7 @@ impl PendingBuildSnapshot {
             pending_drvs: vm.pending_drvs.clone(),
             pending_text_files: vm.pending_text_files.clone(),
             pending_store_paths: vm.pending_store_paths.clone(),
+            virtual_store_mounts: vm.virtual_store_mounts.clone(),
         }
     }
 
@@ -1699,6 +1774,7 @@ impl PendingBuildSnapshot {
         v.pending_drvs = self.pending_drvs.clone();
         v.pending_text_files = self.pending_text_files.clone();
         v.pending_store_paths = self.pending_store_paths.clone();
+        v.virtual_store_mounts = self.virtual_store_mounts.clone();
         v
     }
 }
@@ -2134,12 +2210,15 @@ fn deploy_single_fleet_host(
         let push_job = progress.start_job(&node.name, format!("Pushing closure to {dest_uri}..."));
         let thread_vm = snap.to_thread_vm();
         let drv_path = node.drv_path.as_deref().unwrap_or("");
-        let res = push::run_push_runtime_closure_quiet(
+        let res = push::run_push_runtime_closure_progress(
             &thread_vm,
             drv_path,
             out_path,
             &dest_uri,
             store_override,
+            |status| {
+                progress.update_job(push_job, status);
+            },
         );
         std::mem::forget(thread_vm);
         match res {
@@ -2182,21 +2261,39 @@ fn deploy_single_fleet_host(
         format!("Activating ({})...", apply.action.as_str()),
     );
     let mut act_err: Option<String> = None;
-    for (prog, args) in &cmds {
+    let mut mutated = false;
+    for (idx, (prog, args)) in cmds.iter().enumerate() {
+        let is_profile_step = apply.action.updates_profile() && idx == 0;
         match run_streaming_command(prog, args, |line| {
             progress.update_job(act_job, line);
         }) {
-            Ok((true, _, _)) => {}
+            Ok((true, _, _)) => {
+                if apply.action.activates_system() {
+                    mutated = true;
+                }
+            }
             Ok((false, code, tail)) => {
+                if apply.action.activates_system() && !is_profile_step {
+                    mutated = true;
+                }
                 let last = tail.last().cloned().unwrap_or_default();
-                act_err = Some(if last.is_empty() {
+                let joined = tail.join("\n");
+                let mut msg = if last.is_empty() {
                     format!("exit {code}")
                 } else {
                     format!("exit {code}: {last}")
-                });
+                };
+                if let Some(hint) = ssh_host_key_hint(&joined, &node.ssh_dest(), node.target_port) {
+                    msg.push_str("; ");
+                    msg.push_str(&hint);
+                }
+                act_err = Some(msg);
                 break;
             }
             Err(e) => {
+                if apply.action.activates_system() && !is_profile_step {
+                    mutated = true;
+                }
                 act_err = Some(e);
                 break;
             }
@@ -2212,10 +2309,13 @@ fn deploy_single_fleet_host(
         );
     }
 
-    // Phase 3: Optional streaming health check
+    // Phase 3: Optional streaming health check (skipped for non-activating actions)
     let mut health_res: Option<String> = None;
     let mut failed = act_err.is_some();
-    if !failed && let Some(ref hcmd) = apply.health_cmd {
+    if !failed
+        && apply.action.activates_system()
+        && let Some(ref hcmd) = apply.health_cmd
+    {
         let h_job = progress.start_job(&node.name, format!("Health check: {hcmd}"));
         let (prog, args) = build_health_check_command(&remote, hcmd);
         match run_streaming_command(&prog, &args, |line| {
@@ -2238,41 +2338,46 @@ fn deploy_single_fleet_host(
         }
     }
 
-    // Phase 4: Automatic rollback on failure
+    // Phase 4: Action-aware automatic rollback on failure (only when target was actually mutated)
     let mut rollback_res: Option<String> = None;
     if failed
+        && mutated
         && apply.rollback_on_fail
+        && apply.action.activates_system()
         && let Some(ref prev) = probe.current_system
         && prev != DEFAULT_SYSTEM_PATH
     {
-        let rb_job = progress.start_job(&node.name, "Rolling back to previous generation...");
-        let rb_cmds = build_rollback_commands(&remote, prev, node.kind, use_sudo);
-        let mut rb_ok = true;
-        for (prog, args) in &rb_cmds {
-            match run_streaming_command(prog, args, |line| {
-                progress.update_job(rb_job, line);
-            }) {
-                Ok((true, _, _)) => {}
-                _ => {
-                    rb_ok = false;
-                    break;
+        let rb_cmds =
+            build_rollback_commands_for_action(&remote, prev, node.kind, use_sudo, apply.action);
+        if !rb_cmds.is_empty() {
+            let rb_job = progress.start_job(&node.name, "Rolling back to previous generation...");
+            let mut rb_ok = true;
+            for (prog, args) in &rb_cmds {
+                match run_streaming_command(prog, args, |line| {
+                    progress.update_job(rb_job, line);
+                }) {
+                    Ok((true, _, _)) => {}
+                    _ => {
+                        rb_ok = false;
+                        break;
+                    }
                 }
             }
-        }
-        progress.finish_job(
-            rb_job,
-            rb_ok,
-            if rb_ok {
-                "Rolled back to previous generation"
+            progress.finish_job(
+                rb_job,
+                rb_ok,
+                if rb_ok {
+                    "Rolled back to previous generation"
+                } else {
+                    "Rollback failed"
+                },
+            );
+            rollback_res = Some(if rb_ok {
+                "rolled back".into()
             } else {
-                "Rollback failed"
-            },
-        );
-        rollback_res = Some(if rb_ok {
-            "rolled back".into()
-        } else {
-            "rollback failed".into()
-        });
+                "rollback failed".into()
+            });
+        }
     }
 
     HostDeployOutcome {
@@ -2410,6 +2515,10 @@ pub fn run_fleet_exec(
                 eprintln!("{col}[{}]{reset} {red}{line}{reset}", r.host);
             }
             if r.exit_code != 0 {
+                if let Some(hint) = ssh_host_key_hint(&r.stderr, &r.target, nodes[idx].target_port)
+                {
+                    eprintln!("{col}[{}]{reset} {red}{hint}{reset}", r.host);
+                }
                 eprintln!("{col}[{}]{reset}{status_tag}", r.host);
             }
         }
@@ -3107,5 +3216,44 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert!(tail.iter().any(|l| l.contains("restarting systemd")));
         assert!(tail.iter().any(|l| l.contains("dhcpcd.service")));
+
+        // Host-key verification failures include a copy-pasteable ssh verification hint.
+        assert_eq!(
+            ssh_host_key_hint(
+                "Permission denied (publickey).",
+                "jacobi@100.125.216.33",
+                None
+            ),
+            None
+        );
+        let hint = ssh_host_key_hint(
+            "Host key verification failed.\n",
+            "jacobi@100.125.216.33",
+            None,
+        )
+        .unwrap();
+        assert!(hint.contains("ssh jacobi@100.125.216.33"));
+        assert!(hint.contains("~/.ssh/config"));
+        let port_hint =
+            ssh_host_key_hint("Host key verification failed.", "root@10.0.0.5", Some(2222))
+                .unwrap();
+        assert!(port_hint.contains("ssh -p 2222 root@10.0.0.5"));
+
+        // Inline remote closure parser handles both `nix path-info -r -s` and `nix-store -qR`.
+        let with_size = parse_remote_closure_line(
+            "/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57   \t  35578240",
+        )
+        .unwrap();
+        assert_eq!(
+            with_size.store_path,
+            "/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57"
+        );
+        assert_eq!(with_size.nar_size, 35_578_240);
+
+        let bare =
+            parse_remote_closure_line("/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57")
+                .unwrap();
+        assert_eq!(bare.nar_size, 0);
+        assert!(parse_remote_closure_line("not a store path").is_none());
     }
 }

@@ -4,6 +4,29 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-10
+
+### Added
+
+- **Batched Nix Daemon Protocol (`wopQueryValidPaths (31)` + `wopAddMultipleToStore (44)`)** (`crates/jix-vm/src/daemon.rs`, `crates/jix-vm/src/nar.rs`, `crates/jix-vm/src/lib.rs`, `crates/jix-cli/src/push.rs`):
+  - Replaced serial per-`.drv` `wopIsValidPath` / `wopAddTextToStore` round-trips with a single-RTT `wopQueryValidPaths (31)` validity check and topological batched `wopAddMultipleToStore (44)` streaming (up to 512 items / 8 MiB per batch, 64 KiB coalesced frames, `dont_check_sigs = 0` for self-verifying CA `.drv`s and `inputSrcs`). Cuts `deployment.buildOnTarget = true` `.drv` upload over Tailscale/WAN from ~8,000 RTTs (~500s+) to ~9 RTTs (~1–3s cold, ~150 ms incremental) with exact `uploaded/total` progress reporting, and also accelerates cold local `jix build` and `jix build --dry-run`.
+  - Automatically uploads missing local `/nix/store` CA sources (`fetchTarball`/`fetchurl`/flake inputs) and propagates `virtual_store_mounts` into `PendingBuildSnapshot` for `buildOnTarget = true` fleet workers.
+  - Upgraded `NixDaemonClient::query_closure` and added `query_path_infos` with 64-way pipelined `wopQueryPathInfo (26)` BFS waves (~60× faster over `ssh-ng://`).
+- **TLA+ Formal Verification for Fleet Deploys & Batched Uploads** (`tla/FleetDeploy.tla`, `tla/BatchStoreUpload.tla`, `docs/VERIFICATION.md`):
+  - Added and exhaustively checked `FleetDeploy.tla` (3,039 states / 1,440 distinct states) and `BatchStoreUpload.tla` (186 states / 123 distinct states) with `everystate` (+ broken mutation configs catching real bugs with exit 12).
+
+### Fixed
+
+- **Security-First Non-Interactive SSH Handling & Host-Key Prompt Fix** (`crates/jix-vm/src/daemon.rs`, `crates/jix-cli/src/fleet.rs`, `crates/jix-cli/src/rebuild.rs`, `crates/jix-cli/src/deploy.rs`):
+  - Enforced `-o BatchMode=yes` and `-o ConnectTimeout` (without overriding `StrictHostKeyChecking`, honoring `~/.ssh/config`) on all `ssh-ng://` and concurrent fleet/probe SSH invocations so OpenSSH never opens `/dev/tty` for interactive host-key prompts (which previously hung `jix fleet build` and stranded duplicate `0s` spinner blocks).
+  - Surfaces a copy-pasteable verification hint (`hint: verify host key with 'ssh <target>' once or configure StrictHostKeyChecking in ~/.ssh/config`) whenever SSH fails with `Host key verification failed`.
+- **Client-Build + Push (`buildOnTarget = false` / `jix push --to ssh-ng://`) Correctness & Speed** (`crates/jix-cli/src/push.rs`, `crates/jix-cli/src/fleet.rs`):
+  - Fixed `push_via_daemon` using `wopAddToStore` (which re-hashed built paths as content-addressed sources instead of registering built input-addressed `/nix/store/<hash>-<name>` outputs). Now uses 1-RTT `wopQueryValidPaths (31)` + topologically sorted `wopAddMultipleToStore (44)` preserving full `PathInfo` (`deriver`, `narHash`, `references`, `registrationTime`, `ultimate`, `sigs`, `ca`, plus optional Ed25519 signing via `--secret-key-file` / `JIX_PUSH_SECRET_KEY_FILE`), streams live MiB/path progress inside `FleetProgress`, and adds a `trusted-users` hint on permission errors.
+- **Single-RTT Remote Closure Probing in `jix fleet status` / `jix fleet apply`** (`crates/jix-cli/src/fleet.rs`):
+  - Folded `nix path-info -r -s "$cur" || nix-store -qR "$cur"` directly into the existing single SSH probe round-trip (with `ssh-ng://` fallback), eliminating an extra SSH handshake and ~1,500 serial `wopQueryPathInfo` RTTs (~90s → ~0.25s over Tailscale).
+- **Action-Aware, Mutation-Guarded Rollback in `jix fleet apply` & `jix deploy`** (`crates/jix-cli/src/deploy.rs`, `crates/jix-cli/src/fleet.rs`):
+  - Fixed three rollback bugs caught by `tla/FleetDeploy.tla`: rollback now matches the deploy action (`switch` → `switch`, `boot` → `boot` without restarting live services, `test` → `test` without touching `/nix/var/nix/profiles/system`, non-activating actions → none), skips rollback if `nix-env --set` failed before mutating the host, and skips health-checks on non-activating actions.
+
 ## [0.3.5] - 2026-12-10
 
 ### Fixed

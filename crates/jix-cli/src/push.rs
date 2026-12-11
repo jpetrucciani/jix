@@ -20,7 +20,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
-use jix_vm::{JixConfig, NixDaemonClient, PathInfo, Vm, collect_drv_closure, load_drv};
+use jix_vm::{
+    BatchStoreUploadItem, JixConfig, NixDaemonClient, PathInfo, Vm, collect_drv_closure, load_drv,
+    write_nar_filtered,
+};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -515,12 +518,14 @@ pub fn run_push_runtime_closure(
         to_store,
         local_store_override,
         PushProgressMode::Auto,
+        None,
     )
 }
 
 /// Like [`run_push_runtime_closure`], but disables `PushProgressTracker` stderr output so
 /// callers with their own multi-host renderer (e.g. `jix fleet apply`) retain sole control
 /// of stderr.
+#[allow(dead_code)]
 pub fn run_push_runtime_closure_quiet(
     vm: &Vm,
     root_drv: &str,
@@ -535,6 +540,28 @@ pub fn run_push_runtime_closure_quiet(
         to_store,
         local_store_override,
         PushProgressMode::None,
+        None,
+    )
+}
+
+/// Like [`run_push_runtime_closure_quiet`], streaming compact live status updates (checked counts,
+/// uploaded path counts, and MiB transferred) to `on_status` for multi-host fleet progress bars.
+pub fn run_push_runtime_closure_progress(
+    vm: &Vm,
+    root_drv: &str,
+    out_path: &str,
+    to_store: &str,
+    local_store_override: Option<&str>,
+    mut on_status: impl FnMut(&str),
+) -> Result<String, String> {
+    run_push_runtime_closure_inner(
+        vm,
+        root_drv,
+        out_path,
+        to_store,
+        local_store_override,
+        PushProgressMode::None,
+        Some(&mut on_status),
     )
 }
 
@@ -545,7 +572,11 @@ fn run_push_runtime_closure_inner(
     to_store: &str,
     local_store_override: Option<&str>,
     progress: PushProgressMode,
+    mut on_status: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
+    if let Some(cb) = on_status.as_deref_mut() {
+        cb("resolving local closure...");
+    }
     let paths: Vec<String> = if let Ok(mut local) =
         NixDaemonClient::connect_configured(local_store_override, &vm.config)
         && let Ok(infos) = local.query_closure(out_path)
@@ -560,7 +591,12 @@ fn run_push_runtime_closure_inner(
     };
     let mut opts = PushOptions::for_daemon(to_store.to_owned(), true);
     opts.progress = progress;
-    push_store_paths_with_options(&paths, &opts, &vm.config)
+    match parse_push_target(&opts)? {
+        PushTarget::NixDaemon(dest) => {
+            push_via_daemon_with_status(&paths, &dest, &opts, &vm.config, on_status)
+        }
+        _ => push_store_paths_with_options(&paths, &opts, &vm.config),
+    }
 }
 
 /// Dispatch store path pushing to Nix daemon, S3 binary cache, `file://` binary cache, or Cachix.
@@ -1085,11 +1121,61 @@ fn format_dry_run_path_list(
     }
 }
 
+/// Topologically order `missing` store paths so every dependency referenced in `info_map`
+/// strictly precedes its dependents (ignoring self-references and paths outside `missing`).
+fn topo_sort_store_paths(missing: &[String], info_map: &HashMap<String, PathInfo>) -> Vec<String> {
+    let missing_set: HashSet<&str> = missing.iter().map(String::as_str).collect();
+    let mut visited: HashSet<&str> = HashSet::with_capacity(missing.len());
+    let mut ordered: Vec<String> = Vec::with_capacity(missing.len());
+
+    fn dfs<'a>(
+        p: &'a str,
+        missing_set: &HashSet<&'a str>,
+        info_map: &'a HashMap<String, PathInfo>,
+        visited: &mut HashSet<&'a str>,
+        ordered: &mut Vec<String>,
+    ) {
+        if !visited.insert(p) {
+            return;
+        }
+        if let Some(info) = info_map.get(p) {
+            for r in &info.references {
+                let rs = r.as_str();
+                if rs != p && missing_set.contains(rs) {
+                    dfs(rs, missing_set, info_map, visited, ordered);
+                }
+            }
+        }
+        ordered.push(p.to_owned());
+    }
+
+    for p in missing {
+        dfs(
+            p.as_str(),
+            &missing_set,
+            info_map,
+            &mut visited,
+            &mut ordered,
+        );
+    }
+    ordered
+}
+
 fn push_via_daemon(
     paths: &[String],
     to_store: &str,
     opts: &PushOptions,
     cfg: &JixConfig,
+) -> Result<String, String> {
+    push_via_daemon_with_status(paths, to_store, opts, cfg, None)
+}
+
+fn push_via_daemon_with_status(
+    paths: &[String],
+    to_store: &str,
+    opts: &PushOptions,
+    cfg: &JixConfig,
+    mut on_status: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
     let t0 = Instant::now();
     let display_to = redact_uri_for_display(to_store);
@@ -1126,7 +1212,14 @@ fn push_via_daemon(
         skipped_unbuilt.len(),
     );
 
-    // 1. Single-connection remote validity check for the whole candidate set
+    if let Some(cb) = on_status.as_deref_mut() {
+        cb(&format!(
+            "checking {} path(s) on {display_to}...",
+            local_candidates.len()
+        ));
+    }
+
+    // 1. Single-RTT batch remote validity check (`wopQueryValidPaths (31)`).
     let mut remote = match NixDaemonClient::connect_configured(Some(to_store), cfg) {
         Ok(c) => c,
         Err(e) => {
@@ -1134,82 +1227,205 @@ fn push_via_daemon(
             return Err(e);
         }
     };
+    let valid_remote = match remote.query_valid_paths(&local_candidates) {
+        Ok(set) => set,
+        Err(e) => {
+            progress.on_finish(true);
+            return Err(format!(
+                "failed checking valid paths on '{display_to}': {e}"
+            ));
+        }
+    };
+
     let mut already_present = 0usize;
     let mut missing_local: Vec<String> = Vec::new();
-
     for out_path in &local_candidates {
-        match remote.is_valid_path(out_path) {
-            Ok(true) => {
-                already_present += 1;
-                progress.on_path_cached(out_path);
-            }
-            Ok(false) => {
-                missing_local.push(out_path.clone());
-            }
-            Err(e) => {
-                progress.on_finish(true);
-                return Err(format!(
-                    "failed checking validity of '{out_path}' on '{display_to}': {e}"
-                ));
-            }
+        if valid_remote.contains(out_path) {
+            already_present += 1;
+            progress.on_path_cached(out_path);
+        } else {
+            missing_local.push(out_path.clone());
         }
     }
 
-    // 2. Upload missing valid local paths via streaming NARs (`wopAddToStore`)
+    // 2. Upload missing paths in topological order via batched `wopAddMultipleToStore (44)`,
+    //    preserving exact built store paths, references, derivers, and signatures (matching `nix copy`).
     let mut uploaded = 0usize;
-    if missing_local.len() == 1 {
-        let out_path = &missing_local[0];
-        let name = store_path_name(out_path);
-        let ut = Instant::now();
-        let guard = progress.begin_upload(out_path, 0, 0);
-        if let Err(e) = remote.add_path_to_store(name, Path::new(out_path), None, true) {
-            let msg = format!("failed uploading '{out_path}' to '{display_to}': {e}");
-            guard.finish_err(&msg);
-            progress.on_finish(true);
-            return Err(msg);
-        }
-        guard.finish_ok(ut.elapsed().as_secs_f64() * 1000.0);
-        uploaded = 1;
-    } else if missing_local.len() > 1 {
-        drop(remote);
-        let num_workers = opts.effective_jobs(missing_local.len());
-        let chunk_size = missing_local.len().div_ceil(num_workers);
-        let chunks: Vec<&[String]> = missing_local.chunks(chunk_size).collect();
-
-        let results: Vec<Result<usize, String>> = chunks
-            .into_par_iter()
-            .map(|batch| {
-                let mut client = NixDaemonClient::connect_configured(Some(to_store), cfg)?;
-                let mut count = 0usize;
-                for out_path in batch {
-                    let name = store_path_name(out_path);
-                    let ut = Instant::now();
-                    let guard = progress.begin_upload(out_path, 0, 0);
-                    if let Err(e) = client.add_path_to_store(name, Path::new(out_path), None, true)
-                    {
-                        let msg = format!("failed uploading '{out_path}' to '{display_to}': {e}");
-                        guard.finish_err(&msg);
-                        return Err(msg);
-                    }
-                    guard.finish_ok(ut.elapsed().as_secs_f64() * 1000.0);
-                    count += 1;
-                }
-                Ok(count)
-            })
-            .collect();
-
-        for res in results {
-            match res {
-                Ok(n) => uploaded += n,
+    let mut total_nar_bytes = 0u64;
+    if !missing_local.is_empty() {
+        let signing_key = match opts.effective_secret_key_file(None) {
+            Some(ref kf) => match load_nix_signing_key(kf) {
+                Ok(k) => Some(k),
                 Err(e) => {
                     progress.on_finish(true);
                     return Err(e);
                 }
+            },
+            None => None,
+        };
+
+        // Query local PathInfo metadata in pipelined 64-way batches so we preserve exact
+        // input-addressed store paths, references, deriver, and upstream signatures.
+        let mut info_map: HashMap<String, PathInfo> = HashMap::with_capacity(missing_local.len());
+        if let Ok(mut local) = NixDaemonClient::connect_default()
+            && let Ok(infos) = local.query_path_infos(&missing_local)
+        {
+            for info in infos.into_iter().flatten() {
+                info_map.insert(info.store_path.clone(), info);
             }
+        }
+
+        let ordered_missing = topo_sort_store_paths(&missing_local, &info_map);
+        let total_missing = ordered_missing.len();
+
+        if let Some(cb) = on_status.as_deref_mut() {
+            cb(&format!(
+                "pushing closure (0/{total_missing} paths, {already_present} cached)..."
+            ));
+        }
+
+        const MAX_BATCH_ITEMS: usize = 64;
+        const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+        let mut batch: Vec<BatchStoreUploadItem> = Vec::with_capacity(MAX_BATCH_ITEMS);
+        let mut batch_bytes: usize = 0;
+
+        let flush_batch = |remote: &mut NixDaemonClient,
+                           batch: &mut Vec<BatchStoreUploadItem>,
+                           uploaded: &mut usize,
+                           total_nar_bytes: &mut u64,
+                           on_status: &mut Option<&mut dyn FnMut(&str)>|
+         -> Result<(), String> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let batch_len = batch.len();
+            let bytes_in_batch: u64 = batch.iter().map(|i| i.nar.len() as u64).sum();
+            let dont_check_sigs = batch.iter().any(|i| i.ca.is_empty() && i.sigs.is_empty());
+            let ut = Instant::now();
+            let first_path = batch[0].store_path.clone();
+            let guard = progress.begin_upload(&first_path, bytes_in_batch, bytes_in_batch);
+            if let Err(e) = remote.add_multiple_to_store_with_opts(batch, dont_check_sigs) {
+                let hint = if e.contains("not privileged")
+                    || e.contains("trusted")
+                    || e.contains("lacks a signature")
+                {
+                    "; hint: add your SSH user to nix.settings.trusted-users on the target host, sign with --secret-key-file, or use --build-on-target"
+                } else {
+                    ""
+                };
+                let msg =
+                    format!("failed uploading {batch_len} path(s) to '{display_to}': {e}{hint}");
+                guard.finish_err(&msg);
+                return Err(msg);
+            }
+            let ms = ut.elapsed().as_secs_f64() * 1000.0;
+            guard.finish_ok(ms);
+            // Count remaining paths in batch for progress tracker
+            for extra in batch.iter().skip(1) {
+                let g = progress.begin_upload(&extra.store_path, 0, 0);
+                g.finish_ok(0.0);
+            }
+            *uploaded += batch_len;
+            *total_nar_bytes += bytes_in_batch;
+            batch.clear();
+            if let Some(cb) = on_status.as_deref_mut() {
+                let mib = *total_nar_bytes as f64 / (1024.0 * 1024.0);
+                cb(&format!(
+                    "pushing closure ({uploaded}/{total_missing} paths, {mib:.1} MiB)..."
+                ));
+            }
+            Ok(())
+        };
+
+        for out_path in &ordered_missing {
+            let mut nar = Vec::with_capacity(4096);
+            if let Err(e) = write_nar_filtered(&mut nar, Path::new(out_path), None) {
+                progress.on_finish(true);
+                return Err(format!("failed serializing NAR for '{out_path}': {e}"));
+            }
+            let nar_digest = Sha256::digest(&nar);
+            let nar_hex = bytes_to_hex(&nar_digest);
+            let nar_b32 = encode_nix_base32(&nar_digest);
+
+            let item = if let Some(info) = info_map.get(out_path) {
+                let mut refs = info.references.clone();
+                refs.sort();
+                refs.dedup();
+                let mut sigs = info.sigs.clone();
+                if let Some(ref key) = signing_key {
+                    let fp = format!(
+                        "1;{out_path};sha256:{nar_b32};{};{}",
+                        nar.len(),
+                        refs.join(",")
+                    );
+                    let sig = key.sign_fingerprint(&fp);
+                    if !sigs.contains(&sig) {
+                        sigs.push(sig);
+                    }
+                }
+                BatchStoreUploadItem {
+                    store_path: out_path.clone(),
+                    deriver: info.deriver.clone(),
+                    references: refs,
+                    registration_time: info.registration_time,
+                    ultimate: info.ultimate,
+                    sigs,
+                    nar,
+                    nar_hash_hex: nar_hex,
+                    ca: info.ca.clone(),
+                }
+            } else {
+                let mut sigs = Vec::new();
+                if let Some(ref key) = signing_key {
+                    let fp = format!("1;{out_path};sha256:{nar_b32};{};", nar.len());
+                    sigs.push(key.sign_fingerprint(&fp));
+                }
+                BatchStoreUploadItem {
+                    store_path: out_path.clone(),
+                    deriver: String::new(),
+                    references: Vec::new(),
+                    registration_time: 0,
+                    ultimate: false,
+                    sigs,
+                    nar,
+                    nar_hash_hex: nar_hex,
+                    ca: format!("fixed:r:sha256:{nar_b32}"),
+                }
+            };
+
+            if !batch.is_empty()
+                && (batch.len() >= MAX_BATCH_ITEMS
+                    || batch_bytes + item.nar.len() > MAX_BATCH_BYTES)
+            {
+                if let Err(e) = flush_batch(
+                    &mut remote,
+                    &mut batch,
+                    &mut uploaded,
+                    &mut total_nar_bytes,
+                    &mut on_status,
+                ) {
+                    progress.on_finish(true);
+                    return Err(e);
+                }
+                batch_bytes = 0;
+            }
+            batch_bytes += item.nar.len();
+            batch.push(item);
+        }
+
+        if let Err(e) = flush_batch(
+            &mut remote,
+            &mut batch,
+            &mut uploaded,
+            &mut total_nar_bytes,
+            &mut on_status,
+        ) {
+            progress.on_finish(true);
+            return Err(e);
         }
     }
 
-    let bytes_uploaded = progress.on_finish(false);
+    let bytes_uploaded = progress.on_finish(false).max(total_nar_bytes);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if opts.json {
         let doc = serde_json::json!({
@@ -1224,6 +1440,12 @@ fn push_via_daemon(
         });
         return serde_json::to_string_pretty(&doc)
             .map_err(|e| format!("failed serializing push JSON: {e}"));
+    }
+    if opts.progress == PushProgressMode::None {
+        let mib = bytes_uploaded as f64 / (1024.0 * 1024.0);
+        return Ok(format!(
+            "{uploaded} uploaded ({mib:.1} MiB), {already_present} cached"
+        ));
     }
     let mut out = String::new();
     let _ = writeln!(out, "jix push -> {display_to}");
@@ -4304,5 +4526,40 @@ Sig: mycache.example.org-1:AAAA==
             conn_count, 1,
             "all 4 batched HEAD requests should reuse a single TCP connection"
         );
+    }
+
+    #[test]
+    fn topo_sort_store_paths_orders_dependencies_before_dependents() {
+        let mk = |p: &str, refs: &[&str]| {
+            (
+                p.to_owned(),
+                PathInfo {
+                    store_path: p.to_owned(),
+                    deriver: String::new(),
+                    nar_hash: String::new(),
+                    references: refs.iter().map(|s| (*s).to_owned()).collect(),
+                    registration_time: 0,
+                    nar_size: 0,
+                    ultimate: false,
+                    sigs: Vec::new(),
+                    ca: String::new(),
+                },
+            )
+        };
+        let a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-top";
+        let b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-mid";
+        let c = "/nix/store/cccccccccccccccccccccccccccccccc-leaf";
+        let ext = "/nix/store/dddddddddddddddddddddddddddddddd-already-on-remote";
+
+        let info_map: HashMap<String, PathInfo> = [
+            mk(a, &[a, b, ext]), // includes self-ref and external ref
+            mk(b, &[c]),
+            mk(c, &[c]),
+        ]
+        .into_iter()
+        .collect();
+
+        let ordered = topo_sort_store_paths(&[a.to_owned(), b.to_owned(), c.to_owned()], &info_map);
+        assert_eq!(ordered, vec![c.to_owned(), b.to_owned(), a.to_owned()]);
     }
 }

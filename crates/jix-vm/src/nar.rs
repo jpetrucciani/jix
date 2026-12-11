@@ -168,6 +168,17 @@ pub fn write_nar_filtered<W: Write>(
     dump_nar_node(w, path, allowed, &mut file_buf)
 }
 
+/// Serialize an in-memory regular (non-executable) file as a canonical Nix Archive (NAR).
+pub fn write_nar_regular_file<W: Write>(w: &mut W, content: &[u8]) -> io::Result<()> {
+    write_nar_str(w, "nix-archive-1")?;
+    write_nar_str(w, "(")?;
+    write_nar_str(w, "type")?;
+    write_nar_str(w, "regular")?;
+    write_nar_str(w, "contents")?;
+    write_nar_bytes(w, content)?;
+    write_nar_str(w, ")")
+}
+
 /// Compute the lowercase hex SHA-256 digest of the canonical NAR serialization of `path`.
 pub fn nar_sha256_hex_filtered(
     path: &Path,
@@ -251,7 +262,7 @@ fn sanitize_store_name(name: &str) -> String {
     }
 }
 
-fn bytes_to_hex(bytes: &[u8]) -> String {
+pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         use std::fmt::Write;

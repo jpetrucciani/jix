@@ -20,10 +20,11 @@ mod vm;
 pub use builtins::BuiltinId;
 pub use config::JixConfig;
 pub use daemon::{
-    BuildOutcome, GcAction, MissingPaths, NixDaemonClient, PathInfo, PendingDrv, PendingStorePath,
-    PendingTextFile, StoreUri, build_derivation_via_daemon, build_derivation_with_store,
-    build_derivation_with_store_progress, build_derivations_with_store,
-    build_derivations_with_store_progress, dry_run_derivations_with_store,
+    BatchStoreUploadItem, BuildOutcome, GcAction, MissingPaths, NixDaemonClient, PathInfo,
+    PendingDrv, PendingStorePath, PendingTextFile, StoreUri, build_derivation_via_daemon,
+    build_derivation_with_store, build_derivation_with_store_progress,
+    build_derivations_with_store, build_derivations_with_store_progress,
+    dry_run_derivations_with_store,
 };
 pub use debug::DebugFrame;
 pub use drv_diff::{ParsedDrv, collect_drv_closure, diff_derivations, load_drv, parse_drv_aterm};
@@ -35,6 +36,7 @@ pub use flake::{
     resolve_flake_source, split_attr_path, split_output_spec,
 };
 pub use format::{format_nix_value, json_to_value, value_to_json};
+pub use nar::write_nar_filtered;
 pub use profiler::{EvalProfiler, ProfileRow, ProfileSnapshot};
 pub use source::{SourceFile, SourceId, SourceMap};
-pub use vm::{Vm, detect_current_system};
+pub use vm::{VirtualStoreMount, Vm, detect_current_system};

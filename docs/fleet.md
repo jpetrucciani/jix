@@ -190,3 +190,10 @@ jix fleet status -f ./hive.nix --tui
 | `a` | Apply selected host (exits TUI cleanly, prompts `[y/N]`, then refreshes) |
 | `r` | Re-probe all hosts live |
 | `q` / `Esc` | Close diff / clear search / quit |
+
+## SSH, Permissions & Rollback Notes
+
+- **Non-interactive SSH (`BatchMode=yes`):** All concurrent `jix fleet` SSH and `ssh-ng://` calls run with `-o BatchMode=yes` and honor your `~/.ssh/config` host-key policy without forcing `StrictHostKeyChecking=accept-new`. If a host key is unknown, `jix` fails fast with a copy-pasteable `ssh <user>@<host>` verification hint instead of hanging on `/dev/tty`.
+- **Fast Tailscale & WAN transfers:** Both `buildOnTarget = true` (`.drv` uploads) and `buildOnTarget = false` (local-build closure pushes) use 1-RTT `wopQueryValidPaths` + topologically batched `wopAddMultipleToStore` streaming, and `jix fleet status` / `apply` collects each host's live closure inside the single probe SSH round-trip.
+- **Client-build + push (`buildOnTarget = false` / `--local-build`):** Pushing unsigned locally-built paths requires your SSH user to be in `nix.settings.trusted-users` on the target host (or signing with `--secret-key-file` / `JIX_PUSH_SECRET_KEY_FILE` paired with `trusted-public-keys`).
+- **Action-aware `--rollback-on-fail`:** Formally verified in `tla/FleetDeploy.tla` — rollback strictly matches the failed action (`switch` restores profile + services, `boot` restores profile + bootloader without restarting services, `test` restores live services without touching `/nix/var/nix/profiles/system`, and rollback is skipped if `nix-env --set` failed before mutating the host).

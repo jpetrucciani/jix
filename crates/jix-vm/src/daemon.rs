@@ -6,7 +6,8 @@
 //!
 //! Supports `wopIsValidPath (1)`, `wopAddToStore (7, framed NAR)`, `wopAddTextToStore (8)`,
 //! `wopBuildPaths (9)`, `wopAddIndirectRoot (12)`, `wopSetOptions (19)`,
-//! `wopCollectGarbage (20)`, and `wopQueryPathInfo (26)`.
+//! `wopCollectGarbage (20)`, `wopQueryPathInfo (26)`, `wopQueryValidPaths (31)`,
+//! `wopQueryMissing (40)`, and `wopAddMultipleToStore (44, batched framed upload)`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
@@ -15,8 +16,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
+use crate::builtins::to_nix_base32;
 use crate::config::JixConfig;
-use crate::nar::write_nar_filtered;
+use crate::nar::{bytes_to_hex, write_nar_filtered, write_nar_regular_file};
 use crate::vm::Vm;
 
 const WORKER_MAGIC_1: u64 = 0x6e69_7863; // "nixc"
@@ -32,7 +36,9 @@ const WOP_ADD_INDIRECT_ROOT: u64 = 12;
 const WOP_SET_OPTIONS: u64 = 19;
 const WOP_COLLECT_GARBAGE: u64 = 20;
 const WOP_QUERY_PATH_INFO: u64 = 26;
+const WOP_QUERY_VALID_PATHS: u64 = 31;
 const WOP_QUERY_MISSING: u64 = 40;
+const WOP_ADD_MULTIPLE_TO_STORE: u64 = 44;
 
 const STDERR_NEXT: u64 = 0x6f6c_6d67;
 const STDERR_READ: u64 = 0x6461_7461;
@@ -172,6 +178,9 @@ pub struct PathInfo {
     pub references: Vec<String>,
     pub registration_time: u64,
     pub nar_size: u64,
+    pub ultimate: bool,
+    pub sigs: Vec<String>,
+    pub ca: String,
 }
 
 /// Metadata returned by `nix-daemon` for `wopQueryMissing (40)` (used by `jix build --dry-run`).
@@ -233,12 +242,70 @@ impl MissingPaths {
     }
 }
 
+/// A store object ready to stream via `wopAddMultipleToStore (44)` (both content-addressed
+/// `.drv`/source uploads and full input-addressed closure copies).
+#[derive(Clone, Debug)]
+pub struct BatchStoreUploadItem {
+    pub store_path: String,
+    pub deriver: String,
+    pub references: Vec<String>,
+    pub registration_time: u64,
+    pub ultimate: bool,
+    pub sigs: Vec<String>,
+    pub nar: Vec<u8>,
+    pub nar_hash_hex: String,
+    pub ca: String,
+}
+
+fn append_wire_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn append_wire_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    append_wire_u64(buf, bytes.len() as u64);
+    buf.extend_from_slice(bytes);
+    let pad = (8 - (bytes.len() % 8)) % 8;
+    if pad > 0 {
+        buf.extend_from_slice(&[0u8; 8][..pad]);
+    }
+}
+
+fn append_wire_strings(buf: &mut Vec<u8>, items: &[String]) {
+    append_wire_u64(buf, items.len() as u64);
+    for s in items {
+        append_wire_str(buf, s);
+    }
+}
+
+fn format_ssh_stderr_suffix(lines: &[String], ssh_target: Option<&str>) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let joined = lines.join(" | ");
+    if joined.contains("Host key verification failed") {
+        let hint = match ssh_target {
+            Some(t) => format!(
+                "; hint: verify host key with 'ssh {t}' once or configure StrictHostKeyChecking in ~/.ssh/config"
+            ),
+            None => {
+                "; hint: verify host key with ssh once or configure StrictHostKeyChecking in ~/.ssh/config"
+                    .to_owned()
+            }
+        };
+        format!(" (ssh stderr: {joined}{hint})")
+    } else {
+        format!(" (ssh stderr: {joined})")
+    }
+}
+
 /// Transport-generic Nix daemon worker client (supports local Unix socket AND `ssh-ng://` stdio).
 pub struct NixDaemonClient {
     reader: BufReader<Box<dyn Read>>,
     writer: BufWriter<Box<dyn Write>>,
     child: Option<Child>,
     ssh_stderr: Option<Arc<Mutex<Vec<String>>>>,
+    ssh_target: Option<String>,
     proto: u64,
     print_build_logs: bool,
     pub daemon_nix_version: String,
@@ -309,7 +376,17 @@ impl NixDaemonClient {
         remote_store: Option<&str>,
     ) -> Result<Self, String> {
         let mut cmd = Command::new("ssh");
-        cmd.arg("-x").arg("-a").arg("-T");
+        // BatchMode=yes prevents OpenSSH from opening `/dev/tty` for interactive prompts
+        // (host keys, passphrases, passwords) while honoring `~/.ssh/config` host key policy.
+        cmd.args([
+            "-x",
+            "-a",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=15",
+        ]);
         if let Some(p) = port {
             cmd.arg("-p").arg(p.to_string());
         }
@@ -352,11 +429,16 @@ impl NixDaemonClient {
                 }
             });
         }
+        let ssh_hint_target = match port {
+            Some(p) => format!("-p {p} {target}"),
+            None => target.to_owned(),
+        };
         Self::from_streams_with_ssh_stderr(
             Box::new(stdout),
             Box::new(stdin),
             Some(child),
             Some(ssh_stderr),
+            Some(ssh_hint_target),
         )
     }
 
@@ -366,7 +448,7 @@ impl NixDaemonClient {
         writer: Box<dyn Write>,
         child: Option<Child>,
     ) -> Result<Self, String> {
-        Self::from_streams_with_ssh_stderr(reader, writer, child, None)
+        Self::from_streams_with_ssh_stderr(reader, writer, child, None, None)
     }
 
     fn from_streams_with_ssh_stderr(
@@ -374,12 +456,14 @@ impl NixDaemonClient {
         writer: Box<dyn Write>,
         child: Option<Child>,
         ssh_stderr: Option<Arc<Mutex<Vec<String>>>>,
+        ssh_target: Option<String>,
     ) -> Result<Self, String> {
         let mut client = Self {
             reader: BufReader::new(reader),
             writer: BufWriter::new(writer),
             child,
             ssh_stderr,
+            ssh_target,
             proto: TARGET_PROTOCOL,
             print_build_logs: false,
             daemon_nix_version: String::new(),
@@ -400,10 +484,7 @@ impl NixDaemonClient {
         let Ok(guard) = buf.lock() else {
             return String::new();
         };
-        if guard.is_empty() {
-            return String::new();
-        }
-        format!(" (ssh stderr: {})", guard.join(" | "))
+        format_ssh_stderr_suffix(&guard, self.ssh_target.as_deref())
     }
 
     fn handshake(&mut self) -> Result<(), String> {
@@ -494,6 +575,122 @@ impl NixDaemonClient {
         Ok(self.r_u64()? != 0)
     }
 
+    /// Batch-query which store paths in `store_paths` are already valid on the connected daemon
+    /// (`wopQueryValidPaths (31)`), collapsing thousands of per-path RTTs into a single RPC.
+    pub fn query_valid_paths(&mut self, store_paths: &[String]) -> Result<HashSet<String>, String> {
+        if store_paths.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut valid = HashSet::new();
+        for chunk in store_paths.chunks(4096) {
+            self.w_u64(WOP_QUERY_VALID_PATHS)?;
+            self.w_strings(chunk)?;
+            if self.proto >= 0x011b {
+                self.w_u64(0)?; // maybeSubstitute = false
+            }
+            self.flush()?;
+            self.process_stderr(false)?;
+            for p in self.r_strings()? {
+                valid.insert(p);
+            }
+        }
+        Ok(valid)
+    }
+
+    /// Upload a topologically ordered batch of content-addressed store objects (`.drv` ATerms,
+    /// `builtins.toFile` texts, and local/virtual `inputSrcs`) in a single framed stream via
+    /// `wopAddMultipleToStore (44)`.
+    ///
+    /// Sends `dont_check_sigs = 0` so content-addressed items (`text:sha256:...`,
+    /// `fixed:r:sha256:...`, `fixed:sha256:...`) verify natively on the daemon without requiring
+    /// `trusted-users` privileges.
+    pub fn add_multiple_to_store(&mut self, items: &[BatchStoreUploadItem]) -> Result<(), String> {
+        self.add_multiple_to_store_with_opts(items, false)
+    }
+
+    /// Upload a topologically ordered batch of store objects via `wopAddMultipleToStore (44)`,
+    /// optionally setting `dont_check_sigs = true` (equivalent to `nix copy --no-check-sigs`
+    /// when pushing locally built unsigned paths to a target host where the user is trusted).
+    pub fn add_multiple_to_store_with_opts(
+        &mut self,
+        items: &[BatchStoreUploadItem],
+        dont_check_sigs: bool,
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.w_u64(WOP_ADD_MULTIPLE_TO_STORE)?;
+        self.w_u64(0)?; // repair = false
+        self.w_u64(u64::from(dont_check_sigs))?;
+
+        const FRAME_CAP: usize = 64 * 1024;
+        let mut frame_buf: Vec<u8> = Vec::with_capacity(FRAME_CAP);
+
+        let flush_frame = |client: &mut Self, buf: &mut Vec<u8>| -> Result<(), String> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            client.w_u64(buf.len() as u64)?;
+            client
+                .writer
+                .write_all(buf)
+                .map_err(|e| format!("nix-daemon batch write error: {e}"))?;
+            buf.clear();
+            Ok(())
+        };
+
+        let write_framed =
+            |client: &mut Self, buf: &mut Vec<u8>, mut data: &[u8]| -> Result<(), String> {
+                while !data.is_empty() {
+                    let avail = FRAME_CAP - buf.len();
+                    if avail == 0 {
+                        flush_frame(client, buf)?;
+                    }
+                    let avail = FRAME_CAP - buf.len();
+                    if buf.is_empty() && data.len() >= FRAME_CAP {
+                        let chunk = &data[..FRAME_CAP];
+                        client.w_u64(chunk.len() as u64)?;
+                        client
+                            .writer
+                            .write_all(chunk)
+                            .map_err(|e| format!("nix-daemon batch write error: {e}"))?;
+                        data = &data[FRAME_CAP..];
+                    } else {
+                        let take = avail.min(data.len());
+                        buf.extend_from_slice(&data[..take]);
+                        data = &data[take..];
+                    }
+                }
+                Ok(())
+            };
+
+        let count_bytes = (items.len() as u64).to_le_bytes();
+        write_framed(self, &mut frame_buf, &count_bytes)?;
+
+        let mut meta_buf: Vec<u8> = Vec::with_capacity(512);
+        for item in items {
+            meta_buf.clear();
+            append_wire_str(&mut meta_buf, &item.store_path);
+            append_wire_str(&mut meta_buf, &item.deriver);
+            append_wire_str(&mut meta_buf, &item.nar_hash_hex);
+            append_wire_strings(&mut meta_buf, &item.references);
+            append_wire_u64(&mut meta_buf, item.registration_time);
+            append_wire_u64(&mut meta_buf, item.nar.len() as u64);
+            append_wire_u64(&mut meta_buf, u64::from(item.ultimate));
+            append_wire_strings(&mut meta_buf, &item.sigs);
+            append_wire_str(&mut meta_buf, &item.ca);
+
+            write_framed(self, &mut frame_buf, &meta_buf)?;
+            write_framed(self, &mut frame_buf, &item.nar)?;
+        }
+
+        flush_frame(self, &mut frame_buf)?;
+        self.w_u64(0)?; // end of FramedSink
+        self.flush()?;
+        self.process_stderr(false)?;
+        Ok(())
+    }
+
     /// Register an existing local symlink pointing into `/nix/store/...` as an indirect
     /// Nix GC root via `wopAddIndirectRoot (12)` (identical to `nix-direnv` / `nix-store --add-root --indirect`).
     pub fn add_indirect_root(&mut self, symlink_path: &str) -> Result<(), String> {
@@ -505,12 +702,7 @@ impl NixDaemonClient {
         Ok(())
     }
 
-    /// Query full path metadata (deriver, references, NAR hash & unpacked NAR size) via
-    /// `wopQueryPathInfo (26)`. Returns `Ok(None)` if the store path is not valid.
-    pub fn query_path_info(&mut self, store_path: &str) -> Result<Option<PathInfo>, String> {
-        self.w_u64(WOP_QUERY_PATH_INFO)?;
-        self.w_str(store_path)?;
-        self.flush()?;
+    fn read_path_info_response(&mut self, store_path: &str) -> Result<Option<PathInfo>, String> {
         self.process_stderr(false)?;
         let valid = self.r_u64()?;
         if valid == 0 {
@@ -525,13 +717,17 @@ impl NixDaemonClient {
         }
         let registration_time = self.r_u64()?;
         let nar_size = self.r_u64()?;
+        let mut ultimate = false;
+        let mut sigs = Vec::new();
+        let mut ca = String::new();
         if self.proto >= 0x0110 {
-            let _ultimate = self.r_u64()?;
+            ultimate = self.r_u64()? != 0;
             let n_sigs = self.r_u64()?;
+            sigs.reserve(n_sigs as usize);
             for _ in 0..n_sigs {
-                let _ = self.r_string()?;
+                sigs.push(self.r_string()?);
             }
-            let _ca = self.r_string()?;
+            ca = self.r_string()?;
         }
         Ok(Some(PathInfo {
             store_path: store_path.to_owned(),
@@ -540,28 +736,76 @@ impl NixDaemonClient {
             references,
             registration_time,
             nar_size,
+            ultimate,
+            sigs,
+            ca,
         }))
     }
 
-    /// Walk the full transitive runtime closure of `root_path` natively via `wopQueryPathInfo`
-    /// over a single persistent daemon connection, returning every reachable `PathInfo` with
-    /// exact NAR sizes and references.
+    /// Query full path metadata (deriver, references, NAR hash, unpacked NAR size, sigs, CA) via
+    /// `wopQueryPathInfo (26)`. Returns `Ok(None)` if the store path is not valid.
+    pub fn query_path_info(&mut self, store_path: &str) -> Result<Option<PathInfo>, String> {
+        self.w_u64(WOP_QUERY_PATH_INFO)?;
+        self.w_str(store_path)?;
+        self.flush()?;
+        self.read_path_info_response(store_path)
+    }
+
+    /// Pipelined batch `wopQueryPathInfo (26)` over the daemon stream (up to 64 requests per flush),
+    /// returning metadata in the exact order of `store_paths`.
+    pub fn query_path_infos(
+        &mut self,
+        store_paths: &[String],
+    ) -> Result<Vec<Option<PathInfo>>, String> {
+        let mut out = Vec::with_capacity(store_paths.len());
+        for wave in store_paths.chunks(64) {
+            for p in wave {
+                self.w_u64(WOP_QUERY_PATH_INFO)?;
+                self.w_str(p)?;
+            }
+            self.flush()?;
+            for p in wave {
+                out.push(self.read_path_info_response(p)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Walk the full transitive runtime closure of `root_path` natively via pipelined BFS waves of
+    /// `wopQueryPathInfo (26)` (up to 64 paths per RTT) over a single persistent daemon connection,
+    /// returning every reachable `PathInfo` with exact NAR sizes, references, and signatures.
     pub fn query_closure(&mut self, root_path: &str) -> Result<Vec<PathInfo>, String> {
+        const WAVE_SIZE: usize = 64;
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<String> = VecDeque::new();
         let mut out: Vec<PathInfo> = Vec::new();
+        let mut wave: Vec<String> = Vec::with_capacity(WAVE_SIZE);
 
         visited.insert(root_path.to_owned());
         queue.push_back(root_path.to_owned());
 
-        while let Some(cur) = queue.pop_front() {
-            if let Some(info) = self.query_path_info(&cur)? {
-                for r in &info.references {
-                    if visited.insert(r.clone()) {
-                        queue.push_back(r.clone());
+        while !queue.is_empty() {
+            wave.clear();
+            while wave.len() < WAVE_SIZE {
+                let Some(cur) = queue.pop_front() else {
+                    break;
+                };
+                wave.push(cur);
+            }
+            for cur in &wave {
+                self.w_u64(WOP_QUERY_PATH_INFO)?;
+                self.w_str(cur)?;
+            }
+            self.flush()?;
+            for cur in &wave {
+                if let Some(info) = self.read_path_info_response(cur)? {
+                    for r in &info.references {
+                        if visited.insert(r.clone()) {
+                            queue.push_back(r.clone());
+                        }
                     }
+                    out.push(info);
                 }
-                out.push(info);
             }
         }
 
@@ -2056,6 +2300,8 @@ pub(crate) fn try_query_store_nar_hash_hex(store_path: &str) -> Option<String> {
     client.query_path_nar_hash_hex(store_path).ok().flatten()
 }
 
+/// Upload a single pending text/source artifact using legacy single-path RPCs (used only when
+/// connected to an older daemon with protocol < 1.32 lacking `wopAddMultipleToStore`).
 fn ensure_pending_ref(
     vm: &Vm,
     client: &mut NixDaemonClient,
@@ -2063,24 +2309,17 @@ fn ensure_pending_ref(
     srcs_uploaded: &mut usize,
 ) -> Result<(), String> {
     if let Some(tf) = vm.pending_text_files.get(store_ref) {
-        if !client.is_valid_path(&tf.store_path)? {
-            let _ = client.add_text_to_store(&tf.name, &tf.content, &tf.refs)?;
-            *srcs_uploaded += 1;
-        }
+        let _ = client.add_text_to_store(&tf.name, &tf.content, &tf.refs)?;
+        *srcs_uploaded += 1;
     } else if let Some(sp) = vm.pending_store_paths.get(store_ref) {
-        if !client.is_valid_path(store_ref)? {
-            let _ = client.add_path_to_store(
-                &sp.name,
-                &sp.fs_path,
-                sp.allowed_files.as_ref(),
-                sp.recursive,
-            )?;
-            *srcs_uploaded += 1;
-        }
-    } else if let Some(mount) = vm.virtual_store_mounts.get(store_ref)
-        && !client.is_valid_path(store_ref)?
-    {
-        // Extract `<name>` from `/nix/store/<32-char-nix32>-<name>`
+        let _ = client.add_path_to_store(
+            &sp.name,
+            &sp.fs_path,
+            sp.allowed_files.as_ref(),
+            sp.recursive,
+        )?;
+        *srcs_uploaded += 1;
+    } else if let Some(mount) = vm.virtual_store_mounts.get(store_ref) {
         let name = store_ref
             .strip_prefix("/nix/store/")
             .and_then(|rest| rest.get(33..))
@@ -2089,6 +2328,403 @@ fn ensure_pending_ref(
         *srcs_uploaded += 1;
     }
     Ok(())
+}
+
+#[derive(Clone, Debug)]
+enum UploadNode {
+    TextFile(String),
+    StorePath(String),
+    VirtualMount(String),
+    LocalStoreSrc(String),
+    Drv(String),
+}
+
+impl UploadNode {
+    fn store_path(&self) -> &str {
+        match self {
+            Self::TextFile(p)
+            | Self::StorePath(p)
+            | Self::VirtualMount(p)
+            | Self::LocalStoreSrc(p)
+            | Self::Drv(p) => p,
+        }
+    }
+
+    fn is_drv(&self) -> bool {
+        matches!(self, Self::Drv(_))
+    }
+}
+
+fn build_text_upload_item(
+    store_path: &str,
+    text: &str,
+    refs: &[String],
+) -> Result<BatchStoreUploadItem, String> {
+    let text_digest = Sha256::digest(text.as_bytes());
+    let mut nar = Vec::with_capacity(text.len() + 128);
+    write_nar_regular_file(&mut nar, text.as_bytes())
+        .map_err(|e| format!("failed to serialize text NAR for '{store_path}': {e}"))?;
+    let nar_digest = Sha256::digest(&nar);
+    let mut sorted_refs = refs.to_vec();
+    sorted_refs.sort();
+    sorted_refs.dedup();
+    Ok(BatchStoreUploadItem {
+        store_path: store_path.to_owned(),
+        deriver: String::new(),
+        references: sorted_refs,
+        registration_time: 0,
+        ultimate: false,
+        sigs: Vec::new(),
+        nar,
+        nar_hash_hex: bytes_to_hex(&nar_digest),
+        ca: format!("text:sha256:{}", to_nix_base32(&text_digest)),
+    })
+}
+
+fn build_fs_upload_item(
+    store_path: &str,
+    fs_path: &Path,
+    allowed: Option<&BTreeSet<PathBuf>>,
+    recursive: bool,
+) -> Result<BatchStoreUploadItem, String> {
+    if recursive {
+        let mut nar = Vec::with_capacity(4096);
+        write_nar_filtered(&mut nar, fs_path, allowed)
+            .map_err(|e| format!("failed to serialize NAR for '{}': {e}", fs_path.display()))?;
+        let nar_digest = Sha256::digest(&nar);
+        Ok(BatchStoreUploadItem {
+            store_path: store_path.to_owned(),
+            deriver: String::new(),
+            references: Vec::new(),
+            registration_time: 0,
+            ultimate: false,
+            sigs: Vec::new(),
+            nar,
+            nar_hash_hex: bytes_to_hex(&nar_digest),
+            ca: format!("fixed:r:sha256:{}", to_nix_base32(&nar_digest)),
+        })
+    } else {
+        let raw = std::fs::read(fs_path)
+            .map_err(|e| format!("failed to read flat file '{}': {e}", fs_path.display()))?;
+        let file_digest = Sha256::digest(&raw);
+        let mut nar = Vec::with_capacity(raw.len() + 128);
+        write_nar_regular_file(&mut nar, &raw).map_err(|e| {
+            format!(
+                "failed to serialize flat NAR for '{}': {e}",
+                fs_path.display()
+            )
+        })?;
+        let nar_digest = Sha256::digest(&nar);
+        Ok(BatchStoreUploadItem {
+            store_path: store_path.to_owned(),
+            deriver: String::new(),
+            references: Vec::new(),
+            registration_time: 0,
+            ultimate: false,
+            sigs: Vec::new(),
+            nar,
+            nar_hash_hex: bytes_to_hex(&nar_digest),
+            ca: format!("fixed:sha256:{}", to_nix_base32(&file_digest)),
+        })
+    }
+}
+
+/// Inspect an existing local `/nix/store/<hash>-<name>` path that is missing on a remote daemon
+/// (e.g. a cached flake source or `fetchTarball`/`fetchurl` result) and build a self-verifying
+/// `BatchStoreUploadItem` if it is content-addressed (`fixed:r:sha256` or `fixed:sha256`).
+/// Returns `Ok(None)` for input-addressed paths (which the remote daemon should substitute).
+fn try_build_local_store_src_item(
+    store_path: &str,
+) -> Result<Option<BatchStoreUploadItem>, String> {
+    let Some(rest) = store_path.strip_prefix("/nix/store/") else {
+        return Ok(None);
+    };
+    if rest.len() <= 33 || rest.as_bytes()[32] != b'-' {
+        return Ok(None);
+    }
+    let name = &rest[33..];
+    let fs_path = Path::new(store_path);
+    if !fs_path.exists() {
+        return Ok(None);
+    }
+
+    let mut nar = Vec::with_capacity(4096);
+    write_nar_filtered(&mut nar, fs_path, None)
+        .map_err(|e| format!("failed to serialize NAR for '{store_path}': {e}"))?;
+    let nar_digest = Sha256::digest(&nar);
+    let nar_hex = bytes_to_hex(&nar_digest);
+    if crate::builtins::make_store_path("/nix/store", "source", &nar_hex, name) == store_path {
+        return Ok(Some(BatchStoreUploadItem {
+            store_path: store_path.to_owned(),
+            deriver: String::new(),
+            references: Vec::new(),
+            registration_time: 0,
+            ultimate: false,
+            sigs: Vec::new(),
+            nar,
+            nar_hash_hex: nar_hex,
+            ca: format!("fixed:r:sha256:{}", to_nix_base32(&nar_digest)),
+        }));
+    }
+
+    if fs_path.is_file() {
+        let raw = std::fs::read(fs_path)
+            .map_err(|e| format!("failed to read local store file '{store_path}': {e}"))?;
+        let file_digest = Sha256::digest(&raw);
+        let file_hex = bytes_to_hex(&file_digest);
+        let inner = bytes_to_hex(&Sha256::digest(
+            format!("fixed:out:sha256:{file_hex}:").as_bytes(),
+        ));
+        if crate::builtins::make_store_path("/nix/store", "output:out", &inner, name) == store_path
+        {
+            return Ok(Some(BatchStoreUploadItem {
+                store_path: store_path.to_owned(),
+                deriver: String::new(),
+                references: Vec::new(),
+                registration_time: 0,
+                ultimate: false,
+                sigs: Vec::new(),
+                nar,
+                nar_hash_hex: nar_hex,
+                ca: format!("fixed:sha256:{}", to_nix_base32(&file_digest)),
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Collect the full transitive `.drv` + `inputSrcs` closure for `root_drvs` in topological
+/// post-order, batch-query validity in a single `wopQueryValidPaths (31)` RPC, and upload all
+/// missing items in batched framed `wopAddMultipleToStore (44)` streams (collapsing thousands
+/// of serial SSH round-trips into a handful of fast streaming calls).
+fn ensure_drv_closures_uploaded(
+    vm: &Vm,
+    client: &mut NixDaemonClient,
+    root_drvs: &[&str],
+    on_status: &mut Option<&mut dyn FnMut(&str)>,
+) -> Result<(usize, usize), String> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut ordered: Vec<UploadNode> = Vec::new();
+    let mut must_exist_on_daemon: Vec<String> = Vec::new();
+
+    fn visit_ref(
+        vm: &Vm,
+        store_ref: &str,
+        visited: &mut HashSet<String>,
+        ordered: &mut Vec<UploadNode>,
+        must_exist: &mut Vec<String>,
+    ) {
+        if vm.pending_drvs.contains_key(store_ref) {
+            visit_drv(vm, store_ref, visited, ordered, must_exist);
+            return;
+        }
+        if !visited.insert(store_ref.to_owned()) {
+            return;
+        }
+        if let Some(tf) = vm.pending_text_files.get(store_ref) {
+            for r in &tf.refs {
+                visit_ref(vm, r, visited, ordered, must_exist);
+            }
+            ordered.push(UploadNode::TextFile(tf.store_path.clone()));
+        } else if vm.pending_store_paths.contains_key(store_ref) {
+            ordered.push(UploadNode::StorePath(store_ref.to_owned()));
+        } else if vm.virtual_store_mounts.contains_key(store_ref) {
+            ordered.push(UploadNode::VirtualMount(store_ref.to_owned()));
+        } else if store_ref.starts_with("/nix/store/")
+            && !store_ref.ends_with(".drv")
+            && Path::new(store_ref).exists()
+        {
+            ordered.push(UploadNode::LocalStoreSrc(store_ref.to_owned()));
+        }
+    }
+
+    fn visit_drv(
+        vm: &Vm,
+        drv_path: &str,
+        visited: &mut HashSet<String>,
+        ordered: &mut Vec<UploadNode>,
+        must_exist: &mut Vec<String>,
+    ) {
+        if !visited.insert(drv_path.to_owned()) {
+            return;
+        }
+        let Some(pending) = vm.pending_drvs.get(drv_path) else {
+            must_exist.push(drv_path.to_owned());
+            return;
+        };
+        for r in &pending.refs {
+            visit_ref(vm, r, visited, ordered, must_exist);
+        }
+        for child in &pending.input_drvs {
+            visit_drv(vm, child, visited, ordered, must_exist);
+        }
+        ordered.push(UploadNode::Drv(drv_path.to_owned()));
+    }
+
+    for &dp in root_drvs {
+        visit_drv(
+            vm,
+            dp,
+            &mut visited,
+            &mut ordered,
+            &mut must_exist_on_daemon,
+        );
+    }
+
+    let mut all_paths: Vec<String> = Vec::with_capacity(ordered.len() + must_exist_on_daemon.len());
+    for node in &ordered {
+        all_paths.push(node.store_path().to_owned());
+    }
+    all_paths.extend(must_exist_on_daemon.iter().cloned());
+
+    if all_paths.len() >= 100
+        && let Some(cb) = on_status.as_deref_mut()
+    {
+        cb(&format!("checking {} store paths...", all_paths.len()));
+    }
+
+    let valid = client.query_valid_paths(&all_paths)?;
+    for p in &must_exist_on_daemon {
+        if !valid.contains(p) {
+            return Err(format!(
+                "derivation '{p}' is not in /nix/store and was not recorded by evaluator"
+            ));
+        }
+    }
+
+    let missing: Vec<UploadNode> = ordered
+        .into_iter()
+        .filter(|n| !valid.contains(n.store_path()))
+        .collect();
+    if missing.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let total_drvs = missing.iter().filter(|n| n.is_drv()).count();
+    let total_srcs = missing.len() - total_drvs;
+    let mut drvs_uploaded: usize = 0;
+    let mut srcs_uploaded: usize = 0;
+
+    let emit_progress = |cb: &mut Option<&mut dyn FnMut(&str)>, drvs: usize, srcs: usize| {
+        if let Some(cb) = cb.as_deref_mut() {
+            if total_drvs > 0 {
+                cb(&format!(
+                    "uploading derivations ({drvs}/{total_drvs} drvs, {srcs}/{total_srcs} sources)..."
+                ));
+            } else {
+                cb(&format!(
+                    "uploading inputs ({srcs}/{total_srcs} sources)..."
+                ));
+            }
+        }
+    };
+
+    emit_progress(on_status, 0, 0);
+
+    // Protocol >= 1.32 (Nix 2.4+): stream batches via `wopAddMultipleToStore (44)`.
+    if client.proto >= 0x0120 {
+        const MAX_BATCH_ITEMS: usize = 512;
+        const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+        let mut batch: Vec<BatchStoreUploadItem> = Vec::with_capacity(MAX_BATCH_ITEMS);
+        let mut batch_bytes: usize = 0;
+        let mut batch_drvs: usize = 0;
+        let mut batch_srcs: usize = 0;
+
+        for node in &missing {
+            let item = match node {
+                UploadNode::TextFile(p) => {
+                    let tf = &vm.pending_text_files[p];
+                    build_text_upload_item(&tf.store_path, &tf.content, &tf.refs)?
+                }
+                UploadNode::StorePath(p) => {
+                    let sp = &vm.pending_store_paths[p];
+                    build_fs_upload_item(p, &sp.fs_path, sp.allowed_files.as_ref(), sp.recursive)?
+                }
+                UploadNode::VirtualMount(p) => {
+                    let mount = &vm.virtual_store_mounts[p];
+                    build_fs_upload_item(p, &mount.host_root, None, mount.recursive)?
+                }
+                UploadNode::LocalStoreSrc(p) => {
+                    let Some(item) = try_build_local_store_src_item(p)? else {
+                        continue;
+                    };
+                    item
+                }
+                UploadNode::Drv(p) => {
+                    let pending = &vm.pending_drvs[p];
+                    build_text_upload_item(&pending.drv_path, &pending.aterm, &pending.refs)?
+                }
+            };
+
+            if !batch.is_empty()
+                && (batch.len() >= MAX_BATCH_ITEMS
+                    || batch_bytes + item.nar.len() > MAX_BATCH_BYTES)
+            {
+                client.add_multiple_to_store(&batch)?;
+                drvs_uploaded += batch_drvs;
+                srcs_uploaded += batch_srcs;
+                batch.clear();
+                batch_bytes = 0;
+                batch_drvs = 0;
+                batch_srcs = 0;
+                emit_progress(on_status, drvs_uploaded, srcs_uploaded);
+            }
+
+            batch_bytes += item.nar.len();
+            if node.is_drv() {
+                batch_drvs += 1;
+            } else {
+                batch_srcs += 1;
+            }
+            batch.push(item);
+        }
+
+        if !batch.is_empty() {
+            client.add_multiple_to_store(&batch)?;
+            drvs_uploaded += batch_drvs;
+            srcs_uploaded += batch_srcs;
+            emit_progress(on_status, drvs_uploaded, srcs_uploaded);
+        }
+    } else {
+        // Legacy fallback for Nix daemons older than protocol 1.32.
+        let mut last_emit = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        for node in &missing {
+            match node {
+                UploadNode::TextFile(p)
+                | UploadNode::StorePath(p)
+                | UploadNode::VirtualMount(p) => {
+                    ensure_pending_ref(vm, client, p, &mut srcs_uploaded)?;
+                }
+                UploadNode::LocalStoreSrc(p) => {
+                    if let Some(item) = try_build_local_store_src_item(p)? {
+                        let name = p
+                            .strip_prefix("/nix/store/")
+                            .and_then(|rest| rest.get(33..))
+                            .unwrap_or("source");
+                        let recursive = item.ca.starts_with("fixed:r:");
+                        let _ = client.add_path_to_store(name, Path::new(p), None, recursive)?;
+                        srcs_uploaded += 1;
+                    }
+                }
+                UploadNode::Drv(p) => {
+                    let pending = &vm.pending_drvs[p];
+                    let _ =
+                        client.add_text_to_store(&pending.suffix, &pending.aterm, &pending.refs)?;
+                    drvs_uploaded += 1;
+                }
+            }
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                emit_progress(on_status, drvs_uploaded, srcs_uploaded);
+                last_emit = Instant::now();
+            }
+        }
+        emit_progress(on_status, drvs_uploaded, srcs_uploaded);
+    }
+
+    Ok((drvs_uploaded, srcs_uploaded))
 }
 
 /// Materialize any missing local `inputSrcs`, `builtins.toFile` texts, and `.drv` ATerms
@@ -2175,99 +2811,17 @@ fn build_derivation_with_store_inner(
         });
     }
 
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut drvs_uploaded: usize = 0;
-    let mut srcs_uploaded: usize = 0;
-    let mut last_upload_emit = Instant::now()
-        .checked_sub(Duration::from_secs(1))
-        .unwrap_or_else(Instant::now);
-
-    #[allow(clippy::too_many_arguments)]
-    fn ensure_drv(
-        vm: &Vm,
-        client: &mut NixDaemonClient,
-        drv_path: &str,
-        visited: &mut HashSet<String>,
-        drvs_uploaded: &mut usize,
-        srcs_uploaded: &mut usize,
-        on_status: &mut Option<&mut dyn FnMut(&str)>,
-        last_upload_emit: &mut Instant,
-    ) -> Result<String, String> {
-        if !visited.insert(drv_path.to_owned()) {
-            return Ok(drv_path.to_owned());
-        }
-        if client.is_valid_path(drv_path)? {
-            return Ok(drv_path.to_owned());
-        }
-        let Some(pending) = vm.pending_drvs.get(drv_path) else {
-            return Err(format!(
-                "derivation '{drv_path}' is not in /nix/store and was not recorded by evaluator"
-            ));
-        };
-
-        // Upload any missing referenced `builtins.toFile`, local NAR/flat `inputSrcs`, or virtual store mounts first!
-        for r in &pending.refs {
-            let prev = *srcs_uploaded;
-            ensure_pending_ref(vm, client, r, srcs_uploaded)?;
-            if *srcs_uploaded != prev
-                && last_upload_emit.elapsed() >= Duration::from_millis(120)
-                && let Some(cb) = on_status.as_deref_mut()
-            {
-                cb(&format!(
-                    "uploading inputs ({} drvs, {} sources)...",
-                    *drvs_uploaded, *srcs_uploaded
-                ));
-                *last_upload_emit = Instant::now();
-            }
-        }
-
-        // Recursively upload any missing child derivations first (post-order topological upload).
-        for child in &pending.input_drvs {
-            ensure_drv(
-                vm,
-                client,
-                child,
-                visited,
-                drvs_uploaded,
-                srcs_uploaded,
-                on_status,
-                last_upload_emit,
-            )?;
-        }
-
-        let actual = client.add_text_to_store(&pending.suffix, &pending.aterm, &pending.refs)?;
-        *drvs_uploaded += 1;
-        if (*drvs_uploaded == 1 || last_upload_emit.elapsed() >= Duration::from_millis(120))
-            && let Some(cb) = on_status.as_deref_mut()
-        {
-            cb(&format!(
-                "uploading derivations ({} drvs, {} sources)...",
-                *drvs_uploaded, *srcs_uploaded
-            ));
-            *last_upload_emit = Instant::now();
-        }
-        Ok(actual)
-    }
-
-    let actual_drv = ensure_drv(
-        vm,
-        &mut client,
-        drv_path,
-        &mut visited,
-        &mut drvs_uploaded,
-        &mut srcs_uploaded,
-        &mut on_status,
-        &mut last_upload_emit,
-    )?;
+    let (drvs_uploaded, srcs_uploaded) =
+        ensure_drv_closures_uploaded(vm, &mut client, &[drv_path], &mut on_status)?;
     if let Some(cb) = on_status.as_deref_mut() {
-        let short = shorten_drv_label(&actual_drv);
+        let short = shorten_drv_label(drv_path);
         cb(&format!("realising {short}..."));
     }
-    let derived = format!("{actual_drv}!{output}");
+    let derived = format!("{drv_path}!{output}");
     client.build_paths_with_status(&[derived], verbose, on_status)?;
 
     Ok(BuildOutcome {
-        drv_path: actual_drv,
+        drv_path: drv_path.to_owned(),
         output_path: expected_out_path.to_owned(),
         was_already_valid: false,
         drvs_uploaded,
@@ -2325,8 +2879,15 @@ fn build_derivations_with_store_inner(
     let mut outcomes: Vec<Option<BuildOutcome>> = vec![None; targets.len()];
     let mut to_build: Vec<(usize, String, String, String)> = Vec::new();
 
+    let exp_paths: Vec<String> = targets
+        .iter()
+        .filter(|(_, _, exp)| !exp.is_empty())
+        .map(|(_, _, exp)| exp.clone())
+        .collect();
+    let valid_exps = client.query_valid_paths(&exp_paths)?;
+
     for (idx, (dp, out, exp)) in targets.iter().enumerate() {
-        if !exp.is_empty() && client.is_valid_path(exp)? {
+        if !exp.is_empty() && valid_exps.contains(exp) {
             outcomes[idx] = Some(BuildOutcome {
                 drv_path: dp.clone(),
                 output_path: exp.clone(),
@@ -2340,80 +2901,15 @@ fn build_derivations_with_store_inner(
     }
 
     if !to_build.is_empty() {
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut drvs_uploaded: usize = 0;
-        let mut srcs_uploaded: usize = 0;
-        let mut last_upload_emit = Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
-
-        #[allow(clippy::too_many_arguments)]
-        fn ensure_drv_multi(
-            vm: &Vm,
-            client: &mut NixDaemonClient,
-            drv_path: &str,
-            visited: &mut HashSet<String>,
-            drvs_uploaded: &mut usize,
-            srcs_uploaded: &mut usize,
-            on_status: &mut Option<&mut dyn FnMut(&str)>,
-            last_upload_emit: &mut Instant,
-        ) -> Result<String, String> {
-            if !visited.insert(drv_path.to_owned()) {
-                return Ok(drv_path.to_owned());
-            }
-            if client.is_valid_path(drv_path)? {
-                return Ok(drv_path.to_owned());
-            }
-            let Some(pending) = vm.pending_drvs.get(drv_path) else {
-                return Err(format!(
-                    "derivation '{drv_path}' is not in /nix/store and was not recorded by evaluator"
-                ));
-            };
-            for r in &pending.refs {
-                ensure_pending_ref(vm, client, r, srcs_uploaded)?;
-            }
-            for child in &pending.input_drvs {
-                ensure_drv_multi(
-                    vm,
-                    client,
-                    child,
-                    visited,
-                    drvs_uploaded,
-                    srcs_uploaded,
-                    on_status,
-                    last_upload_emit,
-                )?;
-            }
-            let actual =
-                client.add_text_to_store(&pending.suffix, &pending.aterm, &pending.refs)?;
-            *drvs_uploaded += 1;
-            if (*drvs_uploaded == 1 || last_upload_emit.elapsed() >= Duration::from_millis(120))
-                && let Some(cb) = on_status.as_deref_mut()
-            {
-                cb(&format!(
-                    "uploading derivations ({} drvs, {} sources)...",
-                    *drvs_uploaded, *srcs_uploaded
-                ));
-                *last_upload_emit = Instant::now();
-            }
-            Ok(actual)
-        }
+        let root_drvs: Vec<&str> = to_build.iter().map(|(_, dp, _, _)| dp.as_str()).collect();
+        let (drvs_uploaded, srcs_uploaded) =
+            ensure_drv_closures_uploaded(vm, &mut client, &root_drvs, &mut on_status)?;
 
         let mut derived_paths: Vec<String> = Vec::with_capacity(to_build.len());
         let mut resolved_builds: Vec<(usize, String, String)> = Vec::with_capacity(to_build.len());
         for (idx, dp, out, exp) in to_build {
-            let actual_drv = ensure_drv_multi(
-                vm,
-                &mut client,
-                &dp,
-                &mut visited,
-                &mut drvs_uploaded,
-                &mut srcs_uploaded,
-                &mut on_status,
-                &mut last_upload_emit,
-            )?;
-            derived_paths.push(format!("{actual_drv}!{out}"));
-            resolved_builds.push((idx, actual_drv, exp));
+            derived_paths.push(format!("{dp}!{out}"));
+            resolved_builds.push((idx, dp, exp));
         }
 
         if let Some(cb) = on_status.as_deref_mut() {
@@ -2449,47 +2945,34 @@ pub fn dry_run_derivations_with_store(
         return Ok(MissingPaths::default());
     }
     let mut client = NixDaemonClient::connect_configured(store_override, &vm.config)?;
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut derived_paths: Vec<String> = Vec::new();
 
-    fn ensure_drv_for_query(
-        vm: &Vm,
-        client: &mut NixDaemonClient,
-        drv_path: &str,
-        visited: &mut HashSet<String>,
-    ) -> Result<String, String> {
-        if !visited.insert(drv_path.to_owned()) {
-            return Ok(drv_path.to_owned());
-        }
-        if client.is_valid_path(drv_path)? {
-            return Ok(drv_path.to_owned());
-        }
-        let Some(pending) = vm.pending_drvs.get(drv_path) else {
-            return Err(format!(
-                "derivation '{drv_path}' is not in /nix/store and was not recorded by evaluator"
-            ));
-        };
-        let mut ignored_srcs = 0usize;
-        for r in &pending.refs {
-            ensure_pending_ref(vm, client, r, &mut ignored_srcs)?;
-        }
-        for child in &pending.input_drvs {
-            ensure_drv_for_query(vm, client, child, visited)?;
-        }
-        client.add_text_to_store(&pending.suffix, &pending.aterm, &pending.refs)
-    }
+    let exp_paths: Vec<String> = targets
+        .iter()
+        .filter(|(_, _, exp)| !exp.is_empty())
+        .map(|(_, _, exp)| exp.clone())
+        .collect();
+    let valid_exps = client.query_valid_paths(&exp_paths)?;
 
+    let mut pending_targets: Vec<(&str, &str)> = Vec::new();
     for (dp, out, exp) in targets {
-        if !exp.is_empty() && client.is_valid_path(exp)? {
+        if !exp.is_empty() && valid_exps.contains(exp) {
             continue;
         }
-        let actual_drv = ensure_drv_for_query(vm, &mut client, dp, &mut visited)?;
-        derived_paths.push(format!("{actual_drv}!{out}"));
+        pending_targets.push((dp.as_str(), out.as_str()));
     }
 
-    if derived_paths.is_empty() {
+    if pending_targets.is_empty() {
         return Ok(MissingPaths::default());
     }
+
+    let root_drvs: Vec<&str> = pending_targets.iter().map(|(dp, _)| *dp).collect();
+    let mut no_status: Option<&mut dyn FnMut(&str)> = None;
+    let _ = ensure_drv_closures_uploaded(vm, &mut client, &root_drvs, &mut no_status)?;
+
+    let derived_paths: Vec<String> = pending_targets
+        .into_iter()
+        .map(|(dp, out)| format!("{dp}!{out}"))
+        .collect();
     client.query_missing(&derived_paths)
 }
 
@@ -3200,5 +3683,185 @@ mod tests {
             r.writer.is_empty(),
             "track_only mode must never write directly to stderr"
         );
+    }
+
+    #[test]
+    fn ssh_stderr_suffix_adds_host_key_hint() {
+        assert_eq!(
+            format_ssh_stderr_suffix(&[], Some("jacobi@100.125.216.33")),
+            ""
+        );
+
+        let auth_err = format_ssh_stderr_suffix(
+            &["Permission denied (publickey).".into()],
+            Some("jacobi@100.125.216.33"),
+        );
+        assert_eq!(auth_err, " (ssh stderr: Permission denied (publickey).)");
+
+        let host_key_err = format_ssh_stderr_suffix(
+            &[
+                "No ED25519 host key is known for 100.125.216.33 and you have requested strict checking."
+                    .into(),
+                "Host key verification failed.".into(),
+            ],
+            Some("jacobi@100.125.216.33"),
+        );
+        assert!(host_key_err.contains("Host key verification failed."));
+        assert!(host_key_err.contains("ssh jacobi@100.125.216.33"));
+        assert!(host_key_err.contains("~/.ssh/config"));
+
+        let custom_port_err = format_ssh_stderr_suffix(
+            &["Host key verification failed.".into()],
+            Some("-p 2222 root@10.0.0.5"),
+        );
+        assert!(custom_port_err.contains("ssh -p 2222 root@10.0.0.5"));
+    }
+
+    #[test]
+    fn mock_stdio_query_valid_paths_and_add_multiple_wire_framing() {
+        let mut reply = Vec::new();
+        // Handshake
+        reply.extend_from_slice(&WORKER_MAGIC_2.to_le_bytes());
+        reply.extend_from_slice(&0x0123u64.to_le_bytes()); // 1.35
+        reply.extend_from_slice(&6u64.to_le_bytes());
+        reply.extend_from_slice(b"2.34.9\0\0");
+        reply.extend_from_slice(&1u64.to_le_bytes());
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+
+        // wopQueryValidPaths (31) reply: STDERR_LAST + 1 valid path
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+        let p_valid = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv";
+        append_wire_strings(&mut reply, &[p_valid.to_owned()]);
+
+        // wopAddMultipleToStore (44) reply: STDERR_LAST (no extra payload)
+        reply.extend_from_slice(&STDERR_LAST.to_le_bytes());
+
+        #[derive(Clone)]
+        struct SharedSink(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut client = NixDaemonClient::from_streams(
+            Box::new(Cursor::new(reply)),
+            Box::new(SharedSink(Arc::clone(&captured))),
+            None,
+        )
+        .unwrap();
+
+        let q_start = captured.lock().unwrap().len();
+        let valid = client
+            .query_valid_paths(&[
+                p_valid.to_owned(),
+                "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b.drv".to_owned(),
+            ])
+            .unwrap();
+        assert_eq!(valid.len(), 1);
+        assert!(valid.contains(p_valid));
+
+        let q_bytes = captured.lock().unwrap()[q_start..].to_vec();
+        let q_op = u64::from_le_bytes(q_bytes[..8].try_into().unwrap());
+        assert_eq!(q_op, WOP_QUERY_VALID_PATHS);
+
+        let add_start = captured.lock().unwrap().len();
+        let item = build_text_upload_item(
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b.drv",
+            "Derive([],[],[],\"x86_64-linux\",\"/bin/sh\",[],[])",
+            &[p_valid.to_owned()],
+        )
+        .unwrap();
+        assert!(item.ca.starts_with("text:sha256:"));
+        client.add_multiple_to_store(&[item]).unwrap();
+
+        let add_bytes = captured.lock().unwrap()[add_start..].to_vec();
+        let add_op = u64::from_le_bytes(add_bytes[..8].try_into().unwrap());
+        let repair = u64::from_le_bytes(add_bytes[8..16].try_into().unwrap());
+        let dont_check_sigs = u64::from_le_bytes(add_bytes[16..24].try_into().unwrap());
+        assert_eq!(add_op, WOP_ADD_MULTIPLE_TO_STORE);
+        assert_eq!(repair, 0);
+        assert_eq!(dont_check_sigs, 0);
+        // Must end with 0u64 framed terminator.
+        let tail = u64::from_le_bytes(add_bytes[add_bytes.len() - 8..].try_into().unwrap());
+        assert_eq!(tail, 0);
+    }
+
+    #[test]
+    fn live_daemon_batch_query_and_add_multiple_roundtrip() {
+        let Ok(mut client) = NixDaemonClient::connect_default() else {
+            return;
+        };
+
+        let tmp =
+            std::env::temp_dir().join(format!("jix-batch-daemon-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("dir")).unwrap();
+        let flat_path = tmp.join("flat.txt");
+        let dir_file = tmp.join("dir/hello.txt");
+        std::fs::write(&flat_path, b"jix flat file batch test\n").unwrap();
+        std::fs::write(&dir_file, b"jix recursive dir batch test\n").unwrap();
+
+        // 1. Recursive dir item (`fixed:r:sha256:...`)
+        let dir_store_path =
+            crate::nar::compute_nar_store_path(&tmp.join("dir"), Some("jix-batch-dir")).unwrap();
+        let dir_item = build_fs_upload_item(&dir_store_path, &tmp.join("dir"), None, true).unwrap();
+
+        // 2. Flat file item (`fixed:sha256:...`)
+        let flat_digest = bytes_to_hex(&Sha256::digest(b"jix flat file batch test\n"));
+        let flat_inner = bytes_to_hex(&Sha256::digest(
+            format!("fixed:out:sha256:{flat_digest}:").as_bytes(),
+        ));
+        let flat_store_path = crate::builtins::make_store_path(
+            "/nix/store",
+            "output:out",
+            &flat_inner,
+            "jix-batch-flat",
+        );
+        let flat_item = build_fs_upload_item(&flat_store_path, &flat_path, None, false).unwrap();
+
+        // 3. Text item referencing the dir & flat file (`text:sha256:...`)
+        let text_content = format!("refs: {dir_store_path} {flat_store_path}\n");
+        let mut refs = vec![dir_store_path.clone(), flat_store_path.clone()];
+        refs.sort();
+        let text_digest = bytes_to_hex(&Sha256::digest(text_content.as_bytes()));
+        let mut type_str = String::from("text");
+        for r in &refs {
+            type_str.push(':');
+            type_str.push_str(r);
+        }
+        let text_store_path = crate::builtins::make_store_path(
+            "/nix/store",
+            &type_str,
+            &text_digest,
+            "jix-batch-text",
+        );
+        let text_item = build_text_upload_item(&text_store_path, &text_content, &refs).unwrap();
+
+        // Upload all 3 in a single `wopAddMultipleToStore` RPC!
+        client
+            .add_multiple_to_store(&[dir_item, flat_item, text_item])
+            .expect("live nix-daemon should accept batch addMultipleToStore for CA items");
+
+        // Verify all 3 are now valid in a single `wopQueryValidPaths` RPC!
+        let valid = client
+            .query_valid_paths(&[
+                dir_store_path.clone(),
+                flat_store_path.clone(),
+                text_store_path.clone(),
+                "/nix/store/00000000000000000000000000000000-nonexistent".to_owned(),
+            ])
+            .unwrap();
+        assert!(valid.contains(&dir_store_path));
+        assert!(valid.contains(&flat_store_path));
+        assert!(valid.contains(&text_store_path));
+        assert_eq!(valid.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

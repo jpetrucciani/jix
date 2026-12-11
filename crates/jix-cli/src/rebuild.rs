@@ -573,6 +573,7 @@ pub fn format_command(prog: &str, args: &[String]) -> String {
 
 fn ssh_capture_stdout(target: &RemoteTarget, remote_args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
     if let Some(p) = target.port {
         cmd.args(["-p", &p.to_string()]);
     }

@@ -137,19 +137,40 @@ pub fn build_health_check_command(
     ("ssh".to_owned(), args)
 }
 
-/// Build the SSH commands to roll a remote host back to its previous `/run/current-system`.
+/// Build the SSH commands to roll a remote host back to its previous `/run/current-system`,
+/// scoped strictly to the deploy `action` that failed:
+/// - `Switch` -> restores boot profile + re-switches live services
+/// - `Boot` -> restores boot profile + bootloader without restarting live services
+/// - `Test` -> re-runs `test` activation on previous generation without touching boot profile
+/// - `Build` / `DryBuild` -> empty (never mutates target host)
+pub fn build_rollback_commands_for_action(
+    target: &RemoteTarget,
+    previous_system: &str,
+    kind: SystemKind,
+    use_sudo: bool,
+    action: RebuildAction,
+) -> Vec<(String, Vec<String>)> {
+    if !action.activates_system() {
+        return Vec::new();
+    }
+    build_remote_system_activation_commands(target, previous_system, action, use_sudo, kind)
+}
+
+/// Build the SSH commands to roll a remote host back to its previous `/run/current-system`
+/// with a full `Switch` rollback.
+#[cfg(test)]
 pub fn build_rollback_commands(
     target: &RemoteTarget,
     previous_system: &str,
     kind: SystemKind,
     use_sudo: bool,
 ) -> Vec<(String, Vec<String>)> {
-    build_remote_system_activation_commands(
+    build_rollback_commands_for_action(
         target,
         previous_system,
-        RebuildAction::Switch,
-        use_sudo,
         kind,
+        use_sudo,
+        RebuildAction::Switch,
     )
 }
 
@@ -277,6 +298,7 @@ pub fn format_deploy_summary(outcomes: &[HostDeployOutcome], use_color: bool) ->
 
 fn ssh_capture_stdout(target: &RemoteTarget, remote_args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
     if let Some(p) = target.port {
         cmd.args(["-p", &p.to_string()]);
     }
@@ -705,19 +727,33 @@ where
                 h.use_sudo,
                 h.kind,
             );
-            let act_res = run_cmd_list(&act_cmds);
-
             let mut failed_reason: Option<String> = None;
-            let activation_str = match act_res {
-                Ok(()) => format!("ok ({})", action.as_str()),
-                Err(e) => {
-                    failed_reason = Some(format!("activation failed: {e}"));
-                    format!("FAILED: {e}")
+            let mut mutated = false;
+            for (idx, cmd) in act_cmds.iter().enumerate() {
+                let is_profile_step = action.updates_profile() && idx == 0;
+                match run_cmd_list(std::slice::from_ref(cmd)) {
+                    Ok(()) => {
+                        if action.activates_system() {
+                            mutated = true;
+                        }
+                    }
+                    Err(e) => {
+                        if action.activates_system() && !is_profile_step {
+                            mutated = true;
+                        }
+                        failed_reason = Some(format!("activation failed: {e}"));
+                        break;
+                    }
                 }
+            }
+            let activation_str = match failed_reason {
+                None => format!("ok ({})", action.as_str()),
+                Some(ref reason) => format!("FAILED: {reason}"),
             };
 
             let mut health_str = None;
             if failed_reason.is_none()
+                && action.activates_system()
                 && let Some(ref hc) = health_cmd
             {
                 let (p, a) = build_health_check_command(&h.remote, hc);
@@ -731,15 +767,19 @@ where
             }
 
             let mut rollback_str = None;
-            if failed_reason.is_some() && rollback_on_fail {
+            if failed_reason.is_some() && mutated && rollback_on_fail && action.activates_system() {
                 if let Some(ref prev_sys) = st.previous_system {
-                    let rb_cmds = build_rollback_commands(&h.remote, prev_sys, h.kind, h.use_sudo);
-                    match run_cmd_list(&rb_cmds) {
-                        Ok(()) => {
-                            rollback_str = Some(format!("ROLLED BACK to {prev_sys}"));
-                        }
-                        Err(e) => {
-                            rollback_str = Some(format!("ROLLBACK FAILED ({prev_sys}): {e}"));
+                    let rb_cmds = build_rollback_commands_for_action(
+                        &h.remote, prev_sys, h.kind, h.use_sudo, action,
+                    );
+                    if !rb_cmds.is_empty() {
+                        match run_cmd_list(&rb_cmds) {
+                            Ok(()) => {
+                                rollback_str = Some(format!("ROLLED BACK to {prev_sys}"));
+                            }
+                            Err(e) => {
+                                rollback_str = Some(format!("ROLLBACK FAILED ({prev_sys}): {e}"));
+                            }
                         }
                     }
                 } else {
@@ -830,6 +870,52 @@ mod tests {
             false,
         );
         assert_eq!(rb_darwin.len(), 2);
+
+        // Action-aware rollback invariants verified by `tla/FleetDeploy.tla`:
+        assert!(
+            build_rollback_commands_for_action(
+                &rt,
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-old",
+                SystemKind::NixOs,
+                true,
+                RebuildAction::DryBuild,
+            )
+            .is_empty()
+        );
+        assert!(
+            build_rollback_commands_for_action(
+                &rt,
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-old",
+                SystemKind::NixOs,
+                true,
+                RebuildAction::Build,
+            )
+            .is_empty()
+        );
+        let rb_test = build_rollback_commands_for_action(
+            &rt,
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-old",
+            SystemKind::NixOs,
+            true,
+            RebuildAction::Test,
+        );
+        assert_eq!(rb_test.len(), 1);
+        assert!(
+            format_command(&rb_test[0].0, &rb_test[0].1)
+                .contains("/bin/switch-to-configuration test")
+        );
+        let rb_boot = build_rollback_commands_for_action(
+            &rt,
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-old",
+            SystemKind::NixOs,
+            true,
+            RebuildAction::Boot,
+        );
+        assert_eq!(rb_boot.len(), 2);
+        assert!(
+            format_command(&rb_boot[1].0, &rb_boot[1].1)
+                .contains("/bin/switch-to-configuration boot")
+        );
         assert!(format_command(&rb_darwin[1].0, &rb_darwin[1].1).contains("/activate"));
     }
 
