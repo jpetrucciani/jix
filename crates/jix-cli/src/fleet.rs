@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::closure_diff::{
     ChangeKind, ClosureDiffReport, DEFAULT_SYSTEM_PATH, compute_closure_diff, format_closure_diff,
-    format_size_delta, query_drv_dag_closure, query_runtime_closure,
+    format_size_delta, query_runtime_closure,
 };
 use crate::deploy::{
     HostDeployOutcome, build_health_check_command, build_rollback_commands_for_action,
@@ -738,18 +738,24 @@ fn parse_remote_closure_line(line: &str) -> Option<crate::closure_diff::ClosureE
 }
 
 /// Probe a host's live system paths, reboot-needed status, uptime, store free space,
-/// and live runtime closure in a SINGLE SSH round-trip, then compute its exact `nvd`-style
-/// `ClosureDiffReport` against the evaluated target!
+/// and live runtime closure (plus the target runtime closure on the host if already built there)
+/// in a SINGLE SSH round-trip, then compute its exact `nvd`-style `ClosureDiffReport`!
 fn probe_host_status(
     node: &FleetNode,
-    target_closure: Option<Vec<crate::closure_diff::ClosureEntry>>,
+    local_target_closure: Option<Vec<crate::closure_diff::ClosureEntry>>,
     cfg: &JixConfig,
 ) -> HostStatusProbe {
-    let want_closure = target_closure.is_some();
+    let target_out = node
+        .out_path
+        .as_deref()
+        .filter(|p| p.starts_with("/nix/store/") && !p.contains('\''));
+    let want_cur_closure = target_out.is_some() || local_target_closure.is_some();
+    let want_remote_target_closure = local_target_closure.is_none() && target_out.is_some();
+
     // Single lightweight SSH round-trip to collect system, booted, uptime, store free space,
-    // AND the full `/run/current-system` closure + NAR sizes (avoids opening a second `ssh-ng://`
-    // connection and hundreds of sequential `wopQueryPathInfo` RTTs over Tailscale/WAN!).
-    let base_script = concat!(
+    // the full `/run/current-system` runtime closure + NAR sizes, AND (for `buildOnTarget` hosts)
+    // the target `outPath` runtime closure if already realized on that host.
+    let mut probe_script = concat!(
         "cur=\"$(readlink -f /run/current-system 2>/dev/null || true)\"; ",
         "printf 'CUR=%s\\n' \"$cur\"; ",
         "printf 'BOOT=%s\\n' \"$(readlink -f /run/booted-system 2>/dev/null || true)\"; ",
@@ -757,17 +763,26 @@ fn probe_host_status(
         "printf 'CURK=%s\\n' \"$(readlink -f /run/current-system/kernel 2>/dev/null || true)\"; ",
         "printf 'UP=%s\\n' \"$(uptime -p 2>/dev/null || uptime | sed 's/.*up //; s/,.*//')\"; ",
         "printf 'DF=%s\\n' \"$(df -h /nix/store 2>/dev/null | awk 'NR==2{print $4 \" free (\" $5 \" used)\"}')\""
-    );
-    let probe_script = if want_closure {
-        format!(
-            "{base_script}; if [ -n \"$cur\" ]; then printf 'CLOSURE_START\\n'; \
+    )
+    .to_owned();
+    if want_cur_closure {
+        probe_script.push_str(
+            "; if [ -n \"$cur\" ]; then printf 'CLOSURE_START\\n'; \
              nix --extra-experimental-features nix-command path-info -r -s \"$cur\" 2>/dev/null \
              || nix-store -qR \"$cur\" 2>/dev/null || true; \
-             printf 'CLOSURE_END\\n'; fi"
-        )
-    } else {
-        base_script.to_owned()
-    };
+             printf 'CLOSURE_END\\n'; fi",
+        );
+    }
+    if want_remote_target_closure && let Some(tgt) = target_out {
+        let _ = write!(
+            probe_script,
+            "; if [ \"$cur\" != '{tgt}' ] && [ -e '{tgt}' ]; then printf 'TARGET_CLOSURE_START\\n'; \
+             nix --extra-experimental-features nix-command path-info -r -s '{tgt}' 2>/dev/null \
+             || nix-store -qR '{tgt}' 2>/dev/null || true; \
+             printf 'TARGET_CLOSURE_END\\n'; fi"
+        );
+    }
+
     let out = match ssh_cmd_base(node).arg(&probe_script).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         Ok(o) => {
@@ -813,21 +828,48 @@ fn probe_host_status(
     let mut uptime = None;
     let mut store_free = None;
     let mut inline_closure: Vec<crate::closure_diff::ClosureEntry> = Vec::new();
-    let mut in_closure = false;
+    let mut remote_target_closure: Vec<crate::closure_diff::ClosureEntry> = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Header,
+        CurClosure,
+        TargetClosure,
+    }
+    let mut section = Section::Header;
     for line in out.lines() {
-        if line == "CLOSURE_START" {
-            in_closure = true;
-            continue;
-        }
-        if line == "CLOSURE_END" {
-            in_closure = false;
-            continue;
-        }
-        if in_closure {
-            if let Some(entry) = parse_remote_closure_line(line) {
-                inline_closure.push(entry);
+        match line {
+            "CLOSURE_START" => {
+                section = Section::CurClosure;
+                continue;
             }
-            continue;
+            "CLOSURE_END" => {
+                section = Section::Header;
+                continue;
+            }
+            "TARGET_CLOSURE_START" => {
+                section = Section::TargetClosure;
+                continue;
+            }
+            "TARGET_CLOSURE_END" => {
+                section = Section::Header;
+                continue;
+            }
+            _ => {}
+        }
+        match section {
+            Section::CurClosure => {
+                if let Some(entry) = parse_remote_closure_line(line) {
+                    inline_closure.push(entry);
+                }
+                continue;
+            }
+            Section::TargetClosure => {
+                if let Some(entry) = parse_remote_closure_line(line) {
+                    remote_target_closure.push(entry);
+                }
+                continue;
+            }
+            Section::Header => {}
         }
         if let Some(v) = line.strip_prefix("CUR=")
             && !v.is_empty()
@@ -861,9 +903,26 @@ fn probe_host_status(
         _ => false,
     };
 
+    // Resolve the target's exact RUNTIME closure (never diff build-time `.drv` DAGs against a
+    // live runtime closure, which would falsely show thousands of `.tar.gz`/`-go-modules`/`-vendor`
+    // build inputs as added runtime packages!):
+    //   1. If the host is already running `target_out`, reuse `inline_closure` (0 extra queries).
+    //   2. Else prefer local realized runtime closure (for `buildOnTarget = false` hosts).
+    //   3. Else prefer remote realized runtime closure collected in this probe (for `buildOnTarget = true`).
+    let resolved_target_closure: Option<Vec<crate::closure_diff::ClosureEntry>> =
+        if cur.is_some() && cur.as_deref() == target_out && !inline_closure.is_empty() {
+            Some(inline_closure.clone())
+        } else if local_target_closure.is_some() {
+            local_target_closure
+        } else if !remote_target_closure.is_empty() {
+            Some(remote_target_closure)
+        } else {
+            None
+        };
+
     // Prefer the inline closure collected in the single probe SSH round-trip; fall back to
     // pipelined `ssh-ng://` `query_closure` only if the remote shell didn't return any entries.
-    let (diff, note) = if let (Some(cur_sys), Some(tgt_nodes)) = (&cur, target_closure) {
+    let (diff, note) = if let (Some(cur_sys), Some(tgt_nodes)) = (&cur, resolved_target_closure) {
         let to_label = node.out_path.as_deref().unwrap_or(node.name.as_str());
         if !inline_closure.is_empty() {
             let rep = compute_closure_diff(cur_sys, to_label, &inline_closure, &tgt_nodes);
@@ -880,6 +939,11 @@ fn probe_host_status(
         }
     } else if cur.is_none() {
         (None, Some("no /run/current-system found".to_owned()))
+    } else if cur.as_deref() != target_out && target_out.is_some() {
+        (
+            None,
+            Some("not built yet — run 'jix fleet build' for exact runtime diff".to_owned()),
+        )
     } else {
         (None, None)
     };
@@ -902,22 +966,17 @@ fn probe_all_hosts(
     nodes: &[FleetNode],
     store_override: Option<&str>,
 ) -> Vec<HostStatusProbe> {
-    // Pre-collect target closures from the local VM (fast in-memory `.drv` DAG or local runtime closure)
+    // Only use exact realized runtime closures from the local store here; for `buildOnTarget = true`
+    // hosts, `probe_host_status` fetches the realized target runtime closure directly from the
+    // remote host in the same single SSH probe round-trip.
     let prepared: Vec<(&FleetNode, Option<Vec<crate::closure_diff::ClosureEntry>>)> = nodes
         .iter()
         .map(|n| {
-            let closure = if let Some(ref out_p) = n.out_path {
+            let closure = n.out_path.as_deref().and_then(|out_p| {
                 query_runtime_closure(out_p, store_override, &vm.config)
                     .ok()
                     .map(|(_, entries)| entries)
-                    .or_else(|| {
-                        n.drv_path
-                            .as_deref()
-                            .map(|d| query_drv_dag_closure(vm, d, store_override))
-                    })
-            } else {
-                None
-            };
+            });
             (n, closure)
         })
         .collect();
@@ -1945,6 +2004,81 @@ pub fn run_fleet_apply(
         eval_t0.elapsed().as_secs_f64()
     ));
 
+    // When applying (not `--dry-run`), realize derivations BEFORE computing the confirmation
+    // diff so every host (`buildOnTarget = true` or `false`) gets an exact runtime-vs-runtime
+    // `nvd` closure diff without mutating any profile or running service!
+    if !apply.dry_run {
+        prep_progress.finish_all();
+        let build_code = build_fleet_nodes(&vm, &nodes, store_override);
+        if build_code != ExitCode::SUCCESS {
+            std::mem::forget(vm);
+            return build_code;
+        }
+        let probe_progress = FleetProgress::new(&["(...)"]);
+        let probe_job = probe_progress.start_job(
+            "(...)",
+            format!("Querying live closures on {} host(s)...", nodes.len()),
+        );
+        let probes = probe_all_hosts(&vm, &nodes, store_override);
+        probe_progress.finish_job(
+            probe_job,
+            true,
+            format!("Probed live closures on {} host(s)", probes.len()),
+        );
+        probe_progress.finish_all();
+
+        let use_color = std::io::stdout().is_terminal();
+        println!();
+        print!(
+            "{}",
+            format_fleet_plan_matrix(&probes, apply.action, use_color)
+        );
+
+        if apply.show_diff {
+            print_detailed_diffs(&probes, use_color);
+        }
+
+        if !apply.auto_approve {
+            if !std::io::stdin().is_terminal() {
+                eprintln!(
+                    "error: non-interactive stdin — pass `-y` / `--auto-approve` to apply without prompting"
+                );
+                std::mem::forget(vm);
+                return ExitCode::FAILURE;
+            }
+            loop {
+                print!(
+                    "\nApply this plan to {} host(s) [action: {}]? [y/N/d(iff)]: ",
+                    nodes.len(),
+                    apply.action.as_str()
+                );
+                let _ = io::stdout().flush();
+                let mut answer = String::new();
+                if io::stdin().read_line(&mut answer).is_err() {
+                    eprintln!("aborted.");
+                    std::mem::forget(vm);
+                    return ExitCode::FAILURE;
+                }
+                match answer.trim().to_ascii_lowercase().as_str() {
+                    "y" | "yes" => break,
+                    "d" | "diff" => {
+                        print_detailed_diffs(&probes, use_color);
+                    }
+                    _ => {
+                        println!("Apply cancelled — no hosts were modified.");
+                        std::mem::forget(vm);
+                        return ExitCode::SUCCESS;
+                    }
+                }
+            }
+        }
+
+        println!();
+        let code = execute_fleet_apply(&vm, &probes, apply, store_override, true);
+        std::mem::forget(vm);
+        return code;
+    }
+
     let probe_job = prep_progress.start_job(
         "(...)",
         format!("Querying live closures on {} host(s)...", nodes.len()),
@@ -1968,50 +2102,8 @@ pub fn run_fleet_apply(
         print_detailed_diffs(&probes, use_color);
     }
 
-    if apply.dry_run {
-        std::mem::forget(vm);
-        return ExitCode::SUCCESS;
-    }
-
-    if !apply.auto_approve {
-        if !std::io::stdin().is_terminal() {
-            eprintln!(
-                "error: non-interactive stdin — pass `-y` / `--auto-approve` to apply without prompting"
-            );
-            std::mem::forget(vm);
-            return ExitCode::FAILURE;
-        }
-        loop {
-            print!(
-                "\nApply this plan to {} host(s) [action: {}]? [y/N/d(iff)]: ",
-                nodes.len(),
-                apply.action.as_str()
-            );
-            let _ = io::stdout().flush();
-            let mut answer = String::new();
-            if io::stdin().read_line(&mut answer).is_err() {
-                eprintln!("aborted.");
-                std::mem::forget(vm);
-                return ExitCode::FAILURE;
-            }
-            match answer.trim().to_ascii_lowercase().as_str() {
-                "y" | "yes" => break,
-                "d" | "diff" => {
-                    print_detailed_diffs(&probes, use_color);
-                }
-                _ => {
-                    println!("Apply cancelled — no hosts were modified.");
-                    std::mem::forget(vm);
-                    return ExitCode::SUCCESS;
-                }
-            }
-        }
-    }
-
-    println!();
-    let code = execute_fleet_apply(&vm, &probes, apply, store_override);
     std::mem::forget(vm);
-    code
+    ExitCode::SUCCESS
 }
 
 fn print_detailed_diffs(probes: &[HostStatusProbe], use_color: bool) {
@@ -2042,50 +2134,66 @@ fn execute_fleet_apply(
     probes: &[HostStatusProbe],
     apply: &FleetApplyArgs,
     store_override: Option<&str>,
+    already_built: bool,
 ) -> ExitCode {
     let host_names: Vec<&str> = probes.iter().map(|p| p.node.name.as_str()).collect();
     let progress = FleetProgress::new(&host_names);
 
-    // 1. Batch-build any local-build hosts once so shared derivations build in parallel.
-    let local_targets: Vec<(String, String, String)> = probes
-        .iter()
-        .filter(|p| !p.node.build_on_target)
-        .filter_map(|p| {
-            Some((
-                p.node.drv_path.clone()?,
-                "out".to_owned(),
-                p.node.out_path.clone()?,
-            ))
-        })
-        .collect();
-    if !local_targets.is_empty() {
-        let job = progress.start_job(
-            "(...)",
-            format!("Building {} local host(s)...", local_targets.len()),
-        );
-        if let Err(e) =
-            build_derivations_with_store_progress(vm, &local_targets, store_override, |status| {
-                progress.update_job(job, status);
+    // 1. Batch-build any local-build hosts once so shared derivations build in parallel
+    //    (skipped when `run_fleet_apply` already realized all targets before probing).
+    if !already_built {
+        let local_targets: Vec<(String, String, String)> = probes
+            .iter()
+            .filter(|p| !p.node.build_on_target)
+            .filter_map(|p| {
+                Some((
+                    p.node.drv_path.clone()?,
+                    "out".to_owned(),
+                    p.node.out_path.clone()?,
+                ))
             })
-        {
-            progress.finish_job(job, false, format!("Local build failed: {e}"));
-            progress.finish_all();
-            return ExitCode::FAILURE;
+            .collect();
+        if !local_targets.is_empty() {
+            let job = progress.start_job(
+                "(...)",
+                format!("Building {} local host(s)...", local_targets.len()),
+            );
+            if let Err(e) = build_derivations_with_store_progress(
+                vm,
+                &local_targets,
+                store_override,
+                |status| {
+                    progress.update_job(job, status);
+                },
+            ) {
+                progress.finish_job(job, false, format!("Local build failed: {e}"));
+                progress.finish_all();
+                return ExitCode::FAILURE;
+            }
+            progress.finish_job(
+                job,
+                true,
+                format!("Built {} host(s) locally", local_targets.len()),
+            );
         }
-        progress.finish_job(
-            job,
-            true,
-            format!("Built {} host(s) locally", local_targets.len()),
-        );
     }
 
     // 2. Pipeline every host in parallel:
-    //    - `buildOnTarget = true` hosts build remotely via ssh-ng:// AND immediately stream activation
+    //    - `buildOnTarget = true` hosts build remotely via ssh-ng:// (unless already built) AND activate
     //    - `buildOnTarget = false` hosts push their closure in parallel AND immediately stream activation
     let snap = PendingBuildSnapshot::from_vm(vm);
     let outcomes: Vec<HostDeployOutcome> = probes
         .par_iter()
-        .map(|probe| deploy_single_fleet_host(probe, apply, &snap, store_override, &progress))
+        .map(|probe| {
+            deploy_single_fleet_host(
+                probe,
+                apply,
+                &snap,
+                store_override,
+                &progress,
+                already_built,
+            )
+        })
         .collect();
 
     progress.finish_all();
@@ -2127,6 +2235,7 @@ fn deploy_single_fleet_host(
     snap: &PendingBuildSnapshot,
     store_override: Option<&str>,
     progress: &FleetProgress,
+    already_built: bool,
 ) -> HostDeployOutcome {
     let node = &probe.node;
     let target_str = node.ssh_dest();
@@ -2159,50 +2268,54 @@ fn deploy_single_fleet_host(
 
     // Phase 1: Build on target (`ssh-ng://`) OR push locally-built closure in parallel
     let pushed = if node.build_on_target {
-        let drv_path = node.drv_path.as_deref().unwrap_or("");
-        let uri = node.ssh_ng_uri();
-        let build_job = progress.start_job(&node.name, format!("connecting to {uri}..."));
-        let thread_vm = snap.to_thread_vm();
-        let res = build_derivation_with_store_progress(
-            &thread_vm,
-            drv_path,
-            "out",
-            out_path,
-            Some(&uri),
-            |status| {
-                progress.update_job(build_job, status);
-            },
-        );
-        std::mem::forget(thread_vm);
-        match res {
-            Ok(outcome) => {
-                let verb = if outcome.was_already_valid {
-                    "Already built"
-                } else {
-                    "Built"
-                };
-                progress.finish_job(
-                    build_job,
-                    true,
-                    format!("{verb} \"{out_path}\" on target node"),
-                );
-                if outcome.was_already_valid {
-                    "already built on target".to_owned()
-                } else {
-                    "built on target".to_owned()
+        if already_built {
+            "built on target".to_owned()
+        } else {
+            let drv_path = node.drv_path.as_deref().unwrap_or("");
+            let uri = node.ssh_ng_uri();
+            let build_job = progress.start_job(&node.name, format!("connecting to {uri}..."));
+            let thread_vm = snap.to_thread_vm();
+            let res = build_derivation_with_store_progress(
+                &thread_vm,
+                drv_path,
+                "out",
+                out_path,
+                Some(&uri),
+                |status| {
+                    progress.update_job(build_job, status);
+                },
+            );
+            std::mem::forget(thread_vm);
+            match res {
+                Ok(outcome) => {
+                    let verb = if outcome.was_already_valid {
+                        "Already built"
+                    } else {
+                        "Built"
+                    };
+                    progress.finish_job(
+                        build_job,
+                        true,
+                        format!("{verb} \"{out_path}\" on target node"),
+                    );
+                    if outcome.was_already_valid {
+                        "already built on target".to_owned()
+                    } else {
+                        "built on target".to_owned()
+                    }
                 }
-            }
-            Err(e) => {
-                progress.finish_job(build_job, false, format!("Build failed: {e}"));
-                return HostDeployOutcome {
-                    host_name: node.name.clone(),
-                    target: target_str,
-                    succeeded: false,
-                    pushed: format!("build failed ({e})"),
-                    activation: "skipped".into(),
-                    health_check: None,
-                    rollback: None,
-                };
+                Err(e) => {
+                    progress.finish_job(build_job, false, format!("Build failed: {e}"));
+                    return HostDeployOutcome {
+                        host_name: node.name.clone(),
+                        target: target_str,
+                        succeeded: false,
+                        pushed: format!("build failed ({e})"),
+                        activation: "skipped".into(),
+                        health_check: None,
+                        rollback: None,
+                    };
+                }
             }
         }
     } else {
@@ -3050,6 +3163,7 @@ fn run_fleet_status_tui_loop(
                             std::slice::from_ref(&probe),
                             &apply_args,
                             store_override,
+                            false,
                         );
                         state.probes = probe_all_hosts(vm, nodes, store_override);
                         state.status_msg = Some(if code == ExitCode::SUCCESS {

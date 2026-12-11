@@ -24,7 +24,7 @@ use crate::cache_status::{self, CacheStatusReport};
 use crate::closure_diff::{
     self, ChangeKind, ClosureDiffReport, ClosureEntry, DEFAULT_SYSTEM_PATH, compute_closure_diff,
     diff_store_closures, format_bytes_human, format_closure_diff, format_size_delta,
-    query_drv_dag_closure, query_runtime_closure,
+    query_runtime_closure,
 };
 use crate::diagnostics;
 use crate::log_cmd;
@@ -783,11 +783,11 @@ pub fn format_preflight_plan(
     out
 }
 
-/// Compute a pre-build or post-build `ClosureDiffReport` against either the remote host's
+/// Compute an exact runtime-vs-runtime `ClosureDiffReport` against either the remote host's
 /// `/run/current-system` (via `ssh-ng://`) or the local `/run/current-system`.
+/// Never falls back to build-time `.drv` DAGs (which would falsely include `.tar.xz`/`-vendor`/
+/// `-go-modules` build inputs as runtime packages).
 fn compute_system_closure_diff(
-    vm: Option<&Vm>,
-    drv_path: &str,
     out_path: &str,
     remote: Option<&RemoteTarget>,
     store_override: Option<&str>,
@@ -802,8 +802,6 @@ fn compute_system_closure_diff(
         query_runtime_closure(DEFAULT_SYSTEM_PATH, store_override, cfg)?
     };
 
-    // Prefer exact realized runtime closure for `out_path` if already built locally,
-    // otherwise fall back to its `.drv` DAG closure when `vm` is available.
     if let Ok((new_label, new_entries)) = query_runtime_closure(out_path, store_override, cfg) {
         return Ok(compute_closure_diff(
             &old_label,
@@ -813,17 +811,22 @@ fn compute_system_closure_diff(
         ));
     }
 
-    if let Some(vm_ref) = vm {
-        let new_entries = query_drv_dag_closure(vm_ref, drv_path, store_override);
+    if let Some(rt) = remote
+        && let Ok((new_label, new_entries)) =
+            query_runtime_closure(out_path, Some(&rt.ssh_ng_uri), cfg)
+    {
         return Ok(compute_closure_diff(
             &old_label,
-            &format!("{out_path} (unbuilt .drv DAG)"),
+            &new_label,
             &old_entries,
             &new_entries,
         ));
     }
 
-    Err("new toplevel is not yet realized in /nix/store".to_owned())
+    Err(
+        "new system is not built yet — run 'jix rebuild build' or 'jix rebuild switch' for an exact runtime diff"
+            .to_owned(),
+    )
 }
 
 /// Check whether `outputs` (a flake's top-level outputs attrset) defines
@@ -1060,8 +1063,6 @@ where
         let cache_report =
             cache_status::check_cache_status(&vm, &drv_path, opts.store_override.as_deref(), &[]);
         let diff_report = compute_system_closure_diff(
-            Some(&vm),
-            &drv_path,
             &out_path,
             remote.as_ref(),
             opts.store_override.as_deref(),
@@ -1138,8 +1139,6 @@ where
     // Print `diff-closures` table comparing remote or local `/run/current-system` -> new `toplevel`
     if let Some(ref rt) = remote {
         match compute_system_closure_diff(
-            Some(&vm),
-            &drv_path,
             &outcome.output_path,
             Some(rt),
             opts.store_override.as_deref(),

@@ -3511,7 +3511,7 @@ fn main() -> ExitCode {
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
             apply_includes(&mut vm, include);
 
-            let (label_a, entries_a) = match closure_diff::resolve_target_closure(
+            let (label_a, entries_a, kind_a) = match closure_diff::resolve_target_closure(
                 &mut vm,
                 &raw_a,
                 store_override,
@@ -3524,7 +3524,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let (label_b, entries_b) = match closure_diff::resolve_target_closure(
+            let (label_b, entries_b, kind_b) = match closure_diff::resolve_target_closure(
                 &mut vm,
                 &raw_b,
                 store_override,
@@ -3537,6 +3537,20 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+
+            if kind_a != kind_b {
+                let (built_arg, unbuilt_arg) =
+                    if kind_a == closure_diff::ResolvedClosureKind::Runtime {
+                        (&raw_a, &raw_b)
+                    } else {
+                        (&raw_b, &raw_a)
+                    };
+                eprintln!(
+                    "error: cannot diff realized runtime closure '{built_arg}' against unbuilt build-time '.drv' DAG '{unbuilt_arg}'\n  hint: build '{unbuilt_arg}' first (`jix build {unbuilt_arg}`) for an exact runtime diff, or pass two `.drv` paths to compare build graphs"
+                );
+                std::mem::forget(vm);
+                return ExitCode::FAILURE;
+            }
 
             let report =
                 closure_diff::compute_closure_diff(&label_a, &label_b, &entries_a, &entries_b);

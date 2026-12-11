@@ -25,7 +25,7 @@ use rayon::prelude::*;
 
 use crate::closure_diff::{
     ChangeKind, ClosureDiffReport, DEFAULT_SYSTEM_PATH, compute_closure_diff, format_closure_diff,
-    format_size_delta, query_drv_dag_closure, query_runtime_closure,
+    format_size_delta, query_runtime_closure,
 };
 use crate::diagnostics;
 use crate::log_cmd;
@@ -537,17 +537,41 @@ where
         t0.elapsed().as_secs_f64()
     );
 
-    // 2. Query remote `/run/current-system` closures in parallel over `ssh-ng://` for diff matrix
-    let local_entries_by_host: Vec<Vec<crate::closure_diff::ClosureEntry>> = evaluated
+    // 2. When not dry-running, build all host toplevels FIRST in ONE unified nix-daemon session
+    //    so every host's diff matrix compares exact realized runtime closures (zero mutations on
+    //    target hosts until Phase 4!).
+    let is_dry = opts.dry_run || opts.action == RebuildAction::DryBuild;
+    if !is_dry {
+        let build_targets: Vec<(String, String, String)> = evaluated
+            .iter()
+            .map(|h| (h.drv_path.clone(), "out".to_owned(), h.out_path.clone()))
+            .collect();
+
+        eprintln!(
+            "\njix deploy: building {} system toplevel(s) via nix-daemon...",
+            build_targets.len()
+        );
+        if let Err(msg) =
+            build_derivations_with_store(&vm, &build_targets, opts.store_override.as_deref(), true)
+        {
+            eprintln!("error: fleet build failed: {msg}");
+            let first_drv = build_targets
+                .first()
+                .map(|(d, _, _)| d.as_str())
+                .unwrap_or("");
+            log_cmd::report_build_failure(first_drv, &msg);
+            return ExitCode::FAILURE;
+        }
+    }
+
+    // 3. Query local realized target runtime closures + remote `/run/current-system` closures in parallel
+    //    (never diff a build-time `.drv` DAG against a live runtime closure!).
+    let local_entries_by_host: Vec<Option<Vec<crate::closure_diff::ClosureEntry>>> = evaluated
         .iter()
         .map(|h| {
-            if let Ok((_, entries)) =
-                query_runtime_closure(&h.out_path, opts.store_override.as_deref(), &vm.config)
-            {
-                entries
-            } else {
-                query_drv_dag_closure(&vm, &h.drv_path, opts.store_override.as_deref())
-            }
+            query_runtime_closure(&h.out_path, opts.store_override.as_deref(), &vm.config)
+                .ok()
+                .map(|(_, entries)| entries)
         })
         .collect();
 
@@ -555,7 +579,7 @@ where
     let diff_states: Vec<HostDiffState> = evaluated
         .par_iter()
         .zip(local_entries_by_host.par_iter())
-        .map(|(h, new_entries)| {
+        .map(|(h, local_entries)| {
             let prev_sys = ssh_capture_stdout(&h.remote, &["readlink", "-f", DEFAULT_SYSTEM_PATH])
                 .filter(|p| p.starts_with("/nix/store/"));
 
@@ -567,13 +591,36 @@ where
                         &vm_cfg_snapshot,
                     ) {
                         Ok((_, old_entries)) => {
-                            let rep = compute_closure_diff(
-                                &format!("{}:{remote_sys}", h.remote.ssh_dest),
-                                &h.out_path,
-                                &old_entries,
-                                new_entries,
-                            );
-                            (Some(rep), None)
+                            let target_entries = if remote_sys == h.out_path {
+                                Some(old_entries.clone())
+                            } else if let Some(entries) = local_entries.as_ref() {
+                                Some(entries.clone())
+                            } else {
+                                query_runtime_closure(
+                                    &h.out_path,
+                                    Some(&h.remote.ssh_ng_uri),
+                                    &vm_cfg_snapshot,
+                                )
+                                .ok()
+                                .map(|(_, entries)| entries)
+                            };
+                            if let Some(new_entries) = target_entries {
+                                let rep = compute_closure_diff(
+                                    &format!("{}:{remote_sys}", h.remote.ssh_dest),
+                                    &h.out_path,
+                                    &old_entries,
+                                    &new_entries,
+                                );
+                                (Some(rep), None)
+                            } else {
+                                (
+                                    None,
+                                    Some(
+                                        "not built yet (exact runtime diff requires build)"
+                                            .to_owned(),
+                                    ),
+                                )
+                            }
                         }
                         Err(e) => (None, Some(format!("ssh-ng closure query failed: {e}"))),
                     }
@@ -606,8 +653,8 @@ where
         }
     }
 
-    // 3. Dry-run preview stops before building/pushing/activating
-    if opts.dry_run || opts.action == RebuildAction::DryBuild {
+    // 4. Dry-run preview stops before pushing/activating
+    if is_dry {
         println!("\nDry-run fleet plan (no builds, pushes, or activations executed):");
         for st in &diff_states {
             let h = &st.host;
@@ -637,28 +684,6 @@ where
         }
         std::mem::forget(vm);
         return ExitCode::SUCCESS;
-    }
-
-    // 4. Build all host toplevels in ONE unified nix-daemon session
-    let build_targets: Vec<(String, String, String)> = evaluated
-        .iter()
-        .map(|h| (h.drv_path.clone(), "out".to_owned(), h.out_path.clone()))
-        .collect();
-
-    eprintln!(
-        "\njix deploy: building {} system toplevel(s) via nix-daemon...",
-        build_targets.len()
-    );
-    if let Err(msg) =
-        build_derivations_with_store(&vm, &build_targets, opts.store_override.as_deref(), true)
-    {
-        eprintln!("error: fleet build failed: {msg}");
-        let first_drv = build_targets
-            .first()
-            .map(|(d, _, _)| d.as_str())
-            .unwrap_or("");
-        log_cmd::report_build_failure(first_drv, &msg);
-        return ExitCode::FAILURE;
     }
 
     // 5. Push closures & activate every host in parallel (with health check + rollback safety)

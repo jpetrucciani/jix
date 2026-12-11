@@ -483,16 +483,24 @@ pub fn diff_store_closures(
     ))
 }
 
+/// Kind of closure returned by [`resolve_target_closure`], used to prevent apples-to-oranges
+/// diffs between a realized runtime closure and an unbuilt build-time `.drv` DAG.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedClosureKind {
+    Runtime,
+    BuildDrvDag,
+}
+
 /// Resolve any target (store path, symlink, `.drv`, flake installable, or `.nix` file) into
-/// `(display_label, closure_entries)`, preferring the realized runtime closure via `nix-daemon`
-/// and falling back to the `.drv` DAG if unrealized.
+/// `(display_label, closure_entries, kind)`, preferring the realized runtime closure via
+/// `nix-daemon` and falling back to the `.drv` DAG if unrealized.
 pub fn resolve_target_closure<EvalFn, ExtractFn>(
     vm: &mut Vm,
     target: &str,
     store_override: Option<&str>,
     eval_target: EvalFn,
     extract_drv: ExtractFn,
-) -> Result<(String, Vec<ClosureEntry>), String>
+) -> Result<(String, Vec<ClosureEntry>, ResolvedClosureKind), String>
 where
     EvalFn:
         FnOnce(&mut Vm, Option<&str>, Option<&str>) -> Result<jix_value::Value, jix_vm::EvalError>,
@@ -508,7 +516,8 @@ where
                     .map(|c| c.to_string_lossy().starts_with("/nix/store/"))
                     .unwrap_or(false))
         {
-            return query_runtime_closure(target, store_override, &vm.config);
+            let (label, entries) = query_runtime_closure(target, store_override, &vm.config)?;
+            return Ok((label, entries, ResolvedClosureKind::Runtime));
         }
     }
 
@@ -534,14 +543,18 @@ where
         && let Ok((resolved, entries)) =
             query_runtime_closure(&out_path, store_override, &vm.config)
     {
-        return Ok((resolved, entries));
+        return Ok((resolved, entries, ResolvedClosureKind::Runtime));
     }
 
     let dag_entries = query_drv_dag_closure(vm, &drv_path, store_override);
     if dag_entries.is_empty() {
         return Err(format!("could not resolve closure for '{target}'"));
     }
-    Ok((format!("{drv_path} (unbuilt .drv DAG)"), dag_entries))
+    Ok((
+        format!("{drv_path} (unbuilt .drv DAG)"),
+        dag_entries,
+        ResolvedClosureKind::BuildDrvDag,
+    ))
 }
 
 pub fn format_bytes_human(bytes: u64) -> String {

@@ -4,6 +4,16 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.8] - 2026-12-10
+
+### Fixed
+
+- **Exact Runtime-vs-Runtime Closure Diffs Across `jix fleet`, `jix deploy`, `jix rebuild`, and `jix diff-closures`** (`crates/jix-cli/src/fleet.rs`, `crates/jix-cli/src/deploy.rs`, `crates/jix-cli/src/rebuild.rs`, `crates/jix-cli/src/closure_diff.rs`, `crates/jix-cli/src/main.rs`):
+  - Fixed a bug where `jix fleet apply` (and `jix deploy` / `jix rebuild --plan` / `jix diff-closures`) fell back to diffing a host's live runtime closure against an unbuilt build-time `.drv` DAG (falsely showing thousands of `.tar.xz`/`-go-modules`/`-vendor`/`-devdoc` build inputs and `+6 GiB` of compilers as added runtime packages).
+  - `jix fleet apply` and `jix deploy` (non-`--dry-run`) now realize derivations first (zero mutation to host profiles or services), fetch the exact realized runtime closure (including from the remote target host in the same 1-RTT SSH probe for `deployment.buildOnTarget = true` hosts), show an exact runtime-vs-runtime `nvd` diff before prompting, and skip the duplicate build upon approval.
+  - `jix fleet status`, `jix fleet apply --dry-run`, `jix deploy --dry-run`, and `jix rebuild --plan` check both local and remote realized stores and cleanly report `not built yet` when unbuilt instead of mixing `.drv` DAGs into runtime diffs.
+  - `jix diff-closures` now tracks `ResolvedClosureKind` (`Runtime` vs `BuildDrvDag`) and refuses apples-to-oranges diffs between a realized runtime closure and an unbuilt `.drv` DAG with an actionable hint (`jix build ...` or pass two `.drv` paths).
+
 ## [0.3.7] - 2026-12-10
 
 ### Fixed
