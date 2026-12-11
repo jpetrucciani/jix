@@ -143,7 +143,7 @@ Full usage examples and flags are in [docs/FEATURES.md](docs/FEATURES.md).
 
 ## Configuration
 
-Precedence: `/etc/nix/nix.conf` → `~/.config/nix/nix.conf` → `NIX_CONFIG` → `/etc/nix/jix.conf` → `~/.config/jix/jix.conf` → env (`NIX_REMOTE`, `JIX_CACHE_DIR`, `JIX_L15_CACHE_URL`, `JIX_NO_NIX`, `JIX_COMMA_FLAKE`, `JIX_PUSH_URI`, `JIX_PUSH_SECRET_KEY_FILE`, `POG_URI`).
+Precedence: `/etc/nix/nix.conf` → `~/.config/nix/nix.conf` → `NIX_CONFIG` → `/etc/nix/jix.conf` → `~/.config/jix/jix.conf` → env (`NIX_REMOTE`, `JIX_CACHE_DIR`, `JIX_L15_CACHE_URL`, `JIX_NO_NIX`, `JIX_BUILD_PROGRESS`, `JIX_QUIET`, `JIX_COMMA_FLAKE`, `JIX_PUSH_URI`, `JIX_PUSH_SECRET_KEY_FILE`, `POG_URI`).
 
 Example `~/.config/jix/jix.conf`:
 
@@ -151,6 +151,7 @@ Example `~/.config/jix/jix.conf`:
 cache = true
 l15-cache = true
 use-daemon = false
+# build-progress = auto # auto | plain | summary | full-summary | quiet | verbose
 # l15-cache-url = https://static.g7c.us/jix/nixpkgs-l15.jixl15.gz
 # comma-flake = github:jpetrucciani/nix
 ```

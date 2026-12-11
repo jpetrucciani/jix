@@ -8,6 +8,42 @@ use std::path::{Path, PathBuf};
 /// alongside upstream `nixpkgs`; override with `comma-flake = ...` in `jix.conf` or `JIX_COMMA_FLAKE`).
 pub const DEFAULT_COMMA_FLAKE: &str = "github:jpetrucciani/nix";
 
+/// Controls stderr progress output during `nix-daemon` builds and substitutions.
+///
+/// Configured via `build-progress = ...` in `jix.conf` (or `--option build-progress ...`)
+/// and overridden by `JIX_BUILD_PROGRESS` (or `JIX_QUIET=1` as a shorthand for `quiet`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuildProgressMode {
+    /// TTY: live `nom`-style TUI dashboard; non-TTY: clean build & fetch lines (no `.narinfo` spam).
+    #[default]
+    Auto,
+    /// Clean non-TTY line-by-line build & fetch output (no ANSI escapes, no `.narinfo` spam).
+    Plain,
+    /// Quiet during builds/fetches (still prints errors on failure), plus one compact total summary line.
+    Summary,
+    /// Quiet during builds/fetches (still prints errors on failure), plus a structured breakdown
+    /// (totals, cache hit rate, download bytes/throughput, per-substituter stats, slowest builds/fetches).
+    FullSummary,
+    /// Completely silent on stderr (only fatal errors reported by the caller).
+    Quiet,
+    /// Full stream including every `querying info` and `.narinfo` download activity line.
+    Verbose,
+}
+
+impl BuildProgressMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "plain" => Some(Self::Plain),
+            "summary" => Some(Self::Summary),
+            "full-summary" | "full_summary" | "full" => Some(Self::FullSummary),
+            "quiet" | "none" | "silent" => Some(Self::Quiet),
+            "verbose" => Some(Self::Verbose),
+            _ => None,
+        }
+    }
+}
+
 /// Unified runtime configuration loaded from `nix.conf` + `jix.conf` + environment variables.
 #[derive(Clone, Debug)]
 pub struct JixConfig {
@@ -31,6 +67,7 @@ pub struct JixConfig {
     pub enable_l15_cache: bool,
     pub l15_cache_url: Option<String>,
     pub use_daemon: bool,
+    pub build_progress: BuildProgressMode,
     pub cache_dir: Option<PathBuf>,
     pub default_nixpkgs: Option<PathBuf>,
     pub comma_flake: String,
@@ -58,6 +95,7 @@ impl Default for JixConfig {
             enable_l15_cache: true,
             l15_cache_url: None,
             use_daemon: false,
+            build_progress: BuildProgressMode::Auto,
             cache_dir: None,
             default_nixpkgs: None,
             comma_flake: DEFAULT_COMMA_FLAKE.to_owned(),
@@ -121,6 +159,16 @@ impl JixConfig {
         {
             cfg.l15_cache_url = Some(l15_url.trim().to_owned());
         }
+        if let Ok(q) = std::env::var("JIX_QUIET")
+            && matches!(q.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        {
+            cfg.build_progress = BuildProgressMode::Quiet;
+        }
+        if let Ok(bp) = std::env::var("JIX_BUILD_PROGRESS")
+            && let Some(mode) = BuildProgressMode::parse(&bp)
+        {
+            cfg.build_progress = mode;
+        }
 
         cfg
     }
@@ -142,6 +190,11 @@ impl JixConfig {
                 }
             }
             "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
+            "build-progress" | "build_progress" => {
+                if let Some(mode) = BuildProgressMode::parse(v) {
+                    self.build_progress = mode;
+                }
+            }
             "enable-cache" | "cache" | "l2-cache" => {
                 self.enable_cache = matches!(v, "true" | "1" | "yes");
             }
@@ -305,6 +358,11 @@ impl JixConfig {
                 }
                 "l15-cache-url" => self.l15_cache_url = Some(v.to_owned()),
                 "daemon" | "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
+                "build-progress" | "build_progress" => {
+                    if let Some(mode) = BuildProgressMode::parse(v) {
+                        self.build_progress = mode;
+                    }
+                }
                 "cache-dir" => self.cache_dir = Some(PathBuf::from(v)),
                 "default-nixpkgs" => self.default_nixpkgs = Some(PathBuf::from(v)),
                 "comma-flake" => self.comma_flake = v.to_owned(),
@@ -369,5 +427,25 @@ mod tests {
         assert!(cfg.enable_l15_cache);
         cfg.apply_option("l15-cache", "false");
         assert!(!cfg.enable_l15_cache);
+
+        assert_eq!(cfg.build_progress, BuildProgressMode::Auto);
+        cfg.parse_jix_conf_str("build-progress = full-summary\n");
+        assert_eq!(cfg.build_progress, BuildProgressMode::FullSummary);
+        cfg.parse_jix_conf_str("build_progress = summary\n");
+        assert_eq!(cfg.build_progress, BuildProgressMode::Summary);
+        cfg.apply_option("build-progress", "quiet");
+        assert_eq!(cfg.build_progress, BuildProgressMode::Quiet);
+        assert_eq!(
+            BuildProgressMode::parse("full_summary"),
+            Some(BuildProgressMode::FullSummary)
+        );
+        assert_eq!(
+            BuildProgressMode::parse("none"),
+            Some(BuildProgressMode::Quiet)
+        );
+        assert_eq!(
+            BuildProgressMode::parse("verbose"),
+            Some(BuildProgressMode::Verbose)
+        );
     }
 }

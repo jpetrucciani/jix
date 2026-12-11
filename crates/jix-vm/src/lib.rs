@@ -18,7 +18,7 @@ pub mod toml;
 mod vm;
 
 pub use builtins::BuiltinId;
-pub use config::JixConfig;
+pub use config::{BuildProgressMode, JixConfig};
 pub use daemon::{
     BatchStoreUploadItem, BuildOutcome, GcAction, MissingPaths, NixDaemonClient, PathInfo,
     PendingDrv, PendingStorePath, PendingTextFile, StoreUri, build_derivation_via_daemon,

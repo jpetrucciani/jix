@@ -4,6 +4,21 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.9] - 2026-12-11
+
+### Added
+
+- **Configurable Daemon Build/Fetch Progress Modes (`JIX_BUILD_PROGRESS`, `JIX_QUIET`, `jix.conf`)** (`crates/jix-vm/src/config.rs`, `crates/jix-vm/src/daemon.rs`, `docs/configuration.md`):
+  - Added `BuildProgressMode` (`auto`, `plain`, `summary`, `full-summary` / `full_summary`, `quiet` / `none` / `silent`, `verbose`), configurable via `build-progress = ...` in `jix.conf` (or `--option build-progress ...`) and overridden by `JIX_QUIET=1` or `JIX_BUILD_PROGRESS`.
+  - **`summary` mode:** Silent during fetches/builds (still prints `✗ failed ...` on error), emitting a single compact summary line with total packages, built/fetched counts, downloaded bytes, cache hit %, and elapsed time.
+  - **`full-summary` mode:** Prints totals + cache hit %, total downloads + throughput + cache query count, per-substituter path counts and bytes, top 5 slowest builds, and top 5 slowest fetches (≥ 0.5s).
+  - **`quiet` mode (`JIX_QUIET=1` / `JIX_BUILD_PROGRESS=quiet`):** Completely silent on stderr on success across `jix build`, `jix run`, `jix develop`, `jix shell`, `jix print-dev-env`, `jix rebuild`, and `jix deploy`.
+
+### Changed
+
+- **Cleaner Default CI / Non-TTY Build Output** (`crates/jix-vm/src/daemon.rs`):
+  - `auto` and `plain` modes now suppress noisy `querying info about ...` (`ACT_QUERY_PATH_INFO`) and `.narinfo` download lines by default (use `JIX_BUILD_PROGRESS=verbose` when debugging substituter queries).
+
 ## [0.3.8] - 2026-12-10
 
 ### Fixed

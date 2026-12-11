@@ -26,6 +26,10 @@ l15-cache = true
 # Auto-route evaluations through resident jixd daemon (default: false)
 use-daemon = false
 
+# Daemon build/fetch progress mode (default: auto)
+# auto | plain | summary | full-summary | quiet | verbose
+# build-progress = summary
+
 # Optional remote L1.5 bytecode bundle URL to bootstrap automatically once
 # l15-cache-url = https://static.g7c.us/jix/nixpkgs-l15.jixl15.gz
 
@@ -50,7 +54,8 @@ use-daemon = false
 | `JIX_L15_CACHE_URL`        | Remote `.jixl15.gz` URL for automatic one-time L1.5 cache bootstrap           |
 | `JIX_NO_NIX`               | Set to `1` for pure-Rust Nix-less locked-flake evaluation                     |
 | `JIX_OVERRIDE_DIRENV`      | Set to `1` so `use nix` and `use flake` delegate to `jix` with safe fallback  |
-| `JIX_QUIET`                | Set to `1` to silence `jix-env:` progress output during `direnv` cache misses |
+| `JIX_BUILD_PROGRESS`       | Daemon build/fetch output mode: `auto` (default, no `.narinfo` spam), `plain`, `summary`, `full-summary` (per-substituter stats & slowest builds), `quiet`, `verbose` |
+| `JIX_QUIET`                | Set to `1` to silence `jix-env:` and `nix-daemon` build/fetch progress output |
 | `JIX_COMMA_FLAKE`          | Flake reference indexed by `jix ,` / `jix which`                              |
 | `JIX_PUSH_URI` / `POG_URI` | Default binary cache destination URI for `jix push` and `jix flake archive`   |
 | `JIX_PUSH_SECRET_KEY_FILE` | Path to Nix Ed25519 signing key for `jix push` / `jix flake archive`          |

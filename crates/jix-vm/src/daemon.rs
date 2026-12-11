@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::builtins::to_nix_base32;
-use crate::config::JixConfig;
+use crate::config::{BuildProgressMode, JixConfig};
 use crate::nar::{bytes_to_hex, write_nar_filtered, write_nar_regular_file};
 use crate::vm::Vm;
 
@@ -308,6 +308,7 @@ pub struct NixDaemonClient {
     ssh_target: Option<String>,
     proto: u64,
     print_build_logs: bool,
+    build_progress: BuildProgressMode,
     pub daemon_nix_version: String,
 }
 
@@ -327,6 +328,7 @@ impl NixDaemonClient {
         let uri = StoreUri::parse(raw)?;
         let mut client = Self::connect_uri(&uri)?;
         client.print_build_logs = cfg.print_build_logs;
+        client.build_progress = cfg.build_progress;
         client.apply_config_options(cfg)?;
         Ok(client)
     }
@@ -466,6 +468,7 @@ impl NixDaemonClient {
             ssh_target,
             proto: TARGET_PROTOCOL,
             print_build_logs: false,
+            build_progress: BuildProgressMode::Auto,
             daemon_nix_version: String::new(),
         };
         if let Err(e) = client.handshake() {
@@ -1014,14 +1017,27 @@ impl NixDaemonClient {
         print_logs: bool,
         mut on_status: Option<&mut dyn FnMut(&str)>,
     ) -> Result<(), String> {
-        let is_tty = std::io::stderr().is_terminal();
+        let stderr_is_tty = std::io::stderr().is_terminal();
+        let mode = self.build_progress;
+        let effective_enabled = print_logs && mode != BuildProgressMode::Quiet;
+        let use_tty_dashboard =
+            stderr_is_tty && matches!(mode, BuildProgressMode::Auto | BuildProgressMode::Verbose);
         let mut renderer = BuildProgressRenderer::new(
             std::io::stderr(),
-            print_logs,
-            is_tty,
+            effective_enabled,
+            use_tty_dashboard,
             detect_terminal_width(),
         );
-        renderer.track_only = !print_logs && on_status.is_some();
+        renderer.mode = mode;
+        renderer.color_summary = stderr_is_tty
+            && matches!(
+                mode,
+                BuildProgressMode::Auto
+                    | BuildProgressMode::Verbose
+                    | BuildProgressMode::Summary
+                    | BuildProgressMode::FullSummary
+            );
+        renderer.track_only = !effective_enabled && on_status.is_some();
         renderer.print_build_logs = self.print_build_logs;
         let shared = std::sync::Mutex::new((renderer, false));
         let cv = std::sync::Condvar::new();
@@ -1054,7 +1070,7 @@ impl NixDaemonClient {
         std::thread::scope(|scope| {
             // Keep the spinner & elapsed timers ticking smoothly during silent build phases
             // (e.g. Rust fat-LTO linking or long C++ compilation units).
-            if is_tty && print_logs {
+            if use_tty_dashboard && effective_enabled {
                 scope.spawn(|| {
                     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     while !guard.1 {
@@ -1322,6 +1338,8 @@ const ACT_REALISE: u64 = 102;
 const ACT_COPY_PATHS: u64 = 103;
 const ACT_BUILDS: u64 = 104;
 const ACT_BUILD: u64 = 105;
+const ACT_QUERY_PATH_INFO: u64 = 106;
+const ACT_QUERY_PATH_INFOS: u64 = 107;
 const ACT_SUBSTITUTE: u64 = 108;
 
 // Nix `ResultType` IDs (from CppNix `src/libutil/logging.hh`):
@@ -1344,6 +1362,50 @@ struct ProgressCounts {
     failed: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SubstituterStats {
+    paths: usize,
+    bytes: u64,
+    queries: u64,
+}
+
+/// Extract a normalized substituter origin (`https://host[:port]`, `s3://bucket`, `file://...`)
+/// from a raw URL or Nix activity text (e.g. `copying path '...' from 'https://cache.nixos.org'`).
+fn extract_substituter_origin(raw: &str) -> Option<String> {
+    let pos = raw.find("://")?;
+    // Walk backwards from `://` to capture scheme (`https`, `http`, `s3`, `file`, `ssh-ng`).
+    let start = raw[..pos]
+        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let rest = &raw[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | '>'))
+        .unwrap_or(rest.len());
+    let url = &rest[..end];
+    let (scheme, after) = url.split_once("://")?;
+    if scheme.is_empty() || after.is_empty() {
+        return None;
+    }
+    if scheme == "file" {
+        return Some(url.trim_end_matches('/').to_owned());
+    }
+    let host = after.split('/').next().unwrap_or(after);
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host}"))
+}
+
+fn is_narinfo_transfer(text: &str, fields: &[String]) -> bool {
+    fields.iter().any(|f| f.contains(".narinfo")) || text.contains(".narinfo")
+}
+
+fn is_query_info_activity(typ: u64, text: &str) -> bool {
+    matches!(typ, ACT_QUERY_PATH_INFO | ACT_QUERY_PATH_INFOS)
+        || text.starts_with("querying info about ")
+}
+
 #[derive(Clone, Debug)]
 struct ActiveTask {
     id: u64,
@@ -1352,15 +1414,18 @@ struct ActiveTask {
     started: Instant,
     phase: Option<String>,
     last_log: Option<String>,
+    substituter: Option<String>,
 }
 
-/// Live `nom`-style multi-line ANSI TUI build progress renderer (with clean plain-text fallback
-/// when stderr is piped / non-TTY).
+/// Live `nom`-style multi-line ANSI TUI build progress renderer (with clean plain-text,
+/// `summary`, `full-summary`, `quiet`, and `verbose` modes).
 struct BuildProgressRenderer<W: Write> {
     writer: W,
     enabled: bool,
     track_only: bool,
     is_tty: bool,
+    color_summary: bool,
+    mode: BuildProgressMode,
     print_build_logs: bool,
     max_width: usize,
     started_at: Instant,
@@ -1377,6 +1442,11 @@ struct BuildProgressRenderer<W: Write> {
     expected_download_bytes: u64,
     completed_download_bytes: u64,
     file_transfers: BTreeMap<u64, u64>,
+    file_transfer_origins: BTreeMap<u64, String>,
+    substituter_stats: BTreeMap<String, SubstituterStats>,
+    total_cache_queries: u64,
+    completed_builds: Vec<(String, f64)>,
+    completed_fetches: Vec<(String, f64)>,
     last_generic_activity: Option<String>,
     had_activity: bool,
     rendered_lines: usize,
@@ -1390,6 +1460,8 @@ impl<W: Write> BuildProgressRenderer<W> {
             enabled,
             track_only: false,
             is_tty,
+            color_summary: is_tty,
+            mode: BuildProgressMode::Auto,
             print_build_logs: false,
             max_width: max_width.max(40),
             started_at: Instant::now(),
@@ -1406,11 +1478,23 @@ impl<W: Write> BuildProgressRenderer<W> {
             expected_download_bytes: 0,
             completed_download_bytes: 0,
             file_transfers: BTreeMap::new(),
+            file_transfer_origins: BTreeMap::new(),
+            substituter_stats: BTreeMap::new(),
+            total_cache_queries: 0,
+            completed_builds: Vec::new(),
+            completed_fetches: Vec::new(),
             last_generic_activity: None,
             had_activity: false,
             rendered_lines: 0,
             spinner_tick: 0,
         }
+    }
+
+    fn is_summary_only(&self) -> bool {
+        matches!(
+            self.mode,
+            BuildProgressMode::Summary | BuildProgressMode::FullSummary
+        )
     }
 
     /// Format a compact single-line live status string describing what this daemon connection
@@ -1771,6 +1855,8 @@ impl<W: Write> BuildProgressRenderer<W> {
         } else {
             ""
         };
+        let verbose_mode = self.mode == BuildProgressMode::Verbose;
+        let summary_only = self.is_summary_only();
         match typ {
             ACT_BUILD => {
                 if self.active.iter().any(|t| t.id == id) {
@@ -1788,8 +1874,9 @@ impl<W: Write> BuildProgressRenderer<W> {
                     started: Instant::now(),
                     phase: None,
                     last_log: None,
+                    substituter: None,
                 });
-                if self.enabled {
+                if self.enabled && !summary_only {
                     if self.is_tty {
                         self.render_dashboard();
                     } else {
@@ -1801,10 +1888,20 @@ impl<W: Write> BuildProgressRenderer<W> {
                 if self.active.iter().any(|t| t.id == id) {
                     return;
                 }
+                let sub_origin = fields
+                    .get(1)
+                    .and_then(|u| extract_substituter_origin(u))
+                    .or_else(|| extract_substituter_origin(text));
                 // `actCopyPath (100)` nested under an active `actSubstitute (108)` is the same
-                // substitution transfer; avoid showing duplicate rows or double-counting fetches.
-                if typ == ACT_COPY_PATH && parent != 0 && self.active.iter().any(|t| t.id == parent)
+                // substitution transfer; avoid showing duplicate rows or double-counting fetches,
+                // while backfilling the substituter origin if missing on the parent task.
+                if typ == ACT_COPY_PATH
+                    && parent != 0
+                    && let Some(parent_task) = self.active.iter_mut().find(|t| t.id == parent)
                 {
+                    if parent_task.substituter.is_none() && sub_origin.is_some() {
+                        parent_task.substituter = sub_origin;
+                    }
                     return;
                 }
                 let short = shorten_drv_label(raw_label);
@@ -1819,8 +1916,9 @@ impl<W: Write> BuildProgressRenderer<W> {
                     started: Instant::now(),
                     phase: None,
                     last_log: None,
+                    substituter: sub_origin,
                 });
-                if self.enabled {
+                if self.enabled && !summary_only {
                     if self.is_tty {
                         self.render_dashboard();
                     } else {
@@ -1829,14 +1927,59 @@ impl<W: Write> BuildProgressRenderer<W> {
                 }
             }
             ACT_FILE_TRANSFER => {
-                self.file_transfers.insert(id, 0);
-                // Keep `.narinfo` / NAR transfer status clean when the TUI dashboard is active.
+                let narinfo = is_narinfo_transfer(text, fields);
+                let origin = fields
+                    .first()
+                    .and_then(|u| extract_substituter_origin(u))
+                    .or_else(|| extract_substituter_origin(text));
+                if narinfo {
+                    self.total_cache_queries = self.total_cache_queries.saturating_add(1);
+                    if let Some(ref orig) = origin {
+                        self.substituter_stats
+                            .entry(orig.clone())
+                            .or_default()
+                            .queries += 1;
+                    }
+                } else {
+                    self.file_transfers.insert(id, 0);
+                    if let Some(orig) = origin {
+                        self.file_transfer_origins.insert(id, orig);
+                    }
+                }
                 if !text.is_empty() {
                     let clean = sanitize_single_line(text);
                     if !clean.is_empty() {
                         self.last_generic_activity = Some(clean.clone());
                     }
-                    if self.enabled && (!self.is_tty || self.active.is_empty()) {
+                    // Suppress `.narinfo` transfer spam unless `JIX_BUILD_PROGRESS=verbose`.
+                    if self.enabled
+                        && !summary_only
+                        && (!narinfo || verbose_mode)
+                        && (!self.is_tty || self.active.is_empty())
+                    {
+                        if self.is_tty {
+                            self.emit_above_dashboard(&format!("  • {clean}"));
+                        } else if verbose_mode {
+                            let _ = writeln!(self.writer, "  • {text}");
+                        }
+                    }
+                }
+            }
+            ACT_QUERY_PATH_INFO | ACT_QUERY_PATH_INFOS => {
+                self.total_cache_queries = self.total_cache_queries.saturating_add(1);
+                if let Some(orig) = fields
+                    .get(1)
+                    .and_then(|u| extract_substituter_origin(u))
+                    .or_else(|| extract_substituter_origin(text))
+                {
+                    self.substituter_stats.entry(orig).or_default().queries += 1;
+                }
+                if !text.is_empty() {
+                    let clean = sanitize_single_line(text);
+                    if !clean.is_empty() {
+                        self.last_generic_activity = Some(clean.clone());
+                    }
+                    if self.enabled && verbose_mode {
                         if self.is_tty {
                             self.emit_above_dashboard(&format!("  • {clean}"));
                         } else {
@@ -1856,12 +1999,19 @@ impl<W: Write> BuildProgressRenderer<W> {
                 self.builds_act_id = Some(id);
             }
             _ => {
+                let query_info = is_query_info_activity(typ, text);
+                if query_info {
+                    self.total_cache_queries = self.total_cache_queries.saturating_add(1);
+                    if let Some(orig) = extract_substituter_origin(text) {
+                        self.substituter_stats.entry(orig).or_default().queries += 1;
+                    }
+                }
                 if !text.is_empty() {
                     let clean = sanitize_single_line(text);
                     if !clean.is_empty() {
                         self.last_generic_activity = Some(clean.clone());
                     }
-                    if self.enabled {
+                    if self.enabled && !summary_only && (!query_info || verbose_mode) {
                         if self.is_tty {
                             self.emit_above_dashboard(&format!("  • {clean}"));
                         } else {
@@ -1879,6 +2029,12 @@ impl<W: Write> BuildProgressRenderer<W> {
         }
         if let Some(bytes) = self.file_transfers.remove(&id) {
             self.completed_download_bytes = self.completed_download_bytes.saturating_add(bytes);
+            if let Some(orig) = self.file_transfer_origins.remove(&id) {
+                let entry = self.substituter_stats.entry(orig).or_default();
+                entry.bytes = entry.bytes.saturating_add(bytes);
+            }
+        } else {
+            self.file_transfer_origins.remove(&id);
         }
         if self.realise_act_id == Some(id) {
             self.realise_act_id = None;
@@ -1894,6 +2050,7 @@ impl<W: Write> BuildProgressRenderer<W> {
         };
         let task = self.active.remove(pos);
         let secs = task.started.elapsed().as_secs_f64();
+        let summary_only = self.is_summary_only();
         match task.kind {
             ActivityKind::Build => {
                 let cur_failed = self.builds_progress.map(|p| p.failed).unwrap_or(0);
@@ -1911,7 +2068,8 @@ impl<W: Write> BuildProgressRenderer<W> {
                     }
                 } else {
                     self.built_count += 1;
-                    if self.enabled {
+                    self.completed_builds.push((task.label.clone(), secs));
+                    if self.enabled && !summary_only {
                         if self.is_tty {
                             self.emit_above_dashboard(&format!(
                                 "\x1b[32m✓\x1b[0m built {} \x1b[2m({secs:.2}s)\x1b[0m",
@@ -1954,7 +2112,11 @@ impl<W: Write> BuildProgressRenderer<W> {
                     }
                 } else {
                     self.fetched_count += 1;
-                    if self.enabled {
+                    self.completed_fetches.push((task.label.clone(), secs));
+                    if let Some(orig) = task.substituter {
+                        self.substituter_stats.entry(orig).or_default().paths += 1;
+                    }
+                    if self.enabled && !summary_only {
                         if self.is_tty {
                             self.emit_above_dashboard(&format!(
                                 "\x1b[36m✓\x1b[0m fetched {} \x1b[2m({secs:.2}s)\x1b[0m",
@@ -1984,6 +2146,7 @@ impl<W: Write> BuildProgressRenderer<W> {
         if !self.enabled && !self.track_only {
             return;
         }
+        let summary_only = self.is_summary_only();
         match typ {
             RES_SET_PHASE => {
                 if let Some(phase) = fields.first()
@@ -1993,7 +2156,7 @@ impl<W: Write> BuildProgressRenderer<W> {
                     let clean_phase = sanitize_single_line(phase);
                     task.phase = Some(clean_phase.clone());
                     let label = task.label.clone();
-                    if self.enabled {
+                    if self.enabled && !summary_only {
                         if self.is_tty {
                             self.render_dashboard();
                         } else {
@@ -2070,13 +2233,15 @@ impl<W: Write> BuildProgressRenderer<W> {
                                 } else {
                                     let _ = writeln!(self.writer, "{label}> {clean}");
                                 }
-                            } else if self.is_tty {
-                                self.render_dashboard();
-                            } else {
-                                let _ = writeln!(self.writer, "    │ {clean}");
+                            } else if !summary_only {
+                                if self.is_tty {
+                                    self.render_dashboard();
+                                } else {
+                                    let _ = writeln!(self.writer, "    │ {clean}");
+                                }
                             }
                         }
-                    } else if self.enabled {
+                    } else if self.enabled && (!summary_only || self.print_build_logs) {
                         if self.is_tty {
                             self.clear_dashboard();
                             let _ = writeln!(self.writer, "    │ {clean}");
@@ -2102,7 +2267,7 @@ impl<W: Write> BuildProgressRenderer<W> {
             }
             return;
         }
-        if !self.enabled {
+        if !self.enabled || self.is_summary_only() {
             return;
         }
         if self.is_tty {
@@ -2120,6 +2285,165 @@ impl<W: Write> BuildProgressRenderer<W> {
         }
     }
 
+    fn write_compact_summary(&mut self, secs: f64) {
+        let total = self.built_count + self.fetched_count;
+        let failed = self.seen_build_failed + self.seen_fetch_failed;
+        let bytes = self.completed_download_bytes;
+        let mut extras: Vec<String> = Vec::new();
+        if bytes > 0 {
+            extras.push(format_bytes(bytes));
+        }
+        if total > 0 {
+            let pct = (self.fetched_count as f64 / total as f64) * 100.0;
+            extras.push(format!("{pct:.1}% cached"));
+        }
+        let extra_str = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", extras.join(" · "))
+        };
+        let fail_str = if failed > 0 {
+            format!(", {failed} failed")
+        } else {
+            String::new()
+        };
+        if self.color_summary {
+            let _ = writeln!(
+                self.writer,
+                "\x1b[1;32m✓ jix:\x1b[0m {total} total ({} built, {} fetched{fail_str}{extra_str}) in {secs:.2}s",
+                self.built_count, self.fetched_count
+            );
+        } else {
+            let _ = writeln!(
+                self.writer,
+                "✓ jix: {total} total ({} built, {} fetched{fail_str}{extra_str}) in {secs:.2}s",
+                self.built_count, self.fetched_count
+            );
+        }
+    }
+
+    fn write_full_summary(&mut self, secs: f64) {
+        let total = self.built_count + self.fetched_count;
+        let failed = self.seen_build_failed + self.seen_fetch_failed;
+        let bytes = self.completed_download_bytes;
+        let (bold, green, dim, reset) = if self.color_summary {
+            ("\x1b[1m", "\x1b[1;32m", "\x1b[2m", "\x1b[0m")
+        } else {
+            ("", "", "", "")
+        };
+
+        let _ = writeln!(
+            self.writer,
+            "{green}✓ jix build summary{reset} ({secs:.2}s):"
+        );
+
+        let mut pkg_parts = vec![
+            format!("{} built", self.built_count),
+            format!("{} fetched", self.fetched_count),
+        ];
+        if failed > 0 {
+            pkg_parts.push(format!("{failed} failed"));
+        }
+        if total > 0 {
+            let pct = (self.fetched_count as f64 / total as f64) * 100.0;
+            pkg_parts.push(format!("{pct:.1}% cached"));
+        }
+        let _ = writeln!(
+            self.writer,
+            "  {bold}packages:{reset}      {total} total ({})",
+            pkg_parts.join(" · ")
+        );
+
+        if bytes > 0 || self.total_cache_queries > 0 {
+            let mut dl_parts = Vec::new();
+            if bytes > 0 {
+                let rate = if secs > 0.01 {
+                    format!("{}/s", format_bytes((bytes as f64 / secs) as u64))
+                } else {
+                    String::new()
+                };
+                if rate.is_empty() {
+                    dl_parts.push(format_bytes(bytes));
+                } else {
+                    dl_parts.push(format!("{} ({rate})", format_bytes(bytes)));
+                }
+            }
+            if self.total_cache_queries > 0 {
+                dl_parts.push(format!("{} cache queries", self.total_cache_queries));
+            }
+            let _ = writeln!(
+                self.writer,
+                "  {bold}downloads:{reset}     {}",
+                dl_parts.join(" · ")
+            );
+        }
+
+        let mut subs: Vec<(&String, &SubstituterStats)> = self
+            .substituter_stats
+            .iter()
+            .filter(|(_, s)| s.paths > 0 || s.bytes > 0)
+            .collect();
+        subs.sort_by(|a, b| {
+            b.1.paths
+                .cmp(&a.1.paths)
+                .then_with(|| b.1.bytes.cmp(&a.1.bytes))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        if !subs.is_empty() {
+            let max_uri = subs
+                .iter()
+                .map(|(u, _)| u.len())
+                .max()
+                .unwrap_or(16)
+                .min(64);
+            let _ = writeln!(self.writer, "  {bold}substituters:{reset}");
+            for (uri, st) in subs {
+                let mut detail = format!("{} paths", st.paths);
+                if st.bytes > 0 {
+                    detail.push_str(&format!(" · {}", format_bytes(st.bytes)));
+                }
+                let _ = writeln!(self.writer, "    {uri:<max_uri$}  {detail}");
+            }
+        }
+
+        if !self.completed_builds.is_empty() {
+            let mut slowest = self.completed_builds.clone();
+            slowest.sort_by(|a, b| b.1.total_cmp(&a.1));
+            slowest.truncate(5);
+            let max_name = slowest
+                .iter()
+                .map(|(n, _)| n.len())
+                .max()
+                .unwrap_or(12)
+                .min(48);
+            let _ = writeln!(self.writer, "  {bold}slowest builds:{reset}");
+            for (name, dur) in slowest {
+                let _ = writeln!(self.writer, "    {name:<max_name$}  {dim}{dur:.2}s{reset}");
+            }
+        }
+
+        let mut slow_fetches: Vec<(String, f64)> = self
+            .completed_fetches
+            .iter()
+            .filter(|(_, dur)| *dur >= 0.5)
+            .cloned()
+            .collect();
+        if !slow_fetches.is_empty() {
+            slow_fetches.sort_by(|a, b| b.1.total_cmp(&a.1));
+            slow_fetches.truncate(5);
+            let max_name = slow_fetches
+                .iter()
+                .map(|(n, _)| n.len())
+                .max()
+                .unwrap_or(12)
+                .min(48);
+            let _ = writeln!(self.writer, "  {bold}slowest fetches:{reset}");
+            for (name, dur) in slow_fetches {
+                let _ = writeln!(self.writer, "    {name:<max_name$}  {dim}{dur:.2}s{reset}");
+            }
+        }
+    }
+
     fn on_finish(&mut self, is_error: bool) {
         if !self.enabled {
             return;
@@ -2127,20 +2451,28 @@ impl<W: Write> BuildProgressRenderer<W> {
         self.clear_dashboard();
         self.active.clear();
         self.file_transfers.clear();
+        self.file_transfer_origins.clear();
         if !is_error && (self.had_activity || self.built_count > 0 || self.fetched_count > 0) {
             let secs = self.started_at.elapsed().as_secs_f64();
-            if self.is_tty {
-                let _ = writeln!(
-                    self.writer,
-                    "\x1b[1;32m✓ finished:\x1b[0m {} built, {} fetched in {secs:.2}s",
-                    self.built_count, self.fetched_count
-                );
-            } else {
-                let _ = writeln!(
-                    self.writer,
-                    "✓ finished: {} built, {} fetched in {secs:.2}s",
-                    self.built_count, self.fetched_count
-                );
+            match self.mode {
+                BuildProgressMode::Summary => self.write_compact_summary(secs),
+                BuildProgressMode::FullSummary => self.write_full_summary(secs),
+                BuildProgressMode::Quiet => {}
+                BuildProgressMode::Auto | BuildProgressMode::Plain | BuildProgressMode::Verbose => {
+                    if self.is_tty {
+                        let _ = writeln!(
+                            self.writer,
+                            "\x1b[1;32m✓ finished:\x1b[0m {} built, {} fetched in {secs:.2}s",
+                            self.built_count, self.fetched_count
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.writer,
+                            "✓ finished: {} built, {} fetched in {secs:.2}s",
+                            self.built_count, self.fetched_count
+                        );
+                    }
+                }
             }
         }
         let _ = self.writer.flush();
@@ -3863,5 +4195,148 @@ mod tests {
         assert_eq!(valid.len(), 3);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_progress_modes_filter_narinfo_spam_and_render_summaries() {
+        let drive = |mode: BuildProgressMode| -> String {
+            let enabled = mode != BuildProgressMode::Quiet;
+            let mut r = BuildProgressRenderer::new(Vec::<u8>::new(), enabled, false, 100);
+            r.mode = mode;
+            r.color_summary = false;
+
+            // Typical noisy narinfo queries & downloads from nix-daemon
+            r.on_start_activity(1, 0, 0, "querying info about missing paths", &[]);
+            r.on_start_activity(
+                2,
+                0,
+                ACT_QUERY_PATH_INFO,
+                "querying info about '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-go-1.27' on 'https://cache.nixos.org'",
+                &[
+                    "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-go-1.27".into(),
+                    "https://cache.nixos.org".into(),
+                ],
+            );
+            r.on_stop_activity(2);
+            r.on_start_activity(
+                3,
+                0,
+                ACT_FILE_TRANSFER,
+                "downloading 'https://cache.nixos.org/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo'",
+                &["https://cache.nixos.org/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo".into()],
+            );
+            r.on_stop_activity(3);
+
+            // Real fetch #1 from cache.nixos.org (2 MiB NAR)
+            r.on_start_activity(
+                10,
+                0,
+                ACT_SUBSTITUTE,
+                "substituting '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-go-1.27'",
+                &[
+                    "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-go-1.27".into(),
+                    "https://cache.nixos.org".into(),
+                ],
+            );
+            r.on_start_activity(
+                11,
+                10,
+                ACT_FILE_TRANSFER,
+                "downloading 'https://cache.nixos.org/nar/abc.nar.xz'",
+                &["https://cache.nixos.org/nar/abc.nar.xz".into()],
+            );
+            r.on_result(11, RES_PROGRESS, &["2097152".into(), "2097152".into()]);
+            r.on_stop_activity(11);
+            r.on_stop_activity(10);
+
+            // Real fetch #2 from S3 cache (4 MiB NAR)
+            r.on_start_activity(
+                20,
+                0,
+                ACT_SUBSTITUTE,
+                "substituting '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-ops-env'",
+                &[
+                    "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-ops-env".into(),
+                    "https://blackedge-nix.s3.us-east-2.amazonaws.com".into(),
+                ],
+            );
+            r.on_start_activity(
+                21,
+                20,
+                ACT_FILE_TRANSFER,
+                "downloading 'https://blackedge-nix.s3.us-east-2.amazonaws.com/nar/xyz.nar.zst'",
+                &["https://blackedge-nix.s3.us-east-2.amazonaws.com/nar/xyz.nar.zst".into()],
+            );
+            r.on_result(21, RES_PROGRESS, &["4194304".into(), "4194304".into()]);
+            r.on_stop_activity(21);
+            r.on_stop_activity(20);
+
+            // Real local build
+            r.on_start_activity(
+                30,
+                0,
+                ACT_BUILD,
+                "building '/nix/store/cccccccccccccccccccccccccccccccc-check_tests-0.0.0.drv'",
+                &[],
+            );
+            r.on_stop_activity(30);
+            r.on_finish(false);
+            String::from_utf8(r.writer).unwrap()
+        };
+
+        // 1. Auto/Plain drops `.narinfo` & `querying info` spam, keeps builds & fetches
+        let plain = drive(BuildProgressMode::Auto);
+        assert!(!plain.contains("querying info"), "got:\n{plain}");
+        assert!(!plain.contains(".narinfo"), "got:\n{plain}");
+        assert!(plain.contains("↓ fetching go-1.27"), "got:\n{plain}");
+        assert!(
+            plain.contains("⚙ building check_tests-0.0.0"),
+            "got:\n{plain}"
+        );
+        assert!(
+            plain.contains("✓ finished: 1 built, 2 fetched in"),
+            "got:\n{plain}"
+        );
+
+        // 2. Verbose preserves full `.narinfo` & `querying info` stream
+        let verbose = drive(BuildProgressMode::Verbose);
+        assert!(
+            verbose.contains("querying info about missing paths"),
+            "got:\n{verbose}"
+        );
+        assert!(verbose.contains(".narinfo"), "got:\n{verbose}");
+
+        // 3. Summary emits only the single compact total line
+        let summary = drive(BuildProgressMode::Summary);
+        assert_eq!(summary.lines().count(), 1, "got:\n{summary}");
+        assert!(
+            summary.contains("3 total (1 built, 2 fetched"),
+            "got:\n{summary}"
+        );
+        assert!(summary.contains("6.0 MiB"), "got:\n{summary}");
+        assert!(summary.contains("66.7% cached"), "got:\n{summary}");
+
+        // 4. FullSummary emits totals, downloads, per-substituter breakdown, and slowest builds
+        let full = drive(BuildProgressMode::FullSummary);
+        assert!(!full.contains("↓ fetching"), "got:\n{full}");
+        assert!(
+            full.contains("3 total (1 built · 2 fetched · 66.7% cached)"),
+            "got:\n{full}"
+        );
+        assert!(full.contains("6.0 MiB"), "got:\n{full}");
+        assert!(full.contains("3 cache queries"), "got:\n{full}");
+        assert!(
+            full.contains("https://blackedge-nix.s3.us-east-2.amazonaws.com"),
+            "got:\n{full}"
+        );
+        assert!(full.contains("1 paths · 4.0 MiB"), "got:\n{full}");
+        assert!(full.contains("https://cache.nixos.org"), "got:\n{full}");
+        assert!(full.contains("1 paths · 2.0 MiB"), "got:\n{full}");
+        assert!(full.contains("slowest builds:"), "got:\n{full}");
+        assert!(full.contains("check_tests-0.0.0"), "got:\n{full}");
+
+        // 5. Quiet emits zero bytes
+        let quiet = drive(BuildProgressMode::Quiet);
+        assert!(quiet.is_empty(), "expected silent output, got:\n{quiet}");
     }
 }
