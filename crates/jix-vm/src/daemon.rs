@@ -3455,7 +3455,7 @@ mod tests {
             }
         }
 
-        let target = "/nix/store/0vvpq4547vfdln9nqsxvk8fmhvjl72np-jq-1.8.2-bin";
+        let target = "/nix/store/00000000000000000000000000000000-jq-1.8.2-bin";
         let mut reply = Vec::new();
         reply.extend_from_slice(&WORKER_MAGIC_2.to_le_bytes());
         reply.extend_from_slice(&0x0123u64.to_le_bytes());

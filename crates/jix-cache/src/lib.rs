@@ -1074,17 +1074,17 @@ mod tests {
     fn immutable_store_root_collapses_subpaths() {
         assert_eq!(
             immutable_store_root(Path::new(
-                "/nix/store/vzxfficc025waf1gz77hqpm83n88py69-source/pkgs/top-level/all-packages.nix"
+                "/nix/store/00000000000000000000000000000000-source/pkgs/top-level/all-packages.nix"
             ))
             .as_deref(),
-            Some("/nix/store/vzxfficc025waf1gz77hqpm83n88py69-source")
+            Some("/nix/store/00000000000000000000000000000000-source")
         );
         assert_eq!(
             immutable_store_root(Path::new(
-                "/nix/store/vzxfficc025waf1gz77hqpm83n88py69-source"
+                "/nix/store/00000000000000000000000000000000-source"
             ))
             .as_deref(),
-            Some("/nix/store/vzxfficc025waf1gz77hqpm83n88py69-source")
+            Some("/nix/store/00000000000000000000000000000000-source")
         );
         assert_eq!(immutable_store_root(Path::new("/tmp/foo.nix")), None);
         assert_eq!(

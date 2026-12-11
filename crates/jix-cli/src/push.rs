@@ -3908,7 +3908,8 @@ Sig: mycache.example.org-1:AAAA==
         );
 
         let mut info = NarInfo {
-            store_path: "/nix/store/lp8nmnbkyv6z6fhl5izaq4l1v6z2qq1x-hello.txt".to_owned(),
+            store_path: concat!("/nix/store/", "lp8nmnbkyv6z6fhl5izaq4l1v6z2qq1x-hello.txt")
+                .to_owned(),
             url: format!("nar/{nar_hash_nix32}.nar"),
             compression: PushCompression::None,
             file_hash_nix32: nar_hash_nix32.clone(),

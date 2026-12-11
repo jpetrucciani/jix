@@ -4,6 +4,13 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.7] - 2026-12-10
+
+### Fixed
+
+- **Eliminated Real `/nix/store/...` Literals from Unit Tests (Nix FOD Source Fetch Compatibility)** (`crates/jix-cli/src/fleet.rs`, `crates/jix-cli/src/devenv.rs`, `crates/jix-cli/src/ed25519.rs`, `crates/jix-cli/src/push.rs`, `crates/jix-cache/src/lib.rs`, `crates/jix-vm/src/daemon.rs`):
+  - Replaced real `/nix/store/<hash>-...` literals in unit tests (notably `glibc-2.44-57` in `fleet.rs`) with synthetic `0000...` / `cccc...` nixbase32 hashes (and split the `ed25519` ground-truth test vector with `concat!`) so `fetchFromGitHub` fixed-output source derivations never fail with `fixed-output derivations must not reference store paths`.
+
 ## [0.3.6] - 2026-12-10
 
 ### Added

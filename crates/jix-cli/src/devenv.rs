@@ -2097,7 +2097,7 @@ mod tests {
             "allowSubstitutes": false,
             "pkgs": [{"paths": ["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-jq-1.8"]}],
             "outputs": ["out"],
-            "shellHook": "export PATH=$(echo $PATH | /nix/store/rjv1jyks2bqvvrrr4pz2dwxpnba3qq61-busybox-1.37.0/bin/tr ':' '\\n')\nln -sf /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-uv-venv/lib/python3.13/site-packages .direnv/site"
+            "shellHook": "export PATH=$(echo $PATH | /nix/store/cccccccccccccccccccccccccccccccc-busybox-1.37.0/bin/tr ':' '\\n')\nln -sf /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-uv-venv/lib/python3.13/site-packages .direnv/site"
         }"#;
 
         let mut exported = BTreeMap::new();
@@ -2124,7 +2124,7 @@ mod tests {
         for v in exported.values() {
             extract_store_paths_from_text(v, &mut refs);
         }
-        assert!(refs.contains("/nix/store/rjv1jyks2bqvvrrr4pz2dwxpnba3qq61-busybox-1.37.0"));
+        assert!(refs.contains("/nix/store/cccccccccccccccccccccccccccccccc-busybox-1.37.0"));
         assert!(refs.contains("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-uv-venv"));
     }
 

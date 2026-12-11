@@ -3241,17 +3241,17 @@ mod tests {
 
         // Inline remote closure parser handles both `nix path-info -r -s` and `nix-store -qR`.
         let with_size = parse_remote_closure_line(
-            "/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57   \t  35578240",
+            "/nix/store/00000000000000000000000000000000-glibc-2.44-57   \t  35578240",
         )
         .unwrap();
         assert_eq!(
             with_size.store_path,
-            "/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57"
+            "/nix/store/00000000000000000000000000000000-glibc-2.44-57"
         );
         assert_eq!(with_size.nar_size, 35_578_240);
 
         let bare =
-            parse_remote_closure_line("/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57")
+            parse_remote_closure_line("/nix/store/00000000000000000000000000000000-glibc-2.44-57")
                 .unwrap();
         assert_eq!(bare.nar_size, 0);
         assert!(parse_remote_closure_line("not a store path").is_none());
