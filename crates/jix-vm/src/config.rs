@@ -57,6 +57,8 @@ pub struct JixConfig {
     pub cores: Option<u64>,
     pub keep_going: bool,
     pub print_build_logs: bool,
+    pub offline: bool,
+    pub refresh: bool,
     pub builders: Option<String>,
     pub flake_registry: Option<String>,
     pub allow_import_from_derivation: bool,
@@ -87,6 +89,8 @@ impl Default for JixConfig {
             cores: None,
             keep_going: false,
             print_build_logs: false,
+            offline: false,
+            refresh: false,
             builders: None,
             flake_registry: None,
             allow_import_from_derivation: true,
@@ -180,6 +184,14 @@ impl JixConfig {
             "cores" => self.cores = v.parse().ok(),
             "keep-going" => self.keep_going = matches!(v, "true" | "1" | "yes"),
             "print-build-logs" => self.print_build_logs = matches!(v, "true" | "1" | "yes"),
+            "offline" => {
+                self.offline = matches!(v, "true" | "1" | "yes");
+                if self.offline {
+                    self.substituters.clear();
+                    self.extra_substituters.clear();
+                }
+            }
+            "refresh" => self.refresh = matches!(v, "true" | "1" | "yes"),
             "builders" => self.builders = Some(v.to_owned()),
             "default-nixpkgs" => self.default_nixpkgs = Some(PathBuf::from(v)),
             "comma-flake" => self.comma_flake = v.to_owned(),

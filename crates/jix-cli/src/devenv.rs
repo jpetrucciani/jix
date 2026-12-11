@@ -1376,6 +1376,8 @@ pub fn compute_dev_env_in_vm(
     let watched_files = collect_watched_local_files(vm);
 
     // Pin indirect GC roots (just like `nix-direnv`) so `nix-collect-garbage` never deletes cached devShell inputs!
+    // Uses advisory `flock`, atomic temp-symlink + `rename`, and registers indirect roots BEFORE
+    // pruning stale symlinks (verified by `tla/DevEnvGcRoots.tla`).
     if !realized_store_paths.is_empty() {
         let gc_target = if packages.is_empty() {
             resolved_target.to_owned()
@@ -1383,17 +1385,10 @@ pub fn compute_dev_env_in_vm(
             format!("pkgs:{}", packages.join(","))
         };
         let gc_dir = gc_roots_dir_for(cwd, &gc_target, cache_path);
-        let symlinks = write_gc_root_symlinks(&gc_dir, &realized_store_paths);
-        if !symlinks.is_empty() {
-            let mut client = daemon_check
-                .take()
-                .or_else(|| NixDaemonClient::connect_configured(store_override, &vm.config).ok());
-            if let Some(ref mut c) = client {
-                for link in &symlinks {
-                    let _ = c.add_indirect_root(&link.to_string_lossy());
-                }
-            }
-        }
+        let mut client = daemon_check
+            .take()
+            .or_else(|| NixDaemonClient::connect_configured(store_override, &vm.config).ok());
+        let _ = pin_gc_root_symlinks_with_client(&gc_dir, &realized_store_paths, client.as_mut());
     }
 
     // Record all realized store paths as VFS deps so GC invalidates the cached dev-env automatically!
@@ -1649,15 +1644,33 @@ pub(crate) fn gc_roots_dir_for(cwd: &Path, resolved_target: &str, cache_path: &P
         .join(short)
 }
 
-/// Write symlinks for every realized `/nix/store/...` path into `gc_dir` and prune stale symlinks
-/// from previous generations so old devShells become eligible for garbage collection.
-pub(crate) fn write_gc_root_symlinks(
+const GC_ROOTS_LOCK_FILE: &str = ".jix-gcroots.lock";
+
+/// Atomically pin symlinks for every realized `/nix/store/...` path into `gc_dir`, register
+/// indirect GC roots with `nix-daemon`, and ONLY THEN prune stale symlinks from previous
+/// generations — serialized under a per-directory `flock` (`tla/DevEnvGcRoots.tla`).
+pub(crate) fn pin_gc_root_symlinks_with_client(
     gc_dir: &Path,
     store_paths: &BTreeSet<String>,
+    mut client: Option<&mut NixDaemonClient>,
 ) -> Vec<PathBuf> {
     if std::fs::create_dir_all(gc_dir).is_err() {
         return Vec::new();
     }
+
+    // Acquire advisory exclusive flock so concurrent `direnv` / `jix develop` shells cannot
+    // race on symlink replacement or prune each other's freshly created roots.
+    let lock_path = gc_dir.join(GC_ROOTS_LOCK_FILE);
+    #[cfg(unix)]
+    let _flock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()
+        .and_then(|f| nix::fcntl::Flock::lock(f, nix::fcntl::FlockArg::LockExclusive).ok());
+
     let mut desired: BTreeMap<String, PathBuf> = BTreeMap::new();
     for sp in store_paths {
         let Some(base) = Path::new(sp).file_name().and_then(|s| s.to_str()) else {
@@ -1666,34 +1679,61 @@ pub(crate) fn write_gc_root_symlinks(
         desired.insert(base.to_owned(), PathBuf::from(sp));
     }
 
-    // Prune stale symlinks no longer in this devShell
+    // 1. Atomically create/replace desired symlinks FIRST (temp-symlink + `rename`: never
+    //    leaves a missing-symlink gap and never hits `EEXIST`).
+    let mut created = Vec::with_capacity(desired.len());
+    #[cfg(unix)]
+    for (idx, (fname, target)) in desired.iter().enumerate() {
+        let link = gc_dir.join(fname);
+        if let Ok(existing) = std::fs::read_link(&link)
+            && existing == *target
+        {
+            created.push(link);
+            continue;
+        }
+        let tmp = gc_dir.join(format!(".jix-tmp-{}-{idx}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        if std::os::unix::fs::symlink(target, &tmp).is_ok() {
+            if std::fs::rename(&tmp, &link).is_ok() {
+                created.push(link);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    // 2. Register indirect GC roots BEFORE pruning stale symlinks so GC can never observe a
+    //    zero-root gap during a devShell transition (`NoZeroRootGap`).
+    if let Some(ref mut c) = client {
+        for link in &created {
+            let _ = c.add_indirect_root(&link.to_string_lossy());
+        }
+    }
+
+    // 3. Prune stale symlinks no longer in this devShell (preserving the lockfile).
     if let Ok(entries) = std::fs::read_dir(gc_dir) {
         for ent in entries.flatten() {
             let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname == GC_ROOTS_LOCK_FILE || fname.starts_with(".jix-tmp-") {
+                continue;
+            }
             if !desired.contains_key(&fname) {
                 let _ = std::fs::remove_file(ent.path());
             }
         }
     }
 
-    let mut created = Vec::with_capacity(desired.len());
-    #[cfg(unix)]
-    for (fname, target) in desired {
-        let link = gc_dir.join(fname);
-        if let Ok(existing) = std::fs::read_link(&link)
-            && existing == target
-        {
-            created.push(link);
-            continue;
-        }
-        let _ = std::fs::remove_file(&link);
-        if std::os::unix::fs::symlink(&target, &link).is_ok() {
-            created.push(link);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = desired;
     created
+}
+
+/// Write symlinks for every realized `/nix/store/...` path into `gc_dir` and prune stale symlinks
+/// from previous generations so old devShells become eligible for garbage collection.
+#[cfg(test)]
+pub(crate) fn write_gc_root_symlinks(
+    gc_dir: &Path,
+    store_paths: &BTreeSet<String>,
+) -> Vec<PathBuf> {
+    pin_gc_root_symlinks_with_client(gc_dir, store_paths, None)
 }
 
 /// Resolve a flake installable following upstream `nix develop` / `use flake` precedence:

@@ -173,6 +173,81 @@ jix graph --runtime /run/current-system --depth 2
 jix graph --modules .#nixosConfigurations.voyager --focus zfs
 ```
 
+## `jix profile` (`nix profile`-Compatible User Profiles)
+
+Drop-in replacement for upstream `nix profile` — 100% interoperable with existing `~/.nix-profile` / `$XDG_STATE_HOME/nix/profiles/profile` symlinks, `profile-<N>-link` generations, indirect GC roots, and `manifest.json` version 3 (also reads legacy v2 array manifests and preserves unknown fields).
+
+Instead of running a `buildEnv` derivation, `jix profile` merges the symlink farm in pure Rust (keeping single-provider subdirectories as direct symlinks, recursively merging shared directories by priority, honoring `meta.priority`, `meta.outputsToInstall`, and `nix-support/propagated-user-env-packages`) and uploads it directly to `nix-daemon` via `wopAddToStore` with exact runtime `references`.
+
+```bash
+# List installed packages (human-readable or exact `nix profile list --json` schema)
+jix profile list
+jix profile list --json
+
+# Add flake installables (with optional ^outputs selector) or direct store paths (`install` alias supported)
+jix profile add nixpkgs#hello nixpkgs#ripgrep^bin,man
+jix profile add --priority 4 flake:j#gh
+jix profile add --profile /tmp/test-profile /nix/store/...-pkg
+
+# Upgrade selected packages or all flake-backed packages in one shared VM + batched build
+jix profile upgrade gh
+jix profile upgrade --all
+jix profile upgrade --all --dry-run
+
+# Remove by element name, store path, regex, or --all
+jix profile remove hello
+jix profile remove --regex '^python'
+jix profile remove --all
+
+# History, closure diffs, rollback, and pruning
+jix profile history
+jix profile diff-closures
+jix profile rollback
+jix profile rollback --to 42
+jix profile wipe-history --older-than 30d --dry-run
+```
+
+## Upstream `nix` CLI Conformance Commands
+
+`jix` implements drop-in native replacements for the rest of the `nix` CLI (including global flags `--extra-experimental-features`, `-q`/`--quiet`, `-v`/`--verbose`, `--log-format`, `--offline`, `--refresh`, `--max-jobs`, `--cores`, `--builders`, `--substituters`, `--extra-substituters`):
+
+```bash
+# Formatting (evaluates & L2-caches `formatter.<system>` in ~3ms warm; falls back to nixpkgs-fmt/nixfmt)
+jix fmt --check .
+jix fmt .
+
+# Store path inspection (native pipelined nix-daemon queries, JSON v1 & v2)
+jix path-info -rSh /run/current-system
+jix path-info --json --json-format 2 ./result
+
+# Pure-Rust cryptographic hashing (md5, sha1, sha256, sha512; SRI, nix32, base64, base16)
+jix hash file Cargo.toml
+jix hash path ./src
+jix hash convert --to nix32 sha256-...
+
+# Derivation inspection, store copy, keys, NAR archives, config, and flake registries
+jix derivation show -r .#default
+jix copy --to s3://my-cache ./result
+jix key generate-secret --key-name cache.example.org-1 | jix key convert-secret-to-public
+jix nar pack ./result > out.nar && jix nar ls -R out.nar
+jix config show --json && jix config check
+jix registry list && jix registry add myflake github:owner/repo
+
+# Extended `jix store` & `jix flake` subcommands
+jix store add ./src && jix store path-from-hash-part <32-char-hash> && jix store optimise
+jix store sign -k cache.sec -r ./result
+jix store verify -r ./result                               # NAR integrity + pure-Rust Ed25519 signature verification
+jix store verify --sigs-needed 1 --trusted-public-keys cache-1:... ./result
+jix store prefetch-file --json https://example.org/file.tar.gz
+jix build --rebuild .#default                              # reproducibility check via nix-daemon bmCheck (`--check` alias)
+printf '%s\n' .#a .#b | jix build --stdin --no-link
+jix flake show --all-systems --legacy --json .
+jix flake init -t templates#default
+jix flake new -t templates#default ./my-project
+jix flake prefetch --json github:NixOS/nixpkgs
+jix flake info --json .
+```
+
 ## `jix diff-closures` & `jix generations`
 
 `nvd`/`dix`-style closure diff walked natively via `nix-daemon`, plus interactive TUIs for auditing upgrades and managing profile generations:

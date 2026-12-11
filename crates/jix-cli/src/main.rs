@@ -29,7 +29,9 @@ mod graph_cmd;
 mod lint;
 mod log_cmd;
 mod lsp;
+mod nix_compat;
 mod options_cmd;
+mod profile;
 mod push;
 mod rebuild;
 mod repl;
@@ -52,18 +54,13 @@ use jix_ir::compile;
 use jix_syntax::parse;
 use jix_value::Value;
 use jix_vm::{
-    JixConfig, Vm, build_derivation_with_store, build_derivations_with_store, diff_derivations,
-    dry_run_derivations_with_store, eval_installable, format_flake_show, inspect_flake_metadata,
-    parse_installable,
+    JixConfig, Vm, build_derivation_with_store, build_derivations_with_store_check,
+    diff_derivations, dry_run_derivations_with_store, eval_installable, format_flake_show_opts,
+    inspect_flake_metadata, parse_installable,
 };
 
-#[derive(Parser)]
-#[command(
-    name = "jix",
-    version,
-    about = "High-performance Rust Nix evaluator & flake-native CLI (flakes & nix-command enabled by default)"
-)]
-struct Cli {
+#[derive(Args, Debug)]
+struct GlobalNixArgs {
     /// Nix store / daemon URI (`daemon`, `unix:///path`, or `ssh-ng://[user@]host[:port]`)
     #[arg(long, global = true)]
     store: Option<String>,
@@ -96,8 +93,149 @@ struct Cli {
     #[arg(long = "override-input", global = true, num_args = 2, value_names = ["INPUT", "FLAKE_REF"], action = clap::ArgAction::Append)]
     override_inputs: Vec<String>,
 
+    /// Experimental features (accepted for upstream Nix CLI drop-in compatibility; `flakes` & `nix-command` are always enabled)
+    #[arg(long = "extra-experimental-features", alias = "experimental-features", global = true, value_name = "FEATURES", action = clap::ArgAction::Append)]
+    extra_experimental_features: Vec<String>,
+
+    /// Suppress non-essential build/fetch progress output (sets `build-progress = quiet`)
+    #[arg(short = 'q', long, global = true)]
+    quiet: bool,
+
+    /// Increase logging verbosity (sets `build-progress = verbose`)
+    #[arg(short = 'v', long, global = true)]
+    verbose: bool,
+
+    /// Enable verbose debug output and full traces
+    #[arg(long, global = true)]
+    debug: bool,
+
+    /// Build progress / log format (`auto`, `plain`, `summary`, `full-summary`, `quiet`, `verbose`, `bar`, `bar-with-logs`, `raw`, `internal-json`)
+    #[arg(long = "log-format", global = true, value_name = "FORMAT")]
+    log_format: Option<String>,
+
+    /// Disable remote substituters and network fetches where possible
+    #[arg(long, global = true)]
+    offline: bool,
+
+    /// Consider cached remote flake/tarball fetches out of date
+    #[arg(long, global = true)]
+    refresh: bool,
+
+    /// Do not update `flake.lock` (accepted for Nix CLI drop-in compatibility)
+    #[arg(long = "no-update-lock-file", global = true)]
+    no_update_lock_file: bool,
+
+    /// Commit `flake.lock` changes (accepted for Nix CLI drop-in compatibility)
+    #[arg(long = "commit-lock-file", global = true)]
+    commit_lock_file: bool,
+
+    /// Recreate `flake.lock` from scratch (accepted for Nix CLI drop-in compatibility)
+    #[arg(long = "recreate-lock-file", global = true)]
+    recreate_lock_file: bool,
+
+    /// Accept `nixConfig` settings from `flake.nix`
+    #[arg(long = "accept-flake-config", global = true)]
+    accept_flake_config: bool,
+
+    /// Maximum concurrent build jobs (`--max-jobs <N|auto>`)
+    #[arg(long = "max-jobs", global = true, value_name = "N")]
+    max_jobs: Option<String>,
+
+    /// CPU cores per build (`--cores <N>`)
+    #[arg(long = "cores", global = true, value_name = "N")]
+    cores: Option<String>,
+
+    /// Remote builders specification (`--builders <SPEC>`)
+    #[arg(long = "builders", global = true, value_name = "SPEC")]
+    builders: Option<String>,
+
+    /// Substituter binary cache URLs (`--substituters <URLS>`)
+    #[arg(long = "substituters", global = true, value_name = "URLS")]
+    substituters: Option<String>,
+
+    /// Extra substituter binary cache URLs (`--extra-substituters <URLS>`)
+    #[arg(long = "extra-substituters", global = true, value_name = "URLS")]
+    extra_substituters: Option<String>,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "jix",
+    version,
+    about = "High-performance Rust Nix evaluator & flake-native CLI (flakes & nix-command enabled by default)"
+)]
+struct Cli {
+    #[command(flatten)]
+    global: Box<GlobalNixArgs>,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args)]
+struct BuildCliArgs {
+    /// Flake installable(s), `.nix` file(s), or attribute path(s) when `-f/--file` is set
+    targets: Vec<String>,
+
+    /// Read additional build targets (whitespace/newline separated) from stdin
+    #[arg(long)]
+    stdin: bool,
+
+    /// Build a devShell closure manifest into a single `./result` store path (works for `default.nix`, `shell.nix`, and flakes!)
+    #[arg(long)]
+    dev: bool,
+
+    /// Evaluate a `.nix` file (or directory's `default.nix`) and build positional attribute(s) (e.g. `jix build -f . buildInputs`)
+    #[arg(short = 'f', long, value_name = "PATH")]
+    file: Option<PathBuf>,
+
+    /// Build an inline Nix expression returning a derivation (or list/attrset of derivations)
+    #[arg(short = 'E', long)]
+    expr: Option<String>,
+
+    /// Do not create a `./result` symlink
+    #[arg(long)]
+    no_link: bool,
+
+    /// Path of the output symlink (defaults to `./result`)
+    #[arg(short = 'o', long, default_value = "result")]
+    out_link: PathBuf,
+
+    /// Print the realized store output path(s) to stdout
+    #[arg(long)]
+    print_out_paths: bool,
+
+    /// Print build results as Nix-compatible JSON (`[{ drvPath, outputs }]`)
+    #[arg(long)]
+    json: bool,
+
+    /// Re-run already-built derivations in `bmCheck` mode to verify reproducibility (`--rebuild` / `--check`)
+    #[arg(long, visible_alias = "check")]
+    rebuild: bool,
+
+    /// Keep going in case of failed builds (forwards `keepGoing = true` to `nix-daemon`)
+    #[arg(short = 'k', long)]
+    keep_going: bool,
+
+    /// Show what would be built or fetched without actually building anything
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Print full build logs to stderr while building (like `nix build -L`)
+    #[arg(short = 'L', long)]
+    print_build_logs: bool,
+
+    /// Print evaluation & build timing statistics to stderr
+    #[arg(long)]
+    stats: bool,
+
+    /// Enable persistent L1.5 immutable store bytecode/`readDir` cache (`redb`)
+    #[arg(long)]
+    cache: bool,
+
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -106,58 +244,7 @@ enum Commands {
     Eval(Box<EvalCliArgs>),
 
     /// Build one or more derivations via local or remote `nix-daemon` (e.g. `jix build .#a .#b`, `jix build --dev`, `jix build -f . buildInputs`)
-    Build {
-        /// Flake installable(s), `.nix` file(s), or attribute path(s) when `-f/--file` is set
-        targets: Vec<String>,
-
-        /// Build a devShell closure manifest into a single `./result` store path (works for `default.nix`, `shell.nix`, and flakes!)
-        #[arg(long)]
-        dev: bool,
-
-        /// Evaluate a `.nix` file (or directory's `default.nix`) and build positional attribute(s) (e.g. `jix build -f . buildInputs`)
-        #[arg(short = 'f', long, value_name = "PATH")]
-        file: Option<PathBuf>,
-
-        /// Build an inline Nix expression returning a derivation (or list/attrset of derivations)
-        #[arg(short = 'E', long)]
-        expr: Option<String>,
-
-        /// Do not create a `./result` symlink
-        #[arg(long)]
-        no_link: bool,
-
-        /// Path of the output symlink (defaults to `./result`)
-        #[arg(short = 'o', long, default_value = "result")]
-        out_link: PathBuf,
-
-        /// Print the realized store output path(s) to stdout
-        #[arg(long)]
-        print_out_paths: bool,
-
-        /// Keep going in case of failed builds (forwards `keepGoing = true` to `nix-daemon`)
-        #[arg(short = 'k', long)]
-        keep_going: bool,
-
-        /// Show what would be built or fetched without actually building anything
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Print full build logs to stderr while building (like `nix build -L`)
-        #[arg(short = 'L', long)]
-        print_build_logs: bool,
-
-        /// Print evaluation & build timing statistics to stderr
-        #[arg(long)]
-        stats: bool,
-
-        /// Enable persistent L1.5 immutable store bytecode/`readDir` cache (`redb`)
-        #[arg(long)]
-        cache: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    Build(Box<BuildCliArgs>),
 
     /// Build and run a Nix application (e.g. `jix run nixpkgs#hello -- --greeting=hi`)
     Run(Box<RunCliArgs>),
@@ -292,8 +379,40 @@ enum Commands {
     /// Colmena-compatible `hive.nix` & flake fleet manager (`eval`, `build`, `apply`, `exec`, `status --tui`)
     Fleet {
         #[command(subcommand)]
-        action: FleetCommands,
+        action: Box<FleetCommands>,
     },
+
+    /// Manage Nix user profiles (`list`, `add`, `remove`, `upgrade`, `history`, `diff-closures`, `rollback`, `wipe-history`)
+    Profile(Box<profile::ProfileCliArgs>),
+
+    /// Format Nix files using the flake's `formatter.<system>` (falls back to `nixpkgs-fmt` / `nixfmt`)
+    #[command(visible_alias = "formatter")]
+    Fmt(Box<nix_compat::FmtCliArgs>),
+
+    /// Query information about store paths (`--json`, `--json-format 1|2`, `-r`, `-s`, `-S`, `-h`, `--sigs`)
+    #[command(name = "path-info")]
+    PathInfo(Box<nix_compat::PathInfoCliArgs>),
+
+    /// Compute and convert cryptographic hashes (`file`, `path`, `convert`, `to-sri`, `to-base32`, `to-base64`, `to-base16`)
+    Hash(Box<nix_compat::HashCliArgs>),
+
+    /// Inspect Nix derivations (`show [-r]`)
+    Derivation(Box<nix_compat::DerivationCliArgs>),
+
+    /// Copy store paths between Nix stores (`--from`, `--to`, `--no-check-sigs`)
+    Copy(Box<nix_compat::CopyCliArgs>),
+
+    /// Generate and convert Nix Ed25519 binary cache signing keys (`generate-secret`, `convert-secret-to-public`)
+    Key(Box<nix_compat::KeyCliArgs>),
+
+    /// Create and inspect NAR archives (`pack` / `dump-path`, `ls`, `cat`)
+    Nar(Box<nix_compat::NarCliArgs>),
+
+    /// Inspect and validate merged `nix.conf` + `jix.conf` configuration (`show`, `check`)
+    Config(Box<nix_compat::ConfigCliArgs>),
+
+    /// Manage the user/system/global flake registry (`list`, `add`, `remove`, `pin`)
+    Registry(Box<nix_compat::RegistryCliArgs>),
 
     /// Browse, diff, and roll back NixOS or Home-Manager generations (`list`, `diff`, `rollback`)
     Generations {
@@ -383,37 +502,10 @@ enum Commands {
     },
 
     /// Preview what will be reused locally, downloaded from binary caches, or built locally
-    CacheStatus {
-        /// Flake installable (`nixpkgs#hello`, `.#default`) or `.nix` file
-        target: Option<String>,
-
-        /// Inline Nix expression returning a derivation
-        #[arg(short = 'E', long)]
-        expr: Option<String>,
-
-        /// Additional substituter URL(s) to query
-        #[arg(long = "substituter")]
-        substituters: Vec<String>,
-
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    CacheStatus(Box<CacheStatusCliArgs>),
 
     /// Evaluate all flake packages/checks in parallel and emit NDJSON (`nix-eval-jobs` compatible)
-    EvalJobs {
-        /// Flake reference or installable (e.g. `.`, `.#packages.x86_64-linux`)
-        #[arg(default_value = ".")]
-        target: String,
-
-        /// Parallel worker count (defaults to CPU cores)
-        #[arg(short = 'j', long)]
-        jobs: Option<usize>,
-    },
+    EvalJobs(Box<EvalJobsCliArgs>),
 
     /// Launch an interactive Nix REPL with persistent bindings, `:l`, `:lf`, `:b`, `:diff`
     Repl {
@@ -429,39 +521,10 @@ enum Commands {
     Lsp,
 
     /// Dependency-aware live watch mode: automatically watches files read by evaluation
-    Watch {
-        #[command(subcommand)]
-        mode: WatchCommands,
-
-        /// Polling interval in milliseconds
-        #[arg(long, default_value_t = 250, global = true)]
-        interval_ms: u64,
-
-        /// Route watch evaluations through the resident warm `jix daemon` (`jixd`)
-        #[arg(long, global = true)]
-        daemon: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I', global = true)]
-        include: Vec<String>,
-    },
+    Watch(Box<WatchCliArgs>),
 
     /// Pre-build dependency chain explorer: show why a derivation depends on another
-    WhyDepends {
-        /// Flake installable / `.nix` file / `.drv` (or dependency needle when `--expr` is used)
-        first: String,
-
-        /// Substring/name of dependency to trace (e.g. `glibc`, `llvm`, `openssl`)
-        second: Option<String>,
-
-        /// Inline Nix expression returning a derivation
-        #[arg(short = 'E', long)]
-        expr: Option<String>,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    WhyDepends(Box<WhyDependsCliArgs>),
 
     /// Pre-build or realized closure size & bloat breakdown (auto-resolves `./result`, flake, or `/run/current-system`)
     #[command(visible_alias = "bloat")]
@@ -491,21 +554,9 @@ enum Commands {
     },
 
     /// Built-in static & performance linter for Nix files
-    Lint {
-        /// Files or directories to lint (defaults to `.`)
-        paths: Vec<PathBuf>,
-
-        /// Output findings as JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Exit with non-zero status on any warning
-        #[arg(long)]
-        deny_warnings: bool,
-    },
+    Lint(Box<LintCliArgs>),
 
     /// Parallel binary cache / remote store pusher (`s3://...`, `file:///...`, `cachix://...`, `ssh-ng://...`, `unix:///...`)
-    #[command(visible_alias = "copy")]
     Push {
         /// Target(s): `./result*` symlinks, `/nix/store/...` paths, flake installables, `.nix` files, or attrs with `-f`
         targets: Vec<String>,
@@ -682,22 +733,22 @@ enum Commands {
     /// Render derivation, runtime closure, or NixOS module import dependency graphs (`tree`, `mermaid`, `dot`, `json`)
     Graph(Box<GraphCliArgs>),
 
-    /// Inspect Nix store metadata and GC roots (`jix store roots`)
+    /// Inspect and manage the Nix store (`roots`, `add`, `delete`, `gc`, `diff-closures`, `dump-path`, `cat`, `ls`, `sign`, `prefetch-file`, `path-from-hash-part`, `optimise`)
     Store {
         #[command(subcommand)]
-        action: StoreCommands,
+        action: Box<StoreCommands>,
     },
 
     /// Inspect, export, or import portable L1.5 bytecode caches (`jix cache info|export|import`)
     Cache {
         #[command(subcommand)]
-        action: CacheCommands,
+        action: Box<CacheCommands>,
     },
 
-    /// Inspect, check, lock, update, or archive Nix flakes (`flakes` & `nix-command` enabled by default)
+    /// Inspect, check, lock, update, init, prefetch, or archive Nix flakes (`flakes` & `nix-command` enabled by default)
     Flake {
         #[command(subcommand)]
-        action: FlakeCommands,
+        action: Box<FlakeCommands>,
     },
 
     /// Differential test against upstream `nix-instantiate --eval --strict`
@@ -715,86 +766,13 @@ enum Commands {
     },
 
     /// Automatically fix fixed-output derivation (FOD) hash mismatches in `.nix` files
-    FixHash {
-        /// Flake installable (`.\#myPkg`) or `.nix` file (defaults to `.\#default` / `default.nix`)
-        target: Option<String>,
-
-        /// Evaluate a specific Nix file (like `nix-build -f`)
-        #[arg(short = 'f', long)]
-        file: Option<PathBuf>,
-
-        /// Inline Nix expression returning a derivation
-        #[arg(short = 'E', long)]
-        expr: Option<String>,
-
-        /// Explicit `.nix` file to patch instead of auto-detecting via `meta.position` / `TracedVfs`
-        #[arg(long = "path")]
-        patch_path: Option<PathBuf>,
-
-        /// Preview the hash patch without modifying any files
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Maximum build-and-patch rounds for chained FODs (e.g. `src.hash` + `cargoHash`)
-        #[arg(long, default_value_t = 5)]
-        max_rounds: usize,
-
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    FixHash(Box<FixHashCliArgs>),
 
     /// Generate a CycloneDX 1.5 or SPDX 2.3 SBOM from a closure (auto-resolves `./result`, flake, or `/run/current-system`)
-    Sbom {
-        /// Flake installable, `.nix` file, `./result`, `/run/current-system`, `/nix/store/*.drv`, or `/nix/store/...`
-        target: Option<String>,
-
-        /// Inline Nix expression returning a derivation
-        #[arg(short = 'E', long)]
-        expr: Option<String>,
-
-        /// Output format: `cyclonedx`, `spdx`, or `table` (defaults to `table` on TTY, `cyclonedx` when piped or `-o`)
-        #[arg(long)]
-        format: Option<String>,
-
-        /// Write SBOM directly to a file instead of stdout
-        #[arg(short = 'o', long)]
-        output: Option<PathBuf>,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    Sbom(Box<SbomCliArgs>),
 
     /// Scan a Nix closure for known CVEs via OSV.dev (auto-resolves `./result`, flake, or `/run/current-system`)
-    Audit {
-        /// Flake installable, `.nix` file, `./result`, `/run/current-system`, `/nix/store/*.drv`, or `/nix/store/...`
-        target: Option<String>,
-
-        /// Inline Nix expression returning a derivation
-        #[arg(short = 'E', long)]
-        expr: Option<String>,
-
-        /// Skip live OSV.dev network queries (inventory only)
-        #[arg(long)]
-        offline: bool,
-
-        /// Exit non-zero if any vulnerability meets or exceeds this severity (`low`, `medium`, `high`, `critical`)
-        #[arg(long)]
-        fail_on: Option<String>,
-
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Add a Nix search path entry (`prefix=path` or `path`)
-        #[arg(short = 'I')]
-        include: Vec<String>,
-    },
+    Audit(Box<AuditCliArgs>),
 
     /// Dump compiled register bytecode for an expression
     DumpBc {
@@ -848,7 +826,7 @@ enum DaemonCommands {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 enum WatchCommands {
     /// Watch & re-evaluate a Nix expression, file, or flake installable on every save
     Eval {
@@ -919,6 +897,174 @@ enum StoreCommands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Add a file or directory to `/nix/store` (`--mode nar|flat`, `--name`)
+    #[command(visible_alias = "add-path")]
+    Add {
+        /// Local file or directory to add
+        path: PathBuf,
+
+        /// Hashing mode (`nar` or `flat`)
+        #[arg(long, default_value = "nar")]
+        mode: String,
+
+        /// Override store path name (defaults to basename)
+        #[arg(long)]
+        name: Option<String>,
+    },
+
+    /// Add a single file to `/nix/store` (flat-hashed; alias for `store add --mode flat`)
+    #[command(name = "add-file")]
+    AddFile {
+        /// Local file to add
+        path: PathBuf,
+
+        /// Override store path name
+        #[arg(long)]
+        name: Option<String>,
+    },
+
+    /// Delete specific store paths from `/nix/store`
+    Delete {
+        /// Store paths to delete
+        #[arg(required = true)]
+        paths: Vec<String>,
+
+        /// Ignore live GC roots (requires trusted user)
+        #[arg(long)]
+        ignore_liveness: bool,
+    },
+
+    /// Run store garbage collection (alias for `jix gc`)
+    Gc {
+        /// Preview what would be deleted without modifying the store
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show package & version differences between two store closures (alias for `jix diff-closures`)
+    #[command(name = "diff-closures")]
+    DiffClosures {
+        /// Baseline store path, symlink, or installable
+        from: String,
+
+        /// Target store path, symlink, or installable
+        to: String,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Serialise a store path to stdout in NAR format
+    #[command(name = "dump-path")]
+    DumpPath {
+        /// Store path to dump
+        path: PathBuf,
+    },
+
+    /// Print the contents of a file inside `/nix/store`
+    Cat {
+        /// Path inside `/nix/store`
+        path: PathBuf,
+    },
+
+    /// List entries inside a `/nix/store` path
+    Ls {
+        /// Store path to inspect
+        path: PathBuf,
+
+        /// List subdirectories recursively
+        #[arg(short = 'R', long)]
+        recursive: bool,
+
+        /// Long listing format
+        #[arg(short = 'l', long)]
+        long: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Sign store paths using a local Ed25519 secret key
+    Sign {
+        /// Path to Nix secret signing key file
+        #[arg(short = 'k', long = "key-file")]
+        key_file: PathBuf,
+
+        /// Sign full runtime dependency closure recursively
+        #[arg(short = 'r', long)]
+        recursive: bool,
+
+        /// Store paths to sign
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+
+    /// Verify NAR content integrity and Ed25519 signatures on store paths
+    Verify {
+        /// Verify full runtime dependency closure recursively
+        #[arg(short = 'r', long)]
+        recursive: bool,
+
+        /// Minimum number of valid trusted signatures required (0 = locally built or >=1 valid sig)
+        #[arg(short = 'n', long = "sigs-needed", default_value_t = 0)]
+        sigs_needed: usize,
+
+        /// Additional trusted Ed25519 public keys (`<name>:<base64>`)
+        #[arg(long = "trusted-public-keys")]
+        trusted_public_keys: Vec<String>,
+
+        /// Skip on-disk NAR hash verification (check signatures/trust only)
+        #[arg(long = "no-contents")]
+        no_contents: bool,
+
+        /// Skip Ed25519 signature/trust verification (check on-disk NAR hashes only)
+        #[arg(long = "no-trust")]
+        no_trust: bool,
+
+        /// Store paths to verify
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+
+    /// Download a remote file into `/nix/store` and print its hash + store path
+    #[command(name = "prefetch-file")]
+    PrefetchFile {
+        /// Remote `http(s)://` URL to download
+        url: String,
+
+        /// Override store path name
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Expected SHA-256 hash (SRI, nix32, or hex)
+        #[arg(long = "expected-hash")]
+        expected_hash: Option<String>,
+
+        /// Unpack downloaded archive into a directory store path
+        #[arg(long)]
+        unpack: bool,
+
+        /// Output machine-readable JSON (`{ hash, storePath }`)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Look up a full `/nix/store/<hash>-<name>` path from its 32-char hash part
+    #[command(name = "path-from-hash-part")]
+    PathFromHashPart {
+        /// 32-character nixbase32 store hash prefix
+        hash_part: String,
+    },
+
+    /// Deduplicate identical files in `/nix/store` via hard links
+    Optimise,
 }
 
 #[derive(Subcommand)]
@@ -982,13 +1128,76 @@ enum FlakeCommands {
         /// Flake reference (e.g. `.`, `nixpkgs`, `/path/to/flake`)
         #[arg(default_value = ".")]
         flake_ref: String,
+
+        /// Show outputs for all systems (not just the current system)
+        #[arg(long)]
+        all_systems: bool,
+
+        /// Also show `legacyPackages` outputs
+        #[arg(long)]
+        legacy: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show metadata and resolved inputs for a flake (defaults to `.`)
+    #[command(visible_alias = "info")]
     Metadata {
         /// Flake reference (e.g. `.`, `nixpkgs`, `/path/to/flake`)
         #[arg(default_value = ".")]
         flake_ref: String,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Create a flake in the current directory from a template (`-t <flake>#<template>`)
+    Init {
+        /// Template flake installable (defaults to `templates#default`)
+        #[arg(short = 't', long, default_value = "templates#default")]
+        template: String,
+    },
+
+    /// Create a flake in a new directory from a template (`-t <flake>#<template> <dir>`)
+    New {
+        /// Destination directory to create
+        dest: PathBuf,
+
+        /// Template flake installable (defaults to `templates#default`)
+        #[arg(short = 't', long, default_value = "templates#default")]
+        template: String,
+    },
+
+    /// Download the source tree denoted by a flake reference into `/nix/store`
+    Prefetch {
+        /// Flake reference to prefetch
+        #[arg(default_value = ".")]
+        flake_ref: String,
+
+        /// Output machine-readable JSON (`{ hash, storePath, ... }`)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Prefetch all locked inputs of a flake
+    #[command(name = "prefetch-inputs")]
+    PrefetchInputs {
+        /// Flake reference (defaults to `.`)
+        #[arg(default_value = ".")]
+        flake_ref: String,
+    },
+
+    /// Clone a flake repository into a local destination directory
+    Clone {
+        /// Flake reference to clone
+        flake_ref: String,
+
+        /// Destination directory
+        #[arg(short = 'f', long)]
+        dest: PathBuf,
     },
 
     /// Evaluate and validate flake outputs & `checks.<system>.*` in parallel across CPU cores (defaults to `.`)
@@ -1199,6 +1408,10 @@ struct EvalCliArgs {
     /// Print raw string output without quotes
     #[arg(long)]
     raw: bool,
+
+    /// Write evaluated string or nested attrset of strings directly to a directory/file
+    #[arg(long = "write-to", value_name = "PATH")]
+    write_to: Option<PathBuf>,
 
     /// Print evaluation timing and heap statistics to stderr
     #[arg(long)]
@@ -1622,7 +1835,139 @@ struct GraphCliArgs {
     json: bool,
 }
 
-fn cache_db_path(cfg: &JixConfig) -> PathBuf {
+#[derive(Args, Debug)]
+struct CacheStatusCliArgs {
+    /// Flake installable (`nixpkgs#hello`, `.#default`) or `.nix` file
+    target: Option<String>,
+    /// Inline Nix expression returning a derivation
+    #[arg(short = 'E', long)]
+    expr: Option<String>,
+    /// Additional substituter URL(s) to query
+    #[arg(long = "substituter")]
+    substituters: Vec<String>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    json: bool,
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct EvalJobsCliArgs {
+    /// Flake reference or installable (e.g. `.`, `.#packages.x86_64-linux`)
+    #[arg(default_value = ".")]
+    target: String,
+    /// Parallel worker count (defaults to CPU cores)
+    #[arg(short = 'j', long)]
+    jobs: Option<usize>,
+}
+
+#[derive(Args, Debug)]
+struct WatchCliArgs {
+    #[command(subcommand)]
+    mode: WatchCommands,
+    /// Polling interval in milliseconds
+    #[arg(long, default_value_t = 250, global = true)]
+    interval_ms: u64,
+    /// Route watch evaluations through the resident warm `jix daemon` (`jixd`)
+    #[arg(long, global = true)]
+    daemon: bool,
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I', global = true)]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct WhyDependsCliArgs {
+    /// Flake installable / `.nix` file / `.drv` (or dependency needle when `--expr` is used)
+    first: String,
+    /// Substring/name of dependency to trace (e.g. `glibc`, `llvm`, `openssl`)
+    second: Option<String>,
+    /// Inline Nix expression returning a derivation
+    #[arg(short = 'E', long)]
+    expr: Option<String>,
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct LintCliArgs {
+    /// Files or directories to lint (defaults to `.`)
+    paths: Vec<PathBuf>,
+    /// Output findings as JSON
+    #[arg(long)]
+    json: bool,
+    /// Exit with non-zero status on any warning
+    #[arg(long)]
+    deny_warnings: bool,
+}
+
+#[derive(Args, Debug)]
+struct FixHashCliArgs {
+    /// Flake installable (`.\#myPkg`) or `.nix` file (defaults to `.\#default` / `default.nix`)
+    target: Option<String>,
+    /// Evaluate a specific Nix file (like `nix-build -f`)
+    #[arg(short = 'f', long)]
+    file: Option<PathBuf>,
+    /// Inline Nix expression returning a derivation
+    #[arg(short = 'E', long)]
+    expr: Option<String>,
+    /// Explicit `.nix` file to patch instead of auto-detecting via `meta.position` / `TracedVfs`
+    #[arg(long = "path")]
+    patch_path: Option<PathBuf>,
+    /// Preview the hash patch without modifying any files
+    #[arg(long)]
+    dry_run: bool,
+    /// Maximum build-and-patch rounds for chained FODs (e.g. `src.hash` + `cargoHash`)
+    #[arg(long, default_value_t = 5)]
+    max_rounds: usize,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    json: bool,
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct SbomCliArgs {
+    /// Flake installable, `.nix` file, `./result`, `/run/current-system`, `/nix/store/*.drv`, or `/nix/store/...`
+    target: Option<String>,
+    /// Inline Nix expression returning a derivation
+    #[arg(short = 'E', long)]
+    expr: Option<String>,
+    /// Output format: `cyclonedx`, `spdx`, or `table` (defaults to `table` on TTY, `cyclonedx` when piped or `-o`)
+    #[arg(long)]
+    format: Option<String>,
+    /// Write SBOM directly to a file instead of stdout
+    #[arg(short = 'o', long)]
+    output: Option<PathBuf>,
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct AuditCliArgs {
+    /// Flake installable, `.nix` file, `./result`, `/run/current-system`, `/nix/store/*.drv`, or `/nix/store/...`
+    target: Option<String>,
+    /// Inline Nix expression returning a derivation
+    #[arg(short = 'E', long)]
+    expr: Option<String>,
+    /// Exit non-zero if any vulnerability meets or exceeds this severity (`low`, `medium`, `high`, `critical`)
+    #[arg(long)]
+    fail_on: Option<String>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    json: bool,
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+pub(crate) fn cache_db_path(cfg: &JixConfig) -> PathBuf {
     if let Some(ref dir) = cfg.cache_dir {
         dir.join("eval.redb")
     } else {
@@ -1674,27 +2019,10 @@ fn apply_cli_overrides(
     }
     for pair in options.as_chunks::<2>().0 {
         let [k, v] = pair;
-        match k.as_str() {
-            "pure-eval" => {
-                if v == "false" || v == "0" {
-                    vm.allow_impure = true;
-                }
-            }
-            "store" => vm.config.store = Some(v.clone()),
-            "max-jobs" => vm.config.max_jobs = v.parse().ok(),
-            "cores" => vm.config.cores = v.parse().ok(),
-            "builders" => vm.config.builders = Some(v.clone()),
-            "default-nixpkgs" => vm.config.default_nixpkgs = Some(PathBuf::from(v)),
-            "extra-substituters" => {
-                vm.config
-                    .extra_substituters
-                    .extend(v.split_whitespace().map(str::to_owned));
-            }
-            "substituters" => {
-                vm.config.substituters = v.split_whitespace().map(str::to_owned).collect();
-            }
-            _ => {}
+        if k == "pure-eval" && (v == "false" || v == "0") {
+            vm.allow_impure = true;
         }
+        vm.config.apply_option(k, v);
     }
     for pair in override_inputs.as_chunks::<2>().0 {
         let [inp, fref] = pair;
@@ -1725,7 +2053,7 @@ fn apply_cli_func_args(
     vm.call_with_attr_args(val, pairs)
 }
 
-fn apply_includes(vm: &mut Vm, include: Vec<String>) {
+pub(crate) fn apply_includes(vm: &mut Vm, include: Vec<String>) {
     for inc in include {
         if let Some((prefix, path)) = inc.split_once('=') {
             vm.add_search_path(prefix.to_owned(), PathBuf::from(path));
@@ -1804,7 +2132,7 @@ fn resolve_closure_target(
     }
 }
 
-fn eval_build_target(
+pub(crate) fn eval_build_target(
     vm: &mut Vm,
     target: Option<&str>,
     expr: Option<&str>,
@@ -1837,7 +2165,10 @@ fn eval_build_target(
 }
 
 /// Extract `(drvPath, outPath, mainProgram_hint)` from a derivation attrset value.
-fn extract_drv_paths(vm: &mut Vm, val: Value) -> Result<(String, String, Option<String>), String> {
+pub(crate) fn extract_drv_paths(
+    vm: &mut Vm,
+    val: Value,
+) -> Result<(String, String, Option<String>), String> {
     let val = vm
         .force(val)
         .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
@@ -1915,7 +2246,7 @@ fn extract_drv_paths(vm: &mut Vm, val: Value) -> Result<(String, String, Option<
 
 /// Evaluate a `-f <path>` file (or `<dir>/default.nix`) and auto-call a top-level function with
 /// `--arg`/`--argstr` or `{}` (matching `nix build -f . ...`).
-fn eval_file_root(
+pub(crate) fn eval_file_root(
     vm: &mut Vm,
     file: &Path,
     nix_args: &[String],
@@ -1939,7 +2270,11 @@ fn eval_file_root(
 }
 
 /// Select a dotted attribute path (e.g. `buildInputs`, `scripts.get_ops_secrets`) from a Nix value.
-fn select_dotted_attr(vm: &mut Vm, root: Value, attr_path: &str) -> Result<Value, String> {
+pub(crate) fn select_dotted_attr(
+    vm: &mut Vm,
+    root: Value,
+    attr_path: &str,
+) -> Result<Value, String> {
     let mut cur = vm
         .force(root)
         .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
@@ -2059,7 +2394,7 @@ fn collect_all_drv_output_names(
     vec!["out".to_owned()]
 }
 
-fn collect_drv_path_with_outputs(
+pub(crate) fn collect_drv_path_with_outputs(
     vm: &Vm,
     drv_path: &str,
     output_spec: &jix_vm::OutputSpec,
@@ -2106,7 +2441,7 @@ fn collect_build_targets_from_value(
     collect_build_targets_with_outputs(vm, val, &jix_vm::OutputSpec::Default, dst, depth)
 }
 
-fn collect_build_targets_with_outputs(
+pub(crate) fn collect_build_targets_with_outputs(
     vm: &mut Vm,
     val: Value,
     output_spec: &jix_vm::OutputSpec,
@@ -2224,7 +2559,7 @@ fn to_pairs(flat: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn apply_cli_overrides_pairs(
+pub(crate) fn apply_cli_overrides_pairs(
     vm: &mut Vm,
     store_override: Option<&str>,
     options: &[(String, String)],
@@ -2454,16 +2789,89 @@ fn main() -> ExitCode {
     }
 
     let cli = Cli::parse();
-    let store_override = cli.store.as_deref();
-    let show_trace = cli.show_trace;
-    let nix_args = cli.nix_args;
-    let nix_argstrs = cli.nix_argstrs;
-    let mut cli_options = cli.options;
-    if cli.impure {
+    let global = *cli.global;
+    let cli_impure = global.impure;
+    let cli_offline = global.offline;
+    let store_override = global.store.as_deref();
+    let show_trace = global.show_trace || global.debug;
+    let nix_args = global.nix_args;
+    let nix_argstrs = global.nix_argstrs;
+    let mut cli_options = global.options;
+    if cli_impure {
         cli_options.push("pure-eval".to_owned());
         cli_options.push("false".to_owned());
     }
-    let cli_override_inputs = cli.override_inputs;
+    if global.quiet {
+        cli_options.push("build-progress".to_owned());
+        cli_options.push("quiet".to_owned());
+    } else if global.verbose || global.debug {
+        cli_options.push("build-progress".to_owned());
+        cli_options.push("verbose".to_owned());
+    }
+    if let Some(ref fmt) = global.log_format {
+        match fmt.trim().to_ascii_lowercase().as_str() {
+            "bar-with-logs" => {
+                cli_options.push("build-progress".to_owned());
+                cli_options.push("auto".to_owned());
+                cli_options.push("print-build-logs".to_owned());
+                cli_options.push("true".to_owned());
+            }
+            "bar" => {
+                cli_options.push("build-progress".to_owned());
+                cli_options.push("auto".to_owned());
+            }
+            "raw" => {
+                cli_options.push("build-progress".to_owned());
+                cli_options.push("plain".to_owned());
+            }
+            "internal-json" => {
+                cli_options.push("build-progress".to_owned());
+                cli_options.push("quiet".to_owned());
+            }
+            other => {
+                cli_options.push("build-progress".to_owned());
+                cli_options.push(other.to_owned());
+            }
+        }
+    }
+    if global.offline {
+        cli_options.push("offline".to_owned());
+        cli_options.push("true".to_owned());
+        cli_options.push("substituters".to_owned());
+        cli_options.push(String::new());
+    }
+    if global.refresh {
+        cli_options.push("refresh".to_owned());
+        cli_options.push("true".to_owned());
+    }
+    if let Some(ref mj) = global.max_jobs {
+        cli_options.push("max-jobs".to_owned());
+        cli_options.push(mj.clone());
+    }
+    if let Some(ref c) = global.cores {
+        cli_options.push("cores".to_owned());
+        cli_options.push(c.clone());
+    }
+    if let Some(ref b) = global.builders {
+        cli_options.push("builders".to_owned());
+        cli_options.push(b.clone());
+    }
+    if let Some(ref s) = global.substituters {
+        cli_options.push("substituters".to_owned());
+        cli_options.push(s.clone());
+    }
+    if let Some(ref es) = global.extra_substituters {
+        cli_options.push("extra-substituters".to_owned());
+        cli_options.push(es.clone());
+    }
+    let _ = (
+        &global.extra_experimental_features,
+        global.no_update_lock_file,
+        global.commit_lock_file,
+        global.recreate_lock_file,
+        global.accept_flake_config,
+    );
+    let cli_override_inputs = global.override_inputs;
 
     match cli.command {
         Commands::Eval(ev) => {
@@ -2474,6 +2882,7 @@ fn main() -> ExitCode {
                 strict,
                 json,
                 raw,
+                write_to,
                 stats,
                 profile,
                 tui,
@@ -2489,35 +2898,34 @@ fn main() -> ExitCode {
                 cfg.apply_option(k, v);
             }
             let want_profile = profile || tui;
-            let use_cache = (cache || cfg.enable_cache) && !debugger && !tui;
+            let use_cache = (cache || cfg.enable_cache) && !debugger && !tui && write_to.is_none();
             let use_daemon = (daemon || cfg.use_daemon)
                 && apply.is_none()
+                && write_to.is_none()
                 && !want_profile
                 && flamegraph.is_none()
                 && !debugger;
 
-            // Persistent lock-free L2 eval cache (~1 ms, zero writes!)
+            // Persistent lock-free L2 eval cache (~1 ms, zero writes!).
+            // Key includes canonical `cwd`, `--override-input`, `--impure`, `-I`, `--arg`/`--argstr`,
+            // `--option`, `--apply`, and `NIX_PATH` (verified in `tla/EvalCache.tla`: `NoCrossContextCacheHit`).
             let cache_handle = if use_cache {
-                let mut target_id = if let Some(ref e) = expr {
-                    format!("expr:{e}")
-                } else if let Some(ref t) = target {
-                    if parse_installable(t).is_some() {
-                        format!("flake:{t}")
-                    } else {
-                        let p = PathBuf::from(t);
-                        let canon = p.canonicalize().unwrap_or(p);
-                        format!("file:{}", canon.display())
-                    }
-                } else {
-                    let p = PathBuf::from("default.nix");
-                    let canon = p.canonicalize().unwrap_or(p);
-                    format!("file:{}", canon.display())
-                };
-                if let Some(ref ap) = apply {
-                    target_id.push_str("|apply=");
-                    target_id.push_str(ap);
-                }
-                let key = EvalCache::make_key(&target_id, strict, json, raw);
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let key = build_eval_l2_key(
+                    &cwd,
+                    target.as_deref(),
+                    expr.as_deref(),
+                    apply.as_deref(),
+                    cli_impure,
+                    &include,
+                    &cli_options,
+                    &cli_override_inputs,
+                    &nix_args,
+                    &nix_argstrs,
+                    strict,
+                    json,
+                    raw,
+                );
                 if let Ok(db) = EvalCache::open(&cache_db_path(&cfg)) {
                     if let Ok(Some(hit)) = db.lookup(&key) {
                         if raw {
@@ -2640,6 +3048,20 @@ fn main() -> ExitCode {
                 }
             };
 
+            if let Some(ref dest) = write_to {
+                if let Err(e) = nix_compat::write_eval_value_to_dir(&mut vm, val, dest) {
+                    eprintln!("error: {e}");
+                    std::mem::forget(vm);
+                    return ExitCode::FAILURE;
+                }
+                finish_profiling(&mut vm, want_profile, tui, flamegraph.as_deref());
+                if stats {
+                    print_eval_stats(&vm, t0);
+                }
+                std::mem::forget(vm);
+                return ExitCode::SUCCESS;
+            }
+
             if raw {
                 if let Some((sid, _)) = vm.heap.get_string(val) {
                     let out = vm.interner.resolve(sid).to_owned();
@@ -2694,21 +3116,34 @@ fn main() -> ExitCode {
             }
         }
 
-        Commands::Build {
-            targets,
-            dev,
-            file,
-            expr,
-            no_link,
-            out_link,
-            print_out_paths,
-            keep_going,
-            dry_run,
-            print_build_logs,
-            stats,
-            cache,
-            include,
-        } => {
+        Commands::Build(b) => {
+            let BuildCliArgs {
+                mut targets,
+                stdin,
+                dev,
+                file,
+                expr,
+                no_link,
+                out_link,
+                print_out_paths,
+                json,
+                rebuild,
+                keep_going,
+                dry_run,
+                print_build_logs,
+                stats,
+                cache,
+                include,
+            } = *b;
+            if stdin {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                    eprintln!("error: failed to read --stdin targets: {e}");
+                    return ExitCode::FAILURE;
+                }
+                targets.extend(buf.split_whitespace().map(str::to_owned));
+            }
             let t0 = std::time::Instant::now();
             let mut cfg = JixConfig::load();
             if keep_going {
@@ -2744,7 +3179,7 @@ fn main() -> ExitCode {
                     &include,
                     &arg_pairs,
                     &argstr_pairs,
-                    cli.impure,
+                    cli_impure,
                     extract_drv_paths,
                     apply_cli_overrides_pairs,
                     apply_includes,
@@ -2948,24 +3383,58 @@ fn main() -> ExitCode {
                 };
             }
 
-            match build_derivations_with_store(&vm, &resolved_targets, store_override, true) {
+            match build_derivations_with_store_check(
+                &vm,
+                &resolved_targets,
+                store_override,
+                true,
+                rebuild,
+            ) {
                 Ok(outcomes) => {
-                    for (idx, outcome) in outcomes.iter().enumerate() {
-                        if !no_link {
-                            let link_path = if idx == 0 {
-                                out_link.clone()
+                    if json {
+                        // Group outputs per derivation in exact `nix build --json` format!
+                        let mut grouped: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+                        for (idx, outcome) in outcomes.iter().enumerate() {
+                            let (dp, out_name, _) = &resolved_targets[idx];
+                            if let Some((_, outs)) = grouped.iter_mut().find(|(d, _)| d == dp) {
+                                outs.insert(out_name.clone(), outcome.output_path.clone());
                             } else {
-                                PathBuf::from(format!("{}-{idx}", out_link.display()))
-                            };
-                            if let Err(e) = create_out_link(&outcome.output_path, &link_path) {
-                                eprintln!(
-                                    "warning: could not create symlink '{}': {e}",
-                                    link_path.display()
-                                );
+                                let mut outs = BTreeMap::new();
+                                outs.insert(out_name.clone(), outcome.output_path.clone());
+                                grouped.push((dp.clone(), outs));
                             }
                         }
-                        if print_out_paths || no_link {
-                            println!("{}", outcome.output_path);
+                        let arr: Vec<serde_json::Value> = grouped
+                            .into_iter()
+                            .map(|(dp, outs)| {
+                                serde_json::json!({
+                                    "drvPath": dp,
+                                    "outputs": outs,
+                                })
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".to_owned())
+                        );
+                    } else {
+                        for (idx, outcome) in outcomes.iter().enumerate() {
+                            if !no_link {
+                                let link_path = if idx == 0 {
+                                    out_link.clone()
+                                } else {
+                                    PathBuf::from(format!("{}-{idx}", out_link.display()))
+                                };
+                                if let Err(e) = create_out_link(&outcome.output_path, &link_path) {
+                                    eprintln!(
+                                        "warning: could not create symlink '{}': {e}",
+                                        link_path.display()
+                                    );
+                                }
+                            }
+                            if print_out_paths || no_link {
+                                println!("{}", outcome.output_path);
+                            }
                         }
                     }
                     let cached_count = outcomes.iter().filter(|o| o.was_already_valid).count();
@@ -3045,6 +3514,23 @@ fn main() -> ExitCode {
                 vm.attach_l15_cache(d);
             }
             apply_includes(&mut vm, include);
+
+            // Upstream `nix run` precedence: check `apps.<system>.<attr>` first!
+            match nix_compat::try_run_flake_app(&mut vm, &target, &args, store_override) {
+                Ok(Some(code)) => {
+                    if let Some(d) = db {
+                        vm.flush_l15_cache(&d);
+                    }
+                    std::mem::forget(vm);
+                    return code;
+                }
+                Ok(None) => {}
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    std::mem::forget(vm);
+                    return ExitCode::FAILURE;
+                }
+            }
 
             let val = match eval_build_target(&mut vm, Some(&target), None) {
                 Ok(v) => v,
@@ -3195,7 +3681,7 @@ fn main() -> ExitCode {
                 &include,
                 &arg_pairs,
                 &argstr_pairs,
-                cli.impure,
+                cli_impure,
                 extract_drv_paths,
                 apply_cli_overrides_pairs,
                 apply_includes,
@@ -3238,7 +3724,7 @@ fn main() -> ExitCode {
                 &include,
                 &arg_pairs,
                 &argstr_pairs,
-                cli.impure,
+                cli_impure,
                 extract_drv_paths,
                 apply_cli_overrides_pairs,
                 apply_includes,
@@ -3687,7 +4173,7 @@ fn main() -> ExitCode {
             )
         }
 
-        Commands::Fleet { action } => match action {
+        Commands::Fleet { action } => match *action {
             FleetCommands::Eval { common, json } => fleet::run_fleet_eval(
                 &common.into_fleet_args(),
                 json,
@@ -3775,6 +4261,58 @@ fn main() -> ExitCode {
                 cache_db_path,
             ),
         },
+
+        Commands::Profile(args) => profile::run_profile_command(
+            *args,
+            store_override,
+            &to_pairs(&cli_options),
+            &to_pairs(&cli_override_inputs),
+            show_trace,
+        ),
+
+        Commands::Fmt(args) => nix_compat::run_fmt(
+            *args,
+            store_override,
+            &to_pairs(&cli_options),
+            &to_pairs(&cli_override_inputs),
+            show_trace,
+        ),
+
+        Commands::PathInfo(args) => nix_compat::run_path_info(
+            *args,
+            store_override,
+            &to_pairs(&cli_options),
+            &to_pairs(&cli_override_inputs),
+            show_trace,
+        ),
+
+        Commands::Hash(args) => nix_compat::run_hash(*args),
+
+        Commands::Derivation(args) => nix_compat::run_derivation(
+            *args,
+            store_override,
+            &to_pairs(&cli_options),
+            &to_pairs(&cli_override_inputs),
+            show_trace,
+        ),
+
+        Commands::Copy(args) => nix_compat::run_copy(
+            *args,
+            store_override,
+            &to_pairs(&cli_options),
+            &to_pairs(&cli_override_inputs),
+            show_trace,
+        ),
+
+        Commands::Key(args) => nix_compat::run_key(*args),
+
+        Commands::Nar(args) => nix_compat::run_nar(*args),
+
+        Commands::Config(args) => {
+            nix_compat::run_config(*args, store_override, &to_pairs(&cli_options))
+        }
+
+        Commands::Registry(args) => nix_compat::run_registry(*args),
 
         Commands::Generations {
             action,
@@ -3887,13 +4425,14 @@ fn main() -> ExitCode {
             )
         }
 
-        Commands::CacheStatus {
-            target,
-            expr,
-            substituters,
-            json,
-            include,
-        } => {
+        Commands::CacheStatus(cs) => {
+            let CacheStatusCliArgs {
+                target,
+                expr,
+                substituters,
+                json,
+                include,
+            } = *cs;
             let mut vm = Vm::new();
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
             apply_includes(&mut vm, include);
@@ -3928,7 +4467,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
 
-        Commands::EvalJobs { target, jobs } => {
+        Commands::EvalJobs(ej) => {
+            let EvalJobsCliArgs { target, jobs } = *ej;
             let cfg = JixConfig::load();
             ci_jobs::run_eval_jobs(
                 &target,
@@ -3954,12 +4494,13 @@ fn main() -> ExitCode {
 
         Commands::Lsp => lsp::run_lsp(),
 
-        Commands::Watch {
-            mode,
-            interval_ms,
-            daemon,
-            include,
-        } => {
+        Commands::Watch(w) => {
+            let WatchCliArgs {
+                mode,
+                interval_ms,
+                daemon,
+                include,
+            } = *w;
             let opt_pairs = to_pairs(&cli_options);
             let ov_pairs = to_pairs(&cli_override_inputs);
             match mode {
@@ -4014,12 +4555,13 @@ fn main() -> ExitCode {
             }
         }
 
-        Commands::WhyDepends {
-            first,
-            second,
-            expr,
-            include,
-        } => {
+        Commands::WhyDepends(wd) => {
+            let WhyDependsCliArgs {
+                first,
+                second,
+                expr,
+                include,
+            } = *wd;
             let (target, needle) = if expr.is_some() {
                 (None, first)
             } else if let Some(n) = second {
@@ -4122,11 +4664,14 @@ fn main() -> ExitCode {
             }
         }
 
-        Commands::Lint {
-            paths,
-            json,
-            deny_warnings,
-        } => lint::run_lint(&paths, json, deny_warnings),
+        Commands::Lint(l) => {
+            let LintCliArgs {
+                paths,
+                json,
+                deny_warnings,
+            } = *l;
+            lint::run_lint(&paths, json, deny_warnings)
+        }
 
         Commands::Push {
             targets,
@@ -4203,7 +4748,7 @@ fn main() -> ExitCode {
                     &include,
                     &arg_pairs,
                     &argstr_pairs,
-                    cli.impure,
+                    cli_impure,
                     extract_drv_paths,
                     apply_cli_overrides_pairs,
                     apply_includes,
@@ -4512,8 +5057,146 @@ fn main() -> ExitCode {
             apply_includes,
         ),
 
-        Commands::Store { action } => match action {
+        Commands::Store { action } => match *action {
             StoreCommands::Roots { json } => gc_cmd::run_store_roots(json, store_override),
+            StoreCommands::Add { path, mode, name } => nix_compat::run_store_add(
+                &path,
+                &mode,
+                name.as_deref(),
+                store_override,
+                &to_pairs(&cli_options),
+            ),
+            StoreCommands::AddFile { path, name } => nix_compat::run_store_add(
+                &path,
+                "flat",
+                name.as_deref(),
+                store_override,
+                &to_pairs(&cli_options),
+            ),
+            StoreCommands::Delete {
+                paths,
+                ignore_liveness,
+            } => nix_compat::run_store_delete(
+                &paths,
+                ignore_liveness,
+                store_override,
+                &to_pairs(&cli_options),
+            ),
+            StoreCommands::Gc { dry_run, json } => gc_cmd::run_gc(gc_cmd::GcOptions {
+                analyze: false,
+                keep_generations: None,
+                older_than: None,
+                dry_run,
+                no_gc: false,
+                json,
+                tui: false,
+                store_override: store_override.map(str::to_owned),
+            }),
+            StoreCommands::DiffClosures { from, to, json } => {
+                let cfg = JixConfig::load();
+                match closure_diff::diff_store_closures(&from, &to, store_override, &cfg) {
+                    Ok(report) => {
+                        if json {
+                            match closure_diff::format_closure_diff_json(&report) {
+                                Ok(s) => println!("{s}"),
+                                Err(e) => {
+                                    eprintln!("error: {e}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        } else {
+                            let color = std::io::stdout().is_terminal();
+                            print!("{}", closure_diff::format_closure_diff(&report, color));
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            StoreCommands::DumpPath { path } => nix_compat::run_nar(nix_compat::NarCliArgs {
+                action: nix_compat::NarCommands::Pack { path },
+            }),
+            StoreCommands::Cat { path } => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    use std::io::Write as _;
+                    let _ = std::io::stdout().write_all(&bytes);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: cannot read '{}': {e}", path.display());
+                    ExitCode::FAILURE
+                }
+            },
+            StoreCommands::Ls {
+                path,
+                recursive,
+                long,
+                json,
+            } => nix_compat::run_nar(nix_compat::NarCliArgs {
+                action: nix_compat::NarCommands::Ls {
+                    nar: path,
+                    path: "/".to_owned(),
+                    recursive,
+                    long,
+                    json,
+                },
+            }),
+            StoreCommands::Sign {
+                key_file,
+                recursive,
+                paths,
+            } => nix_compat::run_store_sign(
+                &key_file,
+                &paths,
+                recursive,
+                store_override,
+                &to_pairs(&cli_options),
+            ),
+            StoreCommands::Verify {
+                recursive,
+                sigs_needed,
+                trusted_public_keys,
+                no_contents,
+                no_trust,
+                paths,
+            } => nix_compat::run_store_verify(
+                &paths,
+                recursive,
+                sigs_needed,
+                &trusted_public_keys,
+                no_contents,
+                no_trust,
+                store_override,
+                &to_pairs(&cli_options),
+            ),
+            StoreCommands::PrefetchFile {
+                url,
+                name,
+                expected_hash,
+                unpack,
+                json,
+            } => nix_compat::run_store_prefetch_file(
+                &url,
+                name.as_deref(),
+                expected_hash.as_deref(),
+                unpack,
+                json,
+                store_override,
+                &to_pairs(&cli_options),
+            ),
+            StoreCommands::PathFromHashPart { hash_part } => {
+                nix_compat::run_store_path_from_hash_part(
+                    &hash_part,
+                    store_override,
+                    &to_pairs(&cli_options),
+                )
+            }
+            StoreCommands::Optimise => {
+                nix_compat::run_store_optimise(store_override, &to_pairs(&cli_options))
+            }
         },
 
         Commands::Cache { action } => {
@@ -4527,7 +5210,7 @@ fn main() -> ExitCode {
                 }
             };
             let codec_ver = jix_ir::BYTECODE_CODEC_VERSION;
-            match action {
+            match *action {
                 CacheCommands::Info { json } => match cache.l15_stats(codec_ver) {
                     Ok(stats) => {
                         if json {
@@ -4729,8 +5412,13 @@ fn main() -> ExitCode {
 
         Commands::Flake { action } => {
             let cfg = JixConfig::load();
-            match action {
-                FlakeCommands::Show { flake_ref } => {
+            match *action {
+                FlakeCommands::Show {
+                    flake_ref,
+                    all_systems,
+                    legacy,
+                    json,
+                } => {
                     let mut vm = Vm::new();
                     apply_cli_overrides(
                         &mut vm,
@@ -4738,9 +5426,16 @@ fn main() -> ExitCode {
                         &cli_options,
                         &cli_override_inputs,
                     );
-                    match format_flake_show(&mut vm, &flake_ref) {
-                        Ok(out) => {
-                            println!("{out}");
+                    match format_flake_show_opts(&mut vm, &flake_ref, all_systems, legacy) {
+                        Ok(res) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&res.json).unwrap_or_default()
+                                );
+                            } else {
+                                println!("{}", res.tree);
+                            }
                             std::mem::forget(vm);
                             ExitCode::SUCCESS
                         }
@@ -4750,7 +5445,7 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                FlakeCommands::Metadata { flake_ref } => {
+                FlakeCommands::Metadata { flake_ref, json } => {
                     let mut vm = Vm::new();
                     apply_cli_overrides(
                         &mut vm,
@@ -4760,21 +5455,42 @@ fn main() -> ExitCode {
                     );
                     match inspect_flake_metadata(&mut vm, &flake_ref) {
                         Ok(meta) => {
-                            println!("Resolved URL:  path:{}", meta.resolved_path.display());
-                            println!("Original ref:  {}", meta.original_ref);
-                            if let Some(desc) = meta.description {
-                                println!("Description:   {desc}");
-                            }
-                            if let Some(rev) = meta.rev {
-                                println!("Revision:      {rev}");
-                            }
-                            if let Some(nh) = meta.nar_hash {
-                                println!("NAR Hash:      {nh}");
-                            }
-                            if !meta.inputs.is_empty() {
-                                println!("Inputs:");
-                                for (name, path) in meta.inputs {
-                                    println!("  - {name}: {}", path.display());
+                            if json {
+                                let inputs_map: BTreeMap<String, String> = meta
+                                    .inputs
+                                    .into_iter()
+                                    .map(|(k, p)| (k, p.display().to_string()))
+                                    .collect();
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "resolvedUrl": format!("path:{}", meta.resolved_path.display()),
+                                        "path": meta.resolved_path.display().to_string(),
+                                        "originalUrl": meta.original_ref,
+                                        "description": meta.description,
+                                        "revision": meta.rev,
+                                        "narHash": meta.nar_hash,
+                                        "inputs": inputs_map,
+                                    }))
+                                    .unwrap_or_default()
+                                );
+                            } else {
+                                println!("Resolved URL:  path:{}", meta.resolved_path.display());
+                                println!("Original ref:  {}", meta.original_ref);
+                                if let Some(desc) = meta.description {
+                                    println!("Description:   {desc}");
+                                }
+                                if let Some(rev) = meta.rev {
+                                    println!("Revision:      {rev}");
+                                }
+                                if let Some(nh) = meta.nar_hash {
+                                    println!("NAR Hash:      {nh}");
+                                }
+                                if !meta.inputs.is_empty() {
+                                    println!("Inputs:");
+                                    for (name, path) in meta.inputs {
+                                        println!("  - {name}: {}", path.display());
+                                    }
                                 }
                             }
                             std::mem::forget(vm);
@@ -4786,6 +5502,49 @@ fn main() -> ExitCode {
                         }
                     }
                 }
+                FlakeCommands::Init { template } => nix_compat::run_flake_template(
+                    &template,
+                    Path::new("."),
+                    false,
+                    store_override,
+                    &to_pairs(&cli_options),
+                    &to_pairs(&cli_override_inputs),
+                    show_trace,
+                ),
+                FlakeCommands::New { dest, template } => nix_compat::run_flake_template(
+                    &template,
+                    &dest,
+                    true,
+                    store_override,
+                    &to_pairs(&cli_options),
+                    &to_pairs(&cli_override_inputs),
+                    show_trace,
+                ),
+                FlakeCommands::Prefetch { flake_ref, json } => nix_compat::run_flake_prefetch(
+                    &flake_ref,
+                    json,
+                    store_override,
+                    &to_pairs(&cli_options),
+                    &to_pairs(&cli_override_inputs),
+                    show_trace,
+                ),
+                FlakeCommands::PrefetchInputs { flake_ref } => {
+                    nix_compat::run_flake_prefetch_inputs(
+                        &flake_ref,
+                        store_override,
+                        &to_pairs(&cli_options),
+                        &to_pairs(&cli_override_inputs),
+                        show_trace,
+                    )
+                }
+                FlakeCommands::Clone { flake_ref, dest } => nix_compat::run_flake_clone(
+                    &flake_ref,
+                    &dest,
+                    store_override,
+                    &to_pairs(&cli_options),
+                    &to_pairs(&cli_override_inputs),
+                    show_trace,
+                ),
                 FlakeCommands::Check {
                     flake_ref,
                     no_build,
@@ -5083,17 +5842,8 @@ fn main() -> ExitCode {
             }
         }
 
-        Commands::FixHash {
-            target,
-            file,
-            expr,
-            patch_path,
-            dry_run,
-            max_rounds,
-            json,
-            include,
-        } => fix_hash::run_fix_hash(
-            &fix_hash::FixHashArgs {
+        Commands::FixHash(fh) => {
+            let FixHashCliArgs {
                 target,
                 file,
                 expr,
@@ -5102,28 +5852,41 @@ fn main() -> ExitCode {
                 max_rounds,
                 json,
                 include,
-            },
-            store_override,
-            &cli_options,
-            &cli_override_inputs,
-            &nix_args,
-            &nix_argstrs,
-            show_trace,
-            apply_cli_overrides,
-            apply_includes,
-            eval_build_target,
-            apply_cli_func_args,
-            extract_drv_paths,
-            cache_db_path,
-        ),
+            } = *fh;
+            fix_hash::run_fix_hash(
+                &fix_hash::FixHashArgs {
+                    target,
+                    file,
+                    expr,
+                    patch_path,
+                    dry_run,
+                    max_rounds,
+                    json,
+                    include,
+                },
+                store_override,
+                &cli_options,
+                &cli_override_inputs,
+                &nix_args,
+                &nix_argstrs,
+                show_trace,
+                apply_cli_overrides,
+                apply_includes,
+                eval_build_target,
+                apply_cli_func_args,
+                extract_drv_paths,
+                cache_db_path,
+            )
+        }
 
-        Commands::Sbom {
-            target,
-            expr,
-            format,
-            output,
-            include,
-        } => {
+        Commands::Sbom(sb) => {
+            let SbomCliArgs {
+                target,
+                expr,
+                format,
+                output,
+                include,
+            } = *sb;
             let parsed_fmt = match sbom::infer_sbom_format(format.as_deref(), output.as_deref()) {
                 Ok(f) => f,
                 Err(e) => {
@@ -5156,14 +5919,15 @@ fn main() -> ExitCode {
             code
         }
 
-        Commands::Audit {
-            target,
-            expr,
-            offline,
-            fail_on,
-            json,
-            include,
-        } => {
+        Commands::Audit(au) => {
+            let AuditCliArgs {
+                target,
+                expr,
+                fail_on,
+                json,
+                include,
+            } = *au;
+            let offline = cli_offline;
             let threshold = match fail_on.as_deref() {
                 Some(s) => match sbom::Severity::parse(s) {
                     Ok(sev) => Some(sev),
@@ -5231,6 +5995,98 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+/// Build a context-qualified L2 eval cache key so two evaluations in different working directories
+/// or with different `--override-input`, `--impure`, `-I`, `--arg`/`--argstr`, `--option`, `--apply`,
+/// or `NIX_PATH` never collide in the shared L2 cache (`tla/EvalCache.tla`: `NoCrossContextCacheHit`).
+#[allow(clippy::too_many_arguments)]
+fn build_eval_l2_key(
+    cwd: &Path,
+    target: Option<&str>,
+    expr: Option<&str>,
+    apply: Option<&str>,
+    impure: bool,
+    include: &[String],
+    cli_options: &[String],
+    cli_override_inputs: &[String],
+    nix_args: &[String],
+    nix_argstrs: &[String],
+    strict: bool,
+    json: bool,
+    raw: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let canon_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let mut key_str = format!("cwd:{}|", canon_cwd.display());
+    if let Some(e) = expr {
+        key_str.push_str("expr:");
+        key_str.push_str(e);
+    } else if let Some(t) = target {
+        if parse_installable(t).is_some() {
+            key_str.push_str("flake:");
+            key_str.push_str(t);
+        } else {
+            let p = PathBuf::from(t);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                canon_cwd.join(p)
+            };
+            let canon = resolved.canonicalize().unwrap_or(resolved);
+            let _ = write!(key_str, "file:{}", canon.display());
+        }
+    } else {
+        let resolved = canon_cwd.join("default.nix");
+        let canon = resolved.canonicalize().unwrap_or(resolved);
+        let _ = write!(key_str, "file:{}", canon.display());
+    }
+    if let Some(ap) = apply {
+        key_str.push_str("|apply=");
+        key_str.push_str(ap);
+    }
+    if impure {
+        key_str.push_str("|impure=1");
+    }
+    if !include.is_empty() {
+        key_str.push_str("|I=");
+        key_str.push_str(&include.join(":"));
+    }
+    if !cli_options.is_empty() {
+        let mut pairs = to_pairs(cli_options);
+        pairs.sort_unstable();
+        key_str.push_str("|opt=");
+        for (k, v) in pairs {
+            let _ = write!(key_str, "{k}={v};");
+        }
+    }
+    if !cli_override_inputs.is_empty() {
+        let mut pairs = to_pairs(cli_override_inputs);
+        pairs.sort_unstable();
+        key_str.push_str("|ov=");
+        for (k, v) in pairs {
+            let _ = write!(key_str, "{k}={v};");
+        }
+    }
+    if !nix_args.is_empty() {
+        key_str.push_str("|arg=");
+        for (k, v) in to_pairs(nix_args) {
+            let _ = write!(key_str, "{k}={v};");
+        }
+    }
+    if !nix_argstrs.is_empty() {
+        key_str.push_str("|argstr=");
+        for (k, v) in to_pairs(nix_argstrs) {
+            let _ = write!(key_str, "{k}={v};");
+        }
+    }
+    if let Ok(np) = std::env::var("NIX_PATH")
+        && !np.is_empty()
+    {
+        key_str.push_str("|NIX_PATH=");
+        key_str.push_str(&np);
+    }
+    EvalCache::make_key(&key_str, strict, json, raw)
 }
 
 #[cfg(test)]
@@ -5473,10 +6329,11 @@ mod tests {
 
         let cli = Cli::try_parse_from(["jix", "store", "roots", "--json"]).unwrap();
         match cli.command {
-            Commands::Store {
-                action: StoreCommands::Roots { json },
-            } => assert!(json),
-            _ => panic!("expected Store Roots"),
+            Commands::Store { action } => match *action {
+                StoreCommands::Roots { json } => assert!(json),
+                _ => panic!("expected Store Roots"),
+            },
+            _ => panic!("expected Store"),
         }
 
         let cli = Cli::try_parse_from(["jix", "edit", "nixpkgs#hello", "--print"]).unwrap();
@@ -5498,9 +6355,9 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Commands::Build { targets, .. } => {
+            Commands::Build(b) => {
                 assert_eq!(
-                    targets,
+                    b.targets,
                     vec![
                         ".#strata.wsl",
                         ".#strata",
@@ -5598,17 +6455,17 @@ mod tests {
         // `jix build --dev`, `jix build -f . buildInputs`, `jix push --dev`, `jix push ./result ./result-1`
         let b_dev = Cli::try_parse_from(["jix", "build", "--dev", "-o", "result-dev"]).unwrap();
         match b_dev.command {
-            Commands::Build { dev, out_link, .. } => {
-                assert!(dev);
-                assert_eq!(out_link, PathBuf::from("result-dev"));
+            Commands::Build(b) => {
+                assert!(b.dev);
+                assert_eq!(b.out_link, PathBuf::from("result-dev"));
             }
             _ => panic!("expected Build --dev"),
         }
         let b_file = Cli::try_parse_from(["jix", "build", "-f", ".", "buildInputs"]).unwrap();
         match b_file.command {
-            Commands::Build { file, targets, .. } => {
-                assert_eq!(file.as_deref(), Some(Path::new(".")));
-                assert_eq!(targets, vec!["buildInputs"]);
+            Commands::Build(b) => {
+                assert_eq!(b.file.as_deref(), Some(Path::new(".")));
+                assert_eq!(b.targets, vec!["buildInputs"]);
             }
             _ => panic!("expected Build -f"),
         }
@@ -5642,7 +6499,7 @@ mod tests {
             ".#packages.x86_64-linux",
         ])
         .unwrap();
-        assert!(e_apply.no_write_lock_file);
+        assert!(e_apply.global.no_write_lock_file);
         match e_apply.command {
             Commands::Eval(ev) => {
                 assert!(ev.json);
@@ -5662,19 +6519,13 @@ mod tests {
             ".#b",
         ])
         .unwrap();
-        assert!(b_flags.no_write_lock_file);
+        assert!(b_flags.global.no_write_lock_file);
         match b_flags.command {
-            Commands::Build {
-                keep_going,
-                dry_run,
-                print_build_logs,
-                targets,
-                ..
-            } => {
-                assert!(keep_going);
-                assert!(dry_run);
-                assert!(print_build_logs);
-                assert_eq!(targets, vec![".#a", ".#b"]);
+            Commands::Build(b) => {
+                assert!(b.keep_going);
+                assert!(b.dry_run);
+                assert!(b.print_build_logs);
+                assert_eq!(b.targets, vec![".#a", ".#b"]);
             }
             _ => panic!("expected Build compat flags"),
         }
@@ -5726,16 +6577,16 @@ mod tests {
         // `jix flake lock --dry-run --native`
         let cli = Cli::try_parse_from(["jix", "flake", "lock", "--dry-run", "--native"]).unwrap();
         match cli.command {
-            Commands::Flake {
-                action:
-                    FlakeCommands::Lock {
-                        dry_run, native, ..
-                    },
-            } => {
-                assert!(dry_run);
-                assert!(native);
-            }
-            _ => panic!("expected Flake Lock"),
+            Commands::Flake { action } => match *action {
+                FlakeCommands::Lock {
+                    dry_run, native, ..
+                } => {
+                    assert!(dry_run);
+                    assert!(native);
+                }
+                _ => panic!("expected Flake Lock"),
+            },
+            _ => panic!("expected Flake"),
         }
 
         // `jix flake update nixpkgs home-manager --dry-run --why-changed`
@@ -5750,20 +6601,20 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Commands::Flake {
-                action:
-                    FlakeCommands::Update {
-                        inputs,
-                        dry_run,
-                        why_changed,
-                        ..
-                    },
-            } => {
-                assert_eq!(inputs, vec!["nixpkgs", "home-manager"]);
-                assert!(dry_run);
-                assert!(why_changed);
-            }
-            _ => panic!("expected Flake Update"),
+            Commands::Flake { action } => match *action {
+                FlakeCommands::Update {
+                    inputs,
+                    dry_run,
+                    why_changed,
+                    ..
+                } => {
+                    assert_eq!(inputs, vec!["nixpkgs", "home-manager"]);
+                    assert!(dry_run);
+                    assert!(why_changed);
+                }
+                _ => panic!("expected Flake Update"),
+            },
+            _ => panic!("expected Flake"),
         }
 
         // `jix deploy web1 web2 --host-map web1=ops@10.0.0.1 --rollback-on-fail --health-cmd "true" --dry-run`
@@ -5848,6 +6699,79 @@ mod tests {
             _ => panic!("expected Generations Rollback"),
         }
 
+        // `jix profile` (`list`, `add` / `install`, `remove`, `upgrade`, `history`, `diff-closures`, `rollback`, `wipe-history`)
+        let cli = Cli::try_parse_from([
+            "jix",
+            "profile",
+            "list",
+            "--profile",
+            "/tmp/my-prof",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Profile(p) => {
+                assert_eq!(p.profile.as_deref(), Some(Path::new("/tmp/my-prof")));
+                assert!(matches!(
+                    p.action,
+                    profile::ProfileCommands::List { json: true }
+                ));
+            }
+            _ => panic!("expected Profile List"),
+        }
+        let cli = Cli::try_parse_from([
+            "jix",
+            "profile",
+            "install",
+            "--priority",
+            "4",
+            "nixpkgs#hello",
+            ".#tool^bin,man",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Profile(p) => match p.action {
+                profile::ProfileCommands::Add {
+                    installables,
+                    priority,
+                    ..
+                } => {
+                    assert_eq!(priority, Some(4));
+                    assert_eq!(installables, vec!["nixpkgs#hello", ".#tool^bin,man"]);
+                }
+                _ => panic!("expected Profile Add"),
+            },
+            _ => panic!("expected Profile"),
+        }
+        let cli = Cli::try_parse_from(["jix", "profile", "remove", "--regex", "^foo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Profile(p) if matches!(p.action, profile::ProfileCommands::Remove { regex: true, .. })
+        ));
+        let cli = Cli::try_parse_from(["jix", "profile", "upgrade", "--all"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Profile(p) if matches!(p.action, profile::ProfileCommands::Upgrade { all: true, .. })
+        ));
+        let cli = Cli::try_parse_from(["jix", "profile", "rollback", "--to", "7"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Profile(p) if matches!(p.action, profile::ProfileCommands::Rollback { to: Some(7), .. })
+        ));
+        let cli = Cli::try_parse_from([
+            "jix",
+            "profile",
+            "wipe-history",
+            "--older-than",
+            "30d",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Profile(p) if matches!(p.action, profile::ProfileCommands::WipeHistory { dry_run: true, .. })
+        ));
+
         // `jix which rg --json`
         let cli = Cli::try_parse_from(["jix", "which", "rg", "--json", "--refresh", "-u"]).unwrap();
         match cli.command {
@@ -5907,7 +6831,7 @@ mod tests {
             "--impure",
         ])
         .unwrap();
-        assert!(cli.impure);
+        assert!(cli.global.impure);
         match cli.command {
             Commands::PrintDevEnv(p) => {
                 assert_eq!(p.packages, vec!["jq", "curl"]);
@@ -5993,32 +6917,33 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Commands::Cache {
-                action:
-                    CacheCommands::Export {
-                        output,
-                        filter,
-                        json,
-                        ..
-                    },
-            } => {
-                assert_eq!(output, PathBuf::from("/tmp/l15.jixl15.gz"));
-                assert_eq!(filter.as_deref(), Some("nixpkgs"));
-                assert!(json);
-            }
-            _ => panic!("expected Cache Export"),
+            Commands::Cache { action } => match *action {
+                CacheCommands::Export {
+                    output,
+                    filter,
+                    json,
+                    ..
+                } => {
+                    assert_eq!(output, PathBuf::from("/tmp/l15.jixl15.gz"));
+                    assert_eq!(filter.as_deref(), Some("nixpkgs"));
+                    assert!(json);
+                }
+                _ => panic!("expected Cache Export"),
+            },
+            _ => panic!("expected Cache"),
         }
 
         // `jix cache gc --dry-run --json`
         let cli = Cli::try_parse_from(["jix", "cache", "gc", "--dry-run", "--json"]).unwrap();
         match cli.command {
-            Commands::Cache {
-                action: CacheCommands::Gc { dry_run, json },
-            } => {
-                assert!(dry_run);
-                assert!(json);
-            }
-            _ => panic!("expected Cache Gc"),
+            Commands::Cache { action } => match *action {
+                CacheCommands::Gc { dry_run, json } => {
+                    assert!(dry_run);
+                    assert!(json);
+                }
+                _ => panic!("expected Cache Gc"),
+            },
+            _ => panic!("expected Cache"),
         }
 
         // `jix flake check --no-build --checks-only --all-systems --json -j 4`
@@ -6035,24 +6960,24 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Commands::Flake {
-                action:
-                    FlakeCommands::Check {
-                        no_build,
-                        checks_only,
-                        all_systems,
-                        json,
-                        jobs,
-                        ..
-                    },
-            } => {
-                assert!(no_build);
-                assert!(checks_only);
-                assert!(all_systems);
-                assert!(json);
-                assert_eq!(jobs, Some(4));
-            }
-            _ => panic!("expected Flake Check"),
+            Commands::Flake { action } => match *action {
+                FlakeCommands::Check {
+                    no_build,
+                    checks_only,
+                    all_systems,
+                    json,
+                    jobs,
+                    ..
+                } => {
+                    assert!(no_build);
+                    assert!(checks_only);
+                    assert!(all_systems);
+                    assert!(json);
+                    assert_eq!(jobs, Some(4));
+                }
+                _ => panic!("expected Flake Check"),
+            },
+            _ => panic!("expected Flake"),
         }
 
         // `jix flake archive . --to s3://my-bucket --dry-run --json --progress plain`
@@ -6070,24 +6995,24 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Commands::Flake {
-                action:
-                    FlakeCommands::Archive {
-                        flake_ref,
-                        to,
-                        dry_run,
-                        json,
-                        progress,
-                        ..
-                    },
-            } => {
-                assert_eq!(flake_ref, ".");
-                assert_eq!(to.as_deref(), Some("s3://my-bucket"));
-                assert!(dry_run);
-                assert!(json);
-                assert_eq!(progress, push::PushProgressMode::Plain);
-            }
-            _ => panic!("expected Flake Archive"),
+            Commands::Flake { action } => match *action {
+                FlakeCommands::Archive {
+                    flake_ref,
+                    to,
+                    dry_run,
+                    json,
+                    progress,
+                    ..
+                } => {
+                    assert_eq!(flake_ref, ".");
+                    assert_eq!(to.as_deref(), Some("s3://my-bucket"));
+                    assert!(dry_run);
+                    assert!(json);
+                    assert_eq!(progress, push::PushProgressMode::Plain);
+                }
+                _ => panic!("expected Flake Archive"),
+            },
+            _ => panic!("expected Flake"),
         }
     }
 
@@ -6106,41 +7031,137 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Commands::Flake {
-                action:
-                    FlakeCommands::Diff {
-                        base,
-                        target,
-                        only,
-                        why,
-                        json,
-                        ..
-                    },
-            } => {
-                assert_eq!(base, "main");
-                assert_eq!(target.as_deref(), Some("."));
-                assert_eq!(only.as_deref(), Some("packages,nixosConfigurations"));
-                assert!(why);
-                assert!(json);
-            }
-            _ => panic!("expected Flake Diff"),
+            Commands::Flake { action } => match *action {
+                FlakeCommands::Diff {
+                    base,
+                    target,
+                    only,
+                    why,
+                    json,
+                    ..
+                } => {
+                    assert_eq!(base, "main");
+                    assert_eq!(target.as_deref(), Some("."));
+                    assert_eq!(only.as_deref(), Some("packages,nixosConfigurations"));
+                    assert!(why);
+                    assert!(json);
+                }
+                _ => panic!("expected Flake Diff"),
+            },
+            _ => panic!("expected Flake"),
         }
 
         let cli = Cli::try_parse_from(["jix", "flake", "update", "-i", "--why-changed"]).unwrap();
         match cli.command {
-            Commands::Flake {
-                action:
-                    FlakeCommands::Update {
-                        interactive,
-                        why_changed,
-                        ..
-                    },
-            } => {
-                assert!(interactive);
-                assert!(why_changed);
-            }
-            _ => panic!("expected Flake Update -i"),
+            Commands::Flake { action } => match *action {
+                FlakeCommands::Update {
+                    interactive,
+                    why_changed,
+                    ..
+                } => {
+                    assert!(interactive);
+                    assert!(why_changed);
+                }
+                _ => panic!("expected Flake Update -i"),
+            },
+            _ => panic!("expected Flake"),
         }
+
+        // Full Nix CLI conformance subcommands & drop-in global flags
+        let cli = Cli::try_parse_from([
+            "jix",
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "--offline",
+            "--quiet",
+            "build",
+            "--json",
+            ".#default",
+        ])
+        .unwrap();
+        assert!(cli.global.offline);
+        assert!(cli.global.quiet);
+        assert!(matches!(cli.command, Commands::Build(b) if b.json));
+
+        let b_check = Cli::try_parse_from(["jix", "build", "--rebuild", "--stdin"]).unwrap();
+        assert!(matches!(b_check.command, Commands::Build(b) if b.rebuild && b.stdin));
+
+        let b_check_alias = Cli::try_parse_from(["jix", "build", "--check", ".#a"]).unwrap();
+        assert!(matches!(b_check_alias.command, Commands::Build(b) if b.rebuild));
+
+        assert!(
+            Cli::try_parse_from([
+                "jix",
+                "store",
+                "verify",
+                "-r",
+                "--sigs-needed",
+                "1",
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "jix",
+                "flake",
+                "show",
+                "--all-systems",
+                "--legacy",
+                "--json"
+            ])
+            .is_ok()
+        );
+
+        assert!(Cli::try_parse_from(["jix", "fmt", "--check", "."]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "jix",
+                "path-info",
+                "-rSh",
+                "--json",
+                "--json-format",
+                "2",
+                ".#a"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["jix", "hash", "path", "--type", "sha256", "--sri", "."]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "jix",
+                "hash",
+                "convert",
+                "--to",
+                "nix32",
+                "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["jix", "derivation", "show", "-r", ".#default"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "jix",
+                "copy",
+                "--to",
+                "file:///tmp/cache",
+                "--dry-run",
+                ".#default"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["jix", "key", "generate-secret", "--key-name", "test-1"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["jix", "nar", "pack", "."]).is_ok());
+        assert!(Cli::try_parse_from(["jix", "config", "show", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["jix", "registry", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["jix", "flake", "info", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["jix", "flake", "init", "-t", "templates#default"]).is_ok());
+        assert!(Cli::try_parse_from(["jix", "store", "add-file", "flake.nix"]).is_ok());
+        assert!(Cli::try_parse_from(["jix", "store", "optimise"]).is_ok());
 
         let cli = Cli::try_parse_from([
             "jix",
@@ -6260,5 +7281,88 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("no output 'nonexistent'"), "got: {err}");
+    }
+
+    #[test]
+    fn eval_l2_key_isolates_cwd_overrides_and_flags() {
+        let base = build_eval_l2_key(
+            Path::new("/tmp/repo-a"),
+            Some(".#default"),
+            None,
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            false,
+            true,
+            false,
+        );
+        let diff_cwd = build_eval_l2_key(
+            Path::new("/tmp/repo-b"),
+            Some(".#default"),
+            None,
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            false,
+            true,
+            false,
+        );
+        let diff_ov = build_eval_l2_key(
+            Path::new("/tmp/repo-a"),
+            Some(".#default"),
+            None,
+            None,
+            false,
+            &[],
+            &[],
+            &["nixpkgs".to_owned(), "path:/tmp/np".to_owned()],
+            &[],
+            &[],
+            false,
+            true,
+            false,
+        );
+        let diff_impure = build_eval_l2_key(
+            Path::new("/tmp/repo-a"),
+            Some(".#default"),
+            None,
+            None,
+            true,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            false,
+            true,
+            false,
+        );
+        let diff_arg = build_eval_l2_key(
+            Path::new("/tmp/repo-a"),
+            Some(".#default"),
+            None,
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &["x".to_owned(), "1".to_owned()],
+            &[],
+            false,
+            true,
+            false,
+        );
+        assert_ne!(base, diff_cwd, "different cwd must not collide");
+        assert_ne!(base, diff_ov, "different --override-input must not collide");
+        assert_ne!(base, diff_impure, "--impure must not collide with pure");
+        assert_ne!(base, diff_arg, "--arg must not collide");
     }
 }

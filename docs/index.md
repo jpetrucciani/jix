@@ -41,8 +41,8 @@ features:
     link: /flakes-and-ci
     linkText: CI & caching guide
   - icon: 🧹
-    title: System, Store & GC TUI
-    details: NixOS & nix-darwin rebuilds with --plan, multi-host deploy, nvd-style diff-closures, interactive ncdu-style jix gc --tui (with unlink-only, search, and project grouping) and jix size --tui.
+    title: System, Profiles, Fleet & Store TUI
+    details: Full nix profile & CLI conformance (fmt, path-info, hash, store verify, copy, nar, registry), Colmena-compatible jix fleet, NixOS & nix-darwin rebuilds with --plan, diff-closures --tui, ncdu-style jix gc --tui, and jix size --tui.
     link: /system-and-store
     linkText: System & store tools
   - icon: 🔍
@@ -69,9 +69,13 @@ nix profile install github:jpetrucciani/jix
 ```bash
 jix eval --raw .#packages.x86_64-linux.default.outPath
 jix build .#pkgA .#pkgB --keep-going -L
+jix profile add nixpkgs#ripgrep && jix profile upgrade --all
+jix fmt --check .
+jix store verify -r /run/current-system
 jix push --progress=auto -j 8 --to s3://my-bucket .#default
 jix flake check --no-build -j 8 .
 jix flake archive --to s3://my-bucket .
+jix fleet apply -f ./hive.nix --on avalon
 jix why-changed .#pkgA .#pkgB
 jix gc --tui
 jix rebuild switch --flake .#voyager --plan

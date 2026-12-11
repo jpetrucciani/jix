@@ -169,10 +169,22 @@ pub fn split_attr_path(path: &str) -> Vec<String> {
 pub struct FlakeSourceInfo {
     pub path: PathBuf,
     pub original_ref: String,
+    pub locked_url: Option<String>,
     pub rev: Option<String>,
     pub dirty_rev: Option<String>,
     pub nar_hash: Option<String>,
     pub last_modified: i64,
+}
+
+/// Result of evaluating a flake installable with full Nix-compatible provenance metadata
+/// (`original_url`, `locked_url`, and resolved `attr_path`) for `jix profile` manifests.
+#[derive(Clone, Debug)]
+pub struct ResolvedInstallable {
+    pub value: Value,
+    pub source_info: FlakeSourceInfo,
+    pub resolved_attr_path: String,
+    pub original_url: String,
+    pub locked_url: String,
 }
 
 /// Summary metadata returned by `jix flake metadata`.
@@ -477,6 +489,15 @@ fn fetch_and_unpack_archive_to_virtual_store(
         }
     }
 
+    if vm.config.offline {
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("cannot download '{url}' in --offline mode (not present in local cache)"),
+            source_id,
+            span,
+        ));
+    }
+
     let seq = NIXLESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = sources_dir.join(format!(".tmp-{}-{seq}", std::process::id()));
     let extract_dir = tmp_dir.join("extract");
@@ -600,6 +621,14 @@ fn fetch_git_to_virtual_store(
     span: Span,
     source_id: SourceId,
 ) -> Result<(String, String), EvalError> {
+    if vm.config.offline {
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("cannot fetch git repository '{url}' ({rev}) in --offline mode"),
+            source_id,
+            span,
+        ));
+    }
     let sources_dir = vm.config.flake_sources_dir();
     std::fs::create_dir_all(&sources_dir).map_err(|e| {
         EvalError::runtime(
@@ -818,6 +847,15 @@ pub(crate) fn fetch_url_nixless(
         }
     }
 
+    if vm.config.offline {
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("cannot download '{url}' in --offline mode (not present in local cache)"),
+            source_id,
+            span,
+        ));
+    }
+
     let t0 = std::time::Instant::now();
     let seq = NIXLESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_file = sources_dir.join(format!(".tmp-url-{}-{seq}", std::process::id()));
@@ -924,9 +962,11 @@ impl LockedSpec {
 
         // Tier 0: native `/nix/store/<hash>-source` (unless `JIX_NO_NIX=1` forces Nix-less mode).
         if !no_nix_mode() && logical_base.exists() && logical_path.exists() {
+            let locked_url = self.to_locked_flake_url();
             return Some(FlakeSourceInfo {
                 path: logical_path,
                 original_ref: self.to_flake_url().unwrap_or_default(),
+                locked_url,
                 rev: self.rev.clone(),
                 dirty_rev: None,
                 nar_hash,
@@ -943,9 +983,11 @@ impl LockedSpec {
         };
         if cached_host.exists() && host_check.exists() {
             vm.mount_virtual_store_path(store_path, cached_host, Some(hex));
+            let locked_url = self.to_locked_flake_url();
             return Some(FlakeSourceInfo {
                 path: logical_path,
                 original_ref: self.to_flake_url().unwrap_or_default(),
+                locked_url,
                 rev: self.rev.clone(),
                 dirty_rev: None,
                 nar_hash,
@@ -1124,11 +1166,22 @@ impl LockedSpec {
         Ok(Some(FlakeSourceInfo {
             path: logical_path,
             original_ref: self.to_flake_url().unwrap_or_default(),
+            locked_url: self.to_locked_flake_url(),
             rev: self.rev.clone(),
             dirty_rev: None,
             nar_hash: self.nar_hash.clone(),
             last_modified: self.last_modified.unwrap_or(0),
         }))
+    }
+
+    fn to_locked_flake_url(&self) -> Option<String> {
+        let mut base = self.to_flake_url()?;
+        if let Some(ref nh) = self.nar_hash {
+            let encoded = nh.replace('+', "%2B").replace('=', "%3D");
+            let sep = if base.contains('?') { '&' } else { '?' };
+            base.push_str(&format!("{sep}narHash={encoded}"));
+        }
+        Some(base)
     }
 
     fn to_flake_url(&self) -> Option<String> {
@@ -1275,15 +1328,18 @@ pub fn resolve_flake_source(
     }
 
     // 2. Default `nixpkgs` resolution via `NIX_PATH`'s `nixpkgs=` entry (only when no `/<ref>` override)!
-    if base_ref == "nixpkgs"
+    let reg_candidate = base_ref.strip_prefix("flake:").unwrap_or(base_ref);
+    if reg_candidate == "nixpkgs"
         && query_opt.is_none()
         && !no_nix_mode()
         && let Some(np) = vm.default_nixpkgs_path()
         && np.exists()
     {
+        let locked_url = Some(format!("path:{}", np.display()));
         return Ok(FlakeSourceInfo {
             path: np,
             original_ref: raw_ref.to_owned(),
+            locked_url,
             rev: None,
             dirty_rev: None,
             nar_hash: None,
@@ -1293,11 +1349,11 @@ pub fn resolve_flake_source(
 
     // 3. Flake registries (`~/.config/nix/registry.json`, `/etc/nix/registry.json`,
     //    `~/.cache/nix/flake-registry.json`, and well-known global defaults), preserving `/<ref>`
-    //    and `?query` overrides!
-    if !base_ref.contains(':') {
-        let (reg_id, sub_ref) = match base_ref.split_once('/') {
+    //    and `?query` overrides! Supports both indirect `nixpkgs` and explicit `flake:nixpkgs`.
+    if !reg_candidate.contains(':') {
+        let (reg_id, sub_ref) = match reg_candidate.split_once('/') {
             Some((id, r)) if !r.is_empty() => (id, Some(r)),
-            _ => (base_ref, None),
+            _ => (reg_candidate, None),
         };
         if let Some(resolved) = lookup_registry_target(reg_id, sub_ref, query_opt) {
             return resolve_flake_source(vm, &resolved, span, source_id);
@@ -1422,9 +1478,19 @@ fn resolve_local_dir(
         } else {
             (None, None, dir_flake_mtime(&canon))
         };
+    let locked_url = if !is_explicit_path && (rev.is_some() || dirty_rev.is_some()) {
+        if let Some(ref r) = rev {
+            Some(format!("git+file://{}?rev={r}", canon.display()))
+        } else {
+            Some(format!("git+file://{}", canon.display()))
+        }
+    } else {
+        Some(format!("path:{}", canon.display()))
+    };
     Ok(FlakeSourceInfo {
         path: canon,
         original_ref: original_ref.to_owned(),
+        locked_url,
         rev,
         dirty_rev,
         nar_hash: None,
@@ -1556,6 +1622,9 @@ pub fn lookup_registry_target(
     let builtin_to = match id {
         "nixpkgs" => Some(("NixOS", "nixpkgs", None)),
         "nixpkgs-darwin" => Some(("NixOS", "nixpkgs", Some("nixpkgs-25.05-darwin"))),
+        "templates" => Some(("NixOS", "templates", None)),
+        "bundlers" => Some(("NixOS", "bundlers", None)),
+        "nix" => Some(("NixOS", "nix", None)),
         "flake-utils" => Some(("numtide", "flake-utils", None)),
         "home-manager" => Some(("nix-community", "home-manager", None)),
         "flake-compat" => Some(("edolstra", "flake-compat", None)),
@@ -1592,6 +1661,8 @@ struct PrefetchOutput {
 struct CachedPrefetchEntry {
     url: String,
     store_path: String,
+    #[serde(default)]
+    locked_url: Option<String>,
     rev: Option<String>,
     nar_hash: Option<String>,
     last_modified: i64,
@@ -1685,6 +1756,7 @@ fn try_load_cached_prefetch(vm: &Vm, url: &str) -> Option<FlakeSourceInfo> {
     let info = FlakeSourceInfo {
         path: store_path,
         original_ref: url.to_owned(),
+        locked_url: entry.locked_url.or_else(|| Some(url.to_owned())),
         rev: entry.rev,
         dirty_rev: None,
         nar_hash: entry.nar_hash,
@@ -1714,6 +1786,7 @@ fn store_cached_prefetch(vm: &Vm, url: &str, info: &FlakeSourceInfo) {
     let entry = CachedPrefetchEntry {
         url: url.to_owned(),
         store_path: info.path.to_string_lossy().into_owned(),
+        locked_url: info.locked_url.clone(),
         rev: info.rev.clone(),
         nar_hash: info.nar_hash.clone(),
         last_modified: info.last_modified,
@@ -1733,28 +1806,43 @@ fn prefetch_flake_url(
     span: Span,
     source_id: SourceId,
 ) -> Result<FlakeSourceInfo, EvalError> {
-    if let Some(cached) = try_load_cached_prefetch(vm, url) {
+    if !vm.config.refresh
+        && let Some(cached) = try_load_cached_prefetch(vm, url)
+    {
         return Ok(cached);
     }
 
-    let out = Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command flakes",
-            "flake",
-            "prefetch",
-            "--json",
-            url,
-        ])
-        .output()
-        .map_err(|e| {
-            EvalError::runtime(
-                RuntimeErrorKind::IoError,
-                format!("failed to invoke `nix flake prefetch` for '{url}': {e}"),
-                source_id,
-                span,
-            )
-        })?;
+    if vm.config.offline {
+        return Err(EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!(
+                "cannot fetch remote flake '{url}' in --offline mode (not present in local store or prefetch cache)"
+            ),
+            source_id,
+            span,
+        ));
+    }
+
+    let mut cmd = Command::new("nix");
+    cmd.args([
+        "--extra-experimental-features",
+        "nix-command flakes",
+        "flake",
+        "prefetch",
+        "--json",
+    ]);
+    if vm.config.refresh {
+        cmd.arg("--refresh");
+    }
+    cmd.arg(url);
+    let out = cmd.output().map_err(|e| {
+        EvalError::runtime(
+            RuntimeErrorKind::IoError,
+            format!("failed to invoke `nix flake prefetch` for '{url}': {e}"),
+            source_id,
+            span,
+        )
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(EvalError::runtime(
@@ -1780,10 +1868,22 @@ fn prefetch_flake_url(
         .unwrap_or(0);
     let nar_hash = parsed
         .hash
-        .or_else(|| parsed.locked.and_then(|l| l.nar_hash));
+        .or_else(|| parsed.locked.as_ref().and_then(|l| l.nar_hash.clone()));
+    let locked_url = parsed
+        .locked
+        .as_ref()
+        .and_then(|l| {
+            let mut l_clone = l.clone();
+            if l_clone.nar_hash.is_none() {
+                l_clone.nar_hash = nar_hash.clone();
+            }
+            l_clone.to_locked_flake_url()
+        })
+        .or_else(|| Some(url.to_owned()));
     let info = FlakeSourceInfo {
         path: PathBuf::from(parsed.store_path),
         original_ref: url.to_owned(),
+        locked_url,
         rev,
         dirty_rev: None,
         nar_hash,
@@ -2613,28 +2713,101 @@ fn select_attr_segments(
     Ok(Some(cur))
 }
 
-/// Evaluate a flake installable (`nixpkgs#hello.outPath`, `.#devShells...`) using standard
-/// `nix eval` resolution order:
-/// 1. Direct attribute path on flake outputs (e.g. `nixpkgs#lib.version`).
-/// 2. `packages.<system>.<attr>`
-/// 3. `legacyPackages.<system>.<attr>`
-pub fn eval_installable(
+/// Format attribute path segments as a canonical Nix dotted attribute path,
+/// quoting any segment that isn't a bare Nix identifier.
+fn format_attr_path_segments(segments: &[String]) -> String {
+    segments
+        .iter()
+        .map(|seg| {
+            let valid_ident = !seg.is_empty()
+                && seg
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'' | b'-'));
+            if valid_ident {
+                seg.clone()
+            } else {
+                let escaped = seg.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Normalize a user-supplied flake ref into upstream Nix's canonical `originalUrl` format
+/// for `manifest.json` (e.g. `nixpkgs` -> `flake:nixpkgs`, `.` -> `git+file:///...` or `path:/...`).
+fn normalize_original_flake_url(raw_ref: &str, info: &FlakeSourceInfo) -> String {
+    let trimmed = raw_ref.trim();
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('/')
+    {
+        if info.rev.is_some() || info.dirty_rev.is_some() {
+            return format!("git+file://{}", info.path.display());
+        }
+        return format!("path:{}", info.path.display());
+    }
+    if !trimmed.contains(':') {
+        return format!("flake:{trimmed}");
+    }
+    trimmed.to_owned()
+}
+
+/// Evaluate a flake installable (`nixpkgs#hello`, `.#default`, `flake:j#gh`) and return both the
+/// evaluated value and full Nix-compatible provenance metadata (`originalUrl`, locked `url`, and
+/// resolved `attrPath` such as `packages.x86_64-linux.hello` or `legacyPackages.x86_64-linux.gh`).
+pub fn eval_installable_resolved(
     vm: &mut Vm,
     inst: &Installable,
     prefer_packages: bool,
-) -> Result<Value, EvalError> {
+) -> Result<ResolvedInstallable, EvalError> {
     let span = Span::default();
-    let flake_val = eval_flake(vm, &inst.flake_ref, span, 0)?;
+    let info = resolve_flake_source(vm, &inst.flake_ref, span, 0)?;
+    let flake_val = eval_flake_dir_with_inputs(vm, &info, None, span, 0)?;
     let system = detect_current_system();
+
+    let original_url = normalize_original_flake_url(&inst.flake_ref, &info);
+    let locked_url = info
+        .locked_url
+        .clone()
+        .unwrap_or_else(|| format!("path:{}", info.path.display()));
 
     let Some(ref raw_attr) = inst.attr_path else {
         if prefer_packages {
-            let def_path = vec!["packages".to_owned(), system, "default".to_owned()];
+            let def_path = vec!["packages".to_owned(), system.clone(), "default".to_owned()];
             if let Some(v) = select_attr_segments(vm, flake_val, &def_path)? {
-                return Ok(v);
+                return Ok(ResolvedInstallable {
+                    value: v,
+                    source_info: info,
+                    resolved_attr_path: format_attr_path_segments(&def_path),
+                    original_url,
+                    locked_url,
+                });
+            }
+            let legacy_def = vec!["defaultPackage".to_owned(), system];
+            if let Some(v) = select_attr_segments(vm, flake_val, &legacy_def)? {
+                return Ok(ResolvedInstallable {
+                    value: v,
+                    source_info: info,
+                    resolved_attr_path: format_attr_path_segments(&legacy_def),
+                    original_url,
+                    locked_url,
+                });
             }
         }
-        return Ok(flake_val);
+        return Ok(ResolvedInstallable {
+            value: flake_val,
+            source_info: info,
+            resolved_attr_path: String::new(),
+            original_url,
+            locked_url,
+        });
     };
 
     let segs = split_attr_path(raw_attr);
@@ -2659,7 +2832,13 @@ pub fn eval_installable(
 
     for cand in &candidates {
         if let Some(v) = select_attr_segments(vm, flake_val, cand)? {
-            return Ok(v);
+            return Ok(ResolvedInstallable {
+                value: v,
+                source_info: info,
+                resolved_attr_path: format_attr_path_segments(cand),
+                original_url,
+                locked_url,
+            });
         }
     }
 
@@ -2674,8 +2853,179 @@ pub fn eval_installable(
     ))
 }
 
-/// Produce a concise summary of a flake's outputs (`jix flake show`).
-pub fn format_flake_show(vm: &mut Vm, flake_ref: &str) -> Result<String, EvalError> {
+/// Evaluate a flake installable (`nixpkgs#hello.outPath`, `.#devShells...`) using standard
+/// `nix eval` resolution order:
+/// 1. Direct attribute path on flake outputs (e.g. `nixpkgs#lib.version`).
+/// 2. `packages.<system>.<attr>`
+/// 3. `legacyPackages.<system>.<attr>`
+pub fn eval_installable(
+    vm: &mut Vm,
+    inst: &Installable,
+    prefer_packages: bool,
+) -> Result<Value, EvalError> {
+    eval_installable_resolved(vm, inst, prefer_packages).map(|r| r.value)
+}
+
+/// Structured output produced by [`format_flake_show_opts`].
+#[derive(Clone, Debug)]
+pub struct FlakeShowResult {
+    /// Human-readable Nix-style Unicode tree (`path:...`, `├──`, `└──`).
+    pub tree: String,
+    /// Structured JSON mirroring upstream `nix flake show --json`.
+    pub json: serde_json::Value,
+}
+
+fn try_eval_string_attr(vm: &mut Vm, aid: jix_value::AttrSetId, name: &str) -> Option<String> {
+    let sym = vm.interner.intern(name);
+    let raw = vm.heap.attrset_get(aid, sym)?;
+    let v = vm.force(raw).ok()?;
+    let (sid, _) = vm.heap.get_string(v)?;
+    Some(vm.interner.resolve(sid).to_owned())
+}
+
+fn describe_flake_leaf(vm: &mut Vm, category: &str, val: Value) -> (String, serde_json::Value) {
+    match vm.force(val) {
+        Err(e) => (
+            format!("<error: {e}>"),
+            serde_json::json!({ "type": "unknown", "error": e.to_string() }),
+        ),
+        Ok(v) => match category {
+            "packages" | "legacyPackages" | "checks" | "devShells" | "formatter" => {
+                if let Some(aid) = v.as_attrset() {
+                    let is_drv =
+                        try_eval_string_attr(vm, aid, "type").as_deref() == Some("derivation");
+                    let name = try_eval_string_attr(vm, aid, "name");
+                    let desc = if is_drv {
+                        let kind = match category {
+                            "devShells" => "development environment",
+                            "checks" => "derivation",
+                            _ => "package",
+                        };
+                        let json_type = match category {
+                            "devShells" => "derivation",
+                            "checks" => "derivation",
+                            _ => "derivation",
+                        };
+                        let label = match name.as_deref() {
+                            Some(n) => format!("{kind} '{n}'"),
+                            None => kind.to_owned(),
+                        };
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("type".to_owned(), serde_json::json!(json_type));
+                        if let Some(n) = name {
+                            obj.insert("name".to_owned(), serde_json::json!(n));
+                        }
+                        return (label, serde_json::Value::Object(obj));
+                    } else {
+                        let len = vm.heap.attrset_len(aid);
+                        (
+                            format!("attribute set ({len} attrs)"),
+                            serde_json::json!({ "type": "unknown" }),
+                        )
+                    };
+                    return desc;
+                }
+                (
+                    v.type_name().to_owned(),
+                    serde_json::json!({ "type": "unknown" }),
+                )
+            }
+            "apps" => {
+                if let Some(aid) = v.as_attrset()
+                    && try_eval_string_attr(vm, aid, "type").as_deref() == Some("app")
+                {
+                    let desc = try_eval_string_attr(vm, aid, "description");
+                    let label = match desc.as_deref() {
+                        Some(d) => format!("app: {d}"),
+                        None => "app".to_owned(),
+                    };
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("type".to_owned(), serde_json::json!("app"));
+                    if let Some(d) = desc {
+                        obj.insert("description".to_owned(), serde_json::json!(d));
+                    }
+                    return (label, serde_json::Value::Object(obj));
+                }
+                ("app".to_owned(), serde_json::json!({ "type": "app" }))
+            }
+            "nixosConfigurations" => (
+                "NixOS configuration".to_owned(),
+                serde_json::json!({ "type": "nixos-configuration" }),
+            ),
+            "darwinConfigurations" => (
+                "Darwin configuration".to_owned(),
+                serde_json::json!({ "type": "darwin-configuration" }),
+            ),
+            "homeConfigurations" => (
+                "Home Manager configuration".to_owned(),
+                serde_json::json!({ "type": "home-configuration" }),
+            ),
+            "nixosModules" => (
+                "NixOS module".to_owned(),
+                serde_json::json!({ "type": "nixos-module" }),
+            ),
+            "darwinModules" => (
+                "Darwin module".to_owned(),
+                serde_json::json!({ "type": "darwin-module" }),
+            ),
+            "homeModules" => (
+                "Home Manager module".to_owned(),
+                serde_json::json!({ "type": "home-module" }),
+            ),
+            "overlays" => (
+                "Nixpkgs overlay".to_owned(),
+                serde_json::json!({ "type": "nixpkgs-overlay" }),
+            ),
+            "templates" => {
+                let desc = v
+                    .as_attrset()
+                    .and_then(|aid| try_eval_string_attr(vm, aid, "description"));
+                let label = match desc.as_deref() {
+                    Some(d) => format!("template: {d}"),
+                    None => "template".to_owned(),
+                };
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".to_owned(), serde_json::json!("template"));
+                if let Some(d) = desc {
+                    obj.insert("description".to_owned(), serde_json::json!(d));
+                }
+                (label, serde_json::Value::Object(obj))
+            }
+            _ => match v.tag() {
+                ValueTag::AttrSet => {
+                    let sub = v.as_attrset().unwrap();
+                    (
+                        format!("attribute set ({} attrs)", vm.heap.attrset_len(sub)),
+                        serde_json::json!({ "type": "unknown" }),
+                    )
+                }
+                ValueTag::Closure | ValueTag::Builtin => (
+                    "function".to_owned(),
+                    serde_json::json!({ "type": "unknown" }),
+                ),
+                ValueTag::List => {
+                    let lid = v.as_list().unwrap();
+                    (
+                        format!("list ({} items)", vm.heap.list(lid).len()),
+                        serde_json::json!({ "type": "unknown" }),
+                    )
+                }
+                _ => (
+                    v.type_name().to_owned(),
+                    serde_json::json!({ "type": "unknown" }),
+                ),
+            },
+        },
+    }
+}
+
+/// Produce a detailed Nix-compatible tree + structured JSON of a flake's outputs (`jix flake show`).
+pub fn format_flake_show_opts(
+    vm: &mut Vm,
+    flake_ref: &str,
+    all_systems: bool,
+    legacy: bool,
+) -> Result<FlakeShowResult, EvalError> {
     let span = Span::default();
     let info = resolve_flake_source(vm, flake_ref, span, 0)?;
     let flake_val = eval_flake_dir_with_inputs(vm, &info, None, span, 0)?;
@@ -2684,39 +3034,206 @@ pub fn format_flake_show(vm: &mut Vm, flake_ref: &str) -> Result<String, EvalErr
     let out_val = vm.heap.attrset_get(aid, outputs_sym).unwrap_or(flake_val);
     let out_aid = vm.expect_attrset(out_val, span, 0)?;
 
+    let current_sys = detect_current_system();
+
     let mut keys: Vec<jix_arena::StringId> = vm.heap.attrset_keys(out_aid).to_vec();
     keys.sort_unstable_by(|&a, &b| vm.interner.resolve(a).cmp(vm.interner.resolve(b)));
 
     let mut lines = vec![format!("path:{}", info.path.display())];
+    let mut root_json = serde_json::Map::new();
+
     for (idx, key) in keys.iter().enumerate() {
         let kname = vm.interner.resolve(*key).to_owned();
-        let branch = if idx + 1 == keys.len() {
+        let is_last_top = idx + 1 == keys.len();
+        let branch = if is_last_top {
             "└──"
         } else {
             "├──"
         };
+        let child_prefix = if is_last_top { "    " } else { "│   " };
         let val = vm.heap.attrset_get(out_aid, *key).unwrap();
-        let kind_desc = match kname.as_str() {
-            "legacyPackages" => "omitted (use '--legacy' or evaluate specific attrs)".to_owned(),
-            _ => match vm.force(val) {
-                Ok(v) => match v.tag() {
-                    ValueTag::AttrSet => {
-                        let sub = v.as_attrset().unwrap();
-                        format!("attribute set ({} attrs)", vm.heap.attrset_len(sub))
+
+        match kname.as_str() {
+            "legacyPackages" if !legacy => {
+                lines.push(format!(
+                    "{branch} {kname}: omitted (use '--legacy' to show)"
+                ));
+                root_json.insert(kname, serde_json::json!({}));
+            }
+            "packages" | "devShells" | "checks" | "apps" | "legacyPackages" => {
+                let forced = match vm.force(val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        lines.push(format!("{branch} {kname}: <error: {e}>"));
+                        root_json.insert(kname, serde_json::json!({ "error": e.to_string() }));
+                        continue;
                     }
-                    ValueTag::Closure | ValueTag::Builtin => "function".to_owned(),
-                    ValueTag::List => {
-                        let lid = v.as_list().unwrap();
-                        format!("list ({} items)", vm.heap.list(lid).len())
+                };
+                let Some(sys_aid) = forced.as_attrset() else {
+                    lines.push(format!("{branch} {kname}: {}", forced.type_name()));
+                    root_json.insert(kname, serde_json::json!({ "type": "unknown" }));
+                    continue;
+                };
+                let mut sys_keys: Vec<jix_arena::StringId> = vm.heap.attrset_keys(sys_aid).to_vec();
+                sys_keys
+                    .sort_unstable_by(|&a, &b| vm.interner.resolve(a).cmp(vm.interner.resolve(b)));
+                lines.push(format!("{branch} {kname}"));
+                let mut sys_map = serde_json::Map::new();
+                for (s_idx, skey) in sys_keys.iter().enumerate() {
+                    let sname = vm.interner.resolve(*skey).to_owned();
+                    let is_last_sys = s_idx + 1 == sys_keys.len();
+                    let s_branch = if is_last_sys {
+                        "└──"
+                    } else {
+                        "├──"
+                    };
+                    let s_prefix = if is_last_sys { "    " } else { "│   " };
+                    if !all_systems && sname != current_sys {
+                        lines.push(format!(
+                            "{child_prefix}{s_branch} {sname}: omitted (use '--all-systems' to show)"
+                        ));
+                        sys_map.insert(sname, serde_json::json!({}));
+                        continue;
                     }
-                    _ => v.type_name().to_owned(),
-                },
-                Err(e) => format!("<error: {e}>"),
-            },
-        };
-        lines.push(format!("{branch} {kname}: {kind_desc}"));
+                    let sval = vm.heap.attrset_get(sys_aid, *skey).unwrap();
+                    let s_forced = match vm.force(sval) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            lines.push(format!("{child_prefix}{s_branch} {sname}: <error: {e}>"));
+                            sys_map.insert(sname, serde_json::json!({ "error": e.to_string() }));
+                            continue;
+                        }
+                    };
+                    let Some(pkg_aid) = s_forced.as_attrset() else {
+                        lines.push(format!(
+                            "{child_prefix}{s_branch} {sname}: {}",
+                            s_forced.type_name()
+                        ));
+                        sys_map.insert(sname, serde_json::json!({ "type": "unknown" }));
+                        continue;
+                    };
+                    let mut pkg_keys: Vec<jix_arena::StringId> =
+                        vm.heap.attrset_keys(pkg_aid).to_vec();
+                    pkg_keys.sort_unstable_by(|&a, &b| {
+                        vm.interner.resolve(a).cmp(vm.interner.resolve(b))
+                    });
+                    lines.push(format!("{child_prefix}{s_branch} {sname}"));
+                    let mut pkg_map = serde_json::Map::new();
+                    for (p_idx, pkey) in pkg_keys.iter().enumerate() {
+                        let pname = vm.interner.resolve(*pkey).to_owned();
+                        let p_branch = if p_idx + 1 == pkg_keys.len() {
+                            "└──"
+                        } else {
+                            "├──"
+                        };
+                        let pval = vm.heap.attrset_get(pkg_aid, *pkey).unwrap();
+                        let (desc, jval) = describe_flake_leaf(vm, &kname, pval);
+                        lines.push(format!(
+                            "{child_prefix}{s_prefix}{p_branch} {pname}: {desc}"
+                        ));
+                        pkg_map.insert(pname, jval);
+                    }
+                    sys_map.insert(sname, serde_json::Value::Object(pkg_map));
+                }
+                root_json.insert(kname, serde_json::Value::Object(sys_map));
+            }
+            "formatter" => {
+                let forced = match vm.force(val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        lines.push(format!("{branch} {kname}: <error: {e}>"));
+                        root_json.insert(kname, serde_json::json!({ "error": e.to_string() }));
+                        continue;
+                    }
+                };
+                let Some(sys_aid) = forced.as_attrset() else {
+                    lines.push(format!("{branch} {kname}: {}", forced.type_name()));
+                    root_json.insert(kname, serde_json::json!({ "type": "unknown" }));
+                    continue;
+                };
+                let mut sys_keys: Vec<jix_arena::StringId> = vm.heap.attrset_keys(sys_aid).to_vec();
+                sys_keys
+                    .sort_unstable_by(|&a, &b| vm.interner.resolve(a).cmp(vm.interner.resolve(b)));
+                lines.push(format!("{branch} {kname}"));
+                let mut sys_map = serde_json::Map::new();
+                for (s_idx, skey) in sys_keys.iter().enumerate() {
+                    let sname = vm.interner.resolve(*skey).to_owned();
+                    let s_branch = if s_idx + 1 == sys_keys.len() {
+                        "└──"
+                    } else {
+                        "├──"
+                    };
+                    if !all_systems && sname != current_sys {
+                        lines.push(format!(
+                            "{child_prefix}{s_branch} {sname}: omitted (use '--all-systems' to show)"
+                        ));
+                        sys_map.insert(sname, serde_json::json!({}));
+                        continue;
+                    }
+                    let sval = vm.heap.attrset_get(sys_aid, *skey).unwrap();
+                    let (desc, jval) = describe_flake_leaf(vm, "formatter", sval);
+                    lines.push(format!("{child_prefix}{s_branch} {sname}: {desc}"));
+                    sys_map.insert(sname, jval);
+                }
+                root_json.insert(kname, serde_json::Value::Object(sys_map));
+            }
+            "nixosConfigurations"
+            | "darwinConfigurations"
+            | "homeConfigurations"
+            | "nixosModules"
+            | "darwinModules"
+            | "homeModules"
+            | "overlays"
+            | "templates" => {
+                let forced = match vm.force(val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        lines.push(format!("{branch} {kname}: <error: {e}>"));
+                        root_json.insert(kname, serde_json::json!({ "error": e.to_string() }));
+                        continue;
+                    }
+                };
+                let Some(sub_aid) = forced.as_attrset() else {
+                    lines.push(format!("{branch} {kname}: {}", forced.type_name()));
+                    root_json.insert(kname, serde_json::json!({ "type": "unknown" }));
+                    continue;
+                };
+                let mut sub_keys: Vec<jix_arena::StringId> = vm.heap.attrset_keys(sub_aid).to_vec();
+                sub_keys
+                    .sort_unstable_by(|&a, &b| vm.interner.resolve(a).cmp(vm.interner.resolve(b)));
+                lines.push(format!("{branch} {kname}"));
+                let mut sub_map = serde_json::Map::new();
+                for (c_idx, ckey) in sub_keys.iter().enumerate() {
+                    let cname = vm.interner.resolve(*ckey).to_owned();
+                    let c_branch = if c_idx + 1 == sub_keys.len() {
+                        "└──"
+                    } else {
+                        "├──"
+                    };
+                    let cval = vm.heap.attrset_get(sub_aid, *ckey).unwrap();
+                    let (desc, jval) = describe_flake_leaf(vm, &kname, cval);
+                    lines.push(format!("{child_prefix}{c_branch} {cname}: {desc}"));
+                    sub_map.insert(cname, jval);
+                }
+                root_json.insert(kname, serde_json::Value::Object(sub_map));
+            }
+            _ => {
+                let (desc, jval) = describe_flake_leaf(vm, &kname, val);
+                lines.push(format!("{branch} {kname}: {desc}"));
+                root_json.insert(kname, jval);
+            }
+        }
     }
-    Ok(lines.join("\n"))
+
+    Ok(FlakeShowResult {
+        tree: lines.join("\n"),
+        json: serde_json::Value::Object(root_json),
+    })
+}
+
+/// Produce a concise summary of a flake's outputs (`jix flake show`).
+pub fn format_flake_show(vm: &mut Vm, flake_ref: &str) -> Result<String, EvalError> {
+    format_flake_show_opts(vm, flake_ref, false, false).map(|r| r.tree)
 }
 
 #[cfg(test)]
@@ -2988,6 +3505,135 @@ mod tests {
         assert!(path_info.rev.is_none());
         assert!(path_info.dirty_rev.is_none());
         assert!(path_info.last_modified > 1_500_000_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_flag_rejects_uncached_remote_flake_and_show_expands_tree() {
+        let mut vm = Vm::new();
+        vm.config.apply_option("offline", "true");
+        vm.config.apply_option("refresh", "true");
+        assert!(vm.config.offline);
+        assert!(vm.config.refresh);
+        assert!(vm.config.substituters.is_empty());
+
+        let src_id = vm.sources.add("<test>", None, String::new());
+        let err = resolve_flake_source(
+            &mut vm,
+            "https://example.invalid/definitely-uncached-flake-jix-test.tar.gz",
+            Span::new(0, 0),
+            src_id,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--offline"),
+            "expected --offline error, got: {err}"
+        );
+
+        // Create a tiny local flake and test `format_flake_show_opts`
+        let dir = std::env::temp_dir().join(format!(
+            "jix-flake-show-test-{}-{}",
+            std::process::id(),
+            NIXLESS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sys = detect_current_system();
+        let other_sys = if sys == "x86_64-linux" {
+            "aarch64-darwin"
+        } else {
+            "x86_64-linux"
+        };
+        let flake_nix = format!(
+            r#"{{
+  outputs = {{ self }}: {{
+    packages."{sys}".hello = derivation {{
+      name = "hello-1.0";
+      system = "{sys}";
+      builder = "/bin/sh";
+    }};
+    packages."{other_sys}".hello = derivation {{
+      name = "hello-1.0";
+      system = "{other_sys}";
+      builder = "/bin/sh";
+    }};
+    legacyPackages."{sys}".extra = derivation {{
+      name = "extra-2.0";
+      system = "{sys}";
+      builder = "/bin/sh";
+    }};
+    overlays.default = final: prev: {{}};
+    templates.starter = {{ path = ./.; description = "Starter template"; }};
+  }};
+}}"#
+        );
+        std::fs::write(dir.join("flake.nix"), flake_nix).unwrap();
+
+        let mut show_vm = Vm::new();
+        let res_default = format_flake_show_opts(
+            &mut show_vm,
+            &format!("path:{}", dir.display()),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            res_default.tree.contains("hello: package 'hello-1.0'"),
+            "tree:\n{}",
+            res_default.tree
+        );
+        assert!(
+            res_default.tree.contains(&format!(
+                "{other_sys}: omitted (use '--all-systems' to show)"
+            )),
+            "tree:\n{}",
+            res_default.tree
+        );
+        assert!(
+            res_default
+                .tree
+                .contains("legacyPackages: omitted (use '--legacy' to show)"),
+            "tree:\n{}",
+            res_default.tree
+        );
+        assert!(
+            res_default.tree.contains("default: Nixpkgs overlay"),
+            "tree:\n{}",
+            res_default.tree
+        );
+        assert!(
+            res_default
+                .tree
+                .contains("starter: template: Starter template"),
+            "tree:\n{}",
+            res_default.tree
+        );
+        assert_eq!(
+            res_default.json["packages"][&sys]["hello"]["name"],
+            "hello-1.0"
+        );
+        assert_eq!(
+            res_default.json["packages"][&sys]["hello"]["type"],
+            "derivation"
+        );
+
+        let res_all =
+            format_flake_show_opts(&mut show_vm, &format!("path:{}", dir.display()), true, true)
+                .unwrap();
+        assert!(
+            res_all.tree.contains("extra: package 'extra-2.0'"),
+            "legacy tree:\n{}",
+            res_all.tree
+        );
+        assert_eq!(
+            res_all.json["packages"][other_sys]["hello"]["name"],
+            "hello-1.0"
+        );
+        assert_eq!(
+            res_all.json["legacyPackages"][&sys]["extra"]["name"],
+            "extra-2.0"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

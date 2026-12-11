@@ -26,6 +26,7 @@ mimalloc.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true
 redb.workspace = true
+regex.workspace = true
 rustyline.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,7 +34,7 @@ sha2.workspace = true
 tar.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.29", default-features = false, features = ["term"] }
+nix = { version = "0.29", default-features = false, features = ["term", "fs"] }
 
 [dev-dependencies]
 serde_json.workspace = true

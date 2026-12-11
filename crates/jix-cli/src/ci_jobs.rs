@@ -758,7 +758,7 @@ pub fn run_flake_check(
                     };
 
                     if wvm.is_none()
-                        && (keep_going || !cancel.load(std::sync::atomic::Ordering::Relaxed))
+                        && (keep_going || !cancel.load(std::sync::atomic::Ordering::Acquire))
                     {
                         let mut vm_inst = Vm::new();
                         apply_cli_opts_simple(
@@ -780,7 +780,7 @@ pub fn run_flake_check(
                         unit.len() == 1 && matches!(unit[0].1.kind, CheckKind::NixosConfiguration);
 
                     for (orig_idx, task) in unit {
-                        if !keep_going && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        if !keep_going && cancel.load(std::sync::atomic::Ordering::Acquire) {
                             let item = FlakeCheckReportItem {
                                 attr: task.attr_path.clone(),
                                 kind: task.kind,
@@ -789,6 +789,7 @@ pub fn run_flake_check(
                                 error: Some("skipped after earlier failure".to_owned()),
                                 eval_ms: 0.0,
                             };
+                            progress.on_done(&item);
                             local_results.push((*orig_idx, item));
                             continue;
                         }
@@ -816,7 +817,7 @@ pub fn run_flake_check(
                             },
                             Err(err) => {
                                 if !keep_going {
-                                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    cancel.store(true, std::sync::atomic::Ordering::Release);
                                 }
                                 FlakeCheckReportItem {
                                     attr: task.attr_path.clone(),
@@ -835,8 +836,10 @@ pub fn run_flake_check(
                     // Drop the worker VM immediately after an isolated NixOS host evaluation so
                     // its ~1 GB bump arena is reclaimed instead of accumulating across multiple
                     // hosts on low-core/memory-constrained CI runners (`-j 4`).
+                    // Only consume `flushed_l15` when the VM actually loaded the flake (`Ok(_)`),
+                    // matching `tla/FlakeCheckPool.tla` (`HealthyCacheFlushed`).
                     if is_heavy_host_unit
-                        && let Some((mut vm_inst, _)) = wvm.take()
+                        && let Some((mut vm_inst, Ok(_))) = wvm.take()
                         && let Some(c) = shared_cache.as_ref()
                         && !flushed_l15.swap(true, std::sync::atomic::Ordering::AcqRel)
                     {
@@ -844,9 +847,9 @@ pub fn run_flake_check(
                     }
                 }
 
-                // Flush L1.5 bytecode cache from one finished worker so cold runs persist
+                // Flush L1.5 bytecode cache from one healthy finished worker so cold runs persist
                 // compiled `nixpkgs`/module bytecode without N-way redb write contention.
-                if let (Some((mut vm_inst, _)), Some(c)) = (wvm, shared_cache.as_ref())
+                if let (Some((mut vm_inst, Ok(_))), Some(c)) = (wvm, shared_cache.as_ref())
                     && !flushed_l15.swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
                     vm_inst.flush_l15_cache(c);

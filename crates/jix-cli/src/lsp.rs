@@ -1321,6 +1321,9 @@ pub fn run_lsp() -> ExitCode {
                 && let Some(cid) = msg.pointer("/params/id")
                 && let Ok(mut set) = cancel_reader.lock()
             {
+                if set.len() >= 1024 {
+                    set.clear();
+                }
                 set.insert(canonical_rpc_id(cid));
             }
             if matches!(
@@ -1341,50 +1344,62 @@ pub fn run_lsp() -> ExitCode {
     });
 
     // Dedicated debounced live-diagnostics worker thread (keeps `didChange` typing instant!).
+    // Coalesces bursts PER URI (so rapid edits across multiple files never drop an earlier URI's
+    // diagnostics) and re-checks `doc_versions` WHILE holding `writer_diag.lock()` so a stale
+    // background result can never publish after `textDocument/didClose` (verified by
+    // `tla/LspDiagnostics.tla`).
     let (diag_tx, diag_rx) = mpsc::channel::<LiveDiagJob>();
     let writer_diag = Arc::clone(&writer);
     let versions_diag = Arc::clone(&doc_versions);
     std::thread::spawn(move || {
         let mut bg_cache = JixdEvalCache::with_default_ttl();
-        while let Ok(mut job) = diag_rx.recv() {
-            // Debounce 200ms and coalesce bursts of rapid edits to the latest version.
+        while let Ok(first_job) = diag_rx.recv() {
+            // Debounce 200ms and coalesce bursts of rapid edits per URI (keeping the latest job
+            // for every distinct URI in the burst).
             std::thread::sleep(Duration::from_millis(200));
+            let mut batch: std::collections::BTreeMap<String, LiveDiagJob> =
+                std::collections::BTreeMap::new();
+            batch.insert(first_job.uri.clone(), first_job);
             while let Ok(newer) = diag_rx.try_recv() {
-                job = newer;
+                batch.insert(newer.uri.clone(), newer);
             }
-            let current_ver = versions_diag
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&job.uri).copied())
-                .unwrap_or(0);
-            if current_ver != job.version {
-                continue;
-            }
-            let diags = collect_diagnostics_for_doc_with_settings(
-                &mut bg_cache,
-                &job.uri,
-                &job.workspace_roots,
-                &job.runtime_settings,
-                &job.text,
-                true,
-            );
-            let after_ver = versions_diag
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&job.uri).copied())
-                .unwrap_or(0);
-            if after_ver != job.version {
-                continue;
-            }
-            if let Ok(mut guard) = writer_diag.lock() {
-                let _ = write_rpc_message(
-                    &mut *guard,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "method": "textDocument/publishDiagnostics",
-                        "params": { "uri": job.uri, "diagnostics": diags }
-                    }),
+            for (_uri, job) in batch {
+                let current_ver = versions_diag
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&job.uri).copied())
+                    .unwrap_or(0);
+                if current_ver != job.version {
+                    continue;
+                }
+                let diags = collect_diagnostics_for_doc_with_settings(
+                    &mut bg_cache,
+                    &job.uri,
+                    &job.workspace_roots,
+                    &job.runtime_settings,
+                    &job.text,
+                    true,
                 );
+                // Lock order: `writer_diag` -> `versions_diag` (matches main loop's `writer` lock)
+                // so version check + `publishDiagnostics` are atomic with `didClose` / `didChange`.
+                if let Ok(mut guard) = writer_diag.lock() {
+                    let after_ver = versions_diag
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&job.uri).copied())
+                        .unwrap_or(0);
+                    if after_ver != job.version {
+                        continue;
+                    }
+                    let _ = write_rpc_message(
+                        &mut *guard,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/publishDiagnostics",
+                            "params": { "uri": job.uri, "diagnostics": diags }
+                        }),
+                    );
+                }
             }
         }
     });

@@ -569,3 +569,39 @@ jix push .#skopeo^out --to s3://my-bucket
 # Zero-waste PR/CI diff (only uncached changed outputs)
 jix flake diff origin/main . --uncached --build
 ```
+
+---
+
+## 21. `jix profile` & Full Upstream `nix` CLI Conformance (`v0.4.0`)
+
+`jix` is a full drop-in replacement for the upstream `nix` CLI — including `nix profile` (`manifest.json` v3 bidirectional parity), `jix fmt` (L2-cached `formatter.<system>` + `nixpkgs-fmt`/`nixfmt` fallback), parallel Ed25519 `jix store verify`, and all store/hash/NAR/registry/flake commands:
+
+```bash
+# User profiles (100% compatible with ~/.nix-profile & nix profile, zero buildEnv derivation)
+jix profile list [--json]
+jix profile add nixpkgs#hello nixpkgs#ripgrep^bin,man
+jix profile upgrade --all [--dry-run]
+jix profile remove hello
+jix profile history && jix profile diff-closures
+jix profile rollback [--to 42]
+jix profile wipe-history --older-than 30d
+
+# Formatting, store inspection, hashing, derivations, keys, NARs, config & registries
+jix fmt --check .
+jix path-info -rSh --json --json-format 2 /run/current-system
+jix hash file Cargo.toml && jix hash path ./src && jix hash convert --to nix32 sha256-...
+jix derivation show -r .#default
+jix copy --to s3://my-cache ./result
+jix key generate-secret --key-name cache-1 | jix key convert-secret-to-public
+jix nar pack ./result > out.nar && jix nar ls -R out.nar && jix nar cat out.nar /bin/hello
+jix config show --json && jix config check
+jix registry list && jix registry add myflake github:owner/repo
+
+# Parallel store verification, reproducibility rebuilds, stdin builds, expanded flake show
+jix store verify -r /run/current-system
+jix store verify --sigs-needed 1 --trusted-public-keys cache-1:... ./result
+jix build --rebuild .#default
+printf '%s\n' .#a .#b | jix build --stdin --no-link
+jix flake show --all-systems --legacy --json .
+jix flake init -t templates#default && jix flake new -t templates#default ./my-proj
+```

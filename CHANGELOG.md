@@ -4,6 +4,39 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-11
+
+### Added
+
+- **Full `jix profile` Support (`nix profile`-Compatible `manifest.json` v3)** (`crates/jix-cli/src/profile.rs`, `crates/jix-vm/src/daemon.rs`, `crates/jix-vm/src/flake.rs`):
+  - Drop-in replacement for `nix profile`: `list [--json]`, `add` (`install` alias), `remove` (`--regex`, `--all`), `upgrade` (`--all`, `--dry-run`), `history`, `diff-closures`, `rollback [--to N]`, and `wipe-history [--older-than <dur>]`.
+  - Pure-Rust symlink-farm merge (honoring `meta.priority`, `meta.outputsToInstall`, and `nix-support/propagated-user-env-packages`) uploaded directly via `wopAddToStore (7)` with exact runtime `references` (zero `buildEnv` derivation), 100% interoperable with existing `~/.nix-profile` / `$XDG_STATE_HOME/nix/profiles/profile` symlinks and generations.
+  - Supports explicit `flake:` scheme refs (`flake:j#gh`), `^out`/`^bin,man` output selectors, and advisory `flock` concurrency control with fail-loud indirect GC root registration on the open daemon session.
+- **Full Upstream `nix` CLI Conformance Suite** (`crates/jix-cli/src/nix_compat.rs`, `crates/jix-cli/src/ed25519.rs`, `crates/jix-cli/src/main.rs`, `crates/jix-vm/src/daemon.rs`, `crates/jix-vm/src/flake.rs`):
+  - **`jix fmt` / `jix formatter`:** Evaluates and L2-caches `<flake>#formatter.<system>` (~3 ms warm) with automatic fallback to `nixpkgs-fmt` / `nixfmt` / `alejandra`.
+  - **`jix store verify` + Pure-Rust Ed25519 Verification:** Implemented RFC 8032 §5.1.3/§5.1.7 point decompression and signature verification (`#![forbid(unsafe_code)]`) in `ed25519.rs`. `jix store verify [-r] [--sigs-needed N] [--trusted-public-keys ...] [--no-contents] [--no-trust]` verifies on-disk NAR SHA-256 hashes and Ed25519 signatures / `ultimate` status in parallel across CPU cores via `rayon`.
+  - **`jix path-info`:** Native pipelined `nix-daemon` queries (`-r`, `-s`, `-S`, `-h`, `--sigs`, `--derivation`, `--stdin`, `--json`, `--json-format 1|2`).
+  - **`jix hash`:** O(1)-RAM streaming `file`, `path`, `convert`, `to-sri`, `to-base32`, `to-base64`, and `to-base16` (`md5`, `sha1`, `sha256`, `sha512`).
+  - **`jix derivation show [-r]`**, **`jix copy`** (`--from`, `--to`, `--no-check-sigs`, `--no-deps`, `--dry-run`, `--json`), **`jix key`** (`generate-secret`, `convert-secret-to-public`), **`jix nar`** (`pack`/`dump-path`, O(1)-RAM `ls`, `cat`), **`jix config`** (`show`, `check`), and **`jix registry`** (`list`, `add`, `remove`, `pin` with advisory `flock`).
+  - **Extended `jix store`:** `add`/`add-path`, `add-file`, `delete`, `gc`, `diff-closures`, `dump-path`, `cat`, fast direct-FS `ls`, `sign`, `verify`, `prefetch-file`, `path-from-hash-part` (`wopQueryPathFromHashPart (29)`), and `optimise` (`wopOptimiseStore (34)`).
+  - **Extended `jix flake`:** Upgraded `jix flake show` with `--all-systems`, `--legacy`, nested Nix-compatible output trees, and structured `--json`; added `init`, `new`, `prefetch`, `prefetch-inputs`, `clone`, `info` alias, `metadata --json`, and built-in global registry fallbacks for `templates`, `bundlers`, and `nix`.
+  - **Drop-in flags & selectors:** Added `jix build --rebuild` (`--check`, daemon `bmCheck = 2`), `jix build --stdin`, `jix build --json`, `jix eval --write-to`, `jix run` `apps.<system>` support, and global Nix flags (`--extra-experimental-features`, `-q`/`--quiet`, `-v`/`--verbose`, `--debug`, `--log-format`, `--offline`, `--refresh`, `--no-update-lock-file`, `--commit-lock-file`, `--recreate-lock-file`, `--accept-flake-config`, `--max-jobs`, `--cores`, `--builders`, `--substituters`, `--extra-substituters`) with `--offline` & `--refresh` wired end-to-end into `jix-vm`.
+- **Expanded TLA+ Formal Verification Suite (14 Specs, 17 Broken-Mutation Checks, 2 Trace Conformance Checks)** (`tla/`, `docs/VERIFICATION.md`):
+  - Added and exhaustively verified `ProfileOps.tla`, `LspDiagnostics.tla`, `FlakeCheckPool.tla`, and `DevEnvGcRoots.tla`; extended `BuildProgress.tla` (v0.3.9 `substituter_stats` & `track_only`) and `EvalCache.tla` (`IncludeContextInKey` / `NoCrossContextCacheHit` + `EvalCacheBrokenKey.cfg`).
+
+### Fixed
+
+- **State-Machine & Concurrency Bugs Caught by TLA+ Formal Audit:**
+  - **`jix profile`:** Fixed concurrent `add`/`upgrade` lost updates, generation-number collisions, and swallowed `add_indirect_root` GC-window errors (`crates/jix-cli/src/profile.rs`).
+  - **`jix lsp`:** Fixed multi-URI debounce drops (per-URI `BTreeMap` coalescing) and TOCTOU stale diagnostics published after `didClose` (`crates/jix-cli/src/lsp.rs`).
+  - **`jix flake check --no-build`:** Fixed uncounted fail-fast skips in `CheckProgress` and failed-VM `flushed_l15` theft (`crates/jix-cli/src/ci_jobs.rs`).
+  - **`direnv` GC roots:** Fixed prune-before-add zero-root GC gap and non-atomic `unlink`+`symlink` `EEXIST` race with per-dir `flock`, atomic temp-symlink `rename`, and dot-file skip in `gc_cmd.rs` (`crates/jix-cli/src/devenv.rs`, `crates/jix-cli/src/gc_cmd.rs`).
+  - **`BuildProgressRenderer`:** Fixed `on_finish` early return in `track_only` mode and failed-count totals in `Summary`/`FullSummary` (`crates/jix-vm/src/daemon.rs`).
+- **L2 Eval Cache Cross-Directory & Cross-Flag Key Collision** (`crates/jix-cli/src/main.rs`, `crates/jix-cli/src/nix_compat.rs`):
+  - Included canonical `cwd`, `--override-input`, `--impure`, `-I`, `--arg`/`--argstr`, `--option`, `--apply`, and `NIX_PATH` in `jix eval --cache` and `jix fmt --cache` keys so distinct repos/flags using relative `.#...` refs never collide.
+- **Global CLI Option Forwarding (`apply_cli_overrides`)** (`crates/jix-cli/src/main.rs`):
+  - Replaced a stale manual `match` in `apply_cli_overrides` with `vm.config.apply_option(k, v)` so `--offline`, `--refresh`, `-q`/`--quiet`, `-v`/`--verbose`, `--log-format`, and all `--option` settings propagate consistently to `eval`, `build`, `run`, and `flake` subcommands.
+
 ## [0.3.9] - 2026-12-11
 
 ### Added

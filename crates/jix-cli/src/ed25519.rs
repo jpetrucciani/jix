@@ -30,6 +30,18 @@ const D2: Fe = Fe([
     0x0002_406d_9dc5_6dff,
 ]);
 
+/// `d = -121665 / 121666 mod p` in little-endian canonical bytes (RFC 8032 §5.1).
+const D_BYTES: [u8; 32] = [
+    0xa3, 0x78, 0x59, 0x13, 0xca, 0x4d, 0xeb, 0x75, 0xab, 0xd8, 0x41, 0x41, 0x4d, 0x0a, 0x70, 0x00,
+    0x98, 0xe8, 0x79, 0x77, 0x79, 0x40, 0xc7, 0x8c, 0x73, 0xfe, 0x6f, 0x2b, 0xee, 0x6c, 0x03, 0x52,
+];
+
+/// `sqrt(-1) = 2^((p - 1) / 4) mod p` in little-endian canonical bytes (RFC 8032 §5.1.3).
+const SQRT_M1_BYTES: [u8; 32] = [
+    0xb0, 0xa0, 0x0e, 0x4a, 0x27, 0x1b, 0xee, 0xc4, 0x78, 0xe4, 0x2f, 0xad, 0x06, 0x18, 0x43, 0x2f,
+    0xa7, 0xd7, 0xfb, 0x3d, 0x99, 0x00, 0x4d, 0x2b, 0x0b, 0xdf, 0xc1, 0x4f, 0x80, 0x24, 0x83, 0x2b,
+];
+
 /// Ed25519 base point `B = (Bx, By, 1, Bx * By mod p)`.
 const BASE_X: Fe = Fe([
     0x0006_2d60_8f25_d51a,
@@ -204,6 +216,62 @@ impl Fe {
         t20.mul(t3)
     }
 
+    /// Compute `self^((p - 5) / 8) = self^(2^252 - 3) mod p` for RFC 8032 §5.1.3 square-root
+    /// decompression.
+    fn pow_p58(self) -> Self {
+        let t0 = self.square();
+        let t1 = t0.square().square();
+        let t2 = self.mul(t1);
+        let t3 = t0.mul(t2);
+        let t4 = t3.square();
+        let t5 = t2.mul(t4); // self^(2^5 - 1)
+        let t6 = t5.pow2k(5);
+        let t7 = t6.mul(t5); // self^(2^10 - 1)
+        let t8 = t7.pow2k(10);
+        let t9 = t8.mul(t7); // self^(2^20 - 1)
+        let t10 = t9.pow2k(20);
+        let t11 = t10.mul(t9); // self^(2^40 - 1)
+        let t12 = t11.pow2k(10);
+        let t13 = t12.mul(t7); // self^(2^50 - 1)
+        let t14 = t13.pow2k(50);
+        let t15 = t14.mul(t13); // self^(2^100 - 1)
+        let t16 = t15.pow2k(100);
+        let t17 = t16.mul(t15); // self^(2^200 - 1)
+        let t18 = t17.pow2k(50);
+        let t19 = t18.mul(t13); // self^(2^250 - 1)
+        t19.pow2k(2).mul(self) // self^(2^252 - 3)
+    }
+
+    /// Unpack a 255-bit little-endian integer (with bit 255 already cleared) into radix-2^51 limbs.
+    fn from_bytes_unchecked(b: &[u8; 32]) -> Self {
+        let w = bytes32_to_u64x4(b);
+        Self([
+            w[0] & MASK_51,
+            ((w[0] >> 51) | (w[1] << 13)) & MASK_51,
+            ((w[1] >> 38) | (w[2] << 26)) & MASK_51,
+            ((w[2] >> 25) | (w[3] << 39)) & MASK_51,
+            (w[3] >> 12) & MASK_51,
+        ])
+    }
+
+    /// Parse a canonical little-endian field element strictly `< p = 2^255 - 19` (bit 255 must be 0).
+    fn from_bytes_strict(b: &[u8; 32]) -> Option<Self> {
+        if (b[31] & 0x80) != 0 {
+            return None;
+        }
+        // Check b < 2^255 - 19: `b >= p` iff b[31] == 0x7f, b[1..31] are all 0xff, and b[0] >= 0xed.
+        let all_high_ff = b[31] == 0x7f && b[1..31].iter().all(|&x| x == 0xff);
+        if all_high_ff && b[0] >= 0xed {
+            return None;
+        }
+        Some(Self::from_bytes_unchecked(b))
+    }
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self::ZERO.sub(self)
+    }
+
     /// Constant-time select: returns `a` if `choice == 0`, `b` if `choice == 1`.
     #[inline]
     fn ct_select(a: Self, b: Self, choice: u8) -> Self {
@@ -336,6 +404,91 @@ impl ExtendedPoint {
         y[31] |= (x[0] & 1) << 7;
         y
     }
+
+    /// Decode a 32-byte compressed Ed25519 point per RFC 8032 §5.1.3.
+    fn decode(bytes: &[u8; 32]) -> Option<Self> {
+        let sign = bytes[31] >> 7;
+        let mut y_bytes = *bytes;
+        y_bytes[31] &= 0x7f;
+        let y = Fe::from_bytes_strict(&y_bytes)?;
+
+        let d = Fe::from_bytes_unchecked(&D_BYTES);
+        let sqrt_m1 = Fe::from_bytes_unchecked(&SQRT_M1_BYTES);
+
+        let y2 = y.square();
+        let u = y2.sub(Fe::ONE); // y^2 - 1
+        let v = d.mul(y2).add(Fe::ONE); // d * y^2 + 1
+        let v3 = v.square().mul(v);
+        let v7 = v3.square().mul(v);
+
+        let mut x = u.mul(v3).mul(u.mul(v7).pow_p58());
+        let vx2 = v.mul(x.square()).to_bytes();
+        let u_bytes = u.to_bytes();
+        let neg_u_bytes = u.neg().to_bytes();
+
+        if ct_eq_32(&vx2, &u_bytes) {
+            // Valid root as-is.
+        } else if ct_eq_32(&vx2, &neg_u_bytes) {
+            x = x.mul(sqrt_m1);
+        } else {
+            return None;
+        }
+
+        let x_bytes = x.to_bytes();
+        if x_bytes == [0u8; 32] && sign == 1 {
+            // RFC 8032 §5.1.3 rejects non-canonical negative zero.
+            return None;
+        }
+        if (x_bytes[0] & 1) != sign {
+            x = x.neg();
+        }
+
+        Some(Self {
+            x,
+            y,
+            z: Fe::ONE,
+            t: x.mul(y),
+        })
+    }
+}
+
+/// Returns `true` iff the 256-bit little-endian integer `s` is strictly less than group order `L`.
+fn scalar_lt_l(s: &[u8; 32]) -> bool {
+    let w = bytes32_to_u64x4(s);
+    for i in (0..4).rev() {
+        if w[i] < L_U64[i] {
+            return true;
+        }
+        if w[i] > L_U64[i] {
+            return false;
+        }
+    }
+    false
+}
+
+/// Verify an RFC 8032 §5.1.7 Ed25519 signature (`R || S`) over `message` against 32-byte `public_key`.
+pub fn verify_ed25519(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    let Some(a_point) = ExtendedPoint::decode(public_key) else {
+        return false;
+    };
+    let mut r_bytes = [0u8; 32];
+    r_bytes.copy_from_slice(&signature[..32]);
+    let mut s_bytes = [0u8; 32];
+    s_bytes.copy_from_slice(&signature[32..64]);
+
+    if !scalar_lt_l(&s_bytes) {
+        return false;
+    }
+    let Some(r_point) = ExtendedPoint::decode(&r_bytes) else {
+        return false;
+    };
+
+    let k_hash = sha512_64(&[&r_bytes, public_key, message]);
+    let k = reduce_512_mod_l(&bytes64_to_u64x8(&k_hash));
+
+    let lhs = ExtendedPoint::BASE.scalar_mul(&s_bytes).encode();
+    let rhs = r_point.add(&a_point.scalar_mul(&k)).encode();
+    ct_eq_32(&lhs, &rhs)
 }
 
 /// Constant-time reduction of a 512-bit little-endian integer modulo `L`.
@@ -605,6 +758,65 @@ impl NixSigningKey {
     }
 }
 
+/// Parsed Nix Ed25519 binary cache public key (`<key-name>:<base64(32-byte-pub)>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NixPublicKey {
+    name: String,
+    public_key: [u8; 32],
+}
+
+impl NixPublicKey {
+    /// Parse a Nix public key entry such as `cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=`.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        let (name, b64) = trimmed.split_once(':').ok_or_else(|| {
+            format!("invalid Nix public key '{trimmed}' (expected '<key-name>:<base64-pub>')")
+        })?;
+        let name = name.trim();
+        let b64 = b64.trim();
+        if name.is_empty() || b64.is_empty() {
+            return Err(format!("invalid Nix public key '{trimmed}'"));
+        }
+        let raw = base64_decode(b64)
+            .map_err(|e| format!("invalid base64 in Nix public key '{name}': {e}"))?;
+        if raw.len() != 32 {
+            return Err(format!(
+                "invalid Nix public key '{name}': expected 32 bytes, got {}",
+                raw.len()
+            ));
+        }
+        let mut public_key = [0u8; 32];
+        public_key.copy_from_slice(&raw);
+        Ok(Self {
+            name: name.to_owned(),
+            public_key,
+        })
+    }
+
+    pub fn key_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Verify a Nix signature `<key-name>:<base64(64-byte-sig)>` over `fingerprint`.
+    pub fn verify_fingerprint(&self, fingerprint: &str, sig_nix: &str) -> bool {
+        let Some((sig_name, sig_b64)) = sig_nix.trim().split_once(':') else {
+            return false;
+        };
+        if sig_name != self.name {
+            return false;
+        }
+        let Ok(raw) = base64_decode(sig_b64.trim()) else {
+            return false;
+        };
+        if raw.len() != 64 {
+            return false;
+        }
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&raw);
+        verify_ed25519(&self.public_key, fingerprint.as_bytes(), &sig)
+    }
+}
+
 // ============================================================================
 // Pure-Rust RFC 4648 Standard Base64
 // ============================================================================
@@ -817,6 +1029,74 @@ mod tests {
         let parsed_32 = NixSigningKey::parse(&seed_only_str).unwrap();
         assert_eq!(parsed_32.public_key_nix(), expected_pub);
         assert_eq!(parsed_32.sign_fingerprint(fingerprint), expected_sig);
+
+        // Verify with NixPublicKey!
+        let pub_key = NixPublicKey::parse(expected_pub).unwrap();
+        assert_eq!(pub_key.key_name(), "jix-test-1");
+        assert!(pub_key.verify_fingerprint(fingerprint, expected_sig));
+        assert!(
+            !pub_key.verify_fingerprint("1;/nix/store/00000000000000000000000000000000-tampered;sha256:0qd9gwb4fpfkzh40a160wq4ibxyfd5c6saxyxi0gaasickdn6s7n;128;", expected_sig),
+            "tampered fingerprint must be rejected"
+        );
+        assert!(
+            !pub_key.verify_fingerprint(fingerprint, "other-key:AAAA"),
+            "mismatched key name must be rejected"
+        );
+    }
+
+    #[test]
+    fn ed25519_curve_constants_and_rfc8032_verification() {
+        // Verify D and SQRT_M1 constants algebraically.
+        let d = Fe::from_bytes_unchecked(&D_BYTES);
+        assert_eq!(d.add(d).to_bytes(), D2.to_bytes());
+        let sqrt_m1 = Fe::from_bytes_unchecked(&SQRT_M1_BYTES);
+        assert_eq!(sqrt_m1.square().add(Fe::ONE).to_bytes(), [0u8; 32]);
+
+        // Base point decode round-trip.
+        let base_enc = ExtendedPoint::BASE.encode();
+        let base_dec = ExtendedPoint::decode(&base_enc).expect("base point must decode");
+        assert_eq!(base_dec.encode(), base_enc);
+
+        // Verify all 3 RFC 8032 test vectors and tamper rejection.
+        let vectors: &[(&str, &[u8])] = &[
+            (
+                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                b"",
+            ),
+            (
+                "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+                &[0x72],
+            ),
+            (
+                "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+                &[0xaf, 0x82],
+            ),
+        ];
+        for &(seed_hex, msg) in vectors {
+            let key = SigningKey::from_seed(hex_to_32(seed_hex));
+            let pk = key.public_key_bytes();
+            let sig = key.sign(msg);
+            assert!(verify_ed25519(&pk, msg, &sig), "valid sig must verify");
+
+            // Flip 1 bit in signature -> must reject
+            let mut bad_sig = sig;
+            bad_sig[0] ^= 0x01;
+            assert!(!verify_ed25519(&pk, msg, &bad_sig), "corrupted R must fail");
+
+            let mut bad_s = sig;
+            bad_s[32] ^= 0x01;
+            assert!(!verify_ed25519(&pk, msg, &bad_s), "corrupted S must fail");
+
+            // Non-canonical S >= L -> must reject
+            let mut non_canon = sig;
+            non_canon[63] = 0xff;
+            assert!(!verify_ed25519(&pk, msg, &non_canon), "S >= L must fail");
+
+            // Tampered message -> must reject
+            let mut bad_msg = msg.to_vec();
+            bad_msg.push(0x42);
+            assert!(!verify_ed25519(&pk, &bad_msg, &sig), "wrong msg must fail");
+        }
     }
 
     #[test]

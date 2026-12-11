@@ -352,6 +352,13 @@ pub fn scan_direnv_gcroots_dir(
     };
     for entry in rd.flatten() {
         let link = entry.path();
+        if link
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
         if std::fs::read_link(&link).is_err() {
             continue;
         }

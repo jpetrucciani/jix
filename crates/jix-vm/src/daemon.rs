@@ -36,7 +36,10 @@ const WOP_ADD_INDIRECT_ROOT: u64 = 12;
 const WOP_SET_OPTIONS: u64 = 19;
 const WOP_COLLECT_GARBAGE: u64 = 20;
 const WOP_QUERY_PATH_INFO: u64 = 26;
+const WOP_QUERY_PATH_FROM_HASH_PART: u64 = 29;
 const WOP_QUERY_VALID_PATHS: u64 = 31;
+const WOP_OPTIMISE_STORE: u64 = 34;
+const WOP_ADD_SIGNATURES: u64 = 37;
 const WOP_QUERY_MISSING: u64 = 40;
 const WOP_ADD_MULTIPLE_TO_STORE: u64 = 44;
 
@@ -863,6 +866,21 @@ impl NixDaemonClient {
         allowed: Option<&BTreeSet<PathBuf>>,
         recursive: bool,
     ) -> Result<String, String> {
+        self.add_path_to_store_with_refs(name, fs_path, allowed, recursive, &[])
+    }
+
+    /// Upload a local file/directory (optionally filtered) with explicit runtime store references
+    /// via `wopAddToStore (7)`. Used by `jix profile` to register a content-addressed
+    /// `/nix/store/<hash>-profile` directory whose `references` keep all installed element store
+    /// paths alive during Nix garbage collection.
+    pub fn add_path_to_store_with_refs(
+        &mut self,
+        name: &str,
+        fs_path: &Path,
+        allowed: Option<&BTreeSet<PathBuf>>,
+        recursive: bool,
+        refs: &[String],
+    ) -> Result<String, String> {
         let payload = if recursive {
             let mut nar_buf = Vec::with_capacity(4096);
             write_nar_filtered(&mut nar_buf, fs_path, allowed)
@@ -882,7 +900,7 @@ impl NixDaemonClient {
         self.w_u64(WOP_ADD_TO_STORE)?;
         self.w_str(name)?;
         self.w_str(ca_method)?;
-        self.w_strings(&[])?; // refs
+        self.w_strings(refs)?;
         self.w_u64(0)?; // repair = false
 
         // Framed source: chunks of (u64 len, raw bytes without padding), terminated by 0u64.
@@ -916,7 +934,7 @@ impl NixDaemonClient {
     }
 
     pub fn build_paths(&mut self, derived_paths: &[String], verbose: bool) -> Result<(), String> {
-        self.build_paths_with_status(derived_paths, verbose, None)
+        self.build_paths_with_mode(derived_paths, 0, verbose, None)
     }
 
     /// Build `derived_paths` over the Nix worker protocol, optionally routing live compact
@@ -928,9 +946,20 @@ impl NixDaemonClient {
         verbose: bool,
         on_status: Option<&mut dyn FnMut(&str)>,
     ) -> Result<(), String> {
+        self.build_paths_with_mode(derived_paths, 0, verbose, on_status)
+    }
+
+    /// Build `derived_paths` with an explicit Nix `BuildMode` (`0 = bmNormal`, `1 = bmRepair`, `2 = bmCheck`).
+    pub fn build_paths_with_mode(
+        &mut self,
+        derived_paths: &[String],
+        build_mode: u64,
+        verbose: bool,
+        on_status: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<(), String> {
         self.w_u64(WOP_BUILD_PATHS)?;
         self.w_strings(derived_paths)?;
-        self.w_u64(0)?; // bmNormal
+        self.w_u64(build_mode)?;
         self.flush()?;
         self.process_stderr_with_callback(verbose, on_status)?;
         let _res = self.r_u64()?;
@@ -1000,6 +1029,41 @@ impl NixDaemonClient {
         let bytes_freed = self.r_u64()?;
         let _obsolete_blocks_freed = self.r_u64()?;
         Ok((deleted_paths, bytes_freed))
+    }
+
+    /// Look up a full `/nix/store/<hash>-<name>` path from its 32-char nixbase32 hash part
+    /// via `wopQueryPathFromHashPart (29)`.
+    pub fn query_path_from_hash_part(&mut self, hash_part: &str) -> Result<Option<String>, String> {
+        self.w_u64(WOP_QUERY_PATH_FROM_HASH_PART)?;
+        self.w_str(hash_part)?;
+        self.flush()?;
+        self.process_stderr(false)?;
+        let path = self.r_string()?;
+        if path.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(path))
+        }
+    }
+
+    /// Attach one or more Ed25519 signatures to an existing store path via `wopAddSignatures (37)`.
+    pub fn add_signatures(&mut self, store_path: &str, sigs: &[String]) -> Result<(), String> {
+        self.w_u64(WOP_ADD_SIGNATURES)?;
+        self.w_str(store_path)?;
+        self.w_strings(sigs)?;
+        self.flush()?;
+        self.process_stderr(false)?;
+        let _ = self.r_u64()?;
+        Ok(())
+    }
+
+    /// Deduplicate identical files in the Nix store via hard links (`wopOptimiseStore (34)`).
+    pub fn optimise_store(&mut self, verbose: bool) -> Result<(), String> {
+        self.w_u64(WOP_OPTIMISE_STORE)?;
+        self.flush()?;
+        self.process_stderr(verbose)?;
+        let _ = self.r_u64()?;
+        Ok(())
     }
 
     /// Convenience wrapper for full dead-path garbage collection (`gcDeleteDead = 2`,
@@ -2285,16 +2349,17 @@ impl<W: Write> BuildProgressRenderer<W> {
         }
     }
 
-    fn write_compact_summary(&mut self, secs: f64) {
-        let total = self.built_count + self.fetched_count;
-        let failed = self.seen_build_failed + self.seen_fetch_failed;
+    fn write_compact_summary(&mut self, secs: f64, is_error: bool) {
+        let failed = (self.seen_build_failed + self.seen_fetch_failed) as usize;
+        let succeeded = self.built_count + self.fetched_count;
+        let total = succeeded + failed;
         let bytes = self.completed_download_bytes;
         let mut extras: Vec<String> = Vec::new();
         if bytes > 0 {
             extras.push(format_bytes(bytes));
         }
-        if total > 0 {
-            let pct = (self.fetched_count as f64 / total as f64) * 100.0;
+        if succeeded > 0 {
+            let pct = (self.fetched_count as f64 / succeeded as f64) * 100.0;
             extras.push(format!("{pct:.1}% cached"));
         }
         let extra_str = if extras.is_empty() {
@@ -2307,34 +2372,45 @@ impl<W: Write> BuildProgressRenderer<W> {
         } else {
             String::new()
         };
+        let (icon, color) = if is_error || failed > 0 {
+            ("✗", "\x1b[1;31m")
+        } else {
+            ("✓", "\x1b[1;32m")
+        };
         if self.color_summary {
             let _ = writeln!(
                 self.writer,
-                "\x1b[1;32m✓ jix:\x1b[0m {total} total ({} built, {} fetched{fail_str}{extra_str}) in {secs:.2}s",
+                "{color}{icon} jix:\x1b[0m {total} total ({} built, {} fetched{fail_str}{extra_str}) in {secs:.2}s",
                 self.built_count, self.fetched_count
             );
         } else {
             let _ = writeln!(
                 self.writer,
-                "✓ jix: {total} total ({} built, {} fetched{fail_str}{extra_str}) in {secs:.2}s",
+                "{icon} jix: {total} total ({} built, {} fetched{fail_str}{extra_str}) in {secs:.2}s",
                 self.built_count, self.fetched_count
             );
         }
     }
 
-    fn write_full_summary(&mut self, secs: f64) {
-        let total = self.built_count + self.fetched_count;
-        let failed = self.seen_build_failed + self.seen_fetch_failed;
+    fn write_full_summary(&mut self, secs: f64, is_error: bool) {
+        let failed = (self.seen_build_failed + self.seen_fetch_failed) as usize;
+        let succeeded = self.built_count + self.fetched_count;
+        let total = succeeded + failed;
         let bytes = self.completed_download_bytes;
+        let (icon, status_color) = if is_error || failed > 0 {
+            ("✗", "\x1b[1;31m")
+        } else {
+            ("✓", "\x1b[1;32m")
+        };
         let (bold, green, dim, reset) = if self.color_summary {
-            ("\x1b[1m", "\x1b[1;32m", "\x1b[2m", "\x1b[0m")
+            ("\x1b[1m", status_color, "\x1b[2m", "\x1b[0m")
         } else {
             ("", "", "", "")
         };
 
         let _ = writeln!(
             self.writer,
-            "{green}✓ jix build summary{reset} ({secs:.2}s):"
+            "{green}{icon} jix build summary{reset} ({secs:.2}s):"
         );
 
         let mut pkg_parts = vec![
@@ -2344,8 +2420,8 @@ impl<W: Write> BuildProgressRenderer<W> {
         if failed > 0 {
             pkg_parts.push(format!("{failed} failed"));
         }
-        if total > 0 {
-            let pct = (self.fetched_count as f64 / total as f64) * 100.0;
+        if succeeded > 0 {
+            let pct = (self.fetched_count as f64 / succeeded as f64) * 100.0;
             pkg_parts.push(format!("{pct:.1}% cached"));
         }
         let _ = writeln!(
@@ -2445,20 +2521,31 @@ impl<W: Write> BuildProgressRenderer<W> {
     }
 
     fn on_finish(&mut self, is_error: bool) {
-        if !self.enabled {
-            return;
+        // Always clear active/transfer state on finish — including in `track_only && !enabled`
+        // mode (verified by `tla/BuildProgress.tla`: `CleanAfterFinish`).
+        if self.enabled {
+            self.clear_dashboard();
         }
-        self.clear_dashboard();
         self.active.clear();
         self.file_transfers.clear();
         self.file_transfer_origins.clear();
-        if !is_error && (self.had_activity || self.built_count > 0 || self.fetched_count > 0) {
+        if !self.enabled {
+            return;
+        }
+        let has_work = self.had_activity
+            || self.built_count > 0
+            || self.fetched_count > 0
+            || self.seen_build_failed > 0
+            || self.seen_fetch_failed > 0;
+        if has_work {
             let secs = self.started_at.elapsed().as_secs_f64();
             match self.mode {
-                BuildProgressMode::Summary => self.write_compact_summary(secs),
-                BuildProgressMode::FullSummary => self.write_full_summary(secs),
+                BuildProgressMode::Summary => self.write_compact_summary(secs, is_error),
+                BuildProgressMode::FullSummary => self.write_full_summary(secs, is_error),
                 BuildProgressMode::Quiet => {}
-                BuildProgressMode::Auto | BuildProgressMode::Plain | BuildProgressMode::Verbose => {
+                BuildProgressMode::Auto | BuildProgressMode::Plain | BuildProgressMode::Verbose
+                    if !is_error =>
+                {
                     if self.is_tty {
                         let _ = writeln!(
                             self.writer,
@@ -2473,6 +2560,7 @@ impl<W: Write> BuildProgressRenderer<W> {
                         );
                     }
                 }
+                _ => {}
             }
         }
         let _ = self.writer.flush();
@@ -3086,6 +3174,7 @@ pub fn build_derivation_with_store(
         expected_out_path,
         store_override,
         verbose,
+        false,
         None,
     )
 }
@@ -3108,10 +3197,12 @@ pub fn build_derivation_with_store_progress(
         expected_out_path,
         store_override,
         false,
+        false,
         Some(&mut on_status),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_derivation_with_store_inner(
     vm: &Vm,
     drv_path: &str,
@@ -3119,6 +3210,7 @@ fn build_derivation_with_store_inner(
     expected_out_path: &str,
     store_override: Option<&str>,
     verbose: bool,
+    check_mode: bool,
     mut on_status: Option<&mut dyn FnMut(&str)>,
 ) -> Result<BuildOutcome, String> {
     if let Some(cb) = on_status.as_deref_mut() {
@@ -3133,7 +3225,8 @@ fn build_derivation_with_store_inner(
         cb("checking store...");
     }
     // Fast path: if the target output path is already valid in `/nix/store`, skip uploading & building!
-    if !expected_out_path.is_empty() && client.is_valid_path(expected_out_path)? {
+    // Skipped in `--rebuild`/`--check` (`bmCheck = 2`) mode so Nix re-executes the build to verify determinism.
+    if !check_mode && !expected_out_path.is_empty() && client.is_valid_path(expected_out_path)? {
         return Ok(BuildOutcome {
             drv_path: drv_path.to_owned(),
             output_path: expected_out_path.to_owned(),
@@ -3150,7 +3243,8 @@ fn build_derivation_with_store_inner(
         cb(&format!("realising {short}..."));
     }
     let derived = format!("{drv_path}!{output}");
-    client.build_paths_with_status(&[derived], verbose, on_status)?;
+    let build_mode = if check_mode { 2 } else { 0 };
+    client.build_paths_with_mode(&[derived], build_mode, verbose, on_status)?;
 
     Ok(BuildOutcome {
         drv_path: drv_path.to_owned(),
@@ -3170,7 +3264,19 @@ pub fn build_derivations_with_store(
     store_override: Option<&str>,
     verbose: bool,
 ) -> Result<Vec<BuildOutcome>, String> {
-    build_derivations_with_store_inner(vm, targets, store_override, verbose, None)
+    build_derivations_with_store_inner(vm, targets, store_override, verbose, false, None)
+}
+
+/// Like [`build_derivations_with_store`], with optional `bmCheck` (`--rebuild` / `--check`)
+/// reproducibility verification mode.
+pub fn build_derivations_with_store_check(
+    vm: &Vm,
+    targets: &[(String, String, String)],
+    store_override: Option<&str>,
+    verbose: bool,
+    check_mode: bool,
+) -> Result<Vec<BuildOutcome>, String> {
+    build_derivations_with_store_inner(vm, targets, store_override, verbose, check_mode, None)
 }
 
 /// Like [`build_derivations_with_store`], streaming compact live status lines to `on_status`
@@ -3181,7 +3287,14 @@ pub fn build_derivations_with_store_progress(
     store_override: Option<&str>,
     mut on_status: impl FnMut(&str),
 ) -> Result<Vec<BuildOutcome>, String> {
-    build_derivations_with_store_inner(vm, targets, store_override, false, Some(&mut on_status))
+    build_derivations_with_store_inner(
+        vm,
+        targets,
+        store_override,
+        false,
+        false,
+        Some(&mut on_status),
+    )
 }
 
 fn build_derivations_with_store_inner(
@@ -3189,6 +3302,7 @@ fn build_derivations_with_store_inner(
     targets: &[(String, String, String)],
     store_override: Option<&str>,
     verbose: bool,
+    check_mode: bool,
     mut on_status: Option<&mut dyn FnMut(&str)>,
 ) -> Result<Vec<BuildOutcome>, String> {
     if targets.is_empty() {
@@ -3203,6 +3317,7 @@ fn build_derivations_with_store_inner(
             exp,
             store_override,
             verbose,
+            check_mode,
             on_status,
         )?]);
     }
@@ -3211,24 +3326,30 @@ fn build_derivations_with_store_inner(
     let mut outcomes: Vec<Option<BuildOutcome>> = vec![None; targets.len()];
     let mut to_build: Vec<(usize, String, String, String)> = Vec::new();
 
-    let exp_paths: Vec<String> = targets
-        .iter()
-        .filter(|(_, _, exp)| !exp.is_empty())
-        .map(|(_, _, exp)| exp.clone())
-        .collect();
-    let valid_exps = client.query_valid_paths(&exp_paths)?;
-
-    for (idx, (dp, out, exp)) in targets.iter().enumerate() {
-        if !exp.is_empty() && valid_exps.contains(exp) {
-            outcomes[idx] = Some(BuildOutcome {
-                drv_path: dp.clone(),
-                output_path: exp.clone(),
-                was_already_valid: true,
-                drvs_uploaded: 0,
-                srcs_uploaded: 0,
-            });
-        } else {
+    if check_mode {
+        for (idx, (dp, out, exp)) in targets.iter().enumerate() {
             to_build.push((idx, dp.clone(), out.clone(), exp.clone()));
+        }
+    } else {
+        let exp_paths: Vec<String> = targets
+            .iter()
+            .filter(|(_, _, exp)| !exp.is_empty())
+            .map(|(_, _, exp)| exp.clone())
+            .collect();
+        let valid_exps = client.query_valid_paths(&exp_paths)?;
+
+        for (idx, (dp, out, exp)) in targets.iter().enumerate() {
+            if !exp.is_empty() && valid_exps.contains(exp) {
+                outcomes[idx] = Some(BuildOutcome {
+                    drv_path: dp.clone(),
+                    output_path: exp.clone(),
+                    was_already_valid: true,
+                    drvs_uploaded: 0,
+                    srcs_uploaded: 0,
+                });
+            } else {
+                to_build.push((idx, dp.clone(), out.clone(), exp.clone()));
+            }
         }
     }
 
@@ -3250,7 +3371,8 @@ fn build_derivations_with_store_inner(
                 derived_paths.len()
             ));
         }
-        client.build_paths_with_status(&derived_paths, verbose, on_status)?;
+        let build_mode = if check_mode { 2 } else { 0 };
+        client.build_paths_with_mode(&derived_paths, build_mode, verbose, on_status)?;
 
         for (pos, (idx, actual_drv, exp)) in resolved_builds.into_iter().enumerate() {
             outcomes[idx] = Some(BuildOutcome {
