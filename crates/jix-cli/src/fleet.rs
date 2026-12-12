@@ -35,14 +35,16 @@ use crate::closure_diff::{
     format_size_delta, query_runtime_closure,
 };
 use crate::deploy::{
-    HostDeployOutcome, build_health_check_command, build_rollback_commands_for_action,
-    parse_host_maps,
+    HostDeployOutcome, build_health_check_command,
+    build_rollback_commands_for_action_with_escalation, parse_host_maps,
 };
 use crate::diagnostics;
 use crate::push;
 use crate::rebuild::{
-    RebuildAction, RemoteTarget, SystemKind, build_remote_system_activation_commands,
-    parse_target_host, should_use_sudo,
+    RebuildAction, RemoteTarget, SystemKind,
+    build_remote_system_activation_commands_with_escalation,
+    build_system_activation_commands_with_escalation, detect_hostname, is_running_as_root,
+    parse_target_host,
 };
 use crate::tui_explore::{Key, detect_term_size, raw_tty, truncate_chars};
 
@@ -212,6 +214,7 @@ pub struct FleetNode {
     pub build_on_target: bool,
     pub tags: Vec<String>,
     pub allow_local_deployment: bool,
+    pub local_deployment: bool,
     pub privilege_escalation_command: Vec<String>,
     pub drv_path: Option<String>,
     pub out_path: Option<String>,
@@ -219,6 +222,12 @@ pub struct FleetNode {
 
 impl FleetNode {
     pub fn remote_target(&self) -> Result<RemoteTarget, String> {
+        if self.target_host.is_empty() {
+            return Err(format!(
+                "host '{}' has targetHost = null (local-only); deploy from that host with allowLocalDeployment = true or pass --host-map {}=<user>@<host>",
+                self.name, self.name
+            ));
+        }
         let mut spec = format!("{}@{}", self.target_user, self.target_host);
         if let Some(p) = self.target_port {
             let _ = write!(spec, ":{p}");
@@ -230,6 +239,16 @@ impl FleetNode {
         format!("{}@{}", self.target_user, self.target_host)
     }
 
+    pub fn display_target(&self) -> String {
+        if self.local_deployment {
+            "local".to_owned()
+        } else if self.target_host.is_empty() {
+            "local-only".to_owned()
+        } else {
+            self.ssh_dest()
+        }
+    }
+
     pub fn ssh_ng_uri(&self) -> String {
         match self.target_port {
             Some(p) => format!("ssh-ng://{}@{}:{p}", self.target_user, self.target_host),
@@ -237,15 +256,72 @@ impl FleetNode {
         }
     }
 
-    pub fn use_sudo(&self, force_sudo: Option<bool>, no_sudo: bool) -> bool {
-        if no_sudo {
-            return false;
+    pub fn effective_escalation(&self, force_sudo: Option<bool>, no_sudo: bool) -> Vec<String> {
+        if no_sudo || force_sudo == Some(false) {
+            return Vec::new();
         }
-        if let Some(s) = force_sudo {
-            return s;
+        if force_sudo == Some(true) {
+            return if self.privilege_escalation_command.is_empty() {
+                vec!["sudo".into()]
+            } else {
+                self.privilege_escalation_command.clone()
+            };
         }
-        self.target_user != "root" && !self.privilege_escalation_command.is_empty()
+        let is_root = if self.local_deployment {
+            is_running_as_root()
+        } else {
+            self.target_user == "root"
+        };
+        if is_root {
+            Vec::new()
+        } else {
+            self.privilege_escalation_command.clone()
+        }
     }
+}
+
+fn should_deploy_locally(
+    allow_local: bool,
+    kind: SystemKind,
+    local_is_darwin: bool,
+    explicit_null_target: bool,
+    node_name: &str,
+    target_host: &str,
+    local_hostname: &str,
+) -> bool {
+    if !allow_local {
+        return false;
+    }
+    // Never locally activate a NixOS config on macOS or a nix-darwin config on Linux.
+    if (kind == SystemKind::Darwin) != local_is_darwin {
+        return false;
+    }
+    if explicit_null_target {
+        return true;
+    }
+    let host_norm = target_host.trim().trim_end_matches(".local");
+    let name_norm = node_name.trim().trim_end_matches(".local");
+    let local_norm = local_hostname.trim().trim_end_matches(".local");
+    host_norm.eq_ignore_ascii_case("localhost")
+        || host_norm == "127.0.0.1"
+        || host_norm == "::1"
+        || (!local_norm.is_empty()
+            && (host_norm.eq_ignore_ascii_case(local_norm)
+                || name_norm.eq_ignore_ascii_case(local_norm)))
+}
+
+/// Auto-default `buildOnTarget = true` for cross-OS remote hosts (e.g. Linux -> `nix-darwin`
+/// or macOS -> NixOS) when `buildOnTarget` was not explicitly configured.
+fn default_build_on_target_for_kind(kind: SystemKind) -> bool {
+    let local_is_darwin = cfg!(target_os = "macos");
+    match kind {
+        SystemKind::Darwin => !local_is_darwin,
+        SystemKind::NixOs => local_is_darwin,
+    }
+}
+
+fn default_privilege_escalation_command() -> Vec<String> {
+    vec!["sudo".into(), "-H".into(), "--".into()]
 }
 
 #[derive(Clone, Debug)]
@@ -274,7 +350,7 @@ struct RawHiveNodeEval {
     #[serde(default)]
     allow_local_deployment: bool,
     #[serde(default)]
-    privilege_escalation_command: Vec<String>,
+    privilege_escalation_command: Option<Vec<String>>,
     #[serde(default)]
     drv_path: Option<String>,
     #[serde(default)]
@@ -455,14 +531,19 @@ pub fn evaluate_fleet(
                 serde_json::from_str(vm.interner.resolve(eval_sid))
                     .map_err(|e| format!("failed to parse evaluated hive nodes: {e}"))?;
 
+            let local_hostname = detect_hostname();
+            let local_is_darwin = cfg!(target_os = "macos");
             let mut out = Vec::with_capacity(raw_nodes.len());
             for rn in raw_nodes {
+                let explicit_null_target = rn.target_host.is_none();
                 let (mut target_host, mut target_user, mut target_port) = (
-                    rn.target_host.unwrap_or_else(|| rn.name.clone()),
+                    rn.target_host.unwrap_or_default(),
                     rn.target_user.unwrap_or_else(|| "root".to_owned()),
                     rn.target_port,
                 );
+                let mut host_mapped = false;
                 if let Some(mapped) = parsed_maps.get(&rn.name) {
+                    host_mapped = true;
                     if let Some((u, h)) = mapped.ssh_dest.split_once('@') {
                         target_user = u.to_owned();
                         target_host = h.to_owned();
@@ -471,20 +552,33 @@ pub fn evaluate_fleet(
                     }
                     target_port = mapped.port;
                 }
+                let local_deployment = !host_mapped
+                    && should_deploy_locally(
+                        rn.allow_local_deployment,
+                        SystemKind::NixOs,
+                        local_is_darwin,
+                        explicit_null_target,
+                        &rn.name,
+                        &target_host,
+                        &local_hostname,
+                    );
                 out.push(FleetNode {
                     name: rn.name,
                     kind: SystemKind::NixOs,
                     target_host,
                     target_user,
                     target_port,
-                    build_on_target: rn.build_on_target,
+                    build_on_target: if local_deployment {
+                        false
+                    } else {
+                        rn.build_on_target
+                    },
                     tags: rn.tags,
                     allow_local_deployment: rn.allow_local_deployment,
-                    privilege_escalation_command: if rn.privilege_escalation_command.is_empty() {
-                        vec!["sudo".into(), "-H".into(), "--".into()]
-                    } else {
-                        rn.privilege_escalation_command
-                    },
+                    local_deployment,
+                    privilege_escalation_command: rn
+                        .privilege_escalation_command
+                        .unwrap_or_else(default_privilege_escalation_command),
                     drv_path: rn.drv_path,
                     out_path: rn.out_path,
                 });
@@ -541,44 +635,58 @@ pub fn evaluate_fleet(
                 ));
             }
 
+            // Optional top-level `flake.fleet = { defaults = { ... }; <host> = { ... }; };`
+            // When `flake.fleet.<host>` exists, metadata resolves strictly from
+            // `[flake.fleet.<host>, flake.fleet.defaults]` without ever forcing the host's
+            // NixOS/Darwin system config for `--on @tag` filtering or `jix fleet exec`.
+            let fleet_val = attr_get_forced(vm, flake_val, "fleet");
+            let fleet_defaults = fleet_val.and_then(|f| attr_get_forced(vm, f, "defaults"));
+            let local_hostname = detect_hostname();
+            let local_is_darwin = cfg!(target_os = "macos");
+
             let mut out = Vec::new();
             for (name, kind, cfg_val) in candidates {
-                let cfg_forced = vm
-                    .force(cfg_val)
-                    .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
-                let config_val = attr_get_forced(vm, cfg_forced, "config");
+                let fleet_node = if name == "defaults" {
+                    None
+                } else {
+                    fleet_val.and_then(|f| attr_get_forced(vm, f, &name))
+                };
 
-                // Read optional `config.deployment.*` if present
-                let dep_val = config_val.and_then(|c| attr_get_forced(vm, c, "deployment"));
-                let tags = dep_val
-                    .and_then(|d| attr_get_forced(vm, d, "tags"))
-                    .map(|v| extract_string_list(vm, v))
-                    .unwrap_or_default();
+                let (cfg_forced, mut config_val, sources) = if fleet_node.is_some() {
+                    (None, None, [fleet_node, fleet_defaults])
+                } else {
+                    let forced = vm
+                        .force(cfg_val)
+                        .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
+                    let cfg = attr_get_forced(vm, forced, "config");
+                    let dep = cfg.and_then(|c| attr_get_forced(vm, c, "deployment"));
+                    (Some(forced), cfg, [dep, fleet_defaults])
+                };
 
+                let tags = first_string_list(vm, &sources, "tags").unwrap_or_default();
                 if selector.has_tag_terms() && !selector.matches(&name, &tags) {
                     continue;
                 }
 
-                let mut target_host = dep_val
-                    .and_then(|d| attr_get_string(vm, d, "targetHost"))
-                    .unwrap_or_else(|| name.clone());
-                let mut target_user = dep_val
-                    .and_then(|d| attr_get_string(vm, d, "targetUser"))
-                    .unwrap_or_else(|| "root".to_owned());
-                let mut target_port = dep_val
-                    .and_then(|d| attr_get_forced(vm, d, "targetPort"))
-                    .and_then(|v| v.as_inline_int())
-                    .and_then(|i| u16::try_from(i).ok());
-                let build_on_target = dep_val
-                    .and_then(|d| attr_get_forced(vm, d, "buildOnTarget"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let allow_local_deployment = dep_val
-                    .and_then(|d| attr_get_forced(vm, d, "allowLocalDeployment"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let (mut target_host, explicit_null_target) = match first_target_host(vm, &sources)
+                {
+                    TargetHostLookup::Found(h) => (h, false),
+                    TargetHostLookup::ExplicitNull => (String::new(), true),
+                    TargetHostLookup::Missing => (name.clone(), false),
+                };
+                let mut target_user =
+                    first_string(vm, &sources, "targetUser").unwrap_or_else(|| "root".to_owned());
+                let mut target_port = first_port(vm, &sources, "targetPort");
+                let explicit_build_on_target = first_bool(vm, &sources, "buildOnTarget");
+                let allow_local_deployment =
+                    first_bool(vm, &sources, "allowLocalDeployment").unwrap_or(false);
+                let privilege_escalation_command =
+                    first_string_list(vm, &sources, "privilegeEscalationCommand")
+                        .unwrap_or_else(default_privilege_escalation_command);
 
+                let mut host_mapped = false;
                 if let Some(mapped) = parsed_maps.get(&name) {
+                    host_mapped = true;
                     if let Some((u, h)) = mapped.ssh_dest.split_once('@') {
                         target_user = u.to_owned();
                         target_host = h.to_owned();
@@ -588,20 +696,45 @@ pub fn evaluate_fleet(
                     target_port = mapped.port;
                 }
 
+                let local_deployment = !host_mapped
+                    && should_deploy_locally(
+                        allow_local_deployment,
+                        kind,
+                        local_is_darwin,
+                        explicit_null_target,
+                        &name,
+                        &target_host,
+                        &local_hostname,
+                    );
+                let build_on_target = if local_deployment {
+                    false
+                } else {
+                    explicit_build_on_target
+                        .unwrap_or_else(|| default_build_on_target_for_kind(kind))
+                };
+
                 let (drv_path, out_path) = if eval_toplevel {
+                    let forced = match cfg_forced {
+                        Some(f) => f,
+                        None => {
+                            let f = vm
+                                .force(cfg_val)
+                                .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
+                            config_val = attr_get_forced(vm, f, "config");
+                            f
+                        }
+                    };
                     let top = match kind {
                         SystemKind::NixOs => config_val
                             .and_then(|c| attr_get_forced(vm, c, "system"))
                             .and_then(|s| attr_get_forced(vm, s, "build"))
                             .and_then(|b| attr_get_forced(vm, b, "toplevel")),
-                        SystemKind::Darwin => {
-                            attr_get_forced(vm, cfg_forced, "system").or_else(|| {
-                                config_val
-                                    .and_then(|c| attr_get_forced(vm, c, "system"))
-                                    .and_then(|s| attr_get_forced(vm, s, "build"))
-                                    .and_then(|b| attr_get_forced(vm, b, "toplevel"))
-                            })
-                        }
+                        SystemKind::Darwin => attr_get_forced(vm, forced, "system").or_else(|| {
+                            config_val
+                                .and_then(|c| attr_get_forced(vm, c, "system"))
+                                .and_then(|s| attr_get_forced(vm, s, "build"))
+                                .and_then(|b| attr_get_forced(vm, b, "toplevel"))
+                        }),
                     }
                     .ok_or_else(|| {
                         format!("host '{name}' is missing `config.system.build.toplevel`")
@@ -624,7 +757,8 @@ pub fn evaluate_fleet(
                     build_on_target,
                     tags,
                     allow_local_deployment,
-                    privilege_escalation_command: vec!["sudo".into(), "-H".into(), "--".into()],
+                    local_deployment,
+                    privilege_escalation_command,
                     drv_path,
                     out_path,
                 });
@@ -637,6 +771,61 @@ pub fn evaluate_fleet(
             Ok(out)
         }
     }
+}
+
+enum TargetHostLookup {
+    Found(String),
+    ExplicitNull,
+    Missing,
+}
+
+fn first_target_host(vm: &mut Vm, sources: &[Option<jix_value::Value>]) -> TargetHostLookup {
+    for &src in sources.iter().flatten() {
+        let Some(child) = attr_get_forced(vm, src, "targetHost") else {
+            continue;
+        };
+        if child.is_null() {
+            return TargetHostLookup::ExplicitNull;
+        }
+        if let Some((sid, _)) = vm.heap.get_string(child) {
+            return TargetHostLookup::Found(vm.interner.resolve(sid).to_owned());
+        }
+    }
+    TargetHostLookup::Missing
+}
+
+fn first_string(vm: &mut Vm, sources: &[Option<jix_value::Value>], key: &str) -> Option<String> {
+    sources
+        .iter()
+        .flatten()
+        .find_map(|&src| attr_get_string(vm, src, key))
+}
+
+fn first_port(vm: &mut Vm, sources: &[Option<jix_value::Value>], key: &str) -> Option<u16> {
+    sources.iter().flatten().find_map(|&src| {
+        attr_get_forced(vm, src, key)
+            .and_then(|v| v.as_inline_int())
+            .and_then(|i| u16::try_from(i).ok())
+    })
+}
+
+fn first_bool(vm: &mut Vm, sources: &[Option<jix_value::Value>], key: &str) -> Option<bool> {
+    sources
+        .iter()
+        .flatten()
+        .find_map(|&src| attr_get_forced(vm, src, key).and_then(|v| v.as_bool()))
+}
+
+fn first_string_list(
+    vm: &mut Vm,
+    sources: &[Option<jix_value::Value>],
+    key: &str,
+) -> Option<Vec<String>> {
+    sources.iter().flatten().find_map(|&src| {
+        attr_get_forced(vm, src, key)
+            .filter(|v| v.as_list().is_some())
+            .map(|v| extract_string_list(vm, v))
+    })
 }
 
 fn attr_get_forced(vm: &mut Vm, val: jix_value::Value, key: &str) -> Option<jix_value::Value> {
@@ -737,6 +926,81 @@ fn parse_remote_closure_line(line: &str) -> Option<crate::closure_diff::ClosureE
     })
 }
 
+fn probe_local_host_status(
+    node: &FleetNode,
+    local_target_closure: Option<Vec<crate::closure_diff::ClosureEntry>>,
+    cfg: &JixConfig,
+) -> HostStatusProbe {
+    let canon = |p: &str| {
+        std::fs::canonicalize(p)
+            .ok()
+            .map(|c| c.to_string_lossy().into_owned())
+    };
+    let cur = canon(DEFAULT_SYSTEM_PATH);
+    let boot = canon("/run/booted-system");
+    let bootk = canon("/run/booted-system/kernel");
+    let curk = canon("/run/current-system/kernel");
+    let reboot_needed = match (&bootk, &curk) {
+        (Some(bk), Some(ck)) => bk != ck,
+        _ => false,
+    };
+    let uptime = Command::new("sh")
+        .args([
+            "-c",
+            "uptime -p 2>/dev/null || uptime | sed 's/.*up //; s/,.*//'",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let store_free = Command::new("sh")
+        .args([
+            "-c",
+            "df -h /nix/store 2>/dev/null | awk 'NR==2{print $4 \" free (\" $5 \" used)\"}'",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let target_out = node.out_path.as_deref();
+    let (diff, note) = if let Some(ref cur_sys) = cur {
+        if let Some(tgt_nodes) = local_target_closure {
+            let to_label = target_out.unwrap_or(node.name.as_str());
+            match query_runtime_closure(cur_sys, None, cfg) {
+                Ok((_resolved, old_nodes)) => {
+                    let rep = compute_closure_diff(cur_sys, to_label, &old_nodes, &tgt_nodes);
+                    (Some(rep), None)
+                }
+                Err(e) => (None, Some(format!("local closure query failed: {e}"))),
+            }
+        } else if cur.as_deref() != target_out && target_out.is_some() {
+            (
+                None,
+                Some("not built yet — run 'jix fleet build' for exact runtime diff".to_owned()),
+            )
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, Some("no /run/current-system found".to_owned()))
+    };
+
+    HostStatusProbe {
+        node: node.clone(),
+        reachable: true,
+        current_system: cur,
+        booted_system: boot,
+        reboot_needed,
+        uptime,
+        store_free,
+        diff,
+        note,
+    }
+}
+
 /// Probe a host's live system paths, reboot-needed status, uptime, store free space,
 /// and live runtime closure (plus the target runtime closure on the host if already built there)
 /// in a SINGLE SSH round-trip, then compute its exact `nvd`-style `ClosureDiffReport`!
@@ -745,6 +1009,23 @@ fn probe_host_status(
     local_target_closure: Option<Vec<crate::closure_diff::ClosureEntry>>,
     cfg: &JixConfig,
 ) -> HostStatusProbe {
+    if node.local_deployment {
+        return probe_local_host_status(node, local_target_closure, cfg);
+    }
+    if node.target_host.is_empty() {
+        return HostStatusProbe {
+            node: node.clone(),
+            reachable: false,
+            current_system: None,
+            booted_system: None,
+            reboot_needed: false,
+            uptime: None,
+            store_free: None,
+            diff: None,
+            note: Some("local-only (targetHost = null)".to_owned()),
+        };
+    }
+
     let target_out = node
         .out_path
         .as_deref()
@@ -756,6 +1037,7 @@ fn probe_host_status(
     // the full `/run/current-system` runtime closure + NAR sizes, AND (for `buildOnTarget` hosts)
     // the target `outPath` runtime closure if already realized on that host.
     let mut probe_script = concat!(
+        "PATH=\"$PATH:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\"; ",
         "cur=\"$(readlink -f /run/current-system 2>/dev/null || true)\"; ",
         "printf 'CUR=%s\\n' \"$cur\"; ",
         "printf 'BOOT=%s\\n' \"$(readlink -f /run/booted-system 2>/dev/null || true)\"; ",
@@ -1036,7 +1318,7 @@ pub fn format_fleet_plan_matrix(
                 out,
                 "{:<16} {:<24} {:<10} {:>4} {:>4} {:>4} {:>4} {:>11}  {red}unreachable ({}){reset}",
                 truncate_chars(&p.node.name, 16),
-                truncate_chars(&p.node.ssh_dest(), 24),
+                truncate_chars(&p.node.display_target(), 24),
                 mode,
                 "-",
                 "-",
@@ -1084,7 +1366,7 @@ pub fn format_fleet_plan_matrix(
                 out,
                 "{:<16} {:<24} {:<10} {green}{:>4}{reset} {yellow}{:>4}{reset} {cyan}{:>4}{reset} {red}{:>4}{reset} {:>11}  {col}{status}{reset}{reboot}",
                 truncate_chars(&p.node.name, 16),
-                truncate_chars(&p.node.ssh_dest(), 24),
+                truncate_chars(&p.node.display_target(), 24),
                 mode,
                 upg,
                 dwn,
@@ -1111,7 +1393,7 @@ pub fn format_fleet_plan_matrix(
                 out,
                 "{:<16} {:<24} {:<10} {:>4} {:>4} {:>4} {:>4} {:>11}  {status}",
                 truncate_chars(&p.node.name, 16),
-                truncate_chars(&p.node.ssh_dest(), 24),
+                truncate_chars(&p.node.display_target(), 24),
                 mode,
                 "-",
                 "-",
@@ -1720,7 +2002,7 @@ pub fn run_fleet_eval(
         println!(
             "  {cyan}{:<16}{reset} {:<24} {:<10} {:<16} {}",
             truncate_chars(&n.name, 16),
-            truncate_chars(&n.ssh_dest(), 24),
+            truncate_chars(&n.display_target(), 24),
             mode,
             truncate_chars(&tags, 16),
             n.drv_path.as_deref().unwrap_or("-")
@@ -1776,7 +2058,7 @@ pub fn run_fleet_build(
         vm.flush_l15_cache(c);
     }
     for n in &mut nodes {
-        if force_local_build {
+        if force_local_build || n.local_deployment {
             n.build_on_target = false;
         } else if force_build_on_target {
             n.build_on_target = true;
@@ -1789,7 +2071,7 @@ pub fn run_fleet_build(
             println!(
                 "  {} ({}) -> {} [{}]",
                 n.name,
-                n.ssh_dest(),
+                n.display_target(),
                 n.drv_path.as_deref().unwrap_or("-"),
                 if n.build_on_target {
                     "build-on-target"
@@ -1879,7 +2161,14 @@ fn build_fleet_nodes(vm: &Vm, nodes: &[FleetNode], store_override: Option<&str>)
                 else {
                     return true;
                 };
-                let uri = n.ssh_ng_uri();
+                let uri = match n.remote_target() {
+                    Ok(rt) => rt.ssh_ng_uri,
+                    Err(e) => {
+                        let job = progress.start_job(&n.name, "checking target...");
+                        progress.finish_job(job, false, e);
+                        return false;
+                    }
+                };
                 let job = progress.start_job(&n.name, format!("connecting to {uri}..."));
                 let thread_vm = snap.to_thread_vm();
                 let res = build_derivation_with_store_progress(
@@ -1988,7 +2277,7 @@ pub fn run_fleet_apply(
         vm.flush_l15_cache(c);
     }
     for n in &mut nodes {
-        if apply.force_local_build {
+        if apply.force_local_build || n.local_deployment {
             n.build_on_target = false;
         } else if apply.force_build_on_target {
             n.build_on_target = true;
@@ -2116,7 +2405,7 @@ fn print_detailed_diffs(probes: &[HostStatusProbe], use_color: bool) {
         println!(
             "\n{bold}{cyan}=== {} ({}) ==={reset}",
             p.node.name,
-            p.node.ssh_dest()
+            p.node.display_target()
         );
         if let Some(ref d) = p.diff {
             print!("{}", format_closure_diff(d, use_color));
@@ -2238,7 +2527,7 @@ fn deploy_single_fleet_host(
     already_built: bool,
 ) -> HostDeployOutcome {
     let node = &probe.node;
-    let target_str = node.ssh_dest();
+    let target_str = node.display_target();
     let Some(ref out_path) = node.out_path else {
         return HostDeployOutcome {
             host_name: node.name.clone(),
@@ -2251,23 +2540,29 @@ fn deploy_single_fleet_host(
         };
     };
 
-    let remote = match node.remote_target() {
-        Ok(r) => r,
-        Err(e) => {
-            return HostDeployOutcome {
-                host_name: node.name.clone(),
-                target: target_str,
-                succeeded: false,
-                pushed: "error".into(),
-                activation: e,
-                health_check: None,
-                rollback: None,
-            };
+    let remote = if node.local_deployment {
+        None
+    } else {
+        match node.remote_target() {
+            Ok(r) => Some(r),
+            Err(e) => {
+                return HostDeployOutcome {
+                    host_name: node.name.clone(),
+                    target: target_str,
+                    succeeded: false,
+                    pushed: "error".into(),
+                    activation: e,
+                    health_check: None,
+                    rollback: None,
+                };
+            }
         }
     };
 
-    // Phase 1: Build on target (`ssh-ng://`) OR push locally-built closure in parallel
-    let pushed = if node.build_on_target {
+    // Phase 1: Local (no push), build on target (`ssh-ng://`), OR push locally-built closure
+    let pushed = if node.local_deployment {
+        "local".to_owned()
+    } else if node.build_on_target {
         if already_built {
             "built on target".to_owned()
         } else {
@@ -2354,20 +2649,23 @@ fn deploy_single_fleet_host(
         }
     };
 
-    // Phase 2: Streaming SSH activation (shows live systemd unit restarts per host!)
-    let use_sudo = should_use_sudo(
-        apply.action,
-        apply.sudo,
-        apply.no_sudo,
-        node.target_user == "root",
-    ) || node.use_sudo(apply.sudo, apply.no_sudo);
-    let cmds = build_remote_system_activation_commands(
-        &remote,
-        out_path,
-        apply.action,
-        use_sudo,
-        node.kind,
-    );
+    // Phase 2: Streaming local or SSH activation (honoring `privilegeEscalationCommand`)
+    let escalation = node.effective_escalation(apply.sudo, apply.no_sudo);
+    let cmds = match remote.as_ref() {
+        Some(rt) => build_remote_system_activation_commands_with_escalation(
+            rt,
+            out_path,
+            apply.action,
+            &escalation,
+            node.kind,
+        ),
+        None => build_system_activation_commands_with_escalation(
+            out_path,
+            apply.action,
+            &escalation,
+            node.kind,
+        ),
+    };
 
     let act_job = progress.start_job(
         &node.name,
@@ -2396,7 +2694,10 @@ fn deploy_single_fleet_host(
                 } else {
                     format!("exit {code}: {last}")
                 };
-                if let Some(hint) = ssh_host_key_hint(&joined, &node.ssh_dest(), node.target_port) {
+                if !node.local_deployment
+                    && let Some(hint) =
+                        ssh_host_key_hint(&joined, &node.ssh_dest(), node.target_port)
+                {
                     msg.push_str("; ");
                     msg.push_str(&hint);
                 }
@@ -2430,7 +2731,10 @@ fn deploy_single_fleet_host(
         && let Some(ref hcmd) = apply.health_cmd
     {
         let h_job = progress.start_job(&node.name, format!("Health check: {hcmd}"));
-        let (prog, args) = build_health_check_command(&remote, hcmd);
+        let (prog, args) = match remote.as_ref() {
+            Some(rt) => build_health_check_command(rt, hcmd),
+            None => ("sh".to_owned(), vec!["-c".to_owned(), hcmd.clone()]),
+        };
         match run_streaming_command(&prog, &args, |line| {
             progress.update_job(h_job, line);
         }) {
@@ -2460,8 +2764,21 @@ fn deploy_single_fleet_host(
         && let Some(ref prev) = probe.current_system
         && prev != DEFAULT_SYSTEM_PATH
     {
-        let rb_cmds =
-            build_rollback_commands_for_action(&remote, prev, node.kind, use_sudo, apply.action);
+        let rb_cmds = match remote.as_ref() {
+            Some(rt) => build_rollback_commands_for_action_with_escalation(
+                rt,
+                prev,
+                node.kind,
+                &escalation,
+                apply.action,
+            ),
+            None => build_system_activation_commands_with_escalation(
+                prev,
+                apply.action,
+                &escalation,
+                node.kind,
+            ),
+        };
         if !rb_cmds.is_empty() {
             let rb_job = progress.start_job(&node.name, "Rolling back to previous generation...");
             let mut rb_ok = true;
@@ -2568,24 +2885,44 @@ pub fn run_fleet_exec(
     let remote_cmdline = command.join(" ");
     let results: Vec<FleetExecResult> = nodes
         .par_iter()
-        .map(
-            |node| match ssh_cmd_base(node).arg(&remote_cmdline).output() {
+        .map(|node| {
+            if !node.local_deployment && node.target_host.is_empty() {
+                return FleetExecResult {
+                    host: node.name.clone(),
+                    target: node.display_target(),
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "host '{}' has targetHost = null (local-only); run on that host or pass --host-map\n",
+                        node.name
+                    ),
+                };
+            }
+            let output = if node.local_deployment {
+                Command::new("sh").args(["-c", &remote_cmdline]).output()
+            } else {
+                ssh_cmd_base(node).arg(&remote_cmdline).output()
+            };
+            match output {
                 Ok(o) => FleetExecResult {
                     host: node.name.clone(),
-                    target: node.ssh_dest(),
+                    target: node.display_target(),
                     exit_code: o.status.code().unwrap_or(1),
                     stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
                     stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
                 },
                 Err(e) => FleetExecResult {
                     host: node.name.clone(),
-                    target: node.ssh_dest(),
+                    target: node.display_target(),
                     exit_code: 255,
                     stdout: String::new(),
-                    stderr: format!("ssh error: {e}\n"),
+                    stderr: format!(
+                        "{} error: {e}\n",
+                        if node.local_deployment { "local" } else { "ssh" }
+                    ),
                 },
-            },
-        )
+            }
+        })
         .collect();
 
     let all_ok = results.iter().all(|r| r.exit_code == 0);
@@ -2874,7 +3211,7 @@ impl FleetStatusTuiState {
                 out,
                 "\x1b[1m{} ({})\x1b[0m — package diff (press `d` or `Esc` to return)\n",
                 p.node.name,
-                p.node.ssh_dest()
+                p.node.display_target()
             );
             if let Some(ref d) = p.diff {
                 let txt = format_closure_diff(d, true);
@@ -2926,7 +3263,7 @@ impl FleetStatusTuiState {
                     let line = format!(
                         "{:<16} {:<24} {:<7} {}{}",
                         truncate_chars(&p.node.name, 16),
-                        truncate_chars(&p.node.ssh_dest(), 24),
+                        truncate_chars(&p.node.display_target(), 24),
                         if p.node.build_on_target {
                             "remote"
                         } else {
@@ -2954,8 +3291,10 @@ impl FleetStatusTuiState {
                 lines.push(format!(
                     "\x1b[1m{}\x1b[0m  target: {}  build: {}  tags: {}",
                     p.node.name,
-                    p.node.ssh_dest(),
-                    if p.node.build_on_target {
+                    p.node.display_target(),
+                    if p.node.local_deployment {
+                        "local"
+                    } else if p.node.build_on_target {
                         "on-target"
                     } else {
                         "local+push"
@@ -3151,7 +3490,7 @@ fn run_fleet_status_tui_loop(
                     print!(
                         "\nApply '{}' ({}) [action: switch]? [y/N]: ",
                         probe.node.name,
-                        probe.node.ssh_dest()
+                        probe.node.display_target()
                     );
                     let _ = io::stdout().flush();
                     let mut ans = String::new();
@@ -3218,6 +3557,7 @@ mod tests {
                 build_on_target: true,
                 tags: vec!["home".into()],
                 allow_local_deployment: false,
+                local_deployment: false,
                 privilege_escalation_command: vec!["sudo".into()],
                 drv_path: Some("/nix/store/aaaa-sys.drv".into()),
                 out_path: Some("/nix/store/bbbb-sys".into()),
@@ -3369,5 +3709,361 @@ mod tests {
                 .unwrap();
         assert_eq!(bare.nar_size, 0);
         assert!(parse_remote_closure_line("not a store path").is_none());
+    }
+
+    struct TempFlakeDir(PathBuf);
+
+    impl Drop for TempFlakeDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_temp_flake(suffix: &str, flake_nix: &str) -> TempFlakeDir {
+        let dir = std::env::temp_dir().join(format!("jix-fleet-{suffix}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("flake.nix"), flake_nix).unwrap();
+        TempFlakeDir(dir)
+    }
+
+    #[test]
+    fn flake_fleet_defaults_precedence_darwin_and_local_deployment() {
+        let dir = write_temp_flake(
+            "precedence",
+            r#"{
+  outputs = _: {
+    nixosConfigurations.alpha = {
+      config = {
+        deployment = {
+          targetUser = "ignored-when-in-fleet";
+          targetPort = 9999;
+        };
+        system.build.toplevel = derivation {
+          name = "alpha-sys";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+        };
+      };
+    };
+    nixosConfigurations.beta = {
+      config = {
+        deployment = {
+          targetUser = "from-deployment";
+          targetPort = 2222;
+          privilegeEscalationCommand = [ "doas" "--" ];
+        };
+        system.build.toplevel = derivation {
+          name = "beta-sys";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+        };
+      };
+    };
+    darwinConfigurations.styx = {
+      system = derivation {
+        name = "styx-sys";
+        system = "aarch64-darwin";
+        builder = "/bin/sh";
+      };
+    };
+    darwinConfigurations.pluto = {
+      system = derivation {
+        name = "pluto-sys";
+        system = "aarch64-darwin";
+        builder = "/bin/sh";
+      };
+    };
+    nixosConfigurations.defaults = {
+      config = {
+        deployment = {
+          targetUser = "real-host";
+          privilegeEscalationCommand = [];
+        };
+        system.build.toplevel = derivation {
+          name = "defaults-sys";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+        };
+      };
+    };
+    fleet = {
+      defaults = {
+        targetUser = "jacobi";
+        targetPort = 2200;
+        tags = [ "base" ];
+        privilegeEscalationCommand = [ "sudo" "-n" "--" ];
+      };
+      alpha = {
+        targetHost = "10.0.0.10";
+        buildOnTarget = false;
+        tags = [ "linux" "server" ];
+      };
+      styx = {
+        targetHost = "100.102.221.30";
+        tags = [ "darwin" "server" ];
+      };
+      pluto = {
+        targetHost = null;
+        allowLocalDeployment = true;
+        tags = [ "darwin" "laptop" ];
+      };
+    };
+  };
+}
+"#,
+        );
+
+        let flake_ref = format!("path:{}", dir.0.display());
+        let mut vm = Vm::new();
+        let nodes = evaluate_fleet(
+            &mut vm,
+            &FleetSource::Flake(flake_ref),
+            &NodeSelector::parse(None),
+            &["beta=mapped@10.0.0.99:2223".to_owned()],
+            true,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(nodes.len(), 5);
+
+        // `alpha` is in `flake.fleet`: resolves purely from `fleet.alpha` + `fleet.defaults`
+        // (never mixes `config.deployment`, keeping `exec` and `apply` identical).
+        let alpha = nodes.iter().find(|n| n.name == "alpha").unwrap();
+        assert_eq!(alpha.kind, SystemKind::NixOs);
+        assert_eq!(alpha.target_host, "10.0.0.10");
+        assert_eq!(alpha.target_user, "jacobi");
+        assert_eq!(alpha.target_port, Some(2200));
+        assert!(!alpha.build_on_target);
+        assert!(!alpha.local_deployment);
+        assert_eq!(alpha.tags, vec!["linux", "server"]);
+        assert_eq!(alpha.privilege_escalation_command, vec!["sudo", "-n", "--"]);
+        assert!(alpha.drv_path.is_some());
+
+        // `beta` is NOT in `flake.fleet`: reads `config.deployment`, falls back to `fleet.defaults`,
+        // and `--host-map` overrides host/user/port.
+        let beta = nodes.iter().find(|n| n.name == "beta").unwrap();
+        assert_eq!(beta.target_host, "10.0.0.99");
+        assert_eq!(beta.target_user, "mapped");
+        assert_eq!(beta.target_port, Some(2223));
+        assert_eq!(beta.tags, vec!["base"]);
+        assert_eq!(beta.privilege_escalation_command, vec!["doas", "--"]);
+
+        // `styx`: Darwin remote host inherits `fleet.defaults` and auto-defaults cross-OS `buildOnTarget`.
+        let styx = nodes.iter().find(|n| n.name == "styx").unwrap();
+        assert_eq!(styx.kind, SystemKind::Darwin);
+        assert_eq!(styx.target_host, "100.102.221.30");
+        assert_eq!(styx.target_user, "jacobi");
+        assert_eq!(styx.target_port, Some(2200));
+        assert_eq!(
+            styx.build_on_target,
+            default_build_on_target_for_kind(SystemKind::Darwin)
+        );
+        assert!(!styx.local_deployment);
+        assert_eq!(styx.tags, vec!["darwin", "server"]);
+
+        // `pluto`: explicit `targetHost = null` + `allowLocalDeployment = true` deploys locally
+        // on macOS, and stays safely `local-only` (refusing local activation) when evaluated on Linux.
+        let pluto = nodes.iter().find(|n| n.name == "pluto").unwrap();
+        assert_eq!(pluto.kind, SystemKind::Darwin);
+        assert!(pluto.allow_local_deployment);
+        if cfg!(target_os = "macos") {
+            assert!(pluto.local_deployment);
+            assert!(!pluto.build_on_target);
+            assert_eq!(pluto.display_target(), "local");
+        } else {
+            assert!(!pluto.local_deployment);
+            assert!(pluto.target_host.is_empty());
+            assert_eq!(pluto.display_target(), "local-only");
+            assert!(pluto.remote_target().is_err());
+        }
+
+        // `defaults`: literal host named `defaults` is not clobbered by `fleet.defaults`,
+        // and explicit `privilegeEscalationCommand = []` disables escalation.
+        let defaults_host = nodes.iter().find(|n| n.name == "defaults").unwrap();
+        assert_eq!(defaults_host.target_host, "defaults");
+        assert_eq!(defaults_host.target_user, "real-host");
+        assert!(defaults_host.privilege_escalation_command.is_empty());
+        assert!(defaults_host.effective_escalation(None, false).is_empty());
+    }
+
+    #[test]
+    fn flake_fleet_lazy_tag_filter_and_exec_skip_system_configs() {
+        let dir = write_temp_flake(
+            "lazy",
+            r#"{
+  outputs = _: {
+    nixosConfigurations.server = {
+      config.system.build.toplevel = derivation {
+        name = "server-sys";
+        system = "x86_64-linux";
+        builder = "/bin/sh";
+      };
+    };
+    darwinConfigurations.ignored = builtins.throw "must not evaluate unselected or exec host";
+    fleet = {
+      defaults = {
+        targetUser = "jacobi";
+      };
+      server = {
+        targetHost = "10.0.0.1";
+        tags = [ "server" ];
+      };
+      ignored = {
+        targetHost = "10.0.0.2";
+        tags = [ "darwin" ];
+      };
+    };
+  };
+}
+"#,
+        );
+
+        let flake_ref = format!("path:{}", dir.0.display());
+        let mut vm = Vm::new();
+
+        // `@server` skips `ignored` lazily via `flake.fleet.ignored.tags` without triggering throw
+        let tagged = evaluate_fleet(
+            &mut vm,
+            &FleetSource::Flake(flake_ref.clone()),
+            &NodeSelector::parse(Some("@server")),
+            &[],
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].name, "server");
+        assert_eq!(tagged[0].target_user, "jacobi");
+
+        // `eval_toplevel = false` (`jix fleet exec`) skips forcing `ignored` too
+        let exec_nodes = evaluate_fleet(
+            &mut vm,
+            &FleetSource::Flake(flake_ref),
+            &NodeSelector::parse(None),
+            &[],
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(exec_nodes.len(), 2);
+        let ignored = exec_nodes.iter().find(|n| n.name == "ignored").unwrap();
+        assert_eq!(ignored.target_host, "10.0.0.2");
+        assert_eq!(ignored.target_user, "jacobi");
+        assert_eq!(ignored.tags, vec!["darwin"]);
+        assert!(ignored.drv_path.is_none());
+    }
+
+    #[test]
+    fn local_deployment_and_escalation_helpers() {
+        // Disallowed when allowLocalDeployment = false
+        assert!(!should_deploy_locally(
+            false,
+            SystemKind::Darwin,
+            true,
+            true,
+            "pluto",
+            "localhost",
+            "pluto"
+        ));
+        // Never activate Darwin locally on Linux, or NixOS locally on macOS
+        assert!(!should_deploy_locally(
+            true,
+            SystemKind::Darwin,
+            false,
+            true,
+            "pluto",
+            "",
+            "voyager"
+        ));
+        assert!(!should_deploy_locally(
+            true,
+            SystemKind::NixOs,
+            true,
+            true,
+            "voyager",
+            "",
+            "pluto"
+        ));
+        // Allowed on matching OS with explicit null targetHost, localhost, or matching hostname/node name
+        assert!(should_deploy_locally(
+            true,
+            SystemKind::Darwin,
+            true,
+            true,
+            "pluto",
+            "",
+            "other-mac"
+        ));
+        assert!(should_deploy_locally(
+            true,
+            SystemKind::Darwin,
+            true,
+            false,
+            "pluto",
+            "localhost",
+            "other-mac"
+        ));
+        assert!(should_deploy_locally(
+            true,
+            SystemKind::Darwin,
+            true,
+            false,
+            "pluto",
+            "pluto.local",
+            "pluto"
+        ));
+        assert!(should_deploy_locally(
+            true,
+            SystemKind::Darwin,
+            true,
+            false,
+            "pluto",
+            "100.102.221.30",
+            "pluto"
+        ));
+        assert!(!should_deploy_locally(
+            true,
+            SystemKind::Darwin,
+            true,
+            false,
+            "styx",
+            "100.102.221.30",
+            "pluto"
+        ));
+
+        let mut node = FleetNode {
+            name: "styx".into(),
+            kind: SystemKind::Darwin,
+            target_host: "100.102.221.30".into(),
+            target_user: "jacobi".into(),
+            target_port: None,
+            build_on_target: true,
+            tags: vec![],
+            allow_local_deployment: false,
+            local_deployment: false,
+            privilege_escalation_command: vec!["sudo".into(), "-H".into(), "--".into()],
+            drv_path: None,
+            out_path: None,
+        };
+        assert_eq!(
+            node.effective_escalation(None, false),
+            vec!["sudo", "-H", "--"]
+        );
+        assert!(node.effective_escalation(None, true).is_empty());
+        assert!(node.effective_escalation(Some(false), false).is_empty());
+
+        node.target_user = "root".into();
+        assert!(node.effective_escalation(None, false).is_empty());
+        assert_eq!(
+            node.effective_escalation(Some(true), false),
+            vec!["sudo", "-H", "--"]
+        );
+
+        node.target_user = "jacobi".into();
+        node.privilege_escalation_command.clear();
+        assert!(node.effective_escalation(None, false).is_empty());
+        assert_eq!(node.effective_escalation(Some(true), false), vec!["sudo"]);
     }
 }

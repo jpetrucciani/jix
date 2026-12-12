@@ -382,6 +382,41 @@ pub fn should_use_sudo(
     }
 }
 
+fn local_nix_env_bin() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in [
+            "/run/current-system/sw/bin/nix-env",
+            "/nix/var/nix/profiles/default/bin/nix-env",
+        ] {
+            if Path::new(candidate).is_file() {
+                return candidate.to_owned();
+            }
+        }
+    }
+    "nix-env".to_owned()
+}
+
+fn with_escalation(
+    escalation: &[String],
+    prog: String,
+    args: Vec<String>,
+) -> (String, Vec<String>) {
+    if let Some((first, rest)) = escalation.split_first() {
+        let mut full = Vec::with_capacity(rest.len() + 1 + args.len());
+        full.extend(rest.iter().cloned());
+        full.push(prog);
+        full.extend(args);
+        (first.clone(), full)
+    } else {
+        (prog, args)
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn profile_set_command(system_path: &str, use_sudo: bool) -> (String, Vec<String>) {
     let mut args = vec![
         "-p".to_owned(),
@@ -466,6 +501,75 @@ pub fn build_system_activation_commands(
         SystemKind::NixOs => build_activation_commands(system_path, action, use_sudo),
         SystemKind::Darwin => build_darwin_activation_commands(system_path, action, use_sudo),
     }
+}
+
+/// Construct local activation commands using an explicit privilege-escalation prefix (e.g.
+/// `["sudo", "-H", "--"]`, `["doas", "--"]`, or `[]` for direct execution).
+pub fn build_system_activation_commands_with_escalation(
+    system_path: &str,
+    action: RebuildAction,
+    escalation: &[String],
+    kind: SystemKind,
+) -> Vec<(String, Vec<String>)> {
+    if !action.activates_system() {
+        return Vec::new();
+    }
+    let mut cmds = Vec::new();
+    if action.updates_profile() {
+        let nix_env = match kind {
+            SystemKind::NixOs => "nix-env".to_owned(),
+            SystemKind::Darwin => local_nix_env_bin(),
+        };
+        cmds.push(with_escalation(
+            escalation,
+            nix_env,
+            vec![
+                "-p".to_owned(),
+                "/nix/var/nix/profiles/system".to_owned(),
+                "--set".to_owned(),
+                system_path.to_owned(),
+            ],
+        ));
+    }
+    match kind {
+        SystemKind::NixOs => {
+            cmds.push(with_escalation(
+                escalation,
+                format!("{system_path}/bin/switch-to-configuration"),
+                vec![action.as_str().to_owned()],
+            ));
+        }
+        SystemKind::Darwin => {
+            if matches!(action, RebuildAction::Switch | RebuildAction::Test) {
+                let activate_user = format!("{system_path}/activate-user");
+                if Path::new(&activate_user).exists() {
+                    cmds.push((activate_user, Vec::new()));
+                }
+                cmds.push(with_escalation(
+                    escalation,
+                    format!("{system_path}/activate"),
+                    Vec::new(),
+                ));
+            }
+        }
+    }
+    cmds
+}
+
+fn make_remote_ssh_cmd_with_escalation(
+    target: &RemoteTarget,
+    escalation: &[String],
+    remote_argv: Vec<String>,
+) -> (String, Vec<String>) {
+    let mut args = Vec::with_capacity(escalation.len() + remote_argv.len() + 3);
+    if let Some(p) = target.port {
+        args.push("-p".to_owned());
+        args.push(p.to_string());
+    }
+    args.push(target.ssh_dest.clone());
+    args.extend(escalation.iter().cloned());
+    args.extend(remote_argv);
+    ("ssh".to_owned(), args)
 }
 
 fn make_remote_ssh_cmd(
@@ -562,6 +666,81 @@ pub fn build_remote_system_activation_commands(
             cmds
         }
     }
+}
+
+/// Construct remote SSH activation commands with an explicit privilege-escalation prefix.
+///
+/// For `nix-darwin`, resolves `nix-env` with standard macOS Nix paths before invoking the
+/// escalation prefix (so `sudo`'s `secure_path` and scoped `sudoers` rules both work over
+/// non-interactive SSH), and runs `<system>/activate-user` if present on legacy generations.
+pub fn build_remote_system_activation_commands_with_escalation(
+    target: &RemoteTarget,
+    system_path: &str,
+    action: RebuildAction,
+    escalation: &[String],
+    kind: SystemKind,
+) -> Vec<(String, Vec<String>)> {
+    if !action.activates_system() {
+        return Vec::new();
+    }
+    let mut cmds = Vec::new();
+    match kind {
+        SystemKind::NixOs => {
+            if action.updates_profile() {
+                cmds.push(make_remote_ssh_cmd_with_escalation(
+                    target,
+                    escalation,
+                    vec![
+                        "nix-env".to_owned(),
+                        "-p".to_owned(),
+                        "/nix/var/nix/profiles/system".to_owned(),
+                        "--set".to_owned(),
+                        system_path.to_owned(),
+                    ],
+                ));
+            }
+            cmds.push(make_remote_ssh_cmd_with_escalation(
+                target,
+                escalation,
+                vec![
+                    format!("{system_path}/bin/switch-to-configuration"),
+                    action.as_str().to_owned(),
+                ],
+            ));
+        }
+        SystemKind::Darwin => {
+            if action.updates_profile() {
+                let mut cmdline = format!(
+                    "sh -c 'sys=\"$1\"; shift; NIX_ENV=\"$(PATH=\"$PATH:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\" command -v nix-env || echo /nix/var/nix/profiles/default/bin/nix-env)\"; exec \"$@\" \"$NIX_ENV\" -p /nix/var/nix/profiles/system --set \"$sys\"' _ {}",
+                    shell_quote(system_path)
+                );
+                for arg in escalation {
+                    let _ = write!(cmdline, " {}", shell_quote(arg));
+                }
+                cmds.push(make_remote_ssh_cmd_with_escalation(
+                    target,
+                    &[],
+                    vec![cmdline],
+                ));
+            }
+            if matches!(action, RebuildAction::Switch | RebuildAction::Test) {
+                cmds.push(make_remote_ssh_cmd_with_escalation(
+                    target,
+                    &[],
+                    vec![format!(
+                        "sh -c 'if [ -x \"$1\" ]; then exec \"$1\"; fi' _ {}",
+                        shell_quote(&format!("{system_path}/activate-user"))
+                    )],
+                ));
+                cmds.push(make_remote_ssh_cmd_with_escalation(
+                    target,
+                    escalation,
+                    vec![format!("{system_path}/activate")],
+                ));
+            }
+        }
+    }
+    cmds
 }
 
 pub fn format_command(prog: &str, args: &[String]) -> String {
@@ -1610,5 +1789,58 @@ mod tests {
             format_command(&rem[1].0, &rem[1].1),
             "ssh jacobi@macbook.local sudo /nix/store/aaa-darwin-system-25.05/activate"
         );
+    }
+
+    #[test]
+    fn escalation_activation_commands_for_nixos_and_darwin() {
+        let sys = "/nix/store/aaa-darwin-system-25.05";
+        let esc = vec!["doas".to_owned(), "--".to_owned()];
+
+        let local_nixos = build_system_activation_commands_with_escalation(
+            "/nix/store/bbb-nixos-system",
+            RebuildAction::Switch,
+            &esc,
+            SystemKind::NixOs,
+        );
+        assert_eq!(local_nixos.len(), 2);
+        assert_eq!(
+            format_command(&local_nixos[0].0, &local_nixos[0].1),
+            "doas -- nix-env -p /nix/var/nix/profiles/system --set /nix/store/bbb-nixos-system"
+        );
+        assert_eq!(
+            format_command(&local_nixos[1].0, &local_nixos[1].1),
+            "doas -- /nix/store/bbb-nixos-system/bin/switch-to-configuration switch"
+        );
+
+        let rt = parse_target_host("jacobi@100.102.221.30:2222").unwrap();
+        let sudo_esc = vec!["sudo".to_owned(), "-H".to_owned(), "--".to_owned()];
+        let remote_darwin = build_remote_system_activation_commands_with_escalation(
+            &rt,
+            sys,
+            RebuildAction::Switch,
+            &sudo_esc,
+            SystemKind::Darwin,
+        );
+        assert_eq!(remote_darwin.len(), 3);
+        let prof_cmd = format_command(&remote_darwin[0].0, &remote_darwin[0].1);
+        assert!(prof_cmd.contains("/nix/var/nix/profiles/default/bin"));
+        assert!(prof_cmd.contains("'/nix/store/aaa-darwin-system-25.05' 'sudo' '-H' '--'"));
+        let user_cmd = format_command(&remote_darwin[1].0, &remote_darwin[1].1);
+        assert!(user_cmd.contains("activate-user"));
+        assert_eq!(
+            format_command(&remote_darwin[2].0, &remote_darwin[2].1),
+            "ssh -p 2222 jacobi@100.102.221.30 sudo -H -- /nix/store/aaa-darwin-system-25.05/activate"
+        );
+
+        let no_esc_darwin = build_remote_system_activation_commands_with_escalation(
+            &rt,
+            sys,
+            RebuildAction::Boot,
+            &[],
+            SystemKind::Darwin,
+        );
+        assert_eq!(no_esc_darwin.len(), 1);
+        let boot_cmd = format_command(&no_esc_darwin[0].0, &no_esc_darwin[0].1);
+        assert!(!boot_cmd.contains("'sudo'"));
     }
 }

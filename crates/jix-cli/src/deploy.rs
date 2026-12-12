@@ -32,7 +32,8 @@ use crate::log_cmd;
 use crate::push;
 use crate::rebuild::{
     RebuildAction, RemoteTarget, SystemKind, build_remote_system_activation_commands,
-    format_command, parse_target_host, should_use_sudo,
+    build_remote_system_activation_commands_with_escalation, format_command, parse_target_host,
+    should_use_sudo,
 };
 
 #[derive(Clone, Debug)]
@@ -154,6 +155,26 @@ pub fn build_rollback_commands_for_action(
         return Vec::new();
     }
     build_remote_system_activation_commands(target, previous_system, action, use_sudo, kind)
+}
+
+/// Build remote SSH rollback commands honoring a custom `privilegeEscalationCommand`.
+pub fn build_rollback_commands_for_action_with_escalation(
+    target: &RemoteTarget,
+    previous_system: &str,
+    kind: SystemKind,
+    escalation: &[String],
+    action: RebuildAction,
+) -> Vec<(String, Vec<String>)> {
+    if !action.activates_system() {
+        return Vec::new();
+    }
+    build_remote_system_activation_commands_with_escalation(
+        target,
+        previous_system,
+        action,
+        escalation,
+        kind,
+    )
 }
 
 /// Build the SSH commands to roll a remote host back to its previous `/run/current-system`

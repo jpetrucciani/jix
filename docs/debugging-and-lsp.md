@@ -1,5 +1,26 @@
 # Debugging, Profiling & LSP
 
+## Semantic Rebuild Root-Cause Analyzer (`jix why-rebuild`)
+
+Answers _"Why did this flake bump or edit trigger a rebuild?"_ before building anything — flipping traditional top-down `nix-diff` output upside down into a **bottom-up list of root causes ranked by blast radius and uncached impact**:
+
+- **Zero-friction defaults:** `jix why-rebuild .#myPkg` automatically compares against git `HEAD` (when dirty) or `HEAD~1` (when clean); `jix why-rebuild` with no args compares `./result` (or git `HEAD`) against `.#default` or the local NixOS/`nix-darwin` host config; two args accept any mix of `.drv`, `./result`, `/run/current-system`, flake installables, or `.nix` files.
+- **Version-aware pairing & noise filtering:** Pairs upgraded dependencies by parsed `pname` (e.g. `openssl-3.4.0` → `openssl-3.4.1`) and strips cascading store-path hash renames so only the real leaf root causes are blamed.
+- **In-memory `inputSrcs` content & byte diffs:** Diffs paired `inputSrcs` files and directories (from in-memory `pending_text_files` / `pending_store_paths`, `virtual_store_mounts`, or `/nix/store`) down to changed lines, executable bit flips, or exact first differing byte offsets on binaries — and flags non-code files (`README.md`, `result`, `flake.lock`) polluting unfiltered `./.` sources.
+- **Binary-cache blast radius:** Probes local `/nix/store` and configured substituters in parallel to show how many invalidated derivations are **uncached** alongside the shortest invalidation chain (`root → ... → target`).
+
+```bash
+# Auto-compare working tree against HEAD (or HEAD~1 if clean)
+jix why-rebuild .#myPkg
+
+# Compare against a specific branch/commit or realized symlink
+jix why-rebuild --base origin/main .#nixosConfigurations.voyager
+jix why-rebuild ./result .#myPkg
+
+# Machine-readable JSON for CI PR comments (skip cache probes with --no-cache-check)
+jix why-rebuild --base origin/main --json .#default
+```
+
 ## Semantic Derivation Diff (`jix why-changed` / `jix drv-diff`)
 
 Answers _"Why did my derivation hash change?"_ inside a single shared VM (evaluating `nixpkgs` only once), without writing `.drv` files to `/nix/store`. It recursively diffs `inputDrvs`, `inputSrcs`, `builder`, `args`, and `env` while filtering out cascading store-path hash renames to highlight the root cause:

@@ -41,6 +41,7 @@ mod tui_explore;
 mod tui_views;
 mod watch;
 mod which_cmd;
+mod why_rebuild;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -284,6 +285,10 @@ enum Commands {
     /// Semantic derivation DAG diff: pinpoint why two derivations produce different hashes
     #[command(visible_alias = "why-changed")]
     DrvDiff(Box<DrvDiffCliArgs>),
+
+    /// Semantic rebuild root-cause analyzer: rank leaf env/flag/source changes by blast radius and uncached impact
+    #[command(name = "why-rebuild")]
+    WhyRebuild(Box<why_rebuild::WhyRebuildCliArgs>),
 
     /// Compare package versions and sizes between two closures (`nvd`/`dix`-style; defaults old to `/run/current-system` if one target is given)
     DiffClosures {
@@ -2579,7 +2584,7 @@ pub(crate) fn apply_cli_overrides_pairs(
     }
 }
 
-fn apply_cli_func_args_pairs(
+pub(crate) fn apply_cli_func_args_pairs(
     vm: &mut Vm,
     val: Value,
     nix_args: &[(String, String)],
@@ -3927,6 +3932,21 @@ fn main() -> ExitCode {
                 }
             }
         }
+
+        Commands::WhyRebuild(wr) => why_rebuild::run_why_rebuild(
+            *wr,
+            cli_offline,
+            store_override,
+            &to_pairs(&cli_options),
+            &to_pairs(&cli_override_inputs),
+            &to_pairs(&nix_args),
+            &to_pairs(&nix_argstrs),
+            show_trace,
+            eval_build_target,
+            extract_drv_paths,
+            apply_cli_overrides_pairs,
+            apply_includes,
+        ),
 
         Commands::DrvDiff(dd) => {
             let DrvDiffCliArgs {
@@ -7109,6 +7129,20 @@ mod tests {
                 "--all-systems",
                 "--legacy",
                 "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "jix",
+                "why-rebuild",
+                "--base",
+                "origin/main",
+                "--top",
+                "5",
+                "--no-cache-check",
+                "--json",
+                ".#default"
             ])
             .is_ok()
         );

@@ -88,7 +88,7 @@ fn is_zero(v: &usize) -> bool {
     *v == 0
 }
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -98,7 +98,7 @@ impl Drop for TempDirGuard {
 
 /// Resolve a git ref (branch/tag/commit) into an RAII temporary directory via `git archive`,
 /// or pass through an existing flake reference (`path:...`, `.`, `github:...`, `/...`) as-is.
-fn materialize_flake_ref(spec: &str) -> Result<(String, Option<TempDirGuard>), String> {
+pub(crate) fn materialize_flake_ref(spec: &str) -> Result<(String, Option<TempDirGuard>), String> {
     let is_explicit_flake = spec == "."
         || spec == ".."
         || spec.starts_with("./")

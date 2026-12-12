@@ -107,27 +107,29 @@ jix rebuild test --flake .#voyager
 
 ## `jix fleet` & `jix deploy` (Colmena-Compatible `hive.nix` & Flake Fleet Manager)
 
-Zero-migration fleet manager that evaluates existing Colmena `hive.nix` files unmodified (`meta.nixpkgs`, `defaults`, per-node modules, `deployment.{targetHost, targetUser, targetPort, buildOnTarget, tags, allowLocalDeployment, privilegeEscalationCommand}`) as well as flake `nixosConfigurations` / `darwinConfigurations`, all inside a single shared `Vm`. See the dedicated [Fleet Manager Guide](/fleet) for full `hive.nix` schema, `--on` syntax, Terraform-style confirm flow, and TUI keybindings.
+Zero-migration fleet manager that evaluates existing Colmena `hive.nix` files unmodified (`meta.nixpkgs`, `defaults`, per-node modules, `deployment.{targetHost, targetUser, targetPort, buildOnTarget, tags, allowLocalDeployment, privilegeEscalationCommand}`) as well as flake `nixosConfigurations` / `darwinConfigurations` (with optional top-level `flake.fleet.{defaults, <host>}` metadata, lazy `@tag`/`exec` fast-paths, safe `allowLocalDeployment`, and auto cross-OS Linux ↔ macOS `buildOnTarget`), all inside a single shared `Vm`. See the dedicated [Fleet Manager Guide](/fleet) for full `hive.nix` & `flake.fleet` schemas, macOS/`nix-darwin` notes, `--on` syntax, Terraform-style confirm flow, and TUI keybindings.
 
 ```bash
 # Evaluate selected hosts (`--on` supports names, globs, `@tags`, and `!` negations)
 jix fleet eval -f ./hive.nix --on avalon,estero
-jix fleet eval -f ./hive.nix --on @home,!canary --json
+jix fleet eval --flake ~/cfg --on voyager,styx                # NixOS + nix-darwin in one VM
 
-# Build (honors `deployment.buildOnTarget = true` via native `ssh-ng://`, or batches local builds)
+# Build (honors `buildOnTarget = true` via native `ssh-ng://`, auto-defaulted cross-OS)
 jix fleet build -f ./hive.nix --on avalon
 jix fleet build -f ./hive.nix --dry-run
 
 # Terraform-style apply: shows `diff-closures` matrix, prompts `[y/N/d(iff)]`, then builds & switches
 jix fleet apply -f ./hive.nix --on avalon --rollback-on-fail
-jix fleet apply -f ./hive.nix --on @home -y --action boot    # `-y` / `--auto-approve` skips prompt
+jix fleet apply --flake ~/cfg --on @darwin                    # cross-OS Linux -> macOS or local Mac
+jix fleet apply -f ./hive.nix --on @home -y --action boot     # `-y` / `--auto-approve` skips prompt
 
 # Live drift, reboot-needed, uptime & closure-diff dashboard (table, `--json`, or `--tui`)
 jix fleet status -f ./hive.nix --tui
 jix fleet status --flake ~/cfg --tui
 
-# Fast parallel SSH execution across selected nodes (metadata-only eval — skips toplevel `.drv`)
+# Fast parallel SSH / local execution across selected nodes (skips system eval with `flake.fleet`)
 jix fleet exec -f ./hive.nix --on avalon,estero -- uptime
+jix fleet exec --flake ~/cfg --on @server -- uptime
 ```
 
 Direct flake multi-host deployment is also available via `jix deploy`:

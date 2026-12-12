@@ -536,12 +536,14 @@ use-daemon = false
 ## 20. Fleet Manager, Interactive TUIs, `fix-hash`, `sbom`/`audit`, & `^out` Output Selectors (`v0.3.x`)
 
 ```bash
-# Colmena-compatible hive.nix & flake fleet manager (eval, build, Terraform-style apply, exec, status --tui)
+# Colmena-compatible hive.nix & NixOS/nix-darwin flake.fleet manager (eval, build, apply, exec, status --tui)
 jix fleet eval -f ./hive.nix --on avalon,estero
+jix fleet eval --flake ~/cfg --on voyager,styx                 # NixOS + nix-darwin (`flake.fleet` metadata)
 jix fleet build -f ./hive.nix --on @home --dry-run
 jix fleet apply -f ./hive.nix --on avalon --rollback-on-fail   # diff-closures matrix + [y/N/d] + live streaming UI
+jix fleet apply --flake ~/cfg --on @darwin                     # cross-OS buildOnTarget or local allowLocalDeployment
 jix fleet apply -f ./hive.nix --on @home -y --action switch    # non-interactive auto-approve
-jix fleet exec -f ./hive.nix --on avalon,estero -- uptime      # fast metadata-only parallel SSH exec
+jix fleet exec -f ./hive.nix --on avalon,estero -- uptime      # fast metadata-only parallel SSH / local exec
 jix fleet status -f ./hive.nix --tui                           # live drift, reboot-needed & health TUI
 
 # Interactive TUIs (zero external deps, #![forbid(unsafe_code)])
@@ -604,4 +606,8 @@ jix build --rebuild .#default
 printf '%s\n' .#a .#b | jix build --stdin --no-link
 jix flake show --all-systems --legacy --json .
 jix flake init -t templates#default && jix flake new -t templates#default ./my-proj
+
+# Bottom-up semantic rebuild root-cause analyzer (blast radius + uncached count + source content diffs)
+jix why-rebuild .#myPkg
+jix why-rebuild --base origin/main --json .#nixosConfigurations.voyager
 ```

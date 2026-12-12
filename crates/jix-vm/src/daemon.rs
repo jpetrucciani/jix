@@ -302,6 +302,25 @@ fn format_ssh_stderr_suffix(lines: &[String], ssh_target: Option<&str>) -> Strin
     }
 }
 
+/// Build the remote command executed over SSH for `ssh-ng://` stores.
+///
+/// Wraps `exec nix-daemon --stdio` in `sh -c` with standard NixOS / `nix-darwin` / macOS Nix
+/// bin paths appended to `PATH` so non-interactive SSH sessions on macOS (where `sshd` sets a
+/// minimal `/usr/bin:/bin:/usr/sbin:/sbin` `PATH`) and non-POSIX login shells (e.g. `fish`)
+/// locate `nix-daemon` without requiring manual remote shell edits.
+fn ssh_ng_remote_command(remote_store: Option<&str>) -> String {
+    const NIX_PATH: &str = "$PATH:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin";
+    match remote_store {
+        Some(rs) => {
+            let escaped = rs.replace('\'', "'\\''");
+            format!(
+                "sh -c 'PATH=\"{NIX_PATH}\" NIX_REMOTE=\"$1\" exec nix-daemon --stdio' _ '{escaped}'"
+            )
+        }
+        None => format!("sh -c 'PATH=\"{NIX_PATH}\" exec nix-daemon --stdio'"),
+    }
+}
+
 /// Transport-generic Nix daemon worker client (supports local Unix socket AND `ssh-ng://` stdio).
 pub struct NixDaemonClient {
     reader: BufReader<Box<dyn Read>>,
@@ -396,11 +415,7 @@ impl NixDaemonClient {
             cmd.arg("-p").arg(p.to_string());
         }
         cmd.arg(target);
-        if let Some(rs) = remote_store {
-            cmd.arg(format!("NIX_REMOTE={rs} nix-daemon --stdio"));
-        } else {
-            cmd.arg("nix-daemon --stdio");
-        }
+        cmd.arg(ssh_ng_remote_command(remote_store));
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -4460,5 +4475,18 @@ mod tests {
         // 5. Quiet emits zero bytes
         let quiet = drive(BuildProgressMode::Quiet);
         assert!(quiet.is_empty(), "expected silent output, got:\n{quiet}");
+    }
+
+    #[test]
+    fn ssh_ng_remote_command_includes_macos_nix_paths() {
+        let plain = ssh_ng_remote_command(None);
+        assert!(plain.starts_with("sh -c '"));
+        assert!(plain.contains("/run/current-system/sw/bin"));
+        assert!(plain.contains("/nix/var/nix/profiles/default/bin"));
+        assert!(plain.contains("exec nix-daemon --stdio"));
+
+        let custom = ssh_ng_remote_command(Some("local"));
+        assert!(custom.contains("NIX_REMOTE=\"$1\""));
+        assert!(custom.ends_with("_ 'local'"));
     }
 }

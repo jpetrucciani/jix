@@ -42,7 +42,7 @@ features:
     linkText: CI & caching guide
   - icon: 🧹
     title: System, Profiles, Fleet & Store TUI
-    details: Full nix profile & CLI conformance (fmt, path-info, hash, store verify, copy, nar, registry), Colmena-compatible jix fleet, NixOS & nix-darwin rebuilds with --plan, diff-closures --tui, ncdu-style jix gc --tui, and jix size --tui.
+    details: Full nix profile & CLI conformance (fmt, path-info, hash, store verify, copy, nar, registry), Colmena-compatible hive.nix & NixOS/nix-darwin flake.fleet manager, rebuilds with --plan, diff-closures --tui, ncdu-style jix gc --tui, and jix size --tui.
     link: /system-and-store
     linkText: System & store tools
   - icon: 🔍

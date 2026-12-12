@@ -4,6 +4,22 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-12
+
+### Added
+
+- **Semantic Rebuild Root-Cause Analyzer (`jix why-rebuild`)** (`crates/jix-cli/src/why_rebuild.rs`, `crates/jix-cli/src/main.rs`, `crates/jix-cli/src/flake_diff.rs`):
+  - Diffs two derivation DAGs in memory (zero builds, zero store writes) and flips top-down `nix-diff` trees upside down into **leaf root causes ranked by blast radius** (`invalidated_drvs` and parallel binary-cache `uncached_drvs`) with shortest invalidation chains (`root → ... → target`).
+  - Pairs upgraded `inputDrvs` and `inputSrcs` by parsed `pname` (e.g. `openssl-3.4.0` → `openssl-3.4.1`) and strips cascading store-path hash renames from `env`, `args`, and `builder` so only true root-cause derivations are blamed.
+  - Diffs actual `inputSrcs` file and directory contents (in-memory `pending_text_files` / `pending_store_paths`, `virtual_store_mounts`, or `/nix/store`) down to line diffs, executable bit flips, or exact first differing byte offsets on binaries, and flags non-code files (`README.md`, `result`, `flake.lock`) invalidating unfiltered `./.` sources.
+  - Zero-friction defaults: `jix why-rebuild .#pkg` auto-compares against git `HEAD` (dirty) or `HEAD~1` (clean); supports `--base <ref|./result|/run/current-system>`, `--top`, `--no-cache-check`, `--extra-substituter`, `--no-chains`, and `--json`.
+- **Flake `fleet` Metadata, Safe Local Deployments, Cross-OS `buildOnTarget`, & Remote macOS `nix-darwin` Support** (`crates/jix-cli/src/fleet.rs`, `crates/jix-cli/src/rebuild.rs`, `crates/jix-cli/src/deploy.rs`, `crates/jix-vm/src/daemon.rs`, `docs/fleet.md`):
+  - Added support for top-level `flake.fleet.{defaults, <host>}` metadata in `--flake` fleets with lazy `@tag` filtering and `jix fleet exec` fast paths (skipping `nixosConfigurations`/`darwinConfigurations` evaluation for hosts declared in `flake.fleet`).
+  - Added auto cross-OS `buildOnTarget = true` default when deploying between Linux and macOS (`nixosConfigurations` ↔ `darwinConfigurations`) unless overridden via `buildOnTarget = false` or `--local-build`.
+  - Added safe `allowLocalDeployment` handling (probing, building, activating, and executing locally when OS/host matches, while safely marking `targetHost = null` nodes `local-only` from other hosts).
+  - Honored custom `deployment.privilegeEscalationCommand` across local & remote activation and action-aware rollbacks (`rebuild.rs`, `deploy.rs`, `fleet.rs`).
+  - Wrapped remote `ssh-ng://` `nix-daemon --stdio` invocations in `sh -c` with `/run/current-system/sw/bin` and `/nix/var/nix/profiles/default/bin` appended to `PATH` so stock macOS `sshd` and non-POSIX login shells (e.g. `fish`) work out of the box without editing remote shell configs.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added
