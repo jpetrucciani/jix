@@ -142,6 +142,11 @@
       nixosModules = {
         jix = nixosModule;
         default = nixosModule;
+        deployment = ./nix/deployment-module.nix;
+      };
+
+      darwinModules = {
+        deployment = ./nix/deployment-module.nix;
       };
 
       homeManagerModules = {

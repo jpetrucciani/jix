@@ -541,42 +541,60 @@ pub fn evaluate_fleet(
                 ));
             }
 
+            let fleet_val = attr_get_forced(vm, flake_val, "fleet");
+            let fleet_defaults = fleet_val.and_then(|f| attr_get_forced(vm, f, "defaults"));
+
             let mut out = Vec::new();
             for (name, kind, cfg_val) in candidates {
-                let cfg_forced = vm
-                    .force(cfg_val)
-                    .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
-                let config_val = attr_get_forced(vm, cfg_forced, "config");
+                let fleet_node = fleet_val.and_then(|f| attr_get_forced(vm, f, &name));
+
+                // Lazy `@tag` fast-path: if `flake.fleet.<name>.tags` is set and does not match
+                // `--on`, skip immediately without forcing `cfg_val`.
+                if selector.has_tag_terms()
+                    && let Some(fleet_tags) = fleet_node
+                        .and_then(|n| attr_get_forced(vm, n, "tags"))
+                        .filter(|v| v.as_list().is_some())
+                        .map(|v| extract_string_list(vm, v))
+                    && !selector.matches(&name, &fleet_tags)
+                {
+                    continue;
+                }
+
+                // Lazy `exec` (`!eval_toplevel`) fast-path: if `flake.fleet.<name>` exists and we
+                // don't need `.drvPath`/`.outPath`, avoid forcing the full NixOS/Darwin config.
+                let need_cfg = eval_toplevel || fleet_node.is_none();
+                let (cfg_forced, config_val) = if need_cfg {
+                    let forced = vm
+                        .force(cfg_val)
+                        .map_err(|e| diagnostics::format_eval_error(vm, &e, false))?;
+                    let cfg = attr_get_forced(vm, forced, "config");
+                    (Some(forced), cfg)
+                } else {
+                    (None, None)
+                };
 
                 // Read optional `config.deployment.*` if present
                 let dep_val = config_val.and_then(|c| attr_get_forced(vm, c, "deployment"));
-                let tags = dep_val
-                    .and_then(|d| attr_get_forced(vm, d, "tags"))
-                    .map(|v| extract_string_list(vm, v))
-                    .unwrap_or_default();
+                // Precedence: `flake.fleet.<host>` > `config.deployment` > `flake.fleet.defaults`
+                let sources = [fleet_node, dep_val, fleet_defaults];
+
+                let tags = first_string_list(vm, &sources, "tags").unwrap_or_default();
 
                 if selector.has_tag_terms() && !selector.matches(&name, &tags) {
                     continue;
                 }
 
-                let mut target_host = dep_val
-                    .and_then(|d| attr_get_string(vm, d, "targetHost"))
-                    .unwrap_or_else(|| name.clone());
-                let mut target_user = dep_val
-                    .and_then(|d| attr_get_string(vm, d, "targetUser"))
-                    .unwrap_or_else(|| "root".to_owned());
-                let mut target_port = dep_val
-                    .and_then(|d| attr_get_forced(vm, d, "targetPort"))
-                    .and_then(|v| v.as_inline_int())
-                    .and_then(|i| u16::try_from(i).ok());
-                let build_on_target = dep_val
-                    .and_then(|d| attr_get_forced(vm, d, "buildOnTarget"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let allow_local_deployment = dep_val
-                    .and_then(|d| attr_get_forced(vm, d, "allowLocalDeployment"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let mut target_host =
+                    first_string(vm, &sources, "targetHost").unwrap_or_else(|| name.clone());
+                let mut target_user =
+                    first_string(vm, &sources, "targetUser").unwrap_or_else(|| "root".to_owned());
+                let mut target_port = first_port(vm, &sources, "targetPort");
+                let build_on_target = first_bool(vm, &sources, "buildOnTarget").unwrap_or(false);
+                let allow_local_deployment =
+                    first_bool(vm, &sources, "allowLocalDeployment").unwrap_or(false);
+                let privilege_escalation_command =
+                    first_nonempty_string_list(vm, &sources, "privilegeEscalationCommand")
+                        .unwrap_or_else(|| vec!["sudo".into(), "-H".into(), "--".into()]);
 
                 if let Some(mapped) = parsed_maps.get(&name) {
                     if let Some((u, h)) = mapped.ssh_dest.split_once('@') {
@@ -594,14 +612,14 @@ pub fn evaluate_fleet(
                             .and_then(|c| attr_get_forced(vm, c, "system"))
                             .and_then(|s| attr_get_forced(vm, s, "build"))
                             .and_then(|b| attr_get_forced(vm, b, "toplevel")),
-                        SystemKind::Darwin => {
-                            attr_get_forced(vm, cfg_forced, "system").or_else(|| {
+                        SystemKind::Darwin => cfg_forced
+                            .and_then(|cf| attr_get_forced(vm, cf, "system"))
+                            .or_else(|| {
                                 config_val
                                     .and_then(|c| attr_get_forced(vm, c, "system"))
                                     .and_then(|s| attr_get_forced(vm, s, "build"))
                                     .and_then(|b| attr_get_forced(vm, b, "toplevel"))
-                            })
-                        }
+                            }),
                     }
                     .ok_or_else(|| {
                         format!("host '{name}' is missing `config.system.build.toplevel`")
@@ -624,7 +642,7 @@ pub fn evaluate_fleet(
                     build_on_target,
                     tags,
                     allow_local_deployment,
-                    privilege_escalation_command: vec!["sudo".into(), "-H".into(), "--".into()],
+                    privilege_escalation_command,
                     drv_path,
                     out_path,
                 });
@@ -665,6 +683,53 @@ fn extract_string_list(vm: &mut Vm, val: jix_value::Value) -> Vec<String> {
             Some(vm.interner.resolve(sid).to_owned())
         })
         .collect()
+}
+
+fn first_string(vm: &mut Vm, sources: &[Option<jix_value::Value>], key: &str) -> Option<String> {
+    sources
+        .iter()
+        .flatten()
+        .find_map(|&src| attr_get_string(vm, src, key))
+}
+
+fn first_port(vm: &mut Vm, sources: &[Option<jix_value::Value>], key: &str) -> Option<u16> {
+    sources.iter().flatten().find_map(|&src| {
+        attr_get_forced(vm, src, key)
+            .and_then(|v| v.as_inline_int())
+            .and_then(|i| u16::try_from(i).ok())
+    })
+}
+
+fn first_bool(vm: &mut Vm, sources: &[Option<jix_value::Value>], key: &str) -> Option<bool> {
+    sources
+        .iter()
+        .flatten()
+        .find_map(|&src| attr_get_forced(vm, src, key).and_then(|v| v.as_bool()))
+}
+
+fn first_string_list(
+    vm: &mut Vm,
+    sources: &[Option<jix_value::Value>],
+    key: &str,
+) -> Option<Vec<String>> {
+    sources.iter().flatten().find_map(|&src| {
+        attr_get_forced(vm, src, key)
+            .filter(|v| v.as_list().is_some())
+            .map(|v| extract_string_list(vm, v))
+    })
+}
+
+fn first_nonempty_string_list(
+    vm: &mut Vm,
+    sources: &[Option<jix_value::Value>],
+    key: &str,
+) -> Option<Vec<String>> {
+    sources.iter().flatten().find_map(|&src| {
+        attr_get_forced(vm, src, key)
+            .filter(|v| v.as_list().is_some())
+            .map(|v| extract_string_list(vm, v))
+            .filter(|list| !list.is_empty())
+    })
 }
 
 // ============================================================================
@@ -3369,5 +3434,198 @@ mod tests {
                 .unwrap();
         assert_eq!(bare.nar_size, 0);
         assert!(parse_remote_closure_line("not a store path").is_none());
+    }
+
+    struct TempFlakeDir(PathBuf);
+
+    impl Drop for TempFlakeDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_temp_flake(suffix: &str, flake_nix: &str) -> TempFlakeDir {
+        let dir = std::env::temp_dir().join(format!("jix-fleet-{suffix}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("flake.nix"), flake_nix).unwrap();
+        TempFlakeDir(dir)
+    }
+
+    #[test]
+    fn flake_fleet_supports_defaults_precedence_and_darwin() {
+        let dir = write_temp_flake(
+            "precedence",
+            r#"{
+  outputs = _: {
+    nixosConfigurations.alpha = {
+      config = {
+        deployment = {
+          targetUser = "dep-user";
+          targetPort = 2222;
+          buildOnTarget = true;
+          tags = [ "dep-tag" ];
+          allowLocalDeployment = true;
+          privilegeEscalationCommand = [ "doas" "--" ];
+        };
+        system.build.toplevel = derivation {
+          name = "alpha-sys";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+        };
+      };
+    };
+    nixosConfigurations.beta = {
+      config = {
+        deployment = {
+          targetUser = "from-deployment";
+        };
+        system.build.toplevel = derivation {
+          name = "beta-sys";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+        };
+      };
+    };
+    darwinConfigurations.mac = {
+      system = derivation {
+        name = "mac-sys";
+        system = "aarch64-darwin";
+        builder = "/bin/sh";
+      };
+    };
+    fleet = {
+      defaults = {
+        targetUser = "default-user";
+        targetPort = 2200;
+        buildOnTarget = false;
+        tags = [ "base" ];
+        privilegeEscalationCommand = [ "sudo" "-n" "--" ];
+      };
+      alpha = {
+        targetHost = "10.0.0.10";
+        targetUser = "fleet-user";
+        buildOnTarget = false;
+        tags = [ "fleet-tag" "server" ];
+      };
+      mac = {
+        targetHost = "mac.local";
+        buildOnTarget = true;
+        allowLocalDeployment = true;
+        tags = [ "darwin" ];
+      };
+    };
+  };
+}
+"#,
+        );
+
+        let flake_ref = format!("path:{}", dir.0.display());
+        let mut vm = Vm::new();
+        let nodes = evaluate_fleet(
+            &mut vm,
+            &FleetSource::Flake(flake_ref),
+            &NodeSelector::parse(None),
+            &["beta=mapped@10.0.0.99:2223".to_owned()],
+            true,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(nodes.len(), 3);
+
+        // `alpha`: `flake.fleet.alpha` overrides `config.deployment`, which overrides `defaults`
+        let alpha = nodes.iter().find(|n| n.name == "alpha").unwrap();
+        assert_eq!(alpha.kind, SystemKind::NixOs);
+        assert_eq!(alpha.target_host, "10.0.0.10");
+        assert_eq!(alpha.target_user, "fleet-user");
+        assert_eq!(alpha.target_port, Some(2222));
+        assert!(!alpha.build_on_target);
+        assert!(alpha.allow_local_deployment);
+        assert_eq!(alpha.tags, vec!["fleet-tag", "server"]);
+        assert_eq!(alpha.privilege_escalation_command, vec!["doas", "--"]);
+        assert!(alpha.drv_path.is_some());
+
+        // `beta`: `--host-map` overrides `config.deployment` & `defaults`
+        let beta = nodes.iter().find(|n| n.name == "beta").unwrap();
+        assert_eq!(beta.target_host, "10.0.0.99");
+        assert_eq!(beta.target_user, "mapped");
+        assert_eq!(beta.target_port, Some(2223));
+        assert_eq!(beta.tags, vec!["base"]);
+        assert_eq!(beta.privilege_escalation_command, vec!["sudo", "-n", "--"]);
+
+        // `mac`: Darwin configuration inherits `fleet.defaults.targetUser` & `fleet.mac` overrides
+        let mac = nodes.iter().find(|n| n.name == "mac").unwrap();
+        assert_eq!(mac.kind, SystemKind::Darwin);
+        assert_eq!(mac.target_host, "mac.local");
+        assert_eq!(mac.target_user, "default-user");
+        assert_eq!(mac.target_port, Some(2200));
+        assert!(mac.build_on_target);
+        assert!(mac.allow_local_deployment);
+        assert_eq!(mac.tags, vec!["darwin"]);
+    }
+
+    #[test]
+    fn flake_fleet_lazy_tag_filter_and_exec_skip_unneeded_configs() {
+        let dir = write_temp_flake(
+            "lazy",
+            r#"{
+  outputs = _: {
+    nixosConfigurations.server = {
+      config.system.build.toplevel = derivation {
+        name = "server-sys";
+        system = "x86_64-linux";
+        builder = "/bin/sh";
+      };
+    };
+    nixosConfigurations.ignored = builtins.throw "must not evaluate unselected host";
+    fleet = {
+      server = {
+        targetHost = "10.0.0.1";
+        targetUser = "jade";
+        tags = [ "server" ];
+      };
+      ignored = {
+        targetHost = "10.0.0.2";
+        tags = [ "other" ];
+      };
+    };
+  };
+}
+"#,
+        );
+
+        let flake_ref = format!("path:{}", dir.0.display());
+        let mut vm = Vm::new();
+
+        // `@server` skips `ignored` lazily via `flake.fleet.ignored.tags` without triggering throw
+        let tagged = evaluate_fleet(
+            &mut vm,
+            &FleetSource::Flake(flake_ref.clone()),
+            &NodeSelector::parse(Some("@server")),
+            &[],
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].name, "server");
+        assert_eq!(tagged[0].target_user, "jade");
+
+        // `eval_toplevel = false` (`jix fleet exec`) skips forcing `ignored` too
+        let exec_nodes = evaluate_fleet(
+            &mut vm,
+            &FleetSource::Flake(flake_ref),
+            &NodeSelector::parse(None),
+            &[],
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(exec_nodes.len(), 2);
+        let ignored = exec_nodes.iter().find(|n| n.name == "ignored").unwrap();
+        assert_eq!(ignored.target_host, "10.0.0.2");
+        assert_eq!(ignored.tags, vec!["other"]);
+        assert!(ignored.drv_path.is_none());
     }
 }

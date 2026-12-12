@@ -74,13 +74,57 @@ in
 
 ### Flake Fleets (`--flake`)
 
-Works directly against standard `nixosConfigurations` and `darwinConfigurations` (reading optional `config.deployment.*` if defined, or overriding via `--host-map`):
+Works directly against standard `nixosConfigurations` and `darwinConfigurations`:
 
 ```bash
 jix fleet eval --flake ~/cfg --on voyager,pluto
 jix fleet apply --flake ~/cfg --on voyager --host-map voyager=jacobi@100.64.0.10
 jix fleet status --flake ~/cfg --tui
 ```
+
+There are two ways to declare per-host deployment metadata in a flake (without writing `options.deployment` yourself):
+
+1. **Top-level `fleet` flake output (zero module boilerplate, NixOS + `nix-darwin`):**
+
+```nix
+# flake.nix
+{
+  outputs = { ... }: {
+    nixosConfigurations.avalon = ...;
+    darwinConfigurations.pluto = ...;
+
+    fleet = {
+      defaults = {
+        targetUser = "jacobi";
+      };
+      avalon = {
+        targetHost = "100.125.216.33";
+        buildOnTarget = true;
+        tags = [ "nixos" "home" ];
+      };
+      pluto = {
+        buildOnTarget = true;
+        allowLocalDeployment = true;
+        tags = [ "darwin" ];
+      };
+    };
+  };
+}
+```
+
+When `flake.fleet.<host>` is defined, `jix fleet exec` and `--on @tag` filtering can resolve metadata lazily without evaluating every host's full NixOS/Darwin system configuration.
+
+2. **Per-host `config.deployment.*` via `jix`'s exported module:**
+
+Import `jix.nixosModules.deployment` (or `jix.darwinModules.deployment`) in your system modules and set `deployment = { ... };` per host.
+
+**Metadata precedence** (highest to lowest):
+
+1. `--host-map <name>=<user>@<host>[:<port>]`
+2. `flake.fleet.<host>`
+3. `config.deployment`
+4. `flake.fleet.defaults`
+5. Built-in defaults (`targetHost = <host>`, `targetUser = "root"`, `buildOnTarget = false`, `privilegeEscalationCommand = [ "sudo" "-H" "--" ]`)
 
 ---
 
