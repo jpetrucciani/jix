@@ -1714,7 +1714,7 @@ pub enum Op {
         dst: Reg,
         set: Reg,
         key: StringId,
-        on_missing: i32,
+        on_missing: i16,
     },
     TryAttrSelectDyn {
         dst: Reg,
@@ -1755,7 +1755,7 @@ pub enum Op {
         dst: Reg,
         set: Reg,
         key: StringId,
-        on_missing: i32,
+        on_missing: i16,
     },
     /// Superinstruction for pattern lambdas (`{ a, b ? ..., ... }:`):
     /// forces `set`, verifies it is an AttrSet, checks unexpected extra keys
@@ -1886,9 +1886,35 @@ pub enum Op {
         cap0: u16,
         cap1: u16,
     },
+    /// Fused 2-argument curried call `((callee arg1) arg2)` bypassing intermediate
+    /// closure / `PartialBuiltin` heap allocation when `callee` is a 2-arg curried fn or builtin.
+    Call2 {
+        dst: Reg,
+        callee: Reg,
+        arg1: Reg,
+        arg2: Reg,
+    },
+    /// Fused 2-argument curried tail call `((callee arg1) arg2)`.
+    TailCall2 {
+        callee: Reg,
+        arg1: Reg,
+        arg2: Reg,
+    },
+    /// Allocate a native 32-byte `set.<key>` thunk (zero compiled chunk, zero `exec_loop`).
+    MakeSelectThunk {
+        dst: Reg,
+        set: Reg,
+        key: StringId,
+    },
+    /// Initialize a placeholder thunk as a native 32-byte `set.<key>` thunk.
+    InitSelectThunk {
+        thunk: Reg,
+        set: Reg,
+        key: StringId,
+    },
 }
 
-const _: () = assert!(std::mem::size_of::<Op>() <= 16);
+const _: () = assert!(std::mem::size_of::<Op>() <= 12);
 
 /// A compiled bytecode unit (top-level expression, lambda body, or thunk body).
 #[derive(Clone, Debug)]
@@ -1947,9 +1973,12 @@ impl Chunk {
             Op::Jump { offset: o }
             | Op::JumpIfFalse { offset: o, .. }
             | Op::JumpIfTrue { offset: o, .. }
-            | Op::TryAttrSelect { on_missing: o, .. }
-            | Op::TryAttrSelectDyn { on_missing: o, .. }
-            | Op::SelectAttrOrJump { on_missing: o, .. } => *o = offset,
+            | Op::TryAttrSelectDyn { on_missing: o, .. } => *o = offset,
+            Op::TryAttrSelect { on_missing: o, .. }
+            | Op::SelectAttrOrJump { on_missing: o, .. } => {
+                *o = i16::try_from(offset)
+                    .expect("TryAttrSelect/SelectAttrOrJump jump offset exceeds i16 range");
+            }
             other => panic!("attempted to patch non-jump instruction: {other:?}"),
         }
     }
@@ -1962,6 +1991,22 @@ pub struct CompiledProgram {
     pub root_chunk: ChunkId,
 }
 
+/// Descriptor for a lazily compiled thunk body inside a huge static attrset
+/// (e.g. `all-packages.nix`, `hackage-packages.nix`, `python-packages.nix`).
+/// Compiled on demand on the first `Vm::force()` of that attribute.
+#[derive(Clone, Debug)]
+pub struct DeferredChunkDesc {
+    pub chunk_id: ChunkId,
+    pub source_id: u32,
+    pub expr_id: jix_syntax::ExprId,
+    pub span: Span,
+    /// Lexical environment visible at the attrset's definition site, in exact
+    /// upvalue index order `0..env_names.len()`.
+    pub env_names: std::sync::Arc<[StringId]>,
+    /// Whether the enclosing scope had active `with` scopes.
+    pub has_with: bool,
+}
+
 /// Flat-pool compilation result whose ops and spans were written directly into
 /// caller-owned contiguous `code_pool` and `span_pool` buffers (avoiding per-chunk
 /// `Vec<Op>` / `Vec<Span>` heap allocations for ~95% of chunks).
@@ -1970,4 +2015,5 @@ pub struct FlatCompiledChunks {
     pub chunks: Vec<Chunk>,
     pub code_ranges: Vec<(u32, u32)>,
     pub root_chunk: ChunkId,
+    pub deferred: Vec<DeferredChunkDesc>,
 }

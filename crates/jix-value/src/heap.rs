@@ -889,6 +889,19 @@ impl ValueHeap {
             .push(Thunk::new_call2_str(chunk_id, func, key, arg2))
     }
 
+    /// Allocate a specialized 32-byte inline `set.<key>` thunk (for `inherit (src) ...`)
+    /// with ZERO compiled chunk and ZERO arena slice allocations!
+    #[inline]
+    pub fn alloc_select_attr_thunk(&mut self, chunk_id: u32, set: Value, key: StringId) -> ThunkId {
+        self.thunks.push(Thunk::new_select_attr(chunk_id, set, key))
+    }
+
+    /// Initialize a placeholder thunk as a specialized inline `set.<key>` thunk.
+    #[inline]
+    pub fn init_select_attr_thunk(&self, id: ThunkId, chunk_id: u32, set: Value, key: StringId) {
+        self.thunks.get(id).init_select_attr(chunk_id, set, key);
+    }
+
     #[inline]
     pub fn alloc_thunk_with_slice(
         &mut self,
@@ -982,6 +995,11 @@ impl ValueHeap {
     #[inline]
     pub fn thunk_call2_str(&self, id: ThunkId) -> Option<(Value, StringId, Value)> {
         self.thunks.get(id).call2_str_args()
+    }
+
+    #[inline]
+    pub fn thunk_select_attr(&self, id: ThunkId) -> Option<(Value, StringId)> {
+        self.thunks.get(id).select_attr_args()
     }
 
     #[inline]
@@ -1190,6 +1208,11 @@ impl<'a> FrozenHeap<'a> {
     #[inline]
     pub fn thunk_with_stack(self, id: ThunkId) -> &'a [Value] {
         self.heap.thunk_with_stack(id)
+    }
+
+    #[inline]
+    pub fn thunk_select_attr(self, id: ThunkId) -> Option<(Value, StringId)> {
+        self.heap.thunk_select_attr(id)
     }
 
     #[inline]

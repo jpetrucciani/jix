@@ -9,6 +9,8 @@ pub struct SourceFile {
     pub name: String,
     pub path: Option<PathBuf>,
     pub text: Arc<str>,
+    /// Retained AST ONLY for giant files that emitted lazily-compiled deferred attrset thunks.
+    pub ast: Option<Arc<jix_syntax::Ast>>,
 }
 
 #[derive(Default, Debug)]
@@ -33,8 +35,15 @@ impl SourceMap {
             name: name.into(),
             path,
             text: Arc::from(text),
+            ast: None,
         });
         id
+    }
+
+    pub fn set_ast(&mut self, id: SourceId, ast: Arc<jix_syntax::Ast>) {
+        if let Some(f) = self.files.get_mut(id as usize) {
+            f.ast = Some(ast);
+        }
     }
 
     pub fn get(&self, id: SourceId) -> Option<&SourceFile> {

@@ -108,6 +108,43 @@ Measured on `voyager` (`x86_64-linux`) against `~/cfg` (`150` flake outputs acro
 
 ---
 
+## Table 6: 4-Way Evaluator Comparison (`jix 0.4.1` vs Nix 2.34.9 vs Lix 2.95.4 vs Snix)
+
+Measured side-by-side on `voyager` (`x86_64-linux`), median end-to-end process wall-clock time (1 warmup + 3–5 runs, clean temp `JIX_CACHE_DIR`). **Snix** was built from `git.snix.dev/snix/snix` (`2de54893`, `--release --no-default-features --features mimalloc`); **Lix** is `nixpkgs#lix` (`2.95.4`); **`jix 0.4.1`** is `--release --features jit`. Every benchmark asserted exact output parity with Nix 2.34.9.
+
+### Core Language & `nixpkgs` (`nix-instantiate` / `snix-eval` / `jix eval`)
+
+| Benchmark | Nix 2.34.9 | Lix 2.95.4 | Snix (HEAD) | `jix 0.4.1` Cold _(no cache)_ | `jix` L2 (`--cache`) | `jix` Cold Speedup _(vs Nix / Lix / Snix)_ |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `fib-25` | 42.48 ms | 36.57 ms | 297.62 ms | **3.00 ms** | **2.44 ms** | **14.2×** / **12.2×** / **99.2×** |
+| `fib-30` | 259.40 ms | 244.59 ms | 3,770.30 ms | **13.37 ms** | **11.08 ms** | **19.4×** / **18.3×** / **282.0×** |
+| `list-pipeline` | 34.08 ms | 28.20 ms | 41.78 ms | **5.88 ms** | **5.38 ms** | **5.8×** / **4.8×** / **7.1×** |
+| `attrset-heavy` | 30.56 ms | 28.75 ms | 34.23 ms | **7.01 ms** | **4.66 ms** | **4.4×** / **4.1×** / **4.9×** |
+| `string-json` | 41.56 ms | 25.55 ms | 24.62 ms | **5.98 ms** | **5.27 ms** | **6.9×** / **4.3×** / **4.1×** |
+| `parallel-fanout` | 106.36 ms | 93.28 ms | 830.00 ms | **15.92 ms** | **4.29 ms** | **6.7×** / **5.9×** / **52.1×** |
+| `nixpkgs-lib` | 43.18 ms | 38.56 ms | 32.56 ms | **9.46 ms** | **3.70 ms** | **4.6×** / **4.1×** / **3.4×** |
+| `nixpkgs-evalModules` | 32.91 ms | 27.91 ms | 45.14 ms | **11.15 ms** | **3.45 ms** | **3.0×** / **2.5×** / **4.0×** |
+| `nixpkgs-hello-name` | 159.40 ms | 180.33 ms | 263.71 ms | **69.95 ms** | **3.35 ms** | **2.3×** / **2.6×** / **3.8×** |
+| `nixpkgs-hello-outPath` | 210.00 ms | 208.35 ms | 724.86 ms | **138.90 ms** | **3.76 ms** | **1.51×** / **1.50×** / **5.22×** |
+| `nixpkgs-ripgrep-outPath` | 375.91 ms | 375.28 ms | 1,302.41 ms | **230.39 ms** | **7.89 ms** | **1.63×** / **1.63×** / **5.65×** |
+| `nixpkgs-python3-outPath` | 500.20 ms | 501.61 ms | 2,069.32 ms | **349.61 ms** | **7.68 ms** | **1.43×** / **1.43×** / **5.92×** |
+
+### Real-World Flakes, NixOS & `nix-darwin` (`~/cfg`, 100% Bit-for-Bit Parity)
+
+_(Snix does not yet implement flakes / `builtins.getFlake`.)_
+
+| Workload (`~/cfg`) | Nix 2.34.9 | Lix 2.95.4 | `jix 0.4.1` Cold | `jix` Warm L1.5 | `jix` Warm L2 | Best Cold/L1.5 Speedup _(vs Nix / Lix)_ |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `cfg#hello.outPath` | 1,168.79 ms | 1,279.76 ms | **218.31 ms** | **215.84 ms** | **5.18 ms** | **5.4×** / **5.9×** _(L2: 226×)_ |
+| `cfg#lib.overlayDelta.x86_64-linux` | 815.40 ms | 810.73 ms | **108.20 ms** | **100.96 ms** | **4.69 ms** | **8.1×** / **8.0×** _(L2: 174×)_ |
+| `cfg#lib.customPackageDrvPaths` | 20,443.84 ms | 21,610.93 ms | **4,680.21 ms** | **4,476.15 ms** | **5.81 ms** | **4.6×** / **4.8×** _(L2: 3,519×)_ |
+| `cfg#nixosConfigurations.terra` `.drv` | 12,158.50 ms | 19,238.08 ms | **6,076.00 ms** | **5,055.11 ms** | **5.20 ms** | **2.4×** / **3.8×** _(L2: 2,338×)_ |
+| `cfg#nixosConfigurations.voyager` `.drv` | 10,444.78 ms | 17,543.81 ms | **3,934.29 ms** | **3,923.79 ms** | **5.53 ms** | **2.7×** / **4.5×** _(L2: 1,889×)_ |
+| `cfg#darwinConfigurations.pluto` `.drv` | 7,942.89 ms | 14,274.37 ms | **2,731.95 ms** | **2,752.59 ms** | **4.88 ms** | **2.9×** / **5.2×** _(L2: 1,628×)_ |
+| `flake check --no-build` (`~/cfg`) | 12,168.47 ms | 14,624.65 ms | **7,107.50 ms** | **7,408.60 ms** | — | **1.71×** / **2.06×** |
+
+---
+
 ## Reproducing Benchmarks
 
 ```bash

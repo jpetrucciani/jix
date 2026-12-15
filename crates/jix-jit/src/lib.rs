@@ -142,15 +142,16 @@ impl JitEngine {
     }
 
     /// Attempt to JIT-compile a hot bytecode `Chunk` into native machine code.
-    ///
-    /// Returns `Some(CompiledIntFn)` if the chunk matches our pure integer/boolean subset
-    /// (with up to 4 captured integer upvalues and optional self-recursion), or `None`
-    /// otherwise (memoized so we never retry).
     pub fn try_compile(&mut self, chunk: &Chunk) -> Option<CompiledIntFn> {
+        self.try_compile_code(chunk, &chunk.code)
+    }
+
+    /// Attempt to JIT-compile a hot bytecode `Chunk` whose ops live in a flat `code_pool` slice.
+    pub fn try_compile_code(&mut self, chunk: &Chunk, code: &[Op]) -> Option<CompiledIntFn> {
         if let Some(&cached) = self.compiled.get(&chunk.id) {
             return cached;
         }
-        let result = self.compile_int_chunk(chunk);
+        let result = self.compile_int_chunk(chunk, code);
         self.compiled.insert(chunk.id, result);
         result
     }
@@ -158,10 +159,14 @@ impl JitEngine {
     /// Fast, allocation-free check whether `chunk` matches the pure 1-arg integer/bool subset
     /// (`x: body`, e.g. `filter`/`all`/`any` predicates) BEFORE paying `JitEngine::new()` cost.
     pub fn is_int1_candidate(chunk: &Chunk) -> bool {
-        if !matches!(chunk.param, Some(ParamSpec::Simple(_))) || chunk.code.is_empty() {
+        Self::is_int1_candidate_code(chunk, &chunk.code)
+    }
+
+    pub fn is_int1_candidate_code(chunk: &Chunk, code: &[Op]) -> bool {
+        if !matches!(chunk.param, Some(ParamSpec::Simple(_))) || code.is_empty() {
             return false;
         }
-        chunk.code.iter().all(|op| match op {
+        code.iter().all(|op| match op {
             Op::LoadConst { idx, .. } => {
                 matches!(chunk.constants.get(*idx as usize), Some(Constant::Int(_)))
             }
@@ -190,13 +195,54 @@ impl JitEngine {
         })
     }
 
-    /// Fast, allocation-free check whether `outer` + its inner chunk match the pure integer/bool
-    /// `a: b: body` subset BEFORE paying `JitEngine::new()` initialization cost.
-    pub fn is_curried2_candidate(outer: &Chunk, chunks: &[Chunk]) -> bool {
-        if !matches!(outer.param, Some(ParamSpec::Simple(_))) {
+    /// Fast, allocation-free check for ANY JIT-able 1-arg int/bool chunk (including self-recursive
+    /// functions like `fib`) BEFORE paying `JitEngine::new()` initialization cost.
+    pub fn is_jit_candidate_code(chunk: &Chunk, code: &[Op]) -> bool {
+        if !matches!(chunk.param, Some(ParamSpec::Simple(_))) || code.is_empty() {
             return false;
         }
-        let inner_id = match outer.code.as_slice() {
+        code.iter().all(|op| match op {
+            Op::LoadConst { idx, .. } => {
+                matches!(chunk.constants.get(*idx as usize), Some(Constant::Int(_)))
+            }
+            Op::LoadInt { .. }
+            | Op::LoadBool { .. }
+            | Op::LoadUpvalue { .. }
+            | Op::Move { .. }
+            | Op::Force { .. }
+            | Op::Add { .. }
+            | Op::Sub { .. }
+            | Op::Mul { .. }
+            | Op::Div { .. }
+            | Op::Neg { .. }
+            | Op::Not { .. }
+            | Op::Eq { .. }
+            | Op::Neq { .. }
+            | Op::Lt { .. }
+            | Op::Le { .. }
+            | Op::Gt { .. }
+            | Op::Ge { .. }
+            | Op::Jump { .. }
+            | Op::JumpIfFalse { .. }
+            | Op::JumpIfTrue { .. }
+            | Op::Call { .. }
+            | Op::TailCall { .. }
+            | Op::Return { .. } => true,
+            _ => false,
+        })
+    }
+
+    fn match_curried2_inner_chunk(outer_code: &[Op]) -> Option<ChunkId> {
+        match outer_code {
+            [
+                Op::MakeClosure12 {
+                    dst,
+                    chunk,
+                    cap0: 0,
+                    cap1: 0xFFFF,
+                },
+                Op::Return { src },
+            ] if dst == src => Some(*chunk),
             [
                 Op::MakeClosure {
                     dst,
@@ -205,7 +251,7 @@ impl JitEngine {
                     upvalues_len: 1,
                 },
                 Op::Return { src },
-            ] if dst == src => *chunk,
+            ] if dst == src => Some(*chunk),
             [
                 Op::Move { dst: u, src: 0 },
                 Op::MakeClosure {
@@ -215,42 +261,38 @@ impl JitEngine {
                     upvalues_len: 1,
                 },
                 Op::Return { src },
-            ] if dst == src && u == upvalues_start => *chunk,
-            _ => return false,
+            ] if dst == src && u == upvalues_start => Some(*chunk),
+            _ => None,
+        }
+    }
+
+    /// Fast, allocation-free check whether `outer` + its inner chunk match the pure integer/bool
+    /// `a: b: body` subset BEFORE paying `JitEngine::new()` initialization cost.
+    pub fn is_curried2_candidate(outer: &Chunk, chunks: &[Chunk]) -> bool {
+        Self::is_curried2_candidate_code(outer, &outer.code, chunks, |id| {
+            chunks.get(id as usize).map(|c| c.code.as_slice())
+        })
+    }
+
+    pub fn is_curried2_candidate_code<'a>(
+        outer: &Chunk,
+        outer_code: &[Op],
+        chunks: &[Chunk],
+        get_code: impl Fn(ChunkId) -> Option<&'a [Op]>,
+    ) -> bool {
+        if !matches!(outer.param, Some(ParamSpec::Simple(_))) {
+            return false;
+        }
+        let Some(inner_id) = Self::match_curried2_inner_chunk(outer_code) else {
+            return false;
         };
         let Some(inner) = chunks.get(inner_id as usize) else {
             return false;
         };
-        if !matches!(inner.param, Some(ParamSpec::Simple(_))) || inner.code.is_empty() {
+        let Some(inner_code) = get_code(inner_id) else {
             return false;
-        }
-        inner.code.iter().all(|op| {
-            matches!(
-                op,
-                Op::LoadInt { .. }
-                    | Op::LoadBool { .. }
-                    | Op::LoadConst { .. }
-                    | Op::LoadUpvalue { .. }
-                    | Op::Move { .. }
-                    | Op::Force { .. }
-                    | Op::Add { .. }
-                    | Op::Sub { .. }
-                    | Op::Mul { .. }
-                    | Op::Div { .. }
-                    | Op::Neg { .. }
-                    | Op::Not { .. }
-                    | Op::Eq { .. }
-                    | Op::Neq { .. }
-                    | Op::Lt { .. }
-                    | Op::Le { .. }
-                    | Op::Gt { .. }
-                    | Op::Ge { .. }
-                    | Op::Jump { .. }
-                    | Op::JumpIfFalse { .. }
-                    | Op::JumpIfTrue { .. }
-                    | Op::Return { .. }
-            )
-        })
+        };
+        Self::is_int1_candidate_code(inner, inner_code)
     }
 
     /// Attempt to JIT-compile a 2-arg curried lambda `a: b: body` (`outer` creates inner closure
@@ -260,46 +302,40 @@ impl JitEngine {
         outer: &Chunk,
         chunks: &[Chunk],
     ) -> Option<CompiledInt2Fn> {
+        self.try_compile_curried2_code(outer, &outer.code, chunks, |id| {
+            chunks.get(id as usize).map(|c| c.code.as_slice())
+        })
+    }
+
+    pub fn try_compile_curried2_code<'a>(
+        &mut self,
+        outer: &Chunk,
+        outer_code: &[Op],
+        chunks: &[Chunk],
+        get_code: impl Fn(ChunkId) -> Option<&'a [Op]>,
+    ) -> Option<CompiledInt2Fn> {
         if let Some(&cached) = self.curried2.get(&outer.id) {
             return cached;
         }
-        let result = self.compile_curried2_impl(outer, chunks);
+        let result = self.compile_curried2_impl(outer, outer_code, chunks, get_code);
         self.curried2.insert(outer.id, result);
         result
     }
 
-    fn compile_curried2_impl(&mut self, outer: &Chunk, chunks: &[Chunk]) -> Option<CompiledInt2Fn> {
+    fn compile_curried2_impl<'a>(
+        &mut self,
+        outer: &Chunk,
+        outer_code: &[Op],
+        chunks: &[Chunk],
+        get_code: impl Fn(ChunkId) -> Option<&'a [Op]>,
+    ) -> Option<CompiledInt2Fn> {
         if !matches!(outer.param, Some(ParamSpec::Simple(_))) {
             return None;
         }
-        // Match either:
-        //   [MakeClosure { dst, chunk: inner, upvalues_start: 0, upvalues_len: 1 }, Return { src: dst }]
-        // or:
-        //   [Move { dst: u, src: 0 }, MakeClosure { dst, chunk: inner, upvalues_start: u, upvalues_len: 1 }, Return { src: dst }]
-        let inner_id = match outer.code.as_slice() {
-            [
-                Op::MakeClosure {
-                    dst,
-                    chunk,
-                    upvalues_start: 0,
-                    upvalues_len: 1,
-                },
-                Op::Return { src },
-            ] if dst == src => *chunk,
-            [
-                Op::Move { dst: u, src: 0 },
-                Op::MakeClosure {
-                    dst,
-                    chunk,
-                    upvalues_start,
-                    upvalues_len: 1,
-                },
-                Op::Return { src },
-            ] if dst == src && u == upvalues_start => *chunk,
-            _ => return None,
-        };
+        let inner_id = Self::match_curried2_inner_chunk(outer_code)?;
         let inner_chunk = chunks.get(inner_id as usize)?;
-        let inner = self.try_compile(inner_chunk)?;
+        let inner_code = get_code(inner_id)?;
+        let inner = self.try_compile_code(inner_chunk, inner_code)?;
         if inner.self_upvalue_idx.is_some()
             || inner.num_int_upvalues != 1
             || inner.int_upvalue_indices[0] != 0
@@ -309,19 +345,19 @@ impl JitEngine {
         Some(CompiledInt2Fn { inner })
     }
 
-    fn compile_int_chunk(&mut self, chunk: &Chunk) -> Option<CompiledIntFn> {
+    fn compile_int_chunk(&mut self, chunk: &Chunk, code: &[Op]) -> Option<CompiledIntFn> {
         // Must be a simple 1-arg lambda `x: body`
         if !matches!(chunk.param, Some(ParamSpec::Simple(_))) {
             return None;
         }
-        if chunk.code.is_empty() {
+        if code.is_empty() {
             return None;
         }
 
         // Phase 1a: Identify any upvalue used as a callee (must be at most 1 self-recursive upvalue).
         let mut self_upvalue_idx: Option<u16> = None;
         let mut upvalue_dests: HashMap<u16, u16> = HashMap::new(); // reg -> upvalue idx
-        for &op in &chunk.code {
+        for &op in code {
             match op {
                 Op::LoadUpvalue { dst, idx } => {
                     upvalue_dests.insert(dst, idx);
@@ -357,7 +393,7 @@ impl JitEngine {
         reg_kinds[0] = RegKind::Int;
         let mut inferred_return: Option<bool> = None; // Some(true) = Bool, Some(false) = Int
 
-        for (pc, &op) in chunk.code.iter().enumerate() {
+        for (pc, &op) in code.iter().enumerate() {
             match op {
                 Op::LoadInt { dst, .. } => reg_kinds[dst as usize] = RegKind::Int,
                 Op::LoadBool { dst, .. } => reg_kinds[dst as usize] = RegKind::Bool,
@@ -429,21 +465,21 @@ impl JitEngine {
                 }
                 Op::Jump { offset } => {
                     let target = (pc as isize + 1 + offset as isize) as usize;
-                    if target >= chunk.code.len() {
+                    if target >= code.len() {
                         return None;
                     }
                     block_starts.insert(target);
-                    if pc + 1 < chunk.code.len() {
+                    if pc + 1 < code.len() {
                         block_starts.insert(pc + 1);
                     }
                 }
                 Op::JumpIfFalse { offset, .. } | Op::JumpIfTrue { offset, .. } => {
                     let target = (pc as isize + 1 + offset as isize) as usize;
-                    if target >= chunk.code.len() {
+                    if target >= code.len() {
                         return None;
                     }
                     block_starts.insert(target);
-                    if pc + 1 < chunk.code.len() {
+                    if pc + 1 < code.len() {
                         block_starts.insert(pc + 1);
                     }
                 }
@@ -548,7 +584,7 @@ impl JitEngine {
             let call_out_ptr = builder.ins().stack_addr(ptr_ty, call_out_slot, 0);
 
             let mut terminated = false;
-            for (pc, &op) in chunk.code.iter().enumerate() {
+            for (pc, &op) in code.iter().enumerate() {
                 if pc > 0
                     && let Some(&blk) = pc_to_block.get(&pc)
                 {

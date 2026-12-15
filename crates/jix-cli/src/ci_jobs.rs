@@ -656,6 +656,7 @@ pub fn run_flake_check(
 
     // Step 1: Discover all flake outputs to validate in a coordinator VM
     let mut vm = Vm::new();
+    vm.record_drvs = !opts.no_build;
     apply_cli_opts_simple(&mut vm, store_override, cli_options, cli_override_inputs);
     if let Some(ref c) = shared_cache {
         vm.attach_l15_cache(c);
@@ -761,6 +762,7 @@ pub fn run_flake_check(
                         && (keep_going || !cancel.load(std::sync::atomic::Ordering::Acquire))
                     {
                         let mut vm_inst = Vm::new();
+                        vm_inst.record_drvs = !opts.no_build;
                         apply_cli_opts_simple(
                             &mut vm_inst,
                             store_override,

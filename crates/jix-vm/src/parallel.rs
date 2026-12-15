@@ -79,7 +79,31 @@ impl<'a> ParWorker<'a> {
             ThunkClaim::Cycle | ThunkClaim::Blackholed | ThunkClaim::Contended => return None,
         };
 
+        if let Some((set_val, key_sid)) = self.frozen.thunk_select_attr(tid) {
+            let res = self
+                .force(set_val)
+                .and_then(|v| v.as_attrset())
+                .and_then(|aid| self.frozen.attrset_get(aid, key_sid))
+                .and_then(|v| self.force(v));
+            return match res {
+                Some(whnf) if is_valid_whnf(whnf) => {
+                    self.frozen.finish_thunk(tid, whnf);
+                    Some(whnf)
+                }
+                _ => {
+                    self.frozen.reset_thunk_on_error(tid);
+                    None
+                }
+            };
+        }
+
         if self.frozen.thunk_has_with_stack(tid) {
+            self.frozen.reset_thunk_on_error(tid);
+            return None;
+        }
+        let (cs, ce) = self.chunk_code_range[chunk_id as usize];
+        if cs == ce {
+            // Deferred lazily-compiled chunk or empty sentinel: let main thread compile & run it.
             self.frozen.reset_thunk_on_error(tid);
             return None;
         }

@@ -4,6 +4,43 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-14
+
+### Added
+
+- **Rich `jix lsp` Visual Indicators, Code Lenses, Color Swatches & Live Package Meta Warnings** (`crates/jix-cli/src/lsp_indicators.rs`, `crates/jix-cli/src/lsp.rs`, `crates/jix-cli/src/lsp_extras.rs`, `docs/debugging-and-lsp.md`):
+  - **Clickable Code Lenses (`textDocument/codeLens`):** Renders **`⚡ Auto-update <attr> with jix fix-hash`** above placeholder hashes (`lib.fakeHash`, `""`, `sha256-AAAA...`) and **`▶ Eval` / `🔨 Build`** lenses on `flake.nix` outputs (`jix.evalTarget` / `jix.buildTarget` with `$/progress` reporting).
+  - **Inline Color Swatches (`textDocument/documentColor` & `colorPresentation`):** Interactive editor color pickers for hex (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) and `rgb(...)`/`rgba(...)` strings across Nix strings and indented `'' ... ''` config blocks.
+  - **Live nixpkgs `meta` Warnings (via `jixd`):** Batched diagnostics flagging `meta.broken` (with `Deprecated` strikethrough), `meta.insecure` / `meta.knownVulnerabilities`, and `meta.unfree` packages referenced via `pkgs.<name>` or `with pkgs; [ ... ]`.
+  - **Static Nix Safety & Dead-Code Diagnostics + `inlayHint/resolve`:** Added `nested-with`, `impure-search-path` (inside flake repos), deprecated `legacy-let` (`let { body = ...; }`), `placeholder-hash`, `unused-flake-input`, `unreachable-branch` (`if true`/`if false`/`mkIf false`), `unused-at-param`, single-arg `unused-lambda-param`, `shadowed-variable`, transitive dead `let` binding chains, and lazy `inlayHint/resolve` tooltips (including nested-`with` origin hints).
+- **`jix lint` CLI Parity with LSP Safety & Dead-Code Rules** (`crates/jix-cli/src/lint.rs`, `crates/jix-cli/src/lsp.rs`):
+  - Unified `jix lint` with the static indicator analyzer (`nested-with`, `impure-search-path`, `legacy-let`, `placeholder-hash`, `unused-flake-input`, `unreachable-branch`, `unused-at-param`, single-arg `unused-lambda-param`, transitive dead `let` chains, and advisory `shadowed-variable` hints rendered with `ariadne` Advice spans that don't fail `--deny-warnings`).
+- **Interactive `jix why-rebuild --tui` & PR-Comment `--markdown`** (`crates/jix-cli/src/why_rebuild.rs`, `docs/debugging-and-lsp.md`):
+  - **`--markdown` (`--md`):** Formats GitHub/GitLab PR-comment Markdown with an impact summary table, ranked root-cause overview, collapsible `<details>` blocks, fenced `diff` snippets, `lib.fileset` hints, and shortest invalidation chains.
+  - **`--tui`:** Zero-dependency interactive split-pane root-cause explorer (`j`/`k`/`↑`/`↓` navigate, `J`/`K` scroll detail, `/` live search, `s` cycle sort by uncached / blast-radius / name, `Enter` expand full chain, `e` jump straight to changed local source files in `$EDITOR`, with graceful plain-text fallback when non-TTY).
+- **4-Way Evaluator Benchmark Suite (Nix 2.34.9 vs Lix 2.95.4 vs Snix vs `jix`)** (`docs/BENCHMARKS.md`, `README.md`):
+  - Added end-to-end 4-way benchmarks across core language, `nixpkgs`, NixOS, `nix-darwin`, and `flake check --no-build`.
+
+### Performance
+
+- **Eliminated L1.5 `redb` `fsync` Tax & Made `L15Reader` Lazy** (`crates/jix-cache/src/lib.rs`):
+  - Added a 100%-safe `NoSyncFileBackend` wrapping `redb::backends::FileBackend` (preserving exclusive file locking and lock-free `pread`/`pwrite` while skipping `fdatasync`/`F_FULLFSYNC` on the regenerable L1.5 bytecode/`readDir` cache, with automatic corruption recovery).
+  - Made `L15Reader` lazily open `eval.redb` on first `/nix/store/` query (skipping open/mmap completely on pure expressions and nonexistent cold databases).
+  - Warm L1.5 evaluation is now consistently faster than cold across real NixOS & `nix-darwin` workloads (`voyager` `3.72s` vs `4.96s` cold, `terra` `4.97s` vs `7.85s` cold, `pluto` `2.40s` vs `2.57s` cold, and `flake check --no-build` `8.05s` vs `10.97s` cold — eliminating the previous +300 ms `fsync` regression).
+- **Cold `nixpkgs` & NixOS Evaluator Optimizations** (`crates/jix-vm/src/exec_builtin.rs`, `crates/jix-vm/src/vm.rs`):
+  - Memoized `builtins.functionArgs` per `ChunkId` (`function_args_cache`) and reused singleton empty attrsets/lists — eliminating `param.clone()`, `Vec` allocation, sorting, and heap allocation across thousands of `callPackageWith` calls.
+  - Added zero-regex fast paths in `builtins.match` for the two hottest NixOS/nixpkgs patterns (`[a-zA-Z_][a-zA-Z0-9_'-]*` and `<(.*)>`, called 300k+ times per NixOS config) plus a general SIMD `is_match` fast path for zero-capture regexes.
+  - Pooled scratch buffers in `builtins.attrNames`, `builtins.attrValues`, and `builtins.removeAttrs` with zero-work empty fast paths.
+  - Optimized `exec_derivation_strict` ATerm hashing with a 2 KiB buffered `Sha256AtermSink`, zero-UTF-8-revalidation escaping, pre-interned `__ignoreNulls`/`drvPath` symbols, and tail reuse between `final_aterm` and `modulo_hash` (`nixpkgs-python3-outPath` cold improved `349.6 ms → 284.8 ms`, **−18.5%**).
+- **7-Part Cold-Eval VM, Compiler, Lazy-AttrSet & Cranelift JIT Speedup** (`crates/jix-ir/`, `crates/jix-value/`, `crates/jix-jit/`, `crates/jix-vm/`, `crates/jix-cli/`):
+  - **Fused 2-Arg Curried Calls & Inline `SelectAttr` Thunks (`Op::Call2`, `Op::TailCall2`, `Op::MakeSelectThunk`, `Op::InitSelectThunk`):** Detects `a: b: body` curried closures (`Curried2Plan`) to fuse `f a b`, `mapAttrs`, `zipAttrsWith`, `foldl'`, `sort`, and `__functor` in one frame with O(1)-space in-place 2-arg tail recursion (**−44.8% closures** on NixOS `voyager`: `2.45M → 1.35M`, **−55.1%** on `customPackageDrvPaths`: `2.22M → 996k`); replaces `inherit (src) ...;` thunk chunks with inline 32-byte `SelectAttr` thunks.
+  - **Lazy On-Demand Compilation of Giant Static Attrsets (`>= 128` entries):** Defers unforced entries in `all-packages.nix`, `python-packages.nix`, and `hackage-packages.nix` (including non-`rec` attrsets with `inherit`s, using conservative per-entry bitmask capture filtering so entries capture 0–2 inline upvalues), cutting compiled chunks by **−26.8%** on NixOS `voyager` (`476k → 349k`) and **−49.5%** on `customPackageDrvPaths` (`221k → 112k`).
+  - **Zero-ATerm `derivationStrict` Mode for Pure Eval:** `jix eval` and `jix flake check --no-build` hash `.drv` ATerms directly without retaining 17k–37k full ATerm strings in `pending_drvs`, with transparent automatic IFD fallback (`RuntimeErrorKind::NeedsDrvRecording`).
+  - **Compact 12-Byte `Op` Bytecode (`−25%` bytecode RAM, codec v7):** Narrowed `TryAttrSelect`/`SelectAttrOrJump` offsets to `i16` (`size_of::<Op>() <= 12`).
+  - **Expanded Zero-Thunk Analysis:** Depth-2 cheap nested lists/attrsets, direct `MakeClosure` for non-recursive `let` lambdas, and direct `MakeSelectThunk` for outer-var `let inherit (lib) ...;`.
+  - **Speculative Parallel Read+Parse (`rayon`):** Pre-parses large lists (`>= 24`) of uncached immutable `/nix/store/*.nix` paths (such as NixOS `modules-list.nix`) across CPU cores while preserving exact `TracedVfs` tracking.
+  - **Re-Ignited Cranelift JIT & Fast VM Loop:** Fixed `jix-jit` and `foldl'`/`sort` curried-2 detection to read directly from flat `code_pool` slices + match `Op::MakeClosure12`, lowered `HOT_JIT_THRESHOLD` (`32 → 16`), dropped duplicate `Chunk::code` retention, and stopped shrinking/re-zeroing `reg_stack` on `TailCall`/`TailCall2`. Across the 3-way suite vs `jix 0.4.1` and `nix 2.34.9`: **`flake check --no-build` −22.2%** (`8.99s → 6.99s`, 2.7× vs nix), **`customPackageDrvPaths` −16.7%** (`4.98s → 4.15s`, 7.8× vs nix), **`darwinConfigurations.pluto` −13.8%** (`2.61s → 2.25s`, 5.7× vs nix), **`nixosConfigurations.terra` −8.3%** (`4.42s → 4.05s`, 3.7× vs nix), and **`nixosConfigurations.voyager` −5.6% cold / −13.5% L1.5** (`3.65s` / `3.55s`, 5.4× vs nix), with 15/15 exact output & `.drv` parity against `nix 2.34.9`.
+
 ## [0.4.1] - 2026-12-12
 
 ### Added

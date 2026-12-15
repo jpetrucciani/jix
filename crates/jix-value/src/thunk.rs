@@ -60,19 +60,24 @@ pub enum ClaimOutcome {
     Contended { owner_tid: u64 },
 }
 
-/// Mode flags packed into the top 3 bits of `ThunkBody::with_len_and_flags`:
+/// Mode flags packed into the top 4 bits of `ThunkBody::with_len_and_flags`:
 /// - `INLINE_UV_FLAG` (`0x8000`): `with_stack` is empty; `0..=2` upvalues live inline in `env.inline_uvs`.
 /// - `INLINE_CALL2_STR_FLAG` (`0x4000`): specialized inline `call2_thunk(func, StringId(key), arg2)`
 ///   (used by `builtins.mapAttrs` / `zipAttrsWith`): `chunk_id` stores `key.into_u32()`,
 ///   `upvalues_len` stores `call2_chunk_id as u16`, and `env.inline_uvs` stores `[func, arg2]`.
 /// - `INLINE_WITH1_FLAG` (`0x2000`): `with_stack.len() == 1` (`env.inline_uvs[1]`) and `0..=1` upvalues
 ///   (`env.inline_uvs[0]`), zero arena slice allocation for `with pkgs; { ... }` thunks.
-/// - Otherwise (all 3 bits 0): out-of-line arena slices in `env.out_of_line`, `with_len = with_len_and_flags`.
+/// - `INLINE_SELECT_ATTR_FLAG` (`0x1000`): specialized inline `set.<key>` thunk (for `inherit (src) ...`):
+///   `chunk_id` stores `key.into_u32()`, `upvalues_len` stores `select_attr_chunk_id as u16`,
+///   and `env.inline_uvs[0]` stores `set` — zero compiled chunk, zero `exec_loop`!
+/// - Otherwise (all 4 bits 0): out-of-line arena slices in `env.out_of_line`, `with_len = with_len_and_flags`.
 const INLINE_UV_FLAG: u16 = 0x8000;
 const INLINE_CALL2_STR_FLAG: u16 = 0x4000;
 const INLINE_WITH1_FLAG: u16 = 0x2000;
-const INLINE_ANY_MASK: u16 = INLINE_UV_FLAG | INLINE_CALL2_STR_FLAG | INLINE_WITH1_FLAG;
-const WITH_LEN_MASK: u16 = 0x1FFF;
+const INLINE_SELECT_ATTR_FLAG: u16 = 0x1000;
+const INLINE_ANY_MASK: u16 =
+    INLINE_UV_FLAG | INLINE_CALL2_STR_FLAG | INLINE_WITH1_FLAG | INLINE_SELECT_ATTR_FLAG;
+const WITH_LEN_MASK: u16 = 0x0FFF;
 
 #[derive(Clone, Copy)]
 struct OutOfLineEnv {
@@ -201,6 +206,26 @@ impl Thunk {
         }
     }
 
+    /// Create a specialized inline 32-byte thunk for `set.<key>` (`inherit (src) ...`),
+    /// eliminating per-attribute compiled chunks and `exec_loop` dispatch!
+    #[inline]
+    pub fn new_select_attr(chunk_id: u32, set: Value, key: StringId) -> Self {
+        debug_assert!(chunk_id <= u16::MAX as u32);
+        Self {
+            state_and_owner: AtomicU64::new(pack_state_owner(ThunkState::Unevaluated, 0)),
+            payload: UnsafeCell::new(ThunkPayload {
+                body: ThunkBody {
+                    chunk_id: key.into_u32(),
+                    upvalues_len: chunk_id as u16,
+                    with_len_and_flags: INLINE_SELECT_ATTR_FLAG,
+                    env: ThunkEnv {
+                        inline_uvs: [set, Value::null()],
+                    },
+                },
+            }),
+        }
+    }
+
     /// Create an inline 32-byte thunk storing 0..=1 upvalues plus 1 `with` env directly inline.
     #[inline]
     pub fn new_inline_with1(chunk_id: u32, upvalues: &[Value], with_env: Value) -> Self {
@@ -301,6 +326,26 @@ impl Thunk {
         }
     }
 
+    /// Initialize a placeholder thunk as a specialized inline `set.<key>` thunk.
+    #[inline]
+    pub fn init_select_attr(&self, chunk_id: u32, set: Value, key: StringId) {
+        debug_assert_eq!(self.state(), ThunkState::Unevaluated);
+        debug_assert!(chunk_id <= u16::MAX as u32);
+        // SAFETY: Called only on a freshly allocated Unevaluated placeholder before publication.
+        unsafe {
+            *self.payload.get() = ThunkPayload {
+                body: ThunkBody {
+                    chunk_id: key.into_u32(),
+                    upvalues_len: chunk_id as u16,
+                    with_len_and_flags: INLINE_SELECT_ATTR_FLAG,
+                    env: ThunkEnv {
+                        inline_uvs: [set, Value::null()],
+                    },
+                },
+            };
+        }
+    }
+
     #[inline]
     pub fn state(&self) -> ThunkState {
         unpack_state(self.state_and_owner.load(Ordering::Acquire))
@@ -334,6 +379,22 @@ impl Thunk {
         }
     }
 
+    /// If this is a specialized inline `set.<key>` thunk, return `(set, key)`.
+    #[inline]
+    pub fn select_attr_args(&self) -> Option<(Value, StringId)> {
+        debug_assert!(self.state() != ThunkState::Evaluated);
+        // SAFETY: `body` is live and immutable until `finish()` transitions to `Evaluated`.
+        unsafe {
+            let b = &(*self.payload.get()).body;
+            if (b.with_len_and_flags & INLINE_SELECT_ATTR_FLAG) != 0 {
+                let key = StringId::from_u32(b.chunk_id)?;
+                Some((b.env.inline_uvs[0], key))
+            } else {
+                None
+            }
+        }
+    }
+
     #[inline]
     pub fn upvalues(&self) -> &[Value] {
         debug_assert!(self.state() != ThunkState::Evaluated);
@@ -348,6 +409,8 @@ impl Thunk {
                 // Specialized `call2_str` thunks pack `[func, arg2]` inline and `key` in `chunk_id`;
                 // callers should use `call2_str_args()` or `upvalue(idx)`.
                 std::slice::from_raw_parts(b.env.inline_uvs.as_ptr(), 2)
+            } else if (wf & INLINE_SELECT_ATTR_FLAG) != 0 {
+                std::slice::from_raw_parts(b.env.inline_uvs.as_ptr(), 1)
             } else {
                 let len = b.upvalues_len as usize;
                 if len == 0 {
@@ -399,6 +462,11 @@ impl Thunk {
                     2 => b.env.inline_uvs[1],
                     _ => panic!("call2_str thunk upvalue index {idx} out of bounds (len=3)"),
                 }
+            } else if (wf & INLINE_SELECT_ATTR_FLAG) != 0 {
+                match idx {
+                    0 => b.env.inline_uvs[0],
+                    _ => panic!("select_attr thunk upvalue index {idx} out of bounds (len=1)"),
+                }
             } else {
                 assert!(
                     idx < b.upvalues_len as usize,
@@ -418,7 +486,8 @@ impl Thunk {
             let wf = (*self.payload.get()).body.with_len_and_flags;
             if (wf & INLINE_WITH1_FLAG) != 0 {
                 true
-            } else if (wf & (INLINE_UV_FLAG | INLINE_CALL2_STR_FLAG)) != 0 {
+            } else if (wf & (INLINE_UV_FLAG | INLINE_CALL2_STR_FLAG | INLINE_SELECT_ATTR_FLAG)) != 0
+            {
                 false
             } else {
                 (wf & WITH_LEN_MASK) != 0
@@ -435,7 +504,8 @@ impl Thunk {
             let wf = b.with_len_and_flags;
             if (wf & INLINE_WITH1_FLAG) != 0 {
                 std::slice::from_raw_parts(&b.env.inline_uvs[1], 1)
-            } else if (wf & (INLINE_UV_FLAG | INLINE_CALL2_STR_FLAG)) != 0 {
+            } else if (wf & (INLINE_UV_FLAG | INLINE_CALL2_STR_FLAG | INLINE_SELECT_ATTR_FLAG)) != 0
+            {
                 &[]
             } else {
                 let len = (wf & WITH_LEN_MASK) as usize;
@@ -452,7 +522,7 @@ impl Thunk {
     unsafe fn body_chunk_id(&self) -> u32 {
         // SAFETY: Caller guarantees `payload.body` is live.
         let b = unsafe { &(*self.payload.get()).body };
-        if (b.with_len_and_flags & INLINE_CALL2_STR_FLAG) != 0 {
+        if (b.with_len_and_flags & (INLINE_CALL2_STR_FLAG | INLINE_SELECT_ATTR_FLAG)) != 0 {
             b.upvalues_len as u32
         } else {
             b.chunk_id

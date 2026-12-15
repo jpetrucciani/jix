@@ -3,9 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use redb::{Database, ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
+use redb::backends::FileBackend;
+use redb::{
+    Database, DatabaseError, ReadOnlyTable, ReadTransaction, ReadableTable, StorageBackend,
+    TableDefinition,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -214,6 +218,70 @@ pub struct CacheEntry {
     pub exists_deps: Vec<(String, bool)>,
 }
 
+/// Zero-`fsync` wrapper around `redb::backends::FileBackend` for the regenerable L1.5
+/// bytecode/`readDir` cache. Preserves `FileBackend`'s exclusive file locking and lock-free
+/// `pread`/`pwrite` I/O while skipping `fdatasync`/`F_FULLFSYNC` stalls (30–300 ms on
+/// cold-to-warm commits) since L1.5 entries can always be deterministically recompiled.
+#[derive(Debug)]
+struct NoSyncFileBackend(FileBackend);
+
+impl StorageBackend for NoSyncFileBackend {
+    fn len(&self) -> io::Result<u64> {
+        self.0.len()
+    }
+
+    fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.0.read(offset, len)
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.0.set_len(len)
+    }
+
+    fn sync_data(&self, _eventual: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write(offset, data)
+    }
+}
+
+fn open_nosync_db(path: &Path) -> Result<Database, String> {
+    let open_once = || -> Result<Database, DatabaseError> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let backend = NoSyncFileBackend(FileBackend::new(file)?);
+        Database::builder().create_with_backend(backend)
+    };
+    match open_once() {
+        Ok(db) => Ok(db),
+        Err(DatabaseError::DatabaseAlreadyOpen) => Err("database already open".to_owned()),
+        Err(_) => {
+            // Regenerable bytecode cache: if power loss ever leaves `eval.redb` corrupt,
+            // wipe and recreate cleanly rather than failing evaluation.
+            let _ = std::fs::remove_file(path);
+            open_once().map_err(|e| e.to_string())
+        }
+    }
+}
+
+struct SharedL15Db {
+    db_path: PathBuf,
+    db: OnceLock<Result<Database, String>>,
+}
+
+impl SharedL15Db {
+    fn get_or_open(&self) -> Result<&Database, CacheError> {
+        let res = self.db.get_or_init(|| open_nosync_db(&self.db_path));
+        res.as_ref().map_err(|e| CacheError::Db(e.clone()))
+    }
+}
+
 /// Persistent L2 evaluation cache (lock-free atomic files under `<cache_dir>/l2/`) +
 /// lazily opened `redb` L1.5 immutable `/nix/store/` bytecode & `readDir` cache (`SPEC.md` Section 4).
 ///
@@ -224,7 +292,7 @@ pub struct EvalCache {
     db_path: PathBuf,
     l2_dir: PathBuf,
     flake_sources_dir: PathBuf,
-    db: OnceLock<Result<Database, String>>,
+    shared_db: Arc<SharedL15Db>,
 }
 
 impl EvalCache {
@@ -238,15 +306,15 @@ impl EvalCache {
             db_path: path.to_path_buf(),
             l2_dir: parent.join("l2"),
             flake_sources_dir: parent.join("flake-sources"),
-            db: OnceLock::new(),
+            shared_db: Arc::new(SharedL15Db {
+                db_path: path.to_path_buf(),
+                db: OnceLock::new(),
+            }),
         })
     }
 
     fn l15_db(&self) -> Result<&Database, CacheError> {
-        let res = self
-            .db
-            .get_or_init(|| Database::create(&self.db_path).map_err(|e| e.to_string()));
-        res.as_ref().map_err(|e| CacheError::Db(e.clone()))
+        self.shared_db.get_or_open()
     }
 
     fn l2_entry_path(&self, key: &str) -> PathBuf {
@@ -376,11 +444,10 @@ impl EvalCache {
         Ok(())
     }
 
-    /// Open a single shared read transaction for fast L1.5 bytecode + `readDir` lookups.
+    /// Open a lazily initialized shared read view for fast L1.5 bytecode + `readDir` lookups.
+    /// Does not open or create `eval.redb` until the first `/nix/store/` query occurs.
     pub fn open_l15_reader(&self) -> Option<L15Reader> {
-        let db = self.l15_db().ok()?;
-        let txn = db.begin_read().ok()?;
-        Some(L15Reader::new(txn))
+        Some(L15Reader::new_lazy(Arc::clone(&self.shared_db)))
     }
 
     /// Batch-commit newly compiled immutable `/nix/store/` bytecode blobs and `readDir`
@@ -831,17 +898,18 @@ impl EvalCache {
 
     /// Standalone compaction helper (requires owning `EvalCache` so `redb::Database::compact`
     /// can reclaim freed pages on disk after `gc_l15_and_l2`).
-    pub fn compact_db(mut self) -> Result<u64, CacheError> {
-        if let Some(Ok(db)) = self.db.get_mut() {
-            let _ = db.compact();
-        } else if self.db_path.exists()
-            && let Ok(mut db) = Database::create(&self.db_path)
-        {
-            let _ = db.compact();
+    pub fn compact_db(self) -> Result<u64, CacheError> {
+        let db_path = self.db_path;
+        if let Ok(mut shared) = Arc::try_unwrap(self.shared_db) {
+            if let Some(Ok(db)) = shared.db.get_mut() {
+                let _ = db.compact();
+            } else if db_path.exists()
+                && let Ok(mut db) = open_nosync_db(&db_path)
+            {
+                let _ = db.compact();
+            }
         }
-        Ok(std::fs::metadata(&self.db_path)
-            .map(|m| m.len())
-            .unwrap_or(0))
+        Ok(std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0))
     }
 }
 
@@ -915,32 +983,57 @@ fn read_bundle_kv<'a>(data: &'a [u8], pos: &mut usize) -> Result<(&'a str, &'a [
     Ok((k, v))
 }
 
-/// Shared read-only view into the L1.5 immutable `/nix/store/` bytecode & `readDir` tables.
-pub struct L15Reader {
+struct L15ReaderInner {
     bc_table: Option<ReadOnlyTable<&'static str, &'static [u8]>>,
     rd_table: Option<ReadOnlyTable<&'static str, &'static [u8]>>,
     _txn: ReadTransaction,
 }
 
+/// Shared lazily-initialized read-only view into the L1.5 immutable `/nix/store/`
+/// bytecode & `readDir` tables.
+///
+/// Pure expressions that never query `/nix/store/` never open or mmap `eval.redb`,
+/// and cold runs where `eval.redb` does not yet exist skip opening it until commit.
+pub struct L15Reader {
+    shared: Arc<SharedL15Db>,
+    inner: OnceLock<Option<L15ReaderInner>>,
+}
+
 impl L15Reader {
-    fn new(txn: ReadTransaction) -> Self {
-        let bc_table = txn.open_table(BYTECODE_TABLE).ok();
-        let rd_table = txn.open_table(READDIR_TABLE).ok();
+    fn new_lazy(shared: Arc<SharedL15Db>) -> Self {
         Self {
-            bc_table,
-            rd_table,
-            _txn: txn,
+            shared,
+            inner: OnceLock::new(),
         }
     }
 
+    fn ensure_inner(&self) -> Option<&L15ReaderInner> {
+        self.inner
+            .get_or_init(|| {
+                if !self.shared.db_path.exists() {
+                    return None;
+                }
+                let db = self.shared.get_or_open().ok()?;
+                let txn = db.begin_read().ok()?;
+                let bc_table = txn.open_table(BYTECODE_TABLE).ok();
+                let rd_table = txn.open_table(READDIR_TABLE).ok();
+                Some(L15ReaderInner {
+                    bc_table,
+                    rd_table,
+                    _txn: txn,
+                })
+            })
+            .as_ref()
+    }
+
     pub fn get_bytecode(&self, key: &str) -> Option<Vec<u8>> {
-        let table = self.bc_table.as_ref()?;
+        let table = self.ensure_inner()?.bc_table.as_ref()?;
         let guard = table.get(key).ok()??;
         Some(guard.value().to_vec())
     }
 
     pub fn get_readdir(&self, dir_key: &str) -> Option<Vec<(String, u8)>> {
-        let table = self.rd_table.as_ref()?;
+        let table = self.ensure_inner()?.rd_table.as_ref()?;
         let guard = table.get(dir_key).ok()??;
         decode_readdir_entries(guard.value())
     }
@@ -1287,6 +1380,45 @@ mod tests {
         assert_eq!(cache.lookup(&k_dead).unwrap(), None);
 
         let _ = cache.compact_db().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l15_reader_is_lazy_and_nosync_commits_persist_across_reopen() {
+        let dir =
+            std::env::temp_dir().join(format!("jix-cache-l15-lazy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db_path = dir.join("eval.redb");
+        let cache = EvalCache::open(&db_path).unwrap();
+        let reader = cache.open_l15_reader().unwrap();
+        // Opening a reader without querying or when `eval.redb` does not yet exist must not create it.
+        assert!(!db_path.exists());
+        assert_eq!(
+            reader.get_bytecode("/nix/store/00000000000000000000000000000000-none/default.nix"),
+            None
+        );
+        assert!(!db_path.exists());
+        drop(reader);
+
+        let bc_key = "/nix/store/11111111111111111111111111111111-pkg/default.nix".to_owned();
+        cache
+            .commit_l15_batch(&[(bc_key.clone(), b"BC_PAYLOAD".to_vec())], &[])
+            .unwrap();
+        assert!(db_path.exists());
+        drop(cache);
+
+        // Reopen fresh EvalCache and confirm the nosync commit persisted cleanly.
+        let cache2 = EvalCache::open(&db_path).unwrap();
+        let reader2 = cache2.open_l15_reader().unwrap();
+        assert_eq!(
+            reader2.get_bytecode(&bc_key).as_deref(),
+            Some(&b"BC_PAYLOAD"[..])
+        );
+        drop(reader2);
+        drop(cache2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

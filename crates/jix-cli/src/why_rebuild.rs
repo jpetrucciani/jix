@@ -24,6 +24,10 @@ use crate::cache_status::find_cached_store_paths;
 use crate::closure_diff::parse_store_path_name;
 use crate::diagnostics;
 use crate::flake_diff::{TempDirGuard, materialize_flake_ref};
+#[cfg(unix)]
+use crate::tui_explore::raw_tty;
+use crate::tui_explore::{Key, detect_term_size, render_bar, truncate_chars};
+use crate::tui_views::launch_editor_at;
 
 const MAX_DIR_ENTRIES: usize = 50_000;
 const MAX_TEXT_DIFF_BYTES: usize = 512 * 1024;
@@ -64,6 +68,14 @@ pub struct WhyRebuildCliArgs {
     /// Output machine-readable JSON (for CI PR comments and tooling)
     #[arg(long)]
     pub json: bool,
+
+    /// Output GitHub/GitLab PR-comment Markdown with collapsible root-cause diffs
+    #[arg(long, alias = "md")]
+    pub markdown: bool,
+
+    /// Launch interactive split-pane root-cause explorer TUI
+    #[arg(long)]
+    pub tui: bool,
 
     /// Add a Nix search path entry (`prefix=path` or `path`)
     #[arg(short = 'I')]
@@ -1489,6 +1501,1049 @@ pub fn format_why_rebuild(
     out
 }
 
+fn md_escape_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace('\n', " ")
+}
+
+fn summarize_primary_trigger(rc: &RebuildRootCause) -> String {
+    let Some(first) = rc.changes.first() else {
+        return "changed".to_owned();
+    };
+    let head = match first {
+        DirectChange::Platform { old, new } => format!("platform `{old}` → `{new}`"),
+        DirectChange::Builder { .. } => "builder changed".to_owned(),
+        DirectChange::Args { .. } => "builder args changed".to_owned(),
+        DirectChange::EnvChanged {
+            key,
+            old_preview,
+            new_preview,
+            ..
+        } => match (old_preview, new_preview) {
+            (Some(_), Some(_)) => format!("env `{key}` changed"),
+            (Some(_), None) => format!("env `{key}` removed"),
+            (None, Some(_)) => format!("env `{key}` added"),
+            (None, None) => format!("env `{key}`"),
+        },
+        DirectChange::InputSrcChanged { name, summary, .. } => {
+            format!("inputSrc `{name}` ({summary})")
+        }
+        DirectChange::InputSrcAdded { path } => {
+            format!("inputSrc `+{}`", store_short_name(path))
+        }
+        DirectChange::InputSrcRemoved { path } => {
+            format!("inputSrc `-{}`", store_short_name(path))
+        }
+        DirectChange::InputDrvAdded { name, .. } => format!("dep `+{name}`"),
+        DirectChange::InputDrvRemoved { name, .. } => format!("dep `-{name}`"),
+        DirectChange::InputDrvOutputsChanged { name, .. } => {
+            format!("dep `{name}` outputs changed")
+        }
+    };
+    if rc.changes.len() > 1 {
+        format!("{head} (+{} more)", rc.changes.len() - 1)
+    } else {
+        head
+    }
+}
+
+/// Format a [`WhyRebuildReport`] as GitHub/GitLab PR-comment Markdown with an impact
+/// summary table and collapsible `<details>` blocks for each root cause.
+pub fn format_why_rebuild_markdown(
+    report: &WhyRebuildReport,
+    top: usize,
+    show_chains: bool,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "## `jix why-rebuild`: `{}` → `{}`\n",
+        report.old_label, report.new_label
+    );
+
+    if report.identical {
+        let _ = writeln!(
+            out,
+            "> **No rebuild triggered** — derivations are identical (`{}`).",
+            report.new_drv
+        );
+        return out;
+    }
+
+    let _ = writeln!(out, "| Metric | Count |");
+    let _ = writeln!(out, "| --- | ---: |");
+    let _ = writeln!(
+        out,
+        "| Changed derivations | **{}** |",
+        report.total_changed_drvs
+    );
+    if let (Some(u), Some(c)) = (report.total_uncached_drvs, report.total_cached_drvs) {
+        let _ = writeln!(out, "| Uncached (will build) | **{u}** |");
+        let _ = writeln!(out, "| Cached (substitutable / local) | {c} |");
+    }
+    let _ = writeln!(
+        out,
+        "| Root causes isolated | **{}** |\n",
+        report.root_causes.len()
+    );
+
+    if report.root_causes.is_empty() {
+        let _ = writeln!(
+            out,
+            "> No direct root cause isolated within `max_depth`; try `--max-depth 96` or `jix why-changed`."
+        );
+        return out;
+    }
+
+    let limit = if top == 0 {
+        report.root_causes.len()
+    } else {
+        top.min(report.root_causes.len())
+    };
+    let has_cache_info = report.total_uncached_drvs.is_some();
+
+    if has_cache_info {
+        let _ = writeln!(
+            out,
+            "| # | Root Cause | Invalidated | Uncached | Primary Trigger |"
+        );
+        let _ = writeln!(out, "| ---: | --- | ---: | ---: | --- |");
+    } else {
+        let _ = writeln!(out, "| # | Root Cause | Invalidated | Primary Trigger |");
+        let _ = writeln!(out, "| ---: | --- | ---: | --- |");
+    }
+
+    for (idx, rc) in report.root_causes.iter().take(limit).enumerate() {
+        let ver = if rc.old_name != rc.new_name {
+            format!("`{}` → `{}`", rc.old_name, rc.new_name)
+        } else {
+            format!("`{}`", rc.new_name)
+        };
+        let trigger = md_escape_cell(&summarize_primary_trigger(rc));
+        if has_cache_info {
+            let unc = rc
+                .uncached_drvs
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| "—".to_owned());
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} |",
+                idx + 1,
+                md_escape_cell(&ver),
+                rc.invalidated_drvs,
+                unc,
+                trigger
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} |",
+                idx + 1,
+                md_escape_cell(&ver),
+                rc.invalidated_drvs,
+                trigger
+            );
+        }
+    }
+    out.push('\n');
+
+    for (idx, rc) in report.root_causes.iter().take(limit).enumerate() {
+        let ver_html = if rc.old_name != rc.new_name {
+            format!(
+                "<code>{}</code> → <code>{}</code>",
+                rc.old_name, rc.new_name
+            )
+        } else {
+            format!("<code>{}</code>", rc.new_name)
+        };
+        let badge = match rc.uncached_drvs {
+            Some(u) if u > 0 => format!(
+                "invalidates <strong>{}</strong> drv(s), <strong>{u}</strong> uncached",
+                rc.invalidated_drvs
+            ),
+            Some(0) => format!(
+                "invalidates <strong>{}</strong> drv(s), all cached",
+                rc.invalidated_drvs
+            ),
+            _ => format!(
+                "invalidates <strong>{}</strong> drv(s)",
+                rc.invalidated_drvs
+            ),
+        };
+        let _ = writeln!(
+            out,
+            "<details>\n<summary><strong>#{}</strong> {ver_html} — {badge}</summary>\n",
+            idx + 1
+        );
+
+        for ch in &rc.changes {
+            match ch {
+                DirectChange::Platform { old, new } => {
+                    let _ = writeln!(out, "- **platform**: `{old}` → `{new}`");
+                }
+                DirectChange::Builder { old, new } => {
+                    let _ = writeln!(out, "- **builder**: `{old}` → `{new}`");
+                }
+                DirectChange::Args { old, new } => {
+                    let _ = writeln!(out, "- **args** changed:");
+                    let _ = writeln!(out, "```diff\n- {old:?}\n+ {new:?}\n```");
+                }
+                DirectChange::EnvChanged {
+                    key,
+                    old_preview,
+                    new_preview,
+                    diff_lines,
+                } => match (old_preview, new_preview) {
+                    (Some(op), Some(np)) if diff_lines.len() <= 2 => {
+                        let _ = writeln!(out, "- **env `{key}`**: `{op}` → `{np}`");
+                    }
+                    (Some(_), Some(_)) => {
+                        let _ = writeln!(out, "- **env `{key}`** changed:");
+                        let _ = writeln!(out, "```diff");
+                        for dl in diff_lines {
+                            let _ = writeln!(out, "{dl}");
+                        }
+                        let _ = writeln!(out, "```");
+                    }
+                    (Some(op), None) => {
+                        let _ = writeln!(out, "- **env `{key}`** removed: `{op}`");
+                    }
+                    (None, Some(np)) => {
+                        let _ = writeln!(out, "- **env `{key}`** added: `{np}`");
+                    }
+                    (None, None) => {}
+                },
+                DirectChange::InputSrcChanged {
+                    name,
+                    summary,
+                    details,
+                    hint,
+                    ..
+                } => {
+                    let _ = writeln!(out, "- **inputSrc `{name}`**: {summary}");
+                    if !details.is_empty() {
+                        let _ = writeln!(out, "```diff");
+                        for d in details {
+                            let _ = writeln!(out, "{d}");
+                        }
+                        let _ = writeln!(out, "```");
+                    }
+                    if let Some(h) = hint {
+                        let _ = writeln!(out, "  > **Hint:** {h}");
+                    }
+                }
+                DirectChange::InputSrcAdded { path } => {
+                    let _ = writeln!(out, "- **inputSrc added**: `{}`", store_short_name(path));
+                }
+                DirectChange::InputSrcRemoved { path } => {
+                    let _ = writeln!(out, "- **inputSrc removed**: `{}`", store_short_name(path));
+                }
+                DirectChange::InputDrvAdded { name, .. } => {
+                    let _ = writeln!(out, "- **dependency added**: `+{name}`");
+                }
+                DirectChange::InputDrvRemoved { name, .. } => {
+                    let _ = writeln!(out, "- **dependency removed**: `-{name}`");
+                }
+                DirectChange::InputDrvOutputsChanged {
+                    name,
+                    old_outputs,
+                    new_outputs,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "- **dependency outputs changed (`{name}`)**: `{old_outputs:?}` → `{new_outputs:?}`"
+                    );
+                }
+            }
+        }
+
+        if show_chains && rc.shortest_chain.len() > 1 {
+            let chain_str = rc.shortest_chain.join(" → ");
+            let _ = writeln!(out, "\n**Shortest chain:** `{chain_str}`");
+        }
+        let _ = writeln!(out, "\n</details>\n");
+    }
+
+    if report.root_causes.len() > limit {
+        let _ = writeln!(
+            out,
+            "_… and {} more root cause(s) (pass `--top 0` to include all)._",
+            report.root_causes.len() - limit
+        );
+    }
+
+    out
+}
+
+// ============================================================================
+// Interactive Split-Pane TUI (`jix why-rebuild --tui`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhyRebuildSortMode {
+    Uncached,
+    BlastRadius,
+    Name,
+}
+
+impl WhyRebuildSortMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Uncached => Self::BlastRadius,
+            Self::BlastRadius => Self::Name,
+            Self::Name => Self::Uncached,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Uncached => "uncached",
+            Self::BlastRadius => "blast-radius",
+            Self::Name => "name",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WhyRebuildTuiAction {
+    Continue,
+    Quit,
+    OpenEditor(PathBuf),
+}
+
+pub struct WhyRebuildTuiState {
+    pub report: WhyRebuildReport,
+    pub source_fs_paths: HashMap<String, PathBuf>,
+    pub sort: WhyRebuildSortMode,
+    pub cursor: usize,
+    pub scroll: usize,
+    pub detail_scroll: usize,
+    pub search_query: String,
+    pub search_editing: bool,
+    pub full_chain: bool,
+    pub status_message: Option<String>,
+}
+
+impl WhyRebuildTuiState {
+    pub fn new(report: WhyRebuildReport, source_fs_paths: HashMap<String, PathBuf>) -> Self {
+        let sort = if report.total_uncached_drvs.is_some() {
+            WhyRebuildSortMode::Uncached
+        } else {
+            WhyRebuildSortMode::BlastRadius
+        };
+        Self {
+            report,
+            source_fs_paths,
+            sort,
+            cursor: 0,
+            scroll: 0,
+            detail_scroll: 0,
+            search_query: String::new(),
+            search_editing: false,
+            full_chain: false,
+            status_message: None,
+        }
+    }
+
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        let mut indices: Vec<usize> = self
+            .report
+            .root_causes
+            .iter()
+            .enumerate()
+            .filter(|(_, rc)| {
+                if q.is_empty() {
+                    return true;
+                }
+                if rc.name.to_ascii_lowercase().contains(&q)
+                    || rc.old_name.to_ascii_lowercase().contains(&q)
+                    || rc.new_name.to_ascii_lowercase().contains(&q)
+                    || rc
+                        .shortest_chain
+                        .iter()
+                        .any(|hop| hop.to_ascii_lowercase().contains(&q))
+                {
+                    return true;
+                }
+                rc.changes.iter().any(|ch| match ch {
+                    DirectChange::EnvChanged { key, .. } => key.to_ascii_lowercase().contains(&q),
+                    DirectChange::InputSrcChanged {
+                        name,
+                        summary,
+                        details,
+                        ..
+                    } => {
+                        name.to_ascii_lowercase().contains(&q)
+                            || summary.to_ascii_lowercase().contains(&q)
+                            || details.iter().any(|d| d.to_ascii_lowercase().contains(&q))
+                    }
+                    DirectChange::InputDrvAdded { name, .. }
+                    | DirectChange::InputDrvRemoved { name, .. }
+                    | DirectChange::InputDrvOutputsChanged { name, .. } => {
+                        name.to_ascii_lowercase().contains(&q)
+                    }
+                    DirectChange::InputSrcAdded { path }
+                    | DirectChange::InputSrcRemoved { path } => {
+                        path.to_ascii_lowercase().contains(&q)
+                    }
+                    DirectChange::Platform { old, new } | DirectChange::Builder { old, new } => {
+                        old.to_ascii_lowercase().contains(&q)
+                            || new.to_ascii_lowercase().contains(&q)
+                    }
+                    DirectChange::Args { .. } => "args".contains(&q),
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        indices.sort_by(|&ia, &ib| {
+            let a = &self.report.root_causes[ia];
+            let b = &self.report.root_causes[ib];
+            match self.sort {
+                WhyRebuildSortMode::Uncached => b
+                    .uncached_drvs
+                    .unwrap_or(0)
+                    .cmp(&a.uncached_drvs.unwrap_or(0))
+                    .then_with(|| b.invalidated_drvs.cmp(&a.invalidated_drvs))
+                    .then_with(|| a.name.cmp(&b.name)),
+                WhyRebuildSortMode::BlastRadius => b
+                    .invalidated_drvs
+                    .cmp(&a.invalidated_drvs)
+                    .then_with(|| {
+                        b.uncached_drvs
+                            .unwrap_or(0)
+                            .cmp(&a.uncached_drvs.unwrap_or(0))
+                    })
+                    .then_with(|| a.name.cmp(&b.name)),
+                WhyRebuildSortMode::Name => a
+                    .name
+                    .cmp(&b.name)
+                    .then_with(|| b.invalidated_drvs.cmp(&a.invalidated_drvs)),
+            }
+        });
+        indices
+    }
+
+    pub fn selected_cause(&self) -> Option<&RebuildRootCause> {
+        let vis = self.visible_indices();
+        vis.get(self.cursor)
+            .and_then(|&i| self.report.root_causes.get(i))
+    }
+
+    pub fn selected_editable_path(&self) -> Option<PathBuf> {
+        let rc = self.selected_cause()?;
+        for ch in &rc.changes {
+            if let DirectChange::InputSrcChanged {
+                new_path, details, ..
+            } = ch
+            {
+                if let Some(fs_root) = self.source_fs_paths.get(new_path) {
+                    if fs_root.is_file() {
+                        return Some(fs_root.clone());
+                    }
+                    if fs_root.is_dir() {
+                        // Prefer the first modified or added relative file inside the changed source directory!
+                        for d in details {
+                            let rel = d
+                                .strip_prefix("~ ")
+                                .or_else(|| d.strip_prefix("+ "))
+                                .and_then(|rest| rest.split(" (").next())
+                                .map(str::trim);
+                            if let Some(rel_path) = rel {
+                                let candidate = fs_root.join(rel_path);
+                                if candidate.is_file() {
+                                    return Some(candidate);
+                                }
+                            }
+                        }
+                        return Some(fs_root.clone());
+                    }
+                }
+                let p = Path::new(new_path);
+                if p.exists() {
+                    return Some(p.to_path_buf());
+                }
+            }
+        }
+        let drv = Path::new(&rc.new_drv);
+        if drv.exists() {
+            return Some(drv.to_path_buf());
+        }
+        None
+    }
+
+    pub fn adjust_scroll(&mut self, visible_rows: usize) {
+        let rows = visible_rows.max(1);
+        let len = self.visible_indices().len();
+        if len == 0 {
+            self.cursor = 0;
+            self.scroll = 0;
+            return;
+        }
+        if self.cursor >= len {
+            self.cursor = len - 1;
+        }
+        if self.cursor < self.scroll {
+            self.scroll = self.cursor;
+        } else if self.cursor >= self.scroll + rows {
+            self.scroll = self.cursor + 1 - rows;
+        }
+    }
+
+    pub fn handle_event(
+        &mut self,
+        key: Key,
+        ch: Option<char>,
+        visible_rows: usize,
+    ) -> WhyRebuildTuiAction {
+        self.status_message = None;
+        let page = visible_rows.max(1);
+
+        if self.search_editing {
+            match key {
+                Key::Enter => {
+                    self.search_editing = false;
+                    self.adjust_scroll(page);
+                }
+                Key::Quit => {
+                    self.search_editing = false;
+                    self.search_query.clear();
+                    self.cursor = 0;
+                    self.scroll = 0;
+                    self.detail_scroll = 0;
+                }
+                Key::Back => {
+                    self.search_query.pop();
+                    self.cursor = 0;
+                    self.scroll = 0;
+                    self.detail_scroll = 0;
+                }
+                _ => {
+                    if let Some(c) = ch
+                        && !c.is_control()
+                    {
+                        self.search_query.push(c);
+                        self.cursor = 0;
+                        self.scroll = 0;
+                        self.detail_scroll = 0;
+                    }
+                }
+            }
+            return WhyRebuildTuiAction::Continue;
+        }
+
+        let len = self.visible_indices().len();
+        match key {
+            Key::Quit => {
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.cursor = 0;
+                    self.scroll = 0;
+                    self.detail_scroll = 0;
+                    return WhyRebuildTuiAction::Continue;
+                }
+                return WhyRebuildTuiAction::Quit;
+            }
+            Key::Search => self.search_editing = true,
+            Key::ToggleSort => {
+                self.sort = self.sort.next();
+                self.cursor = 0;
+                self.scroll = 0;
+                self.detail_scroll = 0;
+                self.status_message = Some(format!("Sorted by {}", self.sort.label()));
+            }
+            Key::Enter => {
+                self.full_chain = !self.full_chain;
+            }
+            Key::Down => {
+                if len > 0 && self.cursor + 1 < len {
+                    self.cursor += 1;
+                    self.detail_scroll = 0;
+                }
+                self.adjust_scroll(page);
+            }
+            Key::Up => {
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.detail_scroll = 0;
+                }
+                self.adjust_scroll(page);
+            }
+            Key::PageDown => {
+                if len > 0 {
+                    self.cursor = (self.cursor + page).min(len - 1);
+                    self.detail_scroll = 0;
+                }
+                self.adjust_scroll(page);
+            }
+            Key::PageUp => {
+                self.cursor = self.cursor.saturating_sub(page);
+                self.detail_scroll = 0;
+                self.adjust_scroll(page);
+            }
+            Key::Home => {
+                self.cursor = 0;
+                self.scroll = 0;
+                self.detail_scroll = 0;
+            }
+            Key::End => {
+                if len > 0 {
+                    self.cursor = len - 1;
+                    self.detail_scroll = 0;
+                }
+                self.adjust_scroll(page);
+            }
+            Key::Edit => {
+                if let Some(path) = self.selected_editable_path() {
+                    return WhyRebuildTuiAction::OpenEditor(path);
+                }
+                self.status_message = Some(
+                    "No local source file or .drv on disk for selected root cause.".to_owned(),
+                );
+            }
+            _ => {
+                if ch == Some('J') {
+                    self.detail_scroll = self.detail_scroll.saturating_add(1);
+                } else if ch == Some('K') {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                }
+            }
+        }
+        WhyRebuildTuiAction::Continue
+    }
+
+    fn build_detail_lines(&self, width: usize, use_ansi: bool) -> Vec<String> {
+        let (bold, dim, red, green, yellow, cyan, reset) = if use_ansi {
+            (
+                "\x1b[1m", "\x1b[2m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[36m", "\x1b[0m",
+            )
+        } else {
+            ("", "", "", "", "", "", "")
+        };
+
+        let Some(rc) = self.selected_cause() else {
+            return vec!["(no root cause selected)".to_owned()];
+        };
+
+        let mut lines = Vec::new();
+        let ver = if rc.old_name != rc.new_name {
+            format!("{} → {}", rc.old_name, rc.new_name)
+        } else {
+            rc.new_name.clone()
+        };
+        lines.push(format!(
+            "{bold}{cyan}{}{reset}",
+            truncate_chars(&ver, width.max(12))
+        ));
+
+        let badge = match (rc.uncached_drvs, rc.cached_drvs) {
+            (Some(u), Some(c)) => format!(
+                "Blast radius: {bold}{}{reset} drv(s) · {red}{u} uncached{reset}, {green}{c} cached{reset}",
+                rc.invalidated_drvs
+            ),
+            _ => format!("Blast radius: {bold}{}{reset} drv(s)", rc.invalidated_drvs),
+        };
+        lines.push(badge);
+        lines.push(format!(
+            "{dim}new: {}{reset}",
+            truncate_chars(&rc.new_drv, width.saturating_sub(5).max(12))
+        ));
+        lines.push(String::new());
+        lines.push(format!(
+            "{bold}Direct changes ({}):{reset}",
+            rc.changes.len()
+        ));
+
+        let max_w = width.saturating_sub(4).max(16);
+        for ch in &rc.changes {
+            match ch {
+                DirectChange::Platform { old, new } => {
+                    lines.push(format!(
+                        "  • platform: {red}{old}{reset} → {green}{new}{reset}"
+                    ));
+                }
+                DirectChange::Builder { old, new } => {
+                    lines.push(format!(
+                        "  • builder: {red}{}{reset} → {green}{}{reset}",
+                        truncate_chars(old, max_w / 2),
+                        truncate_chars(new, max_w / 2)
+                    ));
+                }
+                DirectChange::Args { old, new } => {
+                    lines.push("  • args changed:".to_owned());
+                    lines.push(format!(
+                        "    {red}- {}{reset}",
+                        truncate_chars(&format!("{old:?}"), max_w)
+                    ));
+                    lines.push(format!(
+                        "    {green}+ {}{reset}",
+                        truncate_chars(&format!("{new:?}"), max_w)
+                    ));
+                }
+                DirectChange::EnvChanged {
+                    key,
+                    old_preview,
+                    new_preview,
+                    diff_lines,
+                } => match (old_preview, new_preview) {
+                    (Some(op), Some(np)) if diff_lines.len() <= 2 => {
+                        lines.push(format!(
+                            "  • env {bold}{key}{reset}: {red}{}{reset} → {green}{}{reset}",
+                            truncate_chars(op, max_w / 2),
+                            truncate_chars(np, max_w / 2)
+                        ));
+                    }
+                    (Some(_), Some(_)) => {
+                        lines.push(format!("  • env {bold}{key}{reset} changed:"));
+                        for dl in diff_lines {
+                            let col = if dl.starts_with('-') {
+                                red
+                            } else if dl.starts_with('+') {
+                                green
+                            } else {
+                                dim
+                            };
+                            lines.push(format!("    {col}{}{reset}", truncate_chars(dl, max_w)));
+                        }
+                    }
+                    (Some(op), None) => {
+                        lines.push(format!(
+                            "  • env {bold}{key}{reset} removed: {red}{}{reset}",
+                            truncate_chars(op, max_w)
+                        ));
+                    }
+                    (None, Some(np)) => {
+                        lines.push(format!(
+                            "  • env {bold}{key}{reset} added: {green}{}{reset}",
+                            truncate_chars(np, max_w)
+                        ));
+                    }
+                    (None, None) => {}
+                },
+                DirectChange::InputSrcChanged {
+                    name,
+                    summary,
+                    details,
+                    hint,
+                    ..
+                } => {
+                    lines.push(format!(
+                        "  • inputSrc {bold}{name}{reset}: {}",
+                        truncate_chars(summary, max_w)
+                    ));
+                    for d in details {
+                        let col = if d.starts_with('+') {
+                            green
+                        } else if d.starts_with('-') {
+                            red
+                        } else if d.starts_with('~') {
+                            yellow
+                        } else {
+                            dim
+                        };
+                        lines.push(format!("    {col}{}{reset}", truncate_chars(d, max_w)));
+                    }
+                    if let Some(h) = hint {
+                        lines.push(format!(
+                            "    {yellow}hint: {}{reset}",
+                            truncate_chars(h, max_w)
+                        ));
+                    }
+                }
+                DirectChange::InputSrcAdded { path } => {
+                    lines.push(format!(
+                        "  • inputSrc added: {green}{}{reset}",
+                        truncate_chars(store_short_name(path), max_w)
+                    ));
+                }
+                DirectChange::InputSrcRemoved { path } => {
+                    lines.push(format!(
+                        "  • inputSrc removed: {red}{}{reset}",
+                        truncate_chars(store_short_name(path), max_w)
+                    ));
+                }
+                DirectChange::InputDrvAdded { name, .. } => {
+                    lines.push(format!("  • dependency added: {green}+{name}{reset}"));
+                }
+                DirectChange::InputDrvRemoved { name, .. } => {
+                    lines.push(format!("  • dependency removed: {red}-{name}{reset}"));
+                }
+                DirectChange::InputDrvOutputsChanged {
+                    name,
+                    old_outputs,
+                    new_outputs,
+                } => {
+                    lines.push(format!(
+                        "  • dep outputs ({name}): {old_outputs:?} → {new_outputs:?}"
+                    ));
+                }
+            }
+        }
+
+        if rc.shortest_chain.len() > 1 {
+            lines.push(String::new());
+            lines.push(format!(
+                "{bold}Shortest invalidation chain ({} hops):{reset}",
+                rc.shortest_chain.len() - 1
+            ));
+            if self.full_chain || rc.shortest_chain.len() <= 6 {
+                for (i, hop) in rc.shortest_chain.iter().enumerate() {
+                    let prefix = if i == 0 {
+                        "  ┌ "
+                    } else if i + 1 == rc.shortest_chain.len() {
+                        "  └ "
+                    } else {
+                        "  │ "
+                    };
+                    lines.push(format!(
+                        "{dim}{prefix}{reset}{}",
+                        truncate_chars(hop, max_w)
+                    ));
+                }
+            } else {
+                lines.push(format!(
+                    "  ┌ {}",
+                    truncate_chars(&rc.shortest_chain[0], max_w)
+                ));
+                lines.push(format!(
+                    "  │ {}",
+                    truncate_chars(&rc.shortest_chain[1], max_w)
+                ));
+                lines.push(format!(
+                    "  {dim}│ … ({} more hops — press Enter to expand){reset}",
+                    rc.shortest_chain.len() - 3
+                ));
+                lines.push(format!(
+                    "  └ {}",
+                    truncate_chars(&rc.shortest_chain[rc.shortest_chain.len() - 1], max_w)
+                ));
+            }
+        }
+
+        if let Some(edit_path) = self.selected_editable_path() {
+            lines.push(String::new());
+            lines.push(format!(
+                "{dim}[e] open: {}{reset}",
+                truncate_chars(&edit_path.display().to_string(), max_w)
+            ));
+        }
+
+        lines
+    }
+
+    pub fn render(&self, width: usize, height: usize, use_ansi: bool) -> String {
+        let (bold, dim, rev, red, green, yellow, cyan, reset) = if use_ansi {
+            (
+                "\x1b[1m", "\x1b[2m", "\x1b[7m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[36m",
+                "\x1b[0m",
+            )
+        } else {
+            ("", "", "", "", "", "", "", "")
+        };
+
+        let w = width.max(68);
+        let h = height.max(14);
+        let vis = self.visible_indices();
+
+        let search_badge = if self.search_editing {
+            format!("  |  search: {yellow}/{}▌{reset}", self.search_query)
+        } else if !self.search_query.is_empty() {
+            format!("  |  filter: {yellow}/{}{reset}", self.search_query)
+        } else {
+            String::new()
+        };
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{bold}jix why-rebuild --tui{reset}: {cyan}{}{reset} → {cyan}{}{reset}  |  sort: {yellow}{}{reset}{search_badge}",
+            truncate_chars(&self.report.old_label, 28),
+            truncate_chars(&self.report.new_label, 28),
+            self.sort.label()
+        );
+        let cache_str = match (
+            self.report.total_uncached_drvs,
+            self.report.total_cached_drvs,
+        ) {
+            (Some(u), Some(c)) => format!(" · {red}{u} uncached{reset}, {green}{c} cached{reset}"),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "{dim}Impact: {} drv(s) changed{cache_str}{dim} · {}/{} root causes shown{reset}",
+            self.report.total_changed_drvs,
+            vis.len(),
+            self.report.root_causes.len()
+        );
+        let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(160)));
+
+        let body_rows = h.saturating_sub(6).max(4);
+        let max_blast = self
+            .report
+            .root_causes
+            .iter()
+            .map(|r| r.invalidated_drvs as u64)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
+        if w >= 96 {
+            // Side-by-side split pane: left = ranked root causes, right = live detail inspector.
+            let left_w = ((w * 42) / 100).clamp(36, 58);
+            let right_w = w.saturating_sub(left_w + 3).max(24);
+            let detail_lines = self.build_detail_lines(right_w, use_ansi);
+
+            let start = self.scroll.min(vis.len().saturating_sub(1));
+            for row in 0..body_rows {
+                let left_cell = if vis.is_empty() {
+                    if row == 0 {
+                        format!("{:<width$}", "  (no matching root causes)", width = left_w)
+                    } else {
+                        " ".repeat(left_w)
+                    }
+                } else if let Some(&rc_idx) = vis.get(start + row) {
+                    let rc = &self.report.root_causes[rc_idx];
+                    let is_sel = start + row == self.cursor;
+                    let ptr = if is_sel { ">" } else { " " };
+                    let bar = render_bar(rc.invalidated_drvs as u64, max_blast, 6);
+                    let badge = match rc.uncached_drvs {
+                        Some(u) => format!("[{u:>3}/{:<3}]", rc.invalidated_drvs),
+                        None => format!("[{:>4}]", rc.invalidated_drvs),
+                    };
+                    let name_w = left_w
+                        .saturating_sub(bar.chars().count() + badge.len() + 6)
+                        .max(8);
+                    let label = truncate_chars(&rc.name, name_w);
+                    let plain = format!("{ptr} {bar} {badge} {label}");
+                    let pad = left_w.saturating_sub(plain.chars().count());
+                    if is_sel {
+                        format!("{rev}{plain}{}{reset}", " ".repeat(pad))
+                    } else {
+                        let badge_col = match rc.uncached_drvs {
+                            Some(u) if u > 0 => red,
+                            Some(0) => green,
+                            _ => cyan,
+                        };
+                        format!(
+                            "{ptr} {dim}{bar}{reset} {badge_col}{badge}{reset} {label}{}",
+                            " ".repeat(pad)
+                        )
+                    }
+                } else {
+                    " ".repeat(left_w)
+                };
+
+                let right_cell = detail_lines
+                    .get(self.detail_scroll + row)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let _ = writeln!(out, "{left_cell} {dim}│{reset} {right_cell}");
+            }
+        } else {
+            // Compact vertical split for narrower terminals.
+            let list_rows = (body_rows / 2).max(3);
+            let detail_rows = body_rows.saturating_sub(list_rows + 1).max(2);
+            let start = self.scroll.min(vis.len().saturating_sub(1));
+            for row in 0..list_rows {
+                if let Some(&rc_idx) = vis.get(start + row) {
+                    let rc = &self.report.root_causes[rc_idx];
+                    let is_sel = start + row == self.cursor;
+                    let ptr = if is_sel { ">" } else { " " };
+                    let badge = match rc.uncached_drvs {
+                        Some(u) => format!("[{u}/{}]", rc.invalidated_drvs),
+                        None => format!("[{}]", rc.invalidated_drvs),
+                    };
+                    let name_w = w.saturating_sub(badge.len() + 6).max(12);
+                    let label = truncate_chars(&rc.name, name_w);
+                    if is_sel {
+                        let _ = writeln!(out, "{rev}{ptr} {badge} {label}{reset}");
+                    } else {
+                        let _ = writeln!(out, "{ptr} {cyan}{badge}{reset} {label}");
+                    }
+                } else if row == 0 && vis.is_empty() {
+                    let _ = writeln!(out, "  (no matching root causes)");
+                } else {
+                    let _ = writeln!(out);
+                }
+            }
+            let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(160)));
+            let detail_lines = self.build_detail_lines(w.saturating_sub(2), use_ansi);
+            for row in 0..detail_rows {
+                let line = detail_lines
+                    .get(self.detail_scroll + row)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let _ = writeln!(out, "{line}");
+            }
+        }
+
+        let _ = writeln!(out, "{dim}{}{reset}", "─".repeat(w.min(160)));
+        if let Some(ref msg) = self.status_message {
+            let _ = writeln!(out, "{yellow}{msg}{reset}");
+        } else {
+            let _ = writeln!(
+                out,
+                "{dim}Keys: j/k/↑↓ move  J/K scroll detail  / search  s sort  Enter expand chain  e open in $EDITOR  q quit{reset}"
+            );
+        }
+        out
+    }
+}
+
+pub fn run_why_rebuild_tui(
+    report: WhyRebuildReport,
+    source_fs_paths: HashMap<String, PathBuf>,
+) -> Result<bool, String> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    {
+        let mut state = WhyRebuildTuiState::new(report, source_fs_paths);
+        loop {
+            let action = {
+                let tty = raw_tty::RawTerminal::enter()?;
+                loop {
+                    let (w, h) = detect_term_size();
+                    let visible_rows = if w >= 96 {
+                        h.saturating_sub(6).max(4)
+                    } else {
+                        (h.saturating_sub(6) / 2).max(3)
+                    };
+                    state.adjust_scroll(visible_rows);
+                    let frame = state.render(w, h, true);
+                    tty.draw(&frame)
+                        .map_err(|e| format!("terminal write error: {e}"))?;
+                    let (key, ch) = tty
+                        .read_event()
+                        .map_err(|e| format!("terminal read error: {e}"))?;
+                    match state.handle_event(key, ch, visible_rows) {
+                        WhyRebuildTuiAction::Continue => {}
+                        act => break act,
+                    }
+                }
+            };
+            // `RawTerminal` is now dropped (restoring normal terminal state) before opening `$EDITOR`.
+            match action {
+                WhyRebuildTuiAction::Quit => return Ok(true),
+                WhyRebuildTuiAction::OpenEditor(path) => {
+                    if let Err(e) = launch_editor_at(&path.display().to_string(), 1) {
+                        state.status_message = Some(e);
+                    }
+                }
+                WhyRebuildTuiAction::Continue => {}
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (report, source_fs_paths);
+        Ok(false)
+    }
+}
+
 fn default_git_base_ref() -> Option<String> {
     let in_git = Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -1823,6 +2878,31 @@ where
                 return ExitCode::FAILURE;
             }
         }
+    } else if args.markdown {
+        print!(
+            "{}",
+            format_why_rebuild_markdown(&report, args.top, !args.no_chains)
+        );
+    } else if args.tui && !report.identical {
+        let mut source_fs_paths: HashMap<String, PathBuf> = HashMap::new();
+        for (sp, pending) in &vm.pending_store_paths {
+            source_fs_paths.insert(sp.clone(), pending.fs_path.clone());
+        }
+        match run_why_rebuild_tui(report.clone(), source_fs_paths) {
+            Ok(true) => {}
+            Ok(false) => {
+                // Non-TTY fallback: print clean plain report.
+                print!(
+                    "{}",
+                    format_why_rebuild(&report, args.top, !args.no_chains, false)
+                );
+            }
+            Err(e) => {
+                eprintln!("error: TUI failed: {e}");
+                std::mem::forget(vm);
+                return ExitCode::FAILURE;
+            }
+        }
     } else {
         let color = std::io::stdout().is_terminal();
         print!(
@@ -2069,5 +3149,117 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn formats_markdown_pr_comment_and_drives_tui_state() {
+        let report = WhyRebuildReport {
+            old_label: "HEAD".to_owned(),
+            new_label: ".#my-app".to_owned(),
+            old_drv: "/nix/store/33333333333333333333333333333333-my-app-1.0.drv".to_owned(),
+            new_drv: "/nix/store/44444444444444444444444444444444-my-app-1.0.drv".to_owned(),
+            identical: false,
+            total_changed_drvs: 4,
+            total_uncached_drvs: Some(3),
+            total_cached_drvs: Some(1),
+            root_causes: vec![
+                RebuildRootCause {
+                    name: "openssl".to_owned(),
+                    old_name: "openssl-3.4.0".to_owned(),
+                    new_name: "openssl-3.4.1".to_owned(),
+                    old_drv: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-openssl-3.4.0.drv"
+                        .to_owned(),
+                    new_drv: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-openssl-3.4.1.drv"
+                        .to_owned(),
+                    new_out: Some(
+                        "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-openssl-3.4.1".to_owned(),
+                    ),
+                    invalidated_drvs: 4,
+                    uncached_drvs: Some(3),
+                    cached_drvs: Some(1),
+                    changes: vec![DirectChange::EnvChanged {
+                        key: "version".to_owned(),
+                        old_preview: Some("\"3.4.0\"".to_owned()),
+                        new_preview: Some("\"3.4.1\"".to_owned()),
+                        diff_lines: vec!["- \"3.4.0\"".to_owned(), "+ \"3.4.1\"".to_owned()],
+                    }],
+                    shortest_chain: vec![
+                        "openssl-3.4.1".to_owned(),
+                        "curl-8.10.0".to_owned(),
+                        "my-app-1.0".to_owned(),
+                    ],
+                },
+                RebuildRootCause {
+                    name: "my-app".to_owned(),
+                    old_name: "my-app-1.0".to_owned(),
+                    new_name: "my-app-1.0".to_owned(),
+                    old_drv: "/nix/store/33333333333333333333333333333333-my-app-1.0.drv"
+                        .to_owned(),
+                    new_drv: "/nix/store/44444444444444444444444444444444-my-app-1.0.drv"
+                        .to_owned(),
+                    new_out: Some(
+                        "/nix/store/44444444444444444444444444444444-my-app-1.0".to_owned(),
+                    ),
+                    invalidated_drvs: 1,
+                    uncached_drvs: Some(1),
+                    cached_drvs: Some(0),
+                    changes: vec![DirectChange::InputSrcChanged {
+                        name: "source".to_owned(),
+                        old_path: "/nix/store/55555555555555555555555555555555-source".to_owned(),
+                        new_path: "/nix/store/66666666666666666666666666666666-source".to_owned(),
+                        summary: "1 added".to_owned(),
+                        details: vec!["+ README.md (14 B)".to_owned()],
+                        hint: Some(
+                            "source directory changed only non-code file(s) (README.md); filter with `lib.fileset`".to_owned(),
+                        ),
+                    }],
+                    shortest_chain: vec!["my-app-1.0".to_owned()],
+                },
+            ],
+        };
+
+        let md = format_why_rebuild_markdown(&report, 10, true);
+        assert!(md.contains("## `jix why-rebuild`: `HEAD` → `.#my-app`"));
+        assert!(md.contains("| Uncached (will build) | **3** |"));
+        assert!(md.contains("<details>"));
+        assert!(md.contains("```diff\n+ README.md (14 B)\n```"));
+        assert!(md.contains("`openssl-3.4.1 → curl-8.10.0 → my-app-1.0`"));
+
+        // TUI state: sort cycling, live search, and wide + narrow rendering
+        let mut tui = WhyRebuildTuiState::new(report, HashMap::new());
+        assert_eq!(tui.sort, WhyRebuildSortMode::Uncached);
+        assert_eq!(
+            tui.selected_cause().map(|c| c.name.as_str()),
+            Some("openssl")
+        );
+
+        // Cycle sort: Uncached -> BlastRadius -> Name (`my-app` sorts before `openssl`)
+        tui.handle_event(Key::ToggleSort, Some('s'), 10);
+        assert_eq!(tui.sort, WhyRebuildSortMode::BlastRadius);
+        tui.handle_event(Key::ToggleSort, Some('s'), 10);
+        assert_eq!(tui.sort, WhyRebuildSortMode::Name);
+        assert_eq!(
+            tui.selected_cause().map(|c| c.name.as_str()),
+            Some("my-app")
+        );
+
+        // Search filter narrows to `README`
+        tui.handle_event(Key::Search, Some('/'), 10);
+        for c in "readme".chars() {
+            tui.handle_event(Key::Unknown, Some(c), 10);
+        }
+        tui.handle_event(Key::Enter, None, 10);
+        assert_eq!(tui.visible_indices().len(), 1);
+        assert_eq!(
+            tui.selected_cause().map(|c| c.name.as_str()),
+            Some("my-app")
+        );
+
+        let wide = tui.render(120, 24, false);
+        assert!(wide.contains("jix why-rebuild --tui"));
+        assert!(wide.contains("README.md"));
+        let narrow = tui.render(76, 20, false);
+        assert!(narrow.contains("jix why-rebuild --tui"));
+        assert!(narrow.contains("my-app"));
     }
 }

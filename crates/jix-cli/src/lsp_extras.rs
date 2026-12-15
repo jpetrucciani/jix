@@ -23,6 +23,8 @@ pub(super) struct LspRuntimeSettings {
     pub bindings: HashMap<String, String>,
     pub formatter: Option<String>,
     pub inlay_hints: Option<bool>,
+    pub code_lens: Option<bool>,
+    pub color_swatches: Option<bool>,
     pub lint: Option<bool>,
     pub auto_start_daemon: Option<bool>,
 }
@@ -71,6 +73,27 @@ pub(super) fn parse_lsp_settings_json(raw: &Json) -> LspRuntimeSettings {
         })
     {
         out.inlay_hints = Some(b);
+    }
+    if let Some(b) = obj
+        .get("codeLens")
+        .or_else(|| obj.get("code_lens"))
+        .and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.get("enable").and_then(Json::as_bool))
+        })
+    {
+        out.code_lens = Some(b);
+    }
+    if let Some(b) = obj
+        .get("colorSwatches")
+        .or_else(|| obj.get("color_swatches"))
+        .or_else(|| obj.get("colors"))
+        .and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.get("enable").and_then(Json::as_bool))
+        })
+    {
+        out.color_swatches = Some(b);
     }
     if let Some(b) = obj.get("lint").and_then(|v| {
         v.as_bool()
@@ -171,6 +194,7 @@ pub(super) struct ExtraDiagFinding {
     pub message: String,
     pub tags: Vec<u8>,
     pub quickfix: Option<(String, Span, String)>,
+    pub related: Vec<(String, Span, String)>,
 }
 
 pub(super) fn make_extra_diag_json(text: &str, f: &ExtraDiagFinding) -> Json {
@@ -186,10 +210,26 @@ pub(super) fn make_extra_diag_json(text: &str, f: &ExtraDiagFinding) -> Json {
         "source": "jix-lsp",
         "message": f.message
     });
-    if !f.tags.is_empty()
-        && let Some(map) = obj.as_object_mut()
-    {
-        map.insert("tags".to_owned(), json!(f.tags));
+    if let Some(map) = obj.as_object_mut() {
+        if !f.tags.is_empty() {
+            map.insert("tags".to_owned(), json!(f.tags));
+        }
+        if !f.related.is_empty() {
+            let rel: Vec<Json> = f
+                .related
+                .iter()
+                .map(|(ruri, rspan, rmsg)| {
+                    json!({
+                        "location": {
+                            "uri": ruri,
+                            "range": span_to_range_json(text, rspan.start as usize, rspan.end as usize)
+                        },
+                        "message": rmsg
+                    })
+                })
+                .collect();
+            map.insert("relatedInformation".to_owned(), Json::Array(rel));
+        }
     }
     obj
 }
@@ -253,6 +293,7 @@ fn report_undef_ident(
         message,
         tags: Vec::new(),
         quickfix,
+        related: Vec::new(),
     });
 }
 
@@ -520,6 +561,7 @@ pub(super) fn collect_static_type_findings(ast: &Ast, src: &str) -> Vec<ExtraDia
                                     message: format!("cannot apply `+` to `{l}` and `{r}`{hint}"),
                                     tags: Vec::new(),
                                     quickfix: None,
+                                    related: Vec::new(),
                                 });
                             }
                         }
@@ -544,6 +586,7 @@ pub(super) fn collect_static_type_findings(ast: &Ast, src: &str) -> Vec<ExtraDia
                                     ),
                                     tags: Vec::new(),
                                     quickfix: None,
+                                    related: Vec::new(),
                                 });
                             }
                         }
@@ -567,6 +610,7 @@ pub(super) fn collect_static_type_findings(ast: &Ast, src: &str) -> Vec<ExtraDia
                                     ),
                                     tags: Vec::new(),
                                     quickfix: None,
+                                    related: Vec::new(),
                                 });
                             }
                         }
@@ -590,6 +634,7 @@ pub(super) fn collect_static_type_findings(ast: &Ast, src: &str) -> Vec<ExtraDia
                                     ),
                                     tags: Vec::new(),
                                     quickfix: None,
+                                    related: Vec::new(),
                                 });
                             }
                         }
@@ -611,6 +656,7 @@ pub(super) fn collect_static_type_findings(ast: &Ast, src: &str) -> Vec<ExtraDia
                         message: format!("condition of `if` must be `Bool`, found `{ct}`"),
                         tags: Vec::new(),
                         quickfix: None,
+                        related: Vec::new(),
                     });
                 }
             }
@@ -695,6 +741,7 @@ pub(super) fn collect_missing_flake_input_findings(
                         message,
                         tags: Vec::new(),
                         quickfix,
+                        related: Vec::new(),
                     });
                 }
             }
@@ -703,7 +750,7 @@ pub(super) fn collect_missing_flake_input_findings(
     out
 }
 
-fn is_bool_literal(ast: &Ast, src: &str, id: ExprId) -> Option<bool> {
+pub(super) fn is_bool_literal(ast: &Ast, src: &str, id: ExprId) -> Option<bool> {
     if let Expr::Ident(sp) = ast.expr(id) {
         match sp.slice(src) {
             "true" => Some(true),
@@ -781,6 +828,7 @@ pub(super) fn collect_style_and_hint_findings(ast: &Ast, src: &str) -> Vec<Extra
                             fp.name,
                             format!("_{name}"),
                         )),
+                        related: Vec::new(),
                     });
                 }
             }
@@ -828,6 +876,7 @@ pub(super) fn collect_style_and_hint_findings(ast: &Ast, src: &str) -> Vec<Extra
                                     bspan,
                                     format!("inherit {key};"),
                                 )),
+                                related: Vec::new(),
                             });
                         }
                         Expr::Select {
@@ -858,6 +907,7 @@ pub(super) fn collect_style_and_hint_findings(ast: &Ast, src: &str) -> Vec<Extra
                                         bspan,
                                         format!("inherit ({from_src}) {key};"),
                                     )),
+                                    related: Vec::new(),
                                 });
                             }
                         }
@@ -902,6 +952,7 @@ pub(super) fn collect_style_and_hint_findings(ast: &Ast, src: &str) -> Vec<Extra
                         ),
                         tags: Vec::new(),
                         quickfix: Some((format!("Simplify to `{replacement}`"), span, replacement)),
+                        related: Vec::new(),
                     });
                 }
             }
@@ -929,6 +980,7 @@ pub(super) fn collect_style_and_hint_findings(ast: &Ast, src: &str) -> Vec<Extra
                                 span,
                                 replacement,
                             )),
+                            related: Vec::new(),
                         });
                     }
                     (Some(false), Some(true)) => {
@@ -946,6 +998,7 @@ pub(super) fn collect_style_and_hint_findings(ast: &Ast, src: &str) -> Vec<Extra
                                 span,
                                 replacement,
                             )),
+                            related: Vec::new(),
                         });
                     }
                     _ => {}
@@ -969,7 +1022,7 @@ struct ModuleOptionAssignment {
     val_string_lit: Option<String>,
 }
 
-fn static_string_literal(ast: &Ast, id: ExprId) -> Option<String> {
+pub(super) fn static_string_literal(ast: &Ast, id: ExprId) -> Option<String> {
     let Expr::String(parts) = ast.expr(id) else {
         return None;
     };
@@ -1166,6 +1219,7 @@ pub(super) fn validate_option_entry_against_assignment(
             message,
             tags: Vec::new(),
             quickfix,
+            related: Vec::new(),
         });
         return;
     }
@@ -1192,6 +1246,7 @@ pub(super) fn validate_option_entry_against_assignment(
             message: format!("option `{full_path}` is deprecated"),
             tags: vec![2], // DiagnosticTag::Deprecated (strikethrough)
             quickfix: None,
+            related: Vec::new(),
         });
     }
 
@@ -1241,6 +1296,7 @@ pub(super) fn validate_option_entry_against_assignment(
             message,
             tags: Vec::new(),
             quickfix,
+            related: Vec::new(),
         });
         return;
     }
@@ -1267,6 +1323,7 @@ pub(super) fn validate_option_entry_against_assignment(
             message: format!("option `{full_path}` expects `{expected}`, found `{vt}`"),
             tags: Vec::new(),
             quickfix: None,
+            related: Vec::new(),
         });
     }
 }
@@ -2055,7 +2112,7 @@ pub(super) fn compute_selection_ranges(text: &str, positions: &[(usize, usize)])
 
 // --- 2B: `flake.nix` Lock-Rev Inlay Hints & `jix.fixHash` Code Action ---
 
-fn format_relative_age(last_modified: u64, now_secs: u64) -> String {
+pub(super) fn format_relative_age(last_modified: u64, now_secs: u64) -> String {
     let delta = now_secs.saturating_sub(last_modified);
     if delta < 3600 {
         format!("{}m ago", (delta / 60).max(1))
@@ -2143,13 +2200,18 @@ pub(super) fn compute_flake_lock_inlay_hints(
             "label": label,
             "kind": 2,
             "paddingLeft": true,
-            "paddingRight": false
+            "paddingRight": false,
+            "data": {
+                "kind": "flakeLock",
+                "uri": uri,
+                "input": decl.name
+            }
         }));
     }
     hints
 }
 
-const FOD_HASH_ATTRS: &[&str] = &[
+pub(super) const FOD_HASH_ATTRS: &[&str] = &[
     "hash",
     "sha256",
     "cargoHash",
@@ -2161,7 +2223,7 @@ const FOD_HASH_ATTRS: &[&str] = &[
     "outputHash",
 ];
 
-fn is_placeholder_hash_expr(ast: &Ast, src: &str, value: ExprId) -> bool {
+pub(super) fn is_placeholder_hash_expr(ast: &Ast, src: &str, value: ExprId) -> bool {
     if let Some(s) = static_string_literal(ast, value) {
         return s.is_empty()
             || s.starts_with("sha256-AAAA")
@@ -2170,7 +2232,12 @@ fn is_placeholder_hash_expr(ast: &Ast, src: &str, value: ExprId) -> bool {
     let raw = ast.span(value).slice(src).trim();
     matches!(
         raw,
-        "lib.fakeHash" | "lib.fakeSha256" | "pkgs.lib.fakeHash" | "pkgs.lib.fakeSha256"
+        "lib.fakeHash"
+            | "lib.fakeSha256"
+            | "lib.fakeSha512"
+            | "pkgs.lib.fakeHash"
+            | "pkgs.lib.fakeSha256"
+            | "pkgs.lib.fakeSha512"
     )
 }
 
@@ -2200,17 +2267,32 @@ pub(super) fn collect_fix_hash_code_actions(
                 && FOD_HASH_ATTRS.contains(&attr.as_str())
                 && is_placeholder_hash_expr(ast, text, value)
             {
+                let val_span = ast.span(value);
+                let diag = make_extra_diag_json(
+                    text,
+                    &ExtraDiagFinding {
+                        code: "placeholder-hash",
+                        severity: 2,
+                        span: val_span,
+                        message: format!(
+                            "placeholder hash in `{attr}` — use Code Lens or Quick Fix to compute via `jix fix-hash`"
+                        ),
+                        tags: Vec::new(),
+                        quickfix: None,
+                        related: Vec::new(),
+                    },
+                );
                 actions.push(json!({
                     "title": format!("Fix `{attr}` with `jix fix-hash`"),
                     "kind": "quickfix",
                     "isPreferred": true,
+                    "diagnostics": [diag],
                     "command": {
                         "title": "Fix hash with jix fix-hash",
                         "command": "jix.fixHash",
                         "arguments": [uri]
                     }
                 }));
-                break;
             }
         }
     }
@@ -2224,12 +2306,23 @@ pub(super) fn execute_fix_hash_command(args: Option<&[Json]>) -> (u8, String) {
     let Some(path) = uri_to_path(uri) else {
         return (1, format!("jix.fixHash: invalid file URI `{uri}`"));
     };
+    let target_opt = args.and_then(|a| a.get(1)).and_then(Json::as_str);
     let Ok(exe) = std::env::current_exe() else {
         return (1, "jix.fixHash: could not locate jix binary".to_owned());
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["fix-hash", "--path"]).arg(&path);
-    if let Some(dir) = path.parent() {
+    if let Some(target) = target_opt
+        && !target.trim().is_empty()
+    {
+        cmd.arg(target.trim());
+    }
+    // Prefer nearest flake root as working directory so `jix fix-hash` can evaluate `.#default`
+    // even when patching a nested `pkgs/foo/default.nix`.
+    let work_dir = find_nearest_flake_nix(&path)
+        .and_then(|f| f.parent().map(PathBuf::from))
+        .or_else(|| path.parent().map(PathBuf::from));
+    if let Some(dir) = work_dir {
         cmd.current_dir(dir);
     }
     match cmd.output() {
@@ -2973,7 +3066,11 @@ pub(super) fn complete_static_dotted_attr(
 
 // --- `with pkgs;` Hover, Go-to-Definition & Completions ---
 
-fn expr_to_dotted_segments(ast: &Ast, src: &str, expr_id: ExprId) -> Option<Vec<String>> {
+pub(super) fn expr_to_dotted_segments(
+    ast: &Ast,
+    src: &str,
+    expr_id: ExprId,
+) -> Option<Vec<String>> {
     match ast.expr(expr_id) {
         Expr::Ident(sp) => Some(vec![sp.slice(src).to_owned()]),
         Expr::Select {

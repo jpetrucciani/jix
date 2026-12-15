@@ -390,16 +390,24 @@ jix lint .
 jix lint --deny-warnings --json flake.nix default.nix
 ```
 
-Built-in rules:
+Built-in rules (shared with `jix lsp`):
 
-| Rule                     | Catches                                                                            |
-| ------------------------ | ---------------------------------------------------------------------------------- |
-| `unused-let-binding`     | Dead `let` bindings never referenced in the body                                   |
-| `unused-lambda-param`    | Unused function parameters (respects `_` prefix)                                   |
-| `redundant-rec`          | `rec { ... }` sets whose attributes never reference each other                     |
-| `unpinned-fetcher`       | `fetchTarball` / `fetchGit` / `fetchurl` calls without a `sha256` / `hash` / `rev` |
-| `perf-store-path-interp` | Accidental `${pkgs.path}` / `${./.}` full-directory NAR copies in strings          |
-| `empty-let`              | Empty `let in ...` blocks                                                          |
+| Rule                     | Severity | Catches                                                                            |
+| ------------------------ | -------- | ---------------------------------------------------------------------------------- |
+| `unused-let-binding`     | warning  | Dead `let` bindings, including transitively dead binding chains                    |
+| `unused-lambda-param`    | warning  | Unused single-arg or `{ ... }:` function parameters (respects `_` prefix)          |
+| `unused-at-param`        | warning  | Unused `args@{ ... }:` pattern bindings                                            |
+| `unused-flake-input`     | warning  | `flake.nix` inputs declared in `inputs` but not referenced in `outputs`            |
+| `unreachable-branch`     | warning  | Dead `if true`, `if false`, and `lib.mkIf false { ... }` branches                  |
+| `redundant-rec`          | warning  | `rec { ... }` sets whose attributes never reference each other                     |
+| `unpinned-fetcher`       | warning  | `fetchTarball` / `fetchGit` / `fetchurl` calls without a `sha256` / `hash` / `rev` |
+| `placeholder-hash`       | warning  | Placeholder hashes (`lib.fakeHash`, `""`, `sha256-AAAA...`) in FOD attributes      |
+| `nested-with`            | warning  | Nested `with a; with b; ...` blocks with ambiguous attribute resolution            |
+| `impure-search-path`     | warning  | Impure `<nixpkgs>` search paths used inside a flake repository                     |
+| `legacy-let`             | warning  | Deprecated `let { body = ...; }` syntax                                            |
+| `perf-store-path-interp` | warning  | Accidental `${pkgs.path}` / `${./.}` full-directory NAR copies in strings          |
+| `empty-let`              | warning  | Empty `let in ...` blocks                                                          |
+| `shadowed-variable`      | hint     | Lexical shadowing of outer `let`/parameter bindings (advisory)                     |
 
 ---
 
@@ -609,5 +617,7 @@ jix flake init -t templates#default && jix flake new -t templates#default ./my-p
 
 # Bottom-up semantic rebuild root-cause analyzer (blast radius + uncached count + source content diffs)
 jix why-rebuild .#myPkg
+jix why-rebuild --tui .#myPkg
+jix why-rebuild --base origin/main --markdown .#nixosConfigurations.voyager
 jix why-rebuild --base origin/main --json .#nixosConfigurations.voyager
 ```

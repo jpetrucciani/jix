@@ -36,13 +36,38 @@ struct JsonLintFinding {
     help: Option<String>,
 }
 
-/// Analyze a Nix source string and return all static/perf lint findings sorted by span.
+/// Analyze a Nix source string and return core static/perf lint findings sorted by span.
+///
+/// Used by `jix lsp` (which runs `lsp_indicators` separately with LSP tags/quickfixes).
 pub fn lint_source(src: &str) -> Vec<LintFinding> {
     let Ok(ast) = parse(src) else {
         return Vec::new();
     };
     let mut findings = Vec::new();
     visit_expr(&ast, src, ast.root, &mut findings);
+    findings.sort_by_key(|f| (f.span.start, f.span.end, f.rule));
+    findings
+}
+
+/// Full CLI linter entry point: combines core static/perf rules with the shared LSP
+/// safety & dead-code checks (`nested-with`, `impure-search-path`, `legacy-let`,
+/// `placeholder-hash`, `unused-flake-input`, `unreachable-branch`, `unused-at-param`,
+/// single-arg `unused-lambda-param`, and `shadowed-variable`).
+pub fn lint_source_with_path(src: &str, path: Option<&Path>) -> Vec<LintFinding> {
+    let Ok(ast) = parse(src) else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    visit_expr(&ast, src, ast.root, &mut findings);
+    let mut seen: HashSet<(u32, u32, &'static str)> = findings
+        .iter()
+        .map(|f| (f.span.start, f.span.end, f.rule))
+        .collect();
+    for f in crate::lsp::collect_cli_indicator_lints(&ast, src, path) {
+        if seen.insert((f.span.start, f.span.end, f.rule)) {
+            findings.push(f);
+        }
+    }
     findings.sort_by_key(|f| (f.span.start, f.span.end, f.rule));
     findings
 }
@@ -63,6 +88,7 @@ pub fn run_lint(paths: &[PathBuf], json: bool, deny_warnings: bool) -> ExitCode 
 
     let mut json_findings: Vec<JsonLintFinding> = Vec::new();
     let mut warning_count = 0usize;
+    let mut hint_count = 0usize;
     let mut error_count = 0usize;
 
     for file in &files {
@@ -121,12 +147,12 @@ pub fn run_lint(paths: &[PathBuf], json: bool, deny_warnings: bool) -> ExitCode 
             continue;
         }
 
-        let findings = lint_source(&src);
+        let findings = lint_source_with_path(&src, Some(file));
         for f in findings {
-            if f.severity == "error" {
-                error_count += 1;
-            } else {
-                warning_count += 1;
+            match f.severity {
+                "error" => error_count += 1,
+                "hint" => hint_count += 1,
+                _ => warning_count += 1,
             }
             if json {
                 let (line, column) = offset_to_line_col(&src, f.span.start as usize);
@@ -152,6 +178,14 @@ pub fn run_lint(paths: &[PathBuf], json: bool, deny_warnings: bool) -> ExitCode 
             "{}",
             serde_json::to_string_pretty(&json_findings).unwrap_or_else(|_| "[]".to_owned())
         );
+    } else if hint_count > 0 {
+        eprintln!(
+            "jix lint: checked {} file(s), {} warning(s), {} hint(s), {} error(s)",
+            files.len(),
+            warning_count,
+            hint_count,
+            error_count
+        );
     } else {
         eprintln!(
             "jix lint: checked {} file(s), {} warning(s), {} error(s)",
@@ -174,10 +208,10 @@ fn render_finding(file_name: &str, src: &str, f: &LintFinding) {
     let end = (f.span.end as usize).max(start).min(len);
     let range = start..end;
 
-    let (kind, color) = if f.severity == "error" {
-        (ReportKind::Error, Color::Red)
-    } else {
-        (ReportKind::Warning, Color::Yellow)
+    let (kind, color) = match f.severity {
+        "error" => (ReportKind::Error, Color::Red),
+        "hint" => (ReportKind::Advice, Color::Cyan),
+        _ => (ReportKind::Warning, Color::Yellow),
     };
 
     let mut report = Report::build(kind, (file_name, range.clone()))
@@ -465,15 +499,35 @@ fn check_unused_let_bindings(
     let mut body_refs = HashSet::new();
     collect_free_vars(ast, src, body, &mut Vec::new(), &mut body_refs);
 
+    // Transitive reachability from `body` (and any intentionally `_`-prefixed bindings)
+    // so dead binding chains like `let a = b; b = 1; in 0` flag BOTH `a` and `b`.
+    let mut reachable: HashSet<&str> = body_refs;
+    for &name in defined.keys() {
+        if name.starts_with('_') {
+            reachable.insert(name);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (owned, refs) in &binding_refs {
+            if owned.iter().any(|n| reachable.contains(n)) {
+                for &r in refs {
+                    if defined.contains_key(r) && reachable.insert(r) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     for (name, span) in defined {
         if name.starts_with('_') {
             continue;
         }
-        let used_in_body = body_refs.contains(name);
-        let used_in_sibling = binding_refs
-            .iter()
-            .any(|(owned, refs)| !owned.contains(name) && refs.contains(name));
-        if !used_in_body && !used_in_sibling {
+        if !reachable.contains(name) {
             findings.push(LintFinding {
                 rule: "unused-let-binding",
                 severity: "warning",
@@ -1022,6 +1076,13 @@ mod tests {
             rules("let x = 1; in let x = 2; in x"),
             vec!["unused-let-binding"]
         );
+        // Transitively dead binding chain flags BOTH `a` and `b`
+        assert_eq!(
+            rules("let a = b; b = 1; c = 2; in c"),
+            vec!["unused-let-binding", "unused-let-binding"]
+        );
+        // Self-recursive dead binding is also flagged
+        assert_eq!(rules("let f = x: f x; in 1"), vec!["unused-let-binding"]);
     }
 
     #[test]
@@ -1089,5 +1150,35 @@ mod tests {
     #[test]
     fn rule_empty_let() {
         assert_eq!(rules("let in 42"), vec!["empty-let"]);
+    }
+
+    #[test]
+    fn cli_indicator_rules_cover_safety_and_dead_code() {
+        let with_path = |src: &str, path: Option<&str>| -> Vec<&'static str> {
+            lint_source_with_path(src, path.map(Path::new))
+                .into_iter()
+                .map(|f| f.rule)
+                .collect()
+        };
+
+        assert!(with_path("with a; with b; x", None).contains(&"nested-with"));
+        assert!(with_path("let { body = 1; }", None).contains(&"legacy-let"));
+        assert!(with_path(r#"{ hash = lib.fakeHash; }"#, None).contains(&"placeholder-hash"));
+        assert!(with_path("if true then 1 else 2", None).contains(&"unreachable-branch"));
+        assert!(with_path("lib.mkIf false { a = 1; }", None).contains(&"unreachable-branch"));
+        assert!(with_path("args@{ pkgs, ... }: pkgs.hello", None).contains(&"unused-at-param"));
+        assert!(with_path("x: 42", None).contains(&"unused-lambda-param"));
+        assert!(
+            with_path("let x = 1; in let x = x + 1; in x", None).contains(&"shadowed-variable")
+        );
+
+        let flake_src = r#"{
+            inputs.nixpkgs.url = "github:NixOS/nixpkgs";
+            inputs.unused.url = "github:NixOS/nixpkgs";
+            outputs = { self, nixpkgs }: { x = import <nixpkgs> {}; };
+        }"#;
+        let flake_rules = with_path(flake_src, Some("flake.nix"));
+        assert!(flake_rules.contains(&"unused-flake-input"));
+        assert!(flake_rules.contains(&"impure-search-path"));
     }
 }

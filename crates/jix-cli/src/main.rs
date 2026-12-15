@@ -3005,6 +3005,7 @@ fn main() -> ExitCode {
             let _ = use_daemon;
 
             let mut vm = Vm::new();
+            vm.record_drvs = false;
             apply_cli_overrides(&mut vm, store_override, &cli_options, &cli_override_inputs);
             if debugger {
                 vm.enable_debug_mode();
@@ -3018,28 +3019,65 @@ fn main() -> ExitCode {
                     vm.attach_l15_cache(db);
                 }
             }
-            apply_includes(&mut vm, include);
+            apply_includes(&mut vm, include.clone());
 
-            let val_res = if let Some(ref e) = expr {
-                vm.eval_str(e)
-            } else if let Some(ref t) = target {
-                if let Some(inst) = parse_installable(t) {
-                    eval_installable(&mut vm, &inst, false)
+            let run_eval_once = |vm: &mut Vm| {
+                if let Some(ref e) = expr {
+                    vm.eval_str(e)
+                } else if let Some(ref t) = target {
+                    if let Some(inst) = parse_installable(t) {
+                        eval_installable(vm, &inst, false)
+                    } else {
+                        vm.eval_file(Path::new(t))
+                    }
                 } else {
-                    vm.eval_file(Path::new(t))
+                    vm.eval_file(Path::new("default.nix"))
                 }
-            } else {
-                vm.eval_file(Path::new("default.nix"))
+                .and_then(|v| apply_cli_func_args(vm, v, &nix_args, &nix_argstrs))
+                .and_then(|v| {
+                    if let Some(ref ap) = apply {
+                        let apply_fn = vm.eval_str(ap)?;
+                        vm.apply_value(apply_fn, v)
+                    } else {
+                        Ok(v)
+                    }
+                })
+            };
+
+            let mut val_res = run_eval_once(&mut vm);
+            if matches!(
+                val_res,
+                Err(jix_vm::EvalError::Runtime {
+                    kind: jix_vm::RuntimeErrorKind::NeedsDrvRecording,
+                    ..
+                })
+            ) {
+                // Rare IFD fallback: re-run cleanly with full `.drv` ATerm recording enabled.
+                let mut retry_vm = Vm::new();
+                retry_vm.record_drvs = true;
+                apply_cli_overrides(
+                    &mut retry_vm,
+                    store_override,
+                    &cli_options,
+                    &cli_override_inputs,
+                );
+                if debugger {
+                    retry_vm.enable_debug_mode();
+                }
+                if want_profile || flamegraph.is_some() {
+                    retry_vm.enable_profiling_with_stacks(flamegraph.is_some());
+                }
+                if let Some((ref db, _)) = cache_handle {
+                    retry_vm.enable_vfs_tracing();
+                    if retry_vm.config.enable_l15_cache {
+                        retry_vm.attach_l15_cache(db);
+                    }
+                }
+                apply_includes(&mut retry_vm, include);
+                val_res = run_eval_once(&mut retry_vm);
+                std::mem::forget(vm);
+                vm = retry_vm;
             }
-            .and_then(|v| apply_cli_func_args(&mut vm, v, &nix_args, &nix_argstrs))
-            .and_then(|v| {
-                if let Some(ref ap) = apply {
-                    let apply_fn = vm.eval_str(ap)?;
-                    vm.apply_value(apply_fn, v)
-                } else {
-                    Ok(v)
-                }
-            });
 
             let val = match val_res {
                 Ok(v) => v,

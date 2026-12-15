@@ -16,6 +16,8 @@ pub enum RuntimeErrorKind {
     DivisionByZero,
     IoError,
     UndefinedVariable,
+    /// Internal signal: IFD tried to realize a derivation while `vm.record_drvs == false`.
+    NeedsDrvRecording,
     Other,
 }
 

@@ -15,6 +15,8 @@
 
 #[path = "lsp_extras.rs"]
 mod extras;
+#[path = "lsp_indicators.rs"]
+mod indicators;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
@@ -1623,13 +1625,19 @@ impl LspServerState {
                             "documentLinkProvider": {
                                 "resolveProvider": false
                             },
+                            "colorProvider": true,
+                            "codeLensProvider": {
+                                "resolveProvider": false
+                            },
                             "executeCommandProvider": {
-                                "commands": ["jix.fixHash"]
+                                "commands": ["jix.fixHash", "jix.evalTarget", "jix.buildTarget"]
                             },
                             "renameProvider": {
                                 "prepareProvider": true
                             },
-                            "inlayHintProvider": true,
+                            "inlayHintProvider": {
+                                "resolveProvider": true
+                            },
                             "documentSymbolProvider": true,
                             "documentFormattingProvider": true,
                             "workspaceSymbolProvider": true,
@@ -2067,6 +2075,82 @@ impl LspServerState {
                     );
                 }
             }
+            "textDocument/documentColor" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let colors = if self.runtime_settings.color_swatches == Some(false) {
+                        Vec::new()
+                    } else {
+                        self.docs
+                            .get(uri)
+                            .map(|t| indicators::compute_document_colors(t))
+                            .unwrap_or_default()
+                    };
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": colors }),
+                    );
+                }
+            }
+            "textDocument/colorPresentation" => {
+                if let Some(req_id) = id {
+                    let range = msg.pointer("/params/range").cloned().unwrap_or(Json::Null);
+                    let r = msg
+                        .pointer("/params/color/red")
+                        .and_then(Json::as_f64)
+                        .unwrap_or(0.0);
+                    let g = msg
+                        .pointer("/params/color/green")
+                        .and_then(Json::as_f64)
+                        .unwrap_or(0.0);
+                    let b = msg
+                        .pointer("/params/color/blue")
+                        .and_then(Json::as_f64)
+                        .unwrap_or(0.0);
+                    let a = msg
+                        .pointer("/params/color/alpha")
+                        .and_then(Json::as_f64)
+                        .unwrap_or(1.0);
+                    let pres = indicators::compute_color_presentations(&range, r, g, b, a);
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": pres }),
+                    );
+                }
+            }
+            "textDocument/codeLens" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let lenses = if self.runtime_settings.code_lens == Some(false) {
+                        Vec::new()
+                    } else {
+                        self.docs
+                            .get(uri)
+                            .map(|t| indicators::compute_code_lenses(uri, t))
+                            .unwrap_or_default()
+                    };
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": lenses }),
+                    );
+                }
+            }
+            "inlayHint/resolve" => {
+                if let Some(req_id) = id {
+                    let hint = msg.get("params").cloned().unwrap_or(Json::Null);
+                    let resolved = indicators::resolve_inlay_hint(hint, &self.docs);
+                    let _ = write_rpc_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": resolved }),
+                    );
+                }
+            }
             "workspace/executeCommand" => {
                 if let Some(req_id) = id {
                     let cmd = msg
@@ -2074,9 +2158,54 @@ impl LspServerState {
                         .and_then(Json::as_str)
                         .unwrap_or("");
                     let args = msg.pointer("/params/arguments").and_then(Json::as_array);
-                    if cmd == "jix.fixHash" {
-                        let (msg_type, message) =
-                            extras::execute_fix_hash_command(args.map(Vec::as_slice));
+                    let progress_title = match cmd {
+                        "jix.fixHash" => Some("jix fix-hash: computing hash…"),
+                        "jix.evalTarget" => Some("jix eval: evaluating target…"),
+                        "jix.buildTarget" => Some("jix build: building target…"),
+                        _ => None,
+                    };
+                    let progress_token = format!("jix-cmd-{cmd}");
+                    if let Some(title) = progress_title
+                        && self.client_supports_progress
+                    {
+                        let _ = write_rpc_message(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "$/progress",
+                                "params": {
+                                    "token": progress_token,
+                                    "value": { "kind": "begin", "title": title }
+                                }
+                            }),
+                        );
+                    }
+                    let outcome = match cmd {
+                        "jix.fixHash" => {
+                            Some(extras::execute_fix_hash_command(args.map(Vec::as_slice)))
+                        }
+                        "jix.evalTarget" => Some(indicators::execute_eval_target_command(
+                            args.map(Vec::as_slice),
+                        )),
+                        "jix.buildTarget" => Some(indicators::execute_build_target_command(
+                            args.map(Vec::as_slice),
+                        )),
+                        _ => None,
+                    };
+                    if progress_title.is_some() && self.client_supports_progress {
+                        let _ = write_rpc_message(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "$/progress",
+                                "params": {
+                                    "token": progress_token,
+                                    "value": { "kind": "end" }
+                                }
+                            }),
+                        );
+                    }
+                    if let Some((msg_type, message)) = outcome {
                         let _ = write_rpc_message(
                             writer,
                             &json!({
@@ -2237,6 +2366,7 @@ impl LspServerState {
                                     uri,
                                     &self.workspace_roots,
                                     &self.runtime_settings,
+                                    &self.docs,
                                     t,
                                     s_off,
                                     e_off,
@@ -2359,6 +2489,66 @@ fn extract_workspace_roots(init_msg: &Json) -> Vec<PathBuf> {
     roots
 }
 
+/// Run the static safety & dead-code indicator checks shared with `jix lsp` so `jix lint`
+/// CLI surfaces the exact same rules (`nested-with`, `impure-search-path`, `legacy-let`,
+/// `placeholder-hash`, `unused-flake-input`, `unreachable-branch`, `unused-at-param`,
+/// `unused-lambda-param` single-arg, and `shadowed-variable`) with zero logic duplication.
+pub(crate) fn collect_cli_indicator_lints(
+    ast: &Ast,
+    src: &str,
+    path: Option<&Path>,
+) -> Vec<crate::lint::LintFinding> {
+    let uri = path.map(path_to_uri).unwrap_or_default();
+    let findings = indicators::collect_indicator_diagnostics(&uri, ast, src, true);
+    findings
+        .into_iter()
+        .map(|f| {
+            let severity = match f.code {
+                "shadowed-variable" => "hint",
+                _ => "warning",
+            };
+            let help = match f.code {
+                "placeholder-hash" => {
+                    Some("run `jix fix-hash` to compute and patch the real SRI hash".to_owned())
+                }
+                "nested-with" => Some(
+                    "prefer explicit attribute prefixes or `inherit (src) ...;` over nested `with`"
+                        .to_owned(),
+                ),
+                "impure-search-path" => Some(
+                    "pass `pkgs` or `inputs` via flake arguments instead of `<...>`".to_owned(),
+                ),
+                "legacy-let" => {
+                    Some("rewrite `let { body = ...; }` to standard `let ... in ...`".to_owned())
+                }
+                "unused-flake-input" => {
+                    Some("remove the unused input from `inputs` or bind it in `outputs`".to_owned())
+                }
+                "unreachable-branch" => {
+                    Some("simplify the constant condition or remove the dead branch".to_owned())
+                }
+                "unused-at-param" => {
+                    Some("remove the unused `@`-binding or prefix it with `_`".to_owned())
+                }
+                "unused-lambda-param" => {
+                    Some("prefix the unused parameter with `_` if intentionally ignored".to_owned())
+                }
+                "shadowed-variable" => {
+                    Some("rename the inner binding if the shadowing was unintentional".to_owned())
+                }
+                _ => None,
+            };
+            crate::lint::LintFinding {
+                rule: f.code,
+                severity,
+                message: f.message,
+                span: f.span,
+                help,
+            }
+        })
+        .collect()
+}
+
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let raw = uri.strip_prefix("file://")?;
     Some(PathBuf::from(percent_decode(raw)))
@@ -2462,14 +2652,29 @@ fn collect_extra_findings_for_doc(
     include_live: bool,
 ) -> Vec<extras::ExtraDiagFinding> {
     let mut extra = Vec::new();
+    let include_lint = runtime_settings.lint != Some(false);
     extra.extend(extras::collect_undefined_var_findings(ast, text));
     extra.extend(extras::collect_static_type_findings(ast, text));
     extra.extend(extras::collect_missing_flake_input_findings(uri, ast, text));
-    if runtime_settings.lint != Some(false) {
+    if include_lint {
         extra.extend(extras::collect_style_and_hint_findings(ast, text));
     }
+    extra.extend(indicators::collect_indicator_diagnostics(
+        uri,
+        ast,
+        text,
+        include_lint,
+    ));
     if include_live {
         extra.extend(extras::collect_live_option_diagnostics(
+            cache,
+            uri,
+            workspace_roots,
+            runtime_settings,
+            text,
+            ast,
+        ));
+        extra.extend(indicators::collect_live_package_meta_diagnostics(
             cache,
             uri,
             workspace_roots,
@@ -2591,7 +2796,7 @@ fn collect_static_doc_diagnostics(
                         if compile_err_span != Some(key_span) {
                             let (first_line, _) =
                                 offset_to_line_col(text, first_span.start as usize);
-                            diags.push(make_lsp_diag(
+                            let mut diag = make_lsp_diag(
                                 text,
                                 key_span,
                                 1,
@@ -2601,7 +2806,26 @@ fn collect_static_doc_diagnostics(
                                     key_path.join("."),
                                     first_line + 1
                                 ),
-                            ));
+                            );
+                            if !uri.is_empty()
+                                && let Some(map) = diag.as_object_mut()
+                            {
+                                map.insert(
+                                    "relatedInformation".to_owned(),
+                                    json!([{
+                                        "location": {
+                                            "uri": uri,
+                                            "range": span_to_range_json(
+                                                text,
+                                                first_span.start as usize,
+                                                first_span.end as usize
+                                            )
+                                        },
+                                        "message": format!("`{}` was first defined here", key_path.join("."))
+                                    }]),
+                                );
+                            }
+                            diags.push(diag);
                         }
                     } else {
                         seen.insert(key_path, key_span);
@@ -2616,7 +2840,7 @@ fn collect_static_doc_diagnostics(
                                 if compile_err_span != Some(key_span) {
                                     let (first_line, _) =
                                         offset_to_line_col(text, first_span.start as usize);
-                                    diags.push(make_lsp_diag(
+                                    let mut diag = make_lsp_diag(
                                         text,
                                         key_span,
                                         1,
@@ -2626,7 +2850,26 @@ fn collect_static_doc_diagnostics(
                                             key_path[0],
                                             first_line + 1
                                         ),
-                                    ));
+                                    );
+                                    if !uri.is_empty()
+                                        && let Some(map) = diag.as_object_mut()
+                                    {
+                                        map.insert(
+                                            "relatedInformation".to_owned(),
+                                            json!([{
+                                                "location": {
+                                                    "uri": uri,
+                                                    "range": span_to_range_json(
+                                                        text,
+                                                        first_span.start as usize,
+                                                        first_span.end as usize
+                                                    )
+                                                },
+                                                "message": format!("`{}` was first defined here", key_path[0])
+                                            }]),
+                                        );
+                                    }
+                                    diags.push(diag);
                                 }
                             } else {
                                 seen.insert(key_path, key_span);
@@ -9839,7 +10082,8 @@ where
             });
 
             if let Some(ty) = inferred {
-                local_types.insert(name, ty.clone());
+                let rhs_sp = ast.span(value);
+                local_types.insert(name.clone(), ty.clone());
                 let pos_off = sp.end as usize;
                 if pos_off >= req_start && pos_off <= req_end {
                     let (line, character) = offset_to_line_col(text, pos_off);
@@ -9848,7 +10092,14 @@ where
                         "label": format!(": {ty}"),
                         "kind": 1,
                         "paddingLeft": false,
-                        "paddingRight": false
+                        "paddingRight": false,
+                        "data": {
+                            "kind": "letType",
+                            "name": name,
+                            "type": ty,
+                            "rhsStart": rhs_sp.start,
+                            "rhsEnd": rhs_sp.end
+                        }
                     }));
                 }
             }
@@ -9868,11 +10119,13 @@ where
     hints
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_inlay_hints_for_doc_with_settings(
     cache: &mut JixdEvalCache,
     uri: &str,
     workspace_roots: &[PathBuf],
     runtime_settings: &extras::LspRuntimeSettings,
+    open_docs: &HashMap<String, String>,
     text: &str,
     req_start: usize,
     req_end: usize,
@@ -9902,8 +10155,16 @@ fn compute_inlay_hints_for_doc_with_settings(
     };
 
     let mut hints = compute_inlay_hints_with_preview_fn(text, req_start, req_end, &mut preview_fn);
+    for h in &mut hints {
+        if let Some(data) = h.get_mut("data").and_then(Json::as_object_mut) {
+            data.insert("uri".to_owned(), Json::String(uri.to_owned()));
+        }
+    }
     hints.extend(extras::compute_flake_lock_inlay_hints(
         uri, text, req_start, req_end,
+    ));
+    hints.extend(indicators::compute_nested_with_inlay_hints(
+        uri, text, req_start, req_end, open_docs,
     ));
     hints
 }
@@ -12077,7 +12338,10 @@ build { innerReq = 1; }
 "#;
         let shadowed_diags: Vec<Json> = collect_diagnostics(shadowed_src)
             .into_iter()
-            .filter(|d| d.get("source").and_then(Json::as_str) == Some("jix-lsp"))
+            .filter(|d| {
+                d.get("source").and_then(Json::as_str) == Some("jix-lsp")
+                    && d.get("code").and_then(Json::as_str) != Some("shadowed-variable")
+            })
             .collect();
         assert!(
             shadowed_diags.is_empty(),
@@ -12642,7 +12906,7 @@ in
         );
         assert_eq!(
             init_resp
-                .pointer("/result/capabilities/inlayHintProvider")
+                .pointer("/result/capabilities/inlayHintProvider/resolveProvider")
                 .and_then(Json::as_bool),
             Some(true)
         );

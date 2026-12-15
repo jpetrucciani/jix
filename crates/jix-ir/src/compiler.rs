@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use jix_arena::{FxHashMap, FxHashSet, Interner, StringId};
 use jix_syntax::{
@@ -7,9 +8,9 @@ use jix_syntax::{
 use thiserror::Error;
 
 use crate::bytecode::{
-    AttrKeyStep, CaptureSource, Chunk, ChunkId, CompiledProgram, Constant, DirectBuiltinSpec,
-    DynAttrEntry, FlatCompiledChunks, FormalDefault, FormalMatchEntry, FormalSpec, Op, ParamSpec,
-    Reg, lookup_direct_builtin, lookup_global_direct_builtin,
+    AttrKeyStep, CaptureSource, Chunk, ChunkId, CompiledProgram, Constant, DeferredChunkDesc,
+    DirectBuiltinSpec, DynAttrEntry, FlatCompiledChunks, FormalDefault, FormalMatchEntry,
+    FormalSpec, Op, ParamSpec, Reg, lookup_direct_builtin, lookup_global_direct_builtin,
 };
 use crate::strictness::{is_param_strict, is_pure_literal, is_trivially_whnf};
 
@@ -220,6 +221,10 @@ pub fn compile_with_globals(
         fns: Vec::with_capacity(16),
         scratch: &mut scratch,
         flat: None,
+        allow_lazy_chunks: false,
+        deferred: Vec::new(),
+        root_override_chunk_id: None,
+        root_prebound_upvalues: FxHashMap::default(),
     };
 
     let root_chunk = compiler.compile_unit(ast.root, None, None, ast.span(ast.root), |_| Ok(()))?;
@@ -231,9 +236,6 @@ pub fn compile_with_globals(
 
 /// Compile a parsed `Ast` directly into flat VM-wide `code_pool` and `span_pool` buffers,
 /// recycling per-chunk scratch `Vec`s across chunks and across files via `scratch`.
-///
-/// Only `ParamSpec::Simple(_)` chunks (~5%) retain exact-sized `Chunk::code` for `jix-jit`
-/// and curried fast-path detection; all other ~95% of chunks allocate ZERO `code`/`spans` Vecs.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_flat_into(
     ast: &Ast,
@@ -243,6 +245,38 @@ pub fn compile_flat_into(
     base_chunk_id: ChunkId,
     base_globals: &FxHashSet<StringId>,
     extra_globals: &[StringId],
+    scratch: &mut CompilerScratch,
+    code_pool: &mut Vec<Op>,
+    span_pool: &mut Vec<Span>,
+) -> Result<FlatCompiledChunks, CompileError> {
+    compile_flat_into_opts(
+        ast,
+        src,
+        interner,
+        source_id,
+        base_chunk_id,
+        base_globals,
+        extra_globals,
+        false,
+        scratch,
+        code_pool,
+        span_pool,
+    )
+}
+
+/// Compile a parsed `Ast` directly into flat `code_pool` / `span_pool` buffers with optional
+/// lazy on-demand thunk deferral for giant static non-`rec` attrsets (`>= 128` attributes,
+/// e.g. `all-packages.nix`, `hackage-packages.nix`, `python-packages.nix`).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_flat_into_opts(
+    ast: &Ast,
+    src: &str,
+    interner: &Interner,
+    source_id: u32,
+    base_chunk_id: ChunkId,
+    base_globals: &FxHashSet<StringId>,
+    extra_globals: &[StringId],
+    allow_lazy_chunks: bool,
     scratch: &mut CompilerScratch,
     code_pool: &mut Vec<Op>,
     span_pool: &mut Vec<Span>,
@@ -267,6 +301,10 @@ pub fn compile_flat_into(
             span_pool,
             ranges: Vec::new(),
         }),
+        allow_lazy_chunks: allow_lazy_chunks && extra_globals.is_empty(),
+        deferred: Vec::new(),
+        root_override_chunk_id: None,
+        root_prebound_upvalues: FxHashMap::default(),
     };
 
     match compiler.compile_unit(ast.root, None, None, ast.span(ast.root), |_| Ok(())) {
@@ -276,6 +314,84 @@ pub fn compile_flat_into(
                 chunks: compiler.chunks,
                 code_ranges,
                 root_chunk,
+                deferred: compiler.deferred,
+            })
+        }
+        Err(err) => {
+            if let Some(flat) = compiler.flat {
+                flat.code_pool.truncate(saved_code_len);
+                flat.span_pool.truncate(saved_span_len);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Compile a single deferred thunk body on demand (first `Vm::force()` of a lazy attrset entry).
+///
+/// The returned `FlatCompiledChunks` has:
+/// - `chunks[0]` / `code_ranges[0]`: compiled replacement for `desc.chunk_id`
+/// - `chunks[1..]` / `code_ranges[1..]`: any new nested chunks starting at `next_chunk_id`
+#[allow(clippy::too_many_arguments)]
+pub fn compile_deferred_expr_into(
+    ast: &Ast,
+    src: &str,
+    interner: &Interner,
+    desc: &DeferredChunkDesc,
+    next_chunk_id: ChunkId,
+    base_globals: &FxHashSet<StringId>,
+    scratch: &mut CompilerScratch,
+    code_pool: &mut Vec<Op>,
+    span_pool: &mut Vec<Span>,
+) -> Result<FlatCompiledChunks, CompileError> {
+    let saved_code_len = code_pool.len();
+    let saved_span_len = span_pool.len();
+    let builtins_sym = interner.get("builtins");
+    let mut root_prebound_upvalues: FxHashMap<StringId, u16> =
+        FxHashMap::with_capacity_and_hasher(desc.env_names.len(), Default::default());
+    for (idx, &sym) in desc.env_names.iter().enumerate() {
+        root_prebound_upvalues.insert(sym, idx as u16);
+    }
+    let mut compiler = Compiler {
+        ast,
+        src,
+        interner,
+        source_id: desc.source_id,
+        base_chunk_id: next_chunk_id,
+        base_globals,
+        extra_globals: &[],
+        builtins_sym,
+        chunks: Vec::new(),
+        fns: Vec::with_capacity(8),
+        scratch,
+        flat: Some(FlatPools {
+            code_pool,
+            span_pool,
+            ranges: Vec::new(),
+        }),
+        allow_lazy_chunks: true,
+        deferred: Vec::new(),
+        root_override_chunk_id: Some(desc.chunk_id),
+        root_prebound_upvalues,
+    };
+
+    let has_with = desc.has_with;
+    match compiler.compile_unit(desc.expr_id, None, None, desc.span, |c| {
+        if has_with {
+            c.cur_mut().with_depth = 1;
+        }
+        Ok(())
+    }) {
+        Ok(root_chunk) => {
+            if let Some(root_ch) = compiler.chunks.first_mut() {
+                root_ch.num_upvalues = desc.env_names.len() as u16;
+            }
+            let code_ranges = compiler.flat.map(|f| f.ranges).unwrap_or_default();
+            Ok(FlatCompiledChunks {
+                chunks: compiler.chunks,
+                code_ranges,
+                root_chunk,
+                deferred: compiler.deferred,
             })
         }
         Err(err) => {
@@ -292,6 +408,33 @@ pub fn compile_flat_into(
 enum UpvalueSource {
     ParentLocal(Reg),
     ParentUpvalue(u16),
+}
+
+#[derive(Clone, Copy)]
+enum LazyEnvCapture {
+    Empty,
+    Inline12 { cap0: u16, cap1: u16 },
+    Plan(u32),
+}
+
+struct LazyEnvSnapshot {
+    names: Vec<StringId>,
+    name_strs: Vec<String>,
+    plan: Vec<CaptureSource>,
+    all_env_names: Arc<[StringId]>,
+    empty_names: Arc<[StringId]>,
+    has_with: bool,
+    all_capture: LazyEnvCapture,
+    subset_cache: FxHashMap<u64, (Arc<[StringId]>, LazyEnvCapture)>,
+}
+
+#[inline]
+fn encode_cap12(src: CaptureSource) -> Option<u16> {
+    match src {
+        CaptureSource::Local(r) if r < 0x8000 => Some(r),
+        CaptureSource::Upvalue(u) if u < 0x7FFF => Some(0x8000 | u),
+        _ => None,
+    }
 }
 
 enum CaptureEncoding {
@@ -437,6 +580,10 @@ struct Compiler<'a, 's, 'p> {
     fns: Vec<FnState>,
     scratch: &'s mut CompilerScratch,
     flat: Option<FlatPools<'p>>,
+    allow_lazy_chunks: bool,
+    deferred: Vec<DeferredChunkDesc>,
+    root_override_chunk_id: Option<ChunkId>,
+    root_prebound_upvalues: FxHashMap<StringId, u16>,
 }
 
 impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
@@ -462,7 +609,13 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
 
     fn reserve_chunk_slot(&mut self, span: Span) -> (usize, ChunkId) {
         let local_idx = self.chunks.len();
-        let chunk_id = self.base_chunk_id + (local_idx as ChunkId);
+        let chunk_id = if local_idx == 0 {
+            self.root_override_chunk_id.unwrap_or(self.base_chunk_id)
+        } else if self.root_override_chunk_id.is_some() {
+            self.base_chunk_id + ((local_idx - 1) as ChunkId)
+        } else {
+            self.base_chunk_id + (local_idx as ChunkId)
+        };
         self.chunks.push(Chunk::new(chunk_id, self.source_id, span));
         if let Some(ref mut flat) = self.flat {
             flat.ranges.push((0, 0));
@@ -531,9 +684,6 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             }
 
             let mut code = std::mem::take(&mut finished.chunk.code);
-            if matches!(finished.chunk.param, Some(ParamSpec::Simple(_))) {
-                finished.chunk.code = flat.code_pool[start as usize..end as usize].to_vec();
-            }
             code.clear();
             if code.capacity() > 0 && self.scratch.pool_code.len() < 32 {
                 self.scratch.pool_code.push(code);
@@ -831,7 +981,8 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             return false;
         }
         if let Some(sym) = self.builtins_sym
-            && self.fns.iter().any(|f| f.lookup_local(sym).is_some())
+            && (self.fns.iter().any(|f| f.lookup_local(sym).is_some())
+                || self.root_prebound_upvalues.contains_key(&sym))
         {
             return false;
         }
@@ -1043,7 +1194,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
 
     fn resolve_upvalue(&mut self, fn_idx: usize, name: StringId) -> Option<u16> {
         if fn_idx == 0 {
-            return None;
+            return self.root_prebound_upvalues.get(&name).copied();
         }
         let parent = fn_idx - 1;
         if let Some(reg) = self.fns[parent].lookup_local(name) {
@@ -1062,19 +1213,50 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             return false;
         };
         self.fns.iter().rev().any(|f| f.lookup_local(sym).is_some())
+            || self.root_prebound_upvalues.contains_key(&sym)
             || self.base_globals.contains(&sym)
             || self.extra_globals.contains(&sym)
     }
 
     /// Pure read-only check: can `expr` be evaluated lazily with ZERO sub-thunk allocations?
     fn is_lazy_cheap_operand(&self, expr: ExprId) -> bool {
+        self.is_lazy_cheap_operand_depth(expr, 0)
+    }
+
+    fn is_lazy_cheap_operand_depth(&self, expr: ExprId, depth: u8) -> bool {
         if is_trivially_whnf(self.ast, expr) {
             return true;
         }
         if let Expr::Ident(id_span) = self.ast.expr(expr) {
             return self.is_lexical_or_global_var(id_span.slice(self.src));
         }
-        false
+        if depth >= 2 {
+            return false;
+        }
+        match self.ast.expr(expr) {
+            Expr::List(r) if r.len <= 8 => self
+                .ast
+                .expr_list(r)
+                .iter()
+                .all(|&e| self.is_lazy_cheap_operand_depth(e, depth + 1)),
+            Expr::AttrSet {
+                is_rec: false,
+                is_legacy_let: false,
+                bindings,
+            } if bindings.len <= 8 => self.ast.bindings(bindings).iter().all(|b| match *b {
+                Binding::Attr { path, value, .. } => {
+                    matches!(self.ast.attr_segments(path), [AttrSegment::Ident(_)])
+                        && self.is_lazy_cheap_operand_depth(value, depth + 1)
+                }
+                Binding::Inherit {
+                    from: None, attrs, ..
+                } => self.ast.attr_segments(attrs).iter().all(|seg| {
+                    matches!(seg, AttrSegment::Ident(s) if self.is_lexical_or_global_var(s.slice(self.src)))
+                }),
+                Binding::Inherit { from: Some(_), .. } => false,
+            }),
+            _ => false,
+        }
     }
 
     /// Compile an expression lazily (into a thunk unless strictly needed, trivially WHNF, or simple local/upvalue).
@@ -1296,6 +1478,26 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     return Ok(());
                 }
                 let saved = self.cur().next_reg;
+                if let Expr::Apply {
+                    func: inner_func,
+                    arg: arg1,
+                } = self.ast.expr(func)
+                {
+                    let func_reg = self.compile_operand_reg(inner_func, true)?;
+                    let arg1_reg =
+                        self.compile_operand_reg(arg1, self.is_call_arg_strict(inner_func))?;
+                    let arg2_reg = self.compile_operand_reg(arg, false)?;
+                    self.emit(
+                        Op::TailCall2 {
+                            callee: func_reg,
+                            arg1: arg1_reg,
+                            arg2: arg2_reg,
+                        },
+                        span,
+                    );
+                    self.cur_mut().next_reg = saved;
+                    return Ok(());
+                }
                 let func_reg = self.compile_operand_reg(func, true)?;
                 let arg_reg = self.compile_operand_reg(arg, self.is_call_arg_strict(func))?;
                 self.emit(
@@ -1433,6 +1635,27 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     return Ok(());
                 }
                 let saved = self.cur().next_reg;
+                if let Expr::Apply {
+                    func: inner_func,
+                    arg: arg1,
+                } = self.ast.expr(func)
+                {
+                    let func_reg = self.compile_operand_reg(inner_func, true)?;
+                    let arg1_reg =
+                        self.compile_operand_reg(arg1, self.is_call_arg_strict(inner_func))?;
+                    let arg2_reg = self.compile_operand_reg(arg, false)?;
+                    self.emit(
+                        Op::Call2 {
+                            dst,
+                            callee: func_reg,
+                            arg1: arg1_reg,
+                            arg2: arg2_reg,
+                        },
+                        span,
+                    );
+                    self.cur_mut().next_reg = saved;
+                    return Ok(());
+                }
                 let func_reg = self.compile_operand_reg(func, true)?;
                 let arg_reg = self.compile_operand_reg(arg, self.is_call_arg_strict(func))?;
                 self.emit(
@@ -2350,6 +2573,21 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             self.cur_mut().bind_local(sym, reg);
         }
 
+        // Collect all names bound in this `let` block so we can detect non-recursive lambdas
+        // and outer-variable `inherit (lib) ...;` sources (eliminating wrapper thunks & chunks!).
+        let mut all_let_names: FxHashSet<&str> = FxHashSet::default();
+        for &(sym, _, _) in &plain_inherits {
+            all_let_names.insert(self.interner.resolve(sym));
+        }
+        for (_, ks) in &from_inherits {
+            for &(sym, _) in ks {
+                all_let_names.insert(self.interner.resolve(sym));
+            }
+        }
+        for &sym in attr_tree.keys() {
+            all_let_names.insert(self.interner.resolve(sym));
+        }
+
         // Check whether `builtins` is completely unshadowed in this `let` scope (neither
         // in enclosing scopes, nor via `scopedImport`, nor bound by any sibling in this `let`).
         let builtins_sym = self.builtins_sym;
@@ -2394,20 +2632,48 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 }
             }
             if !deferred_keys.is_empty() {
-                let src_reg = self.alloc_reg();
-                self.emit_alloc_thunk(src_reg, self.ast.span(src_expr));
-                let mut key_regs = Vec::with_capacity(deferred_keys.len());
-                for (sym, kspan) in deferred_keys {
-                    let r = self.alloc_reg();
-                    self.emit_alloc_thunk(r, kspan);
-                    self.cur_mut().bind_local(sym, r);
-                    key_regs.push((sym, r, kspan));
+                // Fast path: `inherit (lib) a b c;` where `lib` is an outer lexical/global var
+                // not shadowed by this `let` — skip `src` placeholder thunk & chunk completely!
+                let is_outer_var_src = matches!(
+                    self.ast.expr(src_expr),
+                    Expr::Ident(s) if {
+                        let nm = s.slice(self.src);
+                        nm != "__curPos"
+                            && !all_let_names.contains(nm)
+                            && self.is_lexical_or_global_var(nm)
+                    }
+                );
+                if is_outer_var_src {
+                    let src_reg = self.alloc_reg();
+                    self.compile_lazy(src_expr, src_reg)?;
+                    for (sym, kspan) in deferred_keys {
+                        let r = self.alloc_reg();
+                        self.emit(
+                            Op::MakeSelectThunk {
+                                dst: r,
+                                set: src_reg,
+                                key: sym,
+                            },
+                            kspan,
+                        );
+                        self.cur_mut().bind_local(sym, r);
+                    }
+                } else {
+                    let src_reg = self.alloc_reg();
+                    self.emit_alloc_thunk(src_reg, self.ast.span(src_expr));
+                    let mut key_regs = Vec::with_capacity(deferred_keys.len());
+                    for (sym, kspan) in deferred_keys {
+                        let r = self.alloc_reg();
+                        self.emit_alloc_thunk(r, kspan);
+                        self.cur_mut().bind_local(sym, r);
+                        key_regs.push((sym, r, kspan));
+                    }
+                    from_src_regs.push((src_expr, src_reg, key_regs));
                 }
-                from_src_regs.push((src_expr, src_reg, key_regs));
             }
         }
 
-        let mut attr_slots: Vec<(StringId, Reg, StaticNode)> = Vec::new();
+        let mut attr_slots: Vec<(StringId, Reg, StaticNode, bool)> = Vec::new();
         for (sym, node) in attr_tree {
             if !bound_names.insert(sym) {
                 return Err(CompileError {
@@ -2440,10 +2706,26 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 self.cur_mut().bind_local_builtin(sym, r, spec);
                 continue;
             }
+            let mut already_emitted = false;
             match &node {
                 StaticNode::Leaf(expr_id, _) if is_pure_literal(self.ast, *expr_id) => {
                     // Pure literal: emit directly with zero thunk overhead!
                     self.compile_expr(*expr_id, r)?;
+                    already_emitted = true;
+                }
+                StaticNode::Leaf(expr_id, _)
+                    if matches!(self.ast.expr(*expr_id), Expr::Lambda { .. })
+                        && !expr_mentions_any_ident(
+                            self.ast,
+                            self.src,
+                            *expr_id,
+                            &all_let_names,
+                        ) =>
+                {
+                    // Non-mutually-recursive `let` lambda: already WHNF, emit `MakeClosure`
+                    // directly with ZERO placeholder thunk and ZERO wrapper thunk chunk!
+                    self.compile_expr(*expr_id, r)?;
+                    already_emitted = true;
                 }
                 _ => {
                     self.emit_alloc_thunk(r, span);
@@ -2459,7 +2741,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             {
                 self.cur_mut().mark_strict_fn(sym);
             }
-            attr_slots.push((sym, r, node));
+            attr_slots.push((sym, r, node, already_emitted));
         }
 
         // Now initialize all placeholder thunks with full recursive scope visible!
@@ -2470,24 +2752,22 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             self.emit_init_thunk(src_reg, src_chunk, src_uvs, sspan);
 
             for (sym, r, kspan) in key_regs {
-                let sel_chunk = self.emit_select_upvalue0_thunk(sym, kspan);
                 self.emit(
-                    Op::InitThunk {
+                    Op::InitSelectThunk {
                         thunk: r,
-                        chunk: sel_chunk,
-                        upvalues_start: src_reg,
-                        upvalues_len: 1,
+                        set: src_reg,
+                        key: sym,
                     },
                     kspan,
                 );
             }
         }
 
-        for (_, r, node) in attr_slots {
+        for (_, r, node, already_emitted) in attr_slots {
+            if already_emitted {
+                continue;
+            }
             match node {
-                StaticNode::Leaf(expr_id, _) if is_pure_literal(self.ast, expr_id) => {
-                    // Already emitted directly above.
-                }
                 StaticNode::Leaf(expr_id, bspan) => {
                     let (chunk, uvs) =
                         self.compile_unit_with_upvalues(expr_id, None, None, bspan, |_| Ok(()))?;
@@ -2627,11 +2907,22 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 let vals_start = self.alloc_regs(len);
                 let mut keys = Vec::with_capacity(flat.len());
                 let mut kspans = Vec::with_capacity(flat.len());
+                let mut lazy_env = if self.allow_lazy_chunks && flat.len() >= 128 {
+                    Some(self.snapshot_lazy_env())
+                } else {
+                    None
+                };
                 for (idx, (sym, value, kspan)) in flat.into_iter().enumerate() {
                     keys.push(sym);
                     kspans.push(kspan);
                     let dst_r = vals_start + idx as u16;
-                    self.compile_lazy(value, dst_r)?;
+                    if let Some(ref mut env) = lazy_env
+                        && self.should_defer_attr_value(value)
+                    {
+                        self.emit_deferred_thunk(value, dst_r, kspan, env);
+                    } else {
+                        self.compile_lazy(value, dst_r)?;
+                    }
                 }
                 let keys_const = self.cur_mut().chunk.add_const(Constant::KeyList(keys));
                 self.cur_mut().chunk.key_spans.push((keys_const, kspans));
@@ -2723,11 +3014,23 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             let vals_start = self.alloc_regs(len);
             let mut keys = Vec::with_capacity(attr_tree.len());
             let mut kspans = Vec::with_capacity(attr_tree.len());
+            let mut lazy_env = if self.allow_lazy_chunks && attr_tree.len() >= 128 {
+                Some(self.snapshot_lazy_env())
+            } else {
+                None
+            };
             for (idx, (sym, node)) in attr_tree.into_iter().enumerate() {
                 keys.push(sym);
                 kspans.push(node.span());
                 let dst_r = vals_start + idx as u16;
-                self.compile_static_node_lazy(node, dst_r)?;
+                if let Some(ref mut env) = lazy_env
+                    && let StaticNode::Leaf(expr_id, bspan) = node
+                    && self.should_defer_attr_value(expr_id)
+                {
+                    self.emit_deferred_thunk(expr_id, dst_r, bspan, env);
+                } else {
+                    self.compile_static_node_lazy(node, dst_r)?;
+                }
             }
             let keys_const = self.cur_mut().chunk.add_const(Constant::KeyList(keys));
             self.cur_mut().chunk.key_spans.push((keys_const, kspans));
@@ -2803,24 +3106,34 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     let slot = keys.binary_search(&sym).unwrap();
                     kspans[slot] = kspan;
                     let dst_r = vals_start + slot as u16;
-                    let sel_chunk = self.emit_select_upvalue0_thunk(sym, kspan);
                     self.emit(
-                        Op::MakeThunk {
+                        Op::MakeSelectThunk {
                             dst: dst_r,
-                            chunk: sel_chunk,
-                            upvalues_start: src_reg,
-                            upvalues_len: 1,
+                            set: src_reg,
+                            key: sym,
                         },
                         kspan,
                     );
                 }
                 self.cur_mut().next_reg = tmp_src;
             }
+            let mut lazy_env = if self.allow_lazy_chunks && attr_tree.len() >= 128 {
+                Some(self.snapshot_lazy_env())
+            } else {
+                None
+            };
             for (sym, node) in attr_tree {
                 let slot = keys.binary_search(&sym).unwrap();
                 kspans[slot] = node.span();
                 let dst_r = vals_start + slot as u16;
-                self.compile_static_node_lazy(node, dst_r)?;
+                if let Some(ref mut env) = lazy_env
+                    && let StaticNode::Leaf(expr_id, bspan) = node
+                    && self.should_defer_attr_value(expr_id)
+                {
+                    self.emit_deferred_thunk(expr_id, dst_r, bspan, env);
+                } else {
+                    self.compile_static_node_lazy(node, dst_r)?;
+                }
             }
 
             let len = keys.len() as u16;
@@ -2920,13 +3233,11 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
             self.emit_init_thunk(src_reg, src_chunk, src_uvs, sspan);
 
             for (sym, r, kspan) in key_regs {
-                let sel_chunk = self.emit_select_upvalue0_thunk(sym, kspan);
                 self.emit(
-                    Op::InitThunk {
+                    Op::InitSelectThunk {
                         thunk: r,
-                        chunk: sel_chunk,
-                        upvalues_start: src_reg,
-                        upvalues_len: 1,
+                        set: src_reg,
+                        key: sym,
                     },
                     kspan,
                 );
@@ -3119,50 +3430,27 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     self.compile_lazy(src_expr, src_reg)?;
                     for seg in segs {
                         if let Some(sym) = self.try_static_attr(seg) {
-                            let sel_chunk = self.emit_select_upvalue0_thunk(sym, seg.span());
                             let vreg = if is_rec {
                                 let r = rec_static_regs[&sym];
-                                let tmp = self.cur().next_reg;
-                                let uv = self.alloc_reg();
                                 self.emit(
-                                    Op::Move {
-                                        dst: uv,
-                                        src: src_reg,
-                                    },
-                                    seg.span(),
-                                );
-                                self.emit(
-                                    Op::InitThunk {
+                                    Op::InitSelectThunk {
                                         thunk: r,
-                                        chunk: sel_chunk,
-                                        upvalues_start: uv,
-                                        upvalues_len: 1,
+                                        set: src_reg,
+                                        key: sym,
                                     },
                                     seg.span(),
                                 );
-                                self.cur_mut().next_reg = tmp;
                                 r
                             } else {
                                 let r = self.alloc_reg();
-                                let tmp = self.cur().next_reg;
-                                let uv = self.alloc_reg();
                                 self.emit(
-                                    Op::Move {
-                                        dst: uv,
-                                        src: src_reg,
-                                    },
-                                    seg.span(),
-                                );
-                                self.emit(
-                                    Op::MakeThunk {
+                                    Op::MakeSelectThunk {
                                         dst: r,
-                                        chunk: sel_chunk,
-                                        upvalues_start: uv,
-                                        upvalues_len: 1,
+                                        set: src_reg,
+                                        key: sym,
                                     },
                                     seg.span(),
                                 );
-                                self.cur_mut().next_reg = tmp;
                                 r
                             };
                             let val_offset = push_reg(vreg);
@@ -3500,7 +3788,13 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
         span: Span,
     ) -> ChunkId {
         let local_idx = self.chunks.len();
-        let chunk_id = self.base_chunk_id + (local_idx as ChunkId);
+        let chunk_id = if local_idx == 0 {
+            self.root_override_chunk_id.unwrap_or(self.base_chunk_id)
+        } else if self.root_override_chunk_id.is_some() {
+            self.base_chunk_id + ((local_idx - 1) as ChunkId)
+        } else {
+            self.base_chunk_id + (local_idx as ChunkId)
+        };
         let mut chunk = Chunk::new(chunk_id, self.source_id, span);
         chunk.num_regs = num_regs;
         chunk.num_upvalues = num_upvalues;
@@ -3520,24 +3814,197 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
         chunk_id
     }
 
-    /// Emit a tiny thunk chunk that selects `.key` from upvalue 0 (`inherit (src) key;`).
-    fn emit_select_upvalue0_thunk(&mut self, key: StringId, span: Span) -> ChunkId {
-        self.emit_synthetic_chunk(
-            1,
-            1,
-            1,
-            &[
-                Op::LoadUpvalueAttrSelect {
-                    dst: 0,
-                    uv_idx: 0,
-                    key,
-                    ic_slot: 0,
-                    force: false,
-                },
-                Op::Return { src: 0 },
-            ],
+    #[inline]
+    fn should_defer_attr_value(&self, expr_id: ExprId) -> bool {
+        if is_pure_literal(self.ast, expr_id) {
+            return false;
+        }
+        !matches!(self.ast.expr(expr_id), Expr::Ident(_))
+    }
+
+    fn encode_lazy_capture(&mut self, plan: &[CaptureSource]) -> LazyEnvCapture {
+        match plan {
+            [] => LazyEnvCapture::Empty,
+            [c0] => {
+                if let Some(e0) = encode_cap12(*c0) {
+                    LazyEnvCapture::Inline12 {
+                        cap0: e0,
+                        cap1: 0xFFFF,
+                    }
+                } else {
+                    let pc = self
+                        .cur_mut()
+                        .chunk
+                        .add_const(Constant::CapturePlan(plan.to_vec()));
+                    LazyEnvCapture::Plan(pc)
+                }
+            }
+            [c0, c1] => {
+                if let (Some(e0), Some(e1)) = (encode_cap12(*c0), encode_cap12(*c1)) {
+                    LazyEnvCapture::Inline12 { cap0: e0, cap1: e1 }
+                } else {
+                    let pc = self
+                        .cur_mut()
+                        .chunk
+                        .add_const(Constant::CapturePlan(plan.to_vec()));
+                    LazyEnvCapture::Plan(pc)
+                }
+            }
+            _ => {
+                let pc = self
+                    .cur_mut()
+                    .chunk
+                    .add_const(Constant::CapturePlan(plan.to_vec()));
+                LazyEnvCapture::Plan(pc)
+            }
+        }
+    }
+
+    /// Snapshot all lexically visible variables in the current function scope ONCE for a giant
+    /// static non-`rec` attrset (`>= 128` bindings), allowing every non-literal attribute to be
+    /// deferred into an on-demand thunk with minimal (usually 0–2 inline!) upvalue captures!
+    fn snapshot_lazy_env(&mut self) -> LazyEnvSnapshot {
+        let top = self.fns.len() - 1;
+        let has_with = self.fns[top].with_depth > 0;
+        let mut seen: FxHashSet<StringId> = FxHashSet::default();
+        let mut names: Vec<StringId> = Vec::new();
+        for f in self.fns.iter().rev() {
+            for lb in f.locals.iter().rev() {
+                if seen.insert(lb.name) {
+                    names.push(lb.name);
+                }
+            }
+        }
+        for &sym in self.root_prebound_upvalues.keys() {
+            if seen.insert(sym) {
+                names.push(sym);
+            }
+        }
+        let mut plan: Vec<CaptureSource> = Vec::with_capacity(names.len());
+        for &sym in &names {
+            if let Some(reg) = self.fns[top].lookup_local(sym) {
+                plan.push(CaptureSource::Local(reg));
+            } else if let Some(uv) = self.resolve_upvalue(top, sym) {
+                plan.push(CaptureSource::Upvalue(uv));
+            } else {
+                unreachable!("snapshot_lazy_env variable must resolve lexically");
+            }
+        }
+        let name_strs: Vec<String> = if names.len() > 2 && names.len() <= 64 {
+            names
+                .iter()
+                .map(|&s| self.interner.resolve(s).to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let all_capture = if names.len() <= 2 || names.len() > 64 {
+            self.encode_lazy_capture(&plan)
+        } else {
+            LazyEnvCapture::Empty
+        };
+        let all_env_names: Arc<[StringId]> = Arc::from(names.as_slice());
+        let empty_names: Arc<[StringId]> = Arc::from(&[][..]);
+        LazyEnvSnapshot {
+            names,
+            name_strs,
+            plan,
+            all_env_names,
+            empty_names,
+            has_with,
+            all_capture,
+            subset_cache: FxHashMap::default(),
+        }
+    }
+
+    /// Emit a deferred thunk slot for `expr_id` without compiling its AST subtree yet.
+    fn emit_deferred_thunk(
+        &mut self,
+        expr_id: ExprId,
+        dst: Reg,
+        span: Span,
+        env: &mut LazyEnvSnapshot,
+    ) {
+        let (env_names, capture) = if env.names.len() <= 2 || env.names.len() > 64 {
+            (Arc::clone(&env.all_env_names), env.all_capture)
+        } else {
+            let mut mask = 0u64;
+            let all_bits = if env.names.len() == 64 {
+                u64::MAX
+            } else {
+                (1u64 << env.names.len()) - 1
+            };
+            collect_mentioned_env_mask(
+                self.ast,
+                self.src,
+                expr_id,
+                &env.name_strs,
+                all_bits,
+                &mut mask,
+            );
+            if mask == 0 {
+                (Arc::clone(&env.empty_names), LazyEnvCapture::Empty)
+            } else if let Some((cached_names, cached_cap)) = env.subset_cache.get(&mask) {
+                (Arc::clone(cached_names), *cached_cap)
+            } else {
+                let mut sub_names = Vec::with_capacity(mask.count_ones() as usize);
+                let mut sub_plan = Vec::with_capacity(mask.count_ones() as usize);
+                let mut m = mask;
+                while m != 0 {
+                    let idx = m.trailing_zeros() as usize;
+                    sub_names.push(env.names[idx]);
+                    sub_plan.push(env.plan[idx]);
+                    m &= m - 1;
+                }
+                let arc_names: Arc<[StringId]> = Arc::from(sub_names);
+                let cap = self.encode_lazy_capture(&sub_plan);
+                env.subset_cache.insert(mask, (Arc::clone(&arc_names), cap));
+                (arc_names, cap)
+            }
+        };
+        let (_local_idx, chunk_id) = self.reserve_chunk_slot(span);
+        self.deferred.push(DeferredChunkDesc {
+            chunk_id,
+            source_id: self.source_id,
+            expr_id,
             span,
-        )
+            env_names,
+            has_with: env.has_with,
+        });
+        match capture {
+            LazyEnvCapture::Empty => {
+                self.emit(
+                    Op::MakeThunk {
+                        dst,
+                        chunk: chunk_id,
+                        upvalues_start: 0,
+                        upvalues_len: 0,
+                    },
+                    span,
+                );
+            }
+            LazyEnvCapture::Inline12 { cap0, cap1 } => {
+                self.emit(
+                    Op::MakeThunk12 {
+                        dst,
+                        chunk: chunk_id,
+                        cap0,
+                        cap1,
+                    },
+                    span,
+                );
+            }
+            LazyEnvCapture::Plan(plan_const) => {
+                self.emit(
+                    Op::MakeThunkCaptures {
+                        dst,
+                        chunk: chunk_id,
+                        plan_const,
+                    },
+                    span,
+                );
+            }
+        }
     }
 
     /// Emit a tiny thunk chunk that selects `upvalue[0].${upvalue[1]}`.
@@ -3680,6 +4147,303 @@ impl StaticNode {
     fn span(&self) -> Span {
         match *self {
             Self::Leaf(_, sp) | Self::SubBindings { span: sp, .. } => sp,
+        }
+    }
+}
+
+/// Conservative AST check: returns `true` if `expr` (or any nested subexpression) mentions
+/// any identifier in `names` (ignoring inner shadowing so it can never return a false negative).
+fn expr_mentions_any_ident(ast: &Ast, src: &str, id: ExprId, names: &FxHashSet<&str>) -> bool {
+    match ast.expr(id) {
+        Expr::Int(_) | Expr::Float(_) | Expr::SearchPath(_) | Expr::Uri(_) => false,
+        Expr::Ident(sp) => names.contains(sp.slice(src)),
+        Expr::String(parts) | Expr::Path { parts, .. } => ast.string_parts(parts).iter().any(
+            |p| matches!(*p, StringPart::Interp(e) if expr_mentions_any_ident(ast, src, e, names)),
+        ),
+        Expr::List(items) => ast
+            .expr_list(items)
+            .iter()
+            .any(|&e| expr_mentions_any_ident(ast, src, e, names)),
+        Expr::Unary { operand, .. } => expr_mentions_any_ident(ast, src, operand, names),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_mentions_any_ident(ast, src, lhs, names)
+                || expr_mentions_any_ident(ast, src, rhs, names)
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_mentions_any_ident(ast, src, cond, names)
+                || expr_mentions_any_ident(ast, src, then_branch, names)
+                || expr_mentions_any_ident(ast, src, else_branch, names)
+        }
+        Expr::Assert { cond, body } | Expr::With { env: cond, body } => {
+            expr_mentions_any_ident(ast, src, cond, names)
+                || expr_mentions_any_ident(ast, src, body, names)
+        }
+        Expr::Apply { func, arg } => {
+            expr_mentions_any_ident(ast, src, func, names)
+                || expr_mentions_any_ident(ast, src, arg, names)
+        }
+        Expr::Select {
+            target,
+            path,
+            default,
+        } => {
+            expr_mentions_any_ident(ast, src, target, names)
+                || segments_mention_any_ident(ast, src, path, names)
+                || default.is_some_and(|d| expr_mentions_any_ident(ast, src, d, names))
+        }
+        Expr::HasAttr { target, path } => {
+            expr_mentions_any_ident(ast, src, target, names)
+                || segments_mention_any_ident(ast, src, path, names)
+        }
+        Expr::Lambda { param, body } => {
+            if let Param::Pattern { formals, .. } = param
+                && ast.formal_params(formals).iter().any(|fp| {
+                    fp.default
+                        .is_some_and(|d| expr_mentions_any_ident(ast, src, d, names))
+                })
+            {
+                return true;
+            }
+            expr_mentions_any_ident(ast, src, body, names)
+        }
+        Expr::LetIn { bindings, body } => {
+            bindings_mention_any_ident(ast, src, bindings, names)
+                || expr_mentions_any_ident(ast, src, body, names)
+        }
+        Expr::AttrSet { bindings, .. } => bindings_mention_any_ident(ast, src, bindings, names),
+    }
+}
+
+fn bindings_mention_any_ident(
+    ast: &Ast,
+    src: &str,
+    bindings: Range,
+    names: &FxHashSet<&str>,
+) -> bool {
+    ast.bindings(bindings).iter().any(|b| match *b {
+        Binding::Attr { path, value, .. } => {
+            segments_mention_any_ident(ast, src, path, names)
+                || expr_mentions_any_ident(ast, src, value, names)
+        }
+        Binding::Inherit { from, attrs, .. } => match from {
+            Some(e) => {
+                expr_mentions_any_ident(ast, src, e, names)
+                    || segments_mention_any_ident(ast, src, attrs, names)
+            }
+            None => ast.attr_segments(attrs).iter().any(|seg| match *seg {
+                AttrSegment::Ident(sp) => names.contains(sp.slice(src)),
+                AttrSegment::String { parts, .. } => ast.string_parts(parts).iter().any(|p| {
+                    matches!(*p, StringPart::Interp(e) if expr_mentions_any_ident(ast, src, e, names))
+                }),
+                AttrSegment::Dynamic { expr, .. } => expr_mentions_any_ident(ast, src, expr, names),
+            }),
+        },
+    })
+}
+
+fn segments_mention_any_ident(ast: &Ast, src: &str, path: Range, names: &FxHashSet<&str>) -> bool {
+    ast.attr_segments(path).iter().any(|seg| match *seg {
+        AttrSegment::Ident(_) => false,
+        AttrSegment::String { parts, .. } => ast.string_parts(parts).iter().any(
+            |p| matches!(*p, StringPart::Interp(e) if expr_mentions_any_ident(ast, src, e, names)),
+        ),
+        AttrSegment::Dynamic { expr, .. } => expr_mentions_any_ident(ast, src, expr, names),
+    })
+}
+
+/// Conservative AST bitmask collector: sets bit `i` in `mask` whenever `id` mentions `name_strs[i]`.
+/// Stops early once `*mask == all_bits`. Used by `emit_deferred_thunk` so giant attrsets like
+/// `all-packages.nix` capture only the 0–2 lexical locals an entry actually uses instead of all 10+.
+fn collect_mentioned_env_mask(
+    ast: &Ast,
+    src: &str,
+    id: ExprId,
+    name_strs: &[String],
+    all_bits: u64,
+    mask: &mut u64,
+) {
+    if *mask == all_bits {
+        return;
+    }
+    match ast.expr(id) {
+        Expr::Int(_) | Expr::Float(_) | Expr::SearchPath(_) | Expr::Uri(_) => {}
+        Expr::Ident(sp) => {
+            let s = sp.slice(src);
+            if let Some(idx) = name_strs.iter().position(|n| n == s) {
+                *mask |= 1u64 << idx;
+            }
+        }
+        Expr::String(parts) | Expr::Path { parts, .. } => {
+            for &p in ast.string_parts(parts) {
+                if let StringPart::Interp(e) = p {
+                    collect_mentioned_env_mask(ast, src, e, name_strs, all_bits, mask);
+                    if *mask == all_bits {
+                        return;
+                    }
+                }
+            }
+        }
+        Expr::List(items) => {
+            for &e in ast.expr_list(items) {
+                collect_mentioned_env_mask(ast, src, e, name_strs, all_bits, mask);
+                if *mask == all_bits {
+                    return;
+                }
+            }
+        }
+        Expr::Unary { operand, .. } => {
+            collect_mentioned_env_mask(ast, src, operand, name_strs, all_bits, mask);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_mentioned_env_mask(ast, src, lhs, name_strs, all_bits, mask);
+            collect_mentioned_env_mask(ast, src, rhs, name_strs, all_bits, mask);
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_mentioned_env_mask(ast, src, cond, name_strs, all_bits, mask);
+            collect_mentioned_env_mask(ast, src, then_branch, name_strs, all_bits, mask);
+            collect_mentioned_env_mask(ast, src, else_branch, name_strs, all_bits, mask);
+        }
+        Expr::Assert { cond, body } | Expr::With { env: cond, body } => {
+            collect_mentioned_env_mask(ast, src, cond, name_strs, all_bits, mask);
+            collect_mentioned_env_mask(ast, src, body, name_strs, all_bits, mask);
+        }
+        Expr::Apply { func, arg } => {
+            collect_mentioned_env_mask(ast, src, func, name_strs, all_bits, mask);
+            collect_mentioned_env_mask(ast, src, arg, name_strs, all_bits, mask);
+        }
+        Expr::Select {
+            target,
+            path,
+            default,
+        } => {
+            collect_mentioned_env_mask(ast, src, target, name_strs, all_bits, mask);
+            collect_segments_env_mask(ast, src, path, name_strs, all_bits, mask);
+            if let Some(d) = default {
+                collect_mentioned_env_mask(ast, src, d, name_strs, all_bits, mask);
+            }
+        }
+        Expr::HasAttr { target, path } => {
+            collect_mentioned_env_mask(ast, src, target, name_strs, all_bits, mask);
+            collect_segments_env_mask(ast, src, path, name_strs, all_bits, mask);
+        }
+        Expr::Lambda { param, body } => {
+            if let Param::Pattern { formals, .. } = param {
+                for fp in ast.formal_params(formals) {
+                    if let Some(d) = fp.default {
+                        collect_mentioned_env_mask(ast, src, d, name_strs, all_bits, mask);
+                        if *mask == all_bits {
+                            return;
+                        }
+                    }
+                }
+            }
+            collect_mentioned_env_mask(ast, src, body, name_strs, all_bits, mask);
+        }
+        Expr::LetIn { bindings, body } => {
+            collect_bindings_env_mask(ast, src, bindings, name_strs, all_bits, mask);
+            collect_mentioned_env_mask(ast, src, body, name_strs, all_bits, mask);
+        }
+        Expr::AttrSet { bindings, .. } => {
+            collect_bindings_env_mask(ast, src, bindings, name_strs, all_bits, mask);
+        }
+    }
+}
+
+fn collect_bindings_env_mask(
+    ast: &Ast,
+    src: &str,
+    bindings: Range,
+    name_strs: &[String],
+    all_bits: u64,
+    mask: &mut u64,
+) {
+    for b in ast.bindings(bindings) {
+        if *mask == all_bits {
+            return;
+        }
+        match *b {
+            Binding::Attr { path, value, .. } => {
+                collect_segments_env_mask(ast, src, path, name_strs, all_bits, mask);
+                collect_mentioned_env_mask(ast, src, value, name_strs, all_bits, mask);
+            }
+            Binding::Inherit { from, attrs, .. } => match from {
+                Some(e) => {
+                    collect_mentioned_env_mask(ast, src, e, name_strs, all_bits, mask);
+                    collect_segments_env_mask(ast, src, attrs, name_strs, all_bits, mask);
+                }
+                None => {
+                    for seg in ast.attr_segments(attrs) {
+                        match *seg {
+                            AttrSegment::Ident(sp) => {
+                                let s = sp.slice(src);
+                                if let Some(idx) = name_strs.iter().position(|n| n == s) {
+                                    *mask |= 1u64 << idx;
+                                }
+                            }
+                            AttrSegment::String { parts, .. } => {
+                                let sparts = ast.string_parts(parts);
+                                if sparts.len() == 1
+                                    && let StringPart::Literal(sid) = sparts[0]
+                                {
+                                    let s = ast.str(sid);
+                                    if let Some(idx) = name_strs.iter().position(|n| n == s) {
+                                        *mask |= 1u64 << idx;
+                                    }
+                                } else {
+                                    for &p in sparts {
+                                        if let StringPart::Interp(e) = p {
+                                            collect_mentioned_env_mask(
+                                                ast, src, e, name_strs, all_bits, mask,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            AttrSegment::Dynamic { expr, .. } => {
+                                collect_mentioned_env_mask(
+                                    ast, src, expr, name_strs, all_bits, mask,
+                                );
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn collect_segments_env_mask(
+    ast: &Ast,
+    src: &str,
+    path: Range,
+    name_strs: &[String],
+    all_bits: u64,
+    mask: &mut u64,
+) {
+    for seg in ast.attr_segments(path) {
+        if *mask == all_bits {
+            return;
+        }
+        match *seg {
+            AttrSegment::Ident(_) => {}
+            AttrSegment::String { parts, .. } => {
+                for &p in ast.string_parts(parts) {
+                    if let StringPart::Interp(e) = p {
+                        collect_mentioned_env_mask(ast, src, e, name_strs, all_bits, mask);
+                    }
+                }
+            }
+            AttrSegment::Dynamic { expr, .. } => {
+                collect_mentioned_env_mask(ast, src, expr, name_strs, all_bits, mask);
+            }
         }
     }
 }

@@ -17,7 +17,7 @@ const MAGIC: &[u8; 4] = b"JIXB";
 /// L1.5 cache entries for `/nix/store/` paths are keyed strictly on store path + this
 /// codec version (not `jix` patch versions or local repo edits), so compiled `nixpkgs`
 /// bytecode remains shareable across patch releases and CI runners.
-pub const BYTECODE_CODEC_VERSION: u32 = 6;
+pub const BYTECODE_CODEC_VERSION: u32 = 7;
 const VERSION: u32 = BYTECODE_CODEC_VERSION;
 
 #[inline]
@@ -84,6 +84,11 @@ impl<'a> Encoder<'a> {
     #[inline]
     fn w_u32(&mut self, v: u32) {
         self.w_varu32(v);
+    }
+
+    #[inline]
+    fn w_i16(&mut self, v: i16) {
+        self.w_u16(v as u16);
     }
 
     #[inline]
@@ -353,7 +358,7 @@ impl<'a> Encoder<'a> {
                 self.w_u16(dst);
                 self.w_u16(set);
                 self.w_sym(key);
-                self.w_i32(on_missing);
+                self.w_i16(on_missing);
             }
             Op::TryAttrSelectDyn {
                 dst,
@@ -410,7 +415,7 @@ impl<'a> Encoder<'a> {
                 self.w_u16(dst);
                 self.w_u16(set);
                 self.w_sym(key);
-                self.w_i32(on_missing);
+                self.w_i16(on_missing);
             }
             Op::Jump { offset } => {
                 self.w_u8(42);
@@ -599,6 +604,36 @@ impl<'a> Encoder<'a> {
                 self.w_rel_chunk(chunk);
                 self.w_u16(cap0);
                 self.w_u16(cap1);
+            }
+            Op::Call2 {
+                dst,
+                callee,
+                arg1,
+                arg2,
+            } => {
+                self.w_u8(64);
+                self.w_u16(dst);
+                self.w_u16(callee);
+                self.w_u16(arg1);
+                self.w_u16(arg2);
+            }
+            Op::TailCall2 { callee, arg1, arg2 } => {
+                self.w_u8(65);
+                self.w_u16(callee);
+                self.w_u16(arg1);
+                self.w_u16(arg2);
+            }
+            Op::MakeSelectThunk { dst, set, key } => {
+                self.w_u8(66);
+                self.w_u16(dst);
+                self.w_u16(set);
+                self.w_sym(key);
+            }
+            Op::InitSelectThunk { thunk, set, key } => {
+                self.w_u8(67);
+                self.w_u16(thunk);
+                self.w_u16(set);
+                self.w_sym(key);
             }
         }
     }
@@ -859,6 +894,11 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
+    fn r_i16(&mut self) -> Option<i16> {
+        Some(self.r_u16()? as i16)
+    }
+
+    #[inline]
     fn r_i32(&mut self) -> Option<i32> {
         Some(zigzag_decode_i32(self.r_varu32()?))
     }
@@ -1053,7 +1093,7 @@ impl<'a> Decoder<'a> {
                 dst: self.r_u16()?,
                 set: self.r_u16()?,
                 key: self.r_sym()?,
-                on_missing: self.r_i32()?,
+                on_missing: self.r_i16()?,
             }),
             33 => Some(Op::TryAttrSelectDyn {
                 dst: self.r_u16()?,
@@ -1086,7 +1126,7 @@ impl<'a> Decoder<'a> {
                 dst: self.r_u16()?,
                 set: self.r_u16()?,
                 key: self.r_sym()?,
-                on_missing: self.r_i32()?,
+                on_missing: self.r_i16()?,
             }),
             42 => Some(Op::Jump {
                 offset: self.r_i32()?,
@@ -1191,6 +1231,27 @@ impl<'a> Decoder<'a> {
                 chunk: self.r_chunk()?,
                 cap0: self.r_u16()?,
                 cap1: self.r_u16()?,
+            }),
+            64 => Some(Op::Call2 {
+                dst: self.r_u16()?,
+                callee: self.r_u16()?,
+                arg1: self.r_u16()?,
+                arg2: self.r_u16()?,
+            }),
+            65 => Some(Op::TailCall2 {
+                callee: self.r_u16()?,
+                arg1: self.r_u16()?,
+                arg2: self.r_u16()?,
+            }),
+            66 => Some(Op::MakeSelectThunk {
+                dst: self.r_u16()?,
+                set: self.r_u16()?,
+                key: self.r_sym()?,
+            }),
+            67 => Some(Op::InitSelectThunk {
+                thunk: self.r_u16()?,
+                set: self.r_u16()?,
+                key: self.r_sym()?,
             }),
             _ => None,
         }
@@ -1543,6 +1604,7 @@ pub fn decode_program_into(
         chunks,
         code_ranges,
         root_chunk: base_chunk_id + root_rel,
+        deferred: Vec::new(),
     })
 }
 

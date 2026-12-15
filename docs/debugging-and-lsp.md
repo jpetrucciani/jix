@@ -13,11 +13,17 @@ Answers _"Why did this flake bump or edit trigger a rebuild?"_ before building a
 # Auto-compare working tree against HEAD (or HEAD~1 if clean)
 jix why-rebuild .#myPkg
 
+# Interactive split-pane TUI explorer (`j/k` navigate, `J/K` scroll detail, `/` search, `s` sort, `e` open in $EDITOR)
+jix why-rebuild --tui .#myPkg
+
 # Compare against a specific branch/commit or realized symlink
 jix why-rebuild --base origin/main .#nixosConfigurations.voyager
 jix why-rebuild ./result .#myPkg
 
-# Machine-readable JSON for CI PR comments (skip cache probes with --no-cache-check)
+# GitHub/GitLab PR-comment Markdown with collapsible <details> root-cause diffs
+jix why-rebuild --base origin/main --markdown .#default
+
+# Machine-readable JSON for CI tooling (skip cache probes with --no-cache-check)
 jix why-rebuild --base origin/main --json .#default
 ```
 
@@ -102,16 +108,24 @@ jix lint .
 jix lint --deny-warnings --json flake.nix default.nix
 ```
 
-Built-in rules:
+Built-in rules (shared with `jix lsp`):
 
-| Rule                     | What it catches                                                        |
-| ------------------------ | ---------------------------------------------------------------------- |
-| `unused-let-binding`     | Unused `let` bindings                                                  |
-| `unused-lambda-param`    | Unused function parameters (prefix with `_` to silence)                |
-| `redundant-rec`          | `rec { ... }` attrsets that don't reference their own attributes       |
-| `unpinned-fetcher`       | Unpinned `fetchTarball` / `fetchGit` / `fetchurl` calls without a hash |
-| `perf-store-path-interp` | Accidental `${pkgs.path}` or `${./.}` full-directory NAR copies        |
-| `empty-let`              | Empty `let in expr` blocks                                             |
+| Rule                     | Severity | What it catches                                                                |
+| ------------------------ | -------- | ------------------------------------------------------------------------------ |
+| `unused-let-binding`     | warning  | Unused `let` bindings, including transitively dead binding chains              |
+| `unused-lambda-param`    | warning  | Unused single-arg or `{ ... }:` function parameters (prefix `_` to silence)    |
+| `unused-at-param`        | warning  | Unused `args@{ ... }:` pattern bindings                                        |
+| `unused-flake-input`     | warning  | `flake.nix` inputs declared in `inputs` but never referenced in `outputs`      |
+| `unreachable-branch`     | warning  | Dead `if true`, `if false`, and `lib.mkIf false { ... }` branches              |
+| `redundant-rec`          | warning  | `rec { ... }` attrsets that don't reference their own attributes               |
+| `unpinned-fetcher`       | warning  | Unpinned `fetchTarball` / `fetchGit` / `fetchurl` calls without a hash         |
+| `placeholder-hash`       | warning  | Placeholder hashes (`lib.fakeHash`, `""`, `sha256-AAAA...`) in FOD attributes  |
+| `nested-with`            | warning  | Nested `with a; with b; ...` blocks where attribute lookup can be ambiguous    |
+| `impure-search-path`     | warning  | Impure `<nixpkgs>` search paths used inside a flake repository                 |
+| `legacy-let`             | warning  | Deprecated `let { body = ...; }` syntax                                        |
+| `perf-store-path-interp` | warning  | Accidental `${pkgs.path}` or `${./.}` full-directory NAR copies                |
+| `empty-let`              | warning  | Empty `let in expr` blocks                                                     |
+| `shadowed-variable`      | hint     | Lexical shadowing of outer `let`/parameter bindings (advisory; won't fail CI)  |
 
 ## Dependency-Aware Watch Mode (`jix watch`)
 
@@ -127,11 +141,12 @@ jix watch check . --no-build -j 4
 
 `jix lsp` (also installed as a `jix-lsp` symlink in Nix packages) is a JSON-RPC 2.0 Nix Language Server over stdio powered by `jix-syntax`, `jix-ir`, and warm `jixd` (auto-started in the background with a 30-minute idle timeout when an editor launches `jix lsp`; set `JIX_LSP_NO_DAEMON=1` to disable):
 
-- **Diagnostics & quick-fixes:** Real-time parse, multi-error `undefined-variable` (with fuzzy "did you mean" fixes), static operator/condition `type-mismatch`, `missing-flake-input`, `duplicate-attr`, `missing-path`, `jix lint` + statix/deadnix-style hints (`unused-ellipsis-param`, `manual-inherit`, `bool-comparison`, `redundant-if-bool`) with faded `Unnecessary` tags, live batched NixOS/`nix-darwin`/Home Manager option validation (`unknown-option`, `option-type-mismatch`, `deprecated-option` with strikethrough), missing/unexpected/misspelled call-site argument diagnostics, and one-click `codeAction` quick-fixes including **`Fix with jix fix-hash`** (`jix.fixHash`).
+- **Diagnostics, dimming & quick-fixes:** Real-time parse, multi-error `undefined-variable` (with fuzzy "did you mean" fixes), static operator/condition `type-mismatch`, `missing-flake-input`, `duplicate-attr` (with clickable `relatedInformation` jump to first definition), `missing-path`, `jix lint` (including transitive dead `let` chains) + statix/deadnix-style hints (`unused-lambda-param`, `unused-ellipsis-param`, `unused-at-param`, `unused-flake-input`, `unreachable-branch`, `manual-inherit`, `bool-comparison`, `redundant-if-bool`, `shadowed-variable`) with dimmed `Unnecessary` tags, Nix safety warnings (`nested-with`, `impure-search-path` inside flakes, deprecated `legacy-let` with strikethrough, `placeholder-hash` on `lib.fakeHash`/`""`), live batched NixOS/`nix-darwin`/Home Manager option validation (`unknown-option`, `option-type-mismatch`, `deprecated-option` with strikethrough), live batched nixpkgs `meta.broken` / `meta.insecure` / `meta.unfree` warnings, missing/unexpected/misspelled call-site argument diagnostics, and one-click `codeAction` quick-fixes including **`Fix with jix fix-hash`** (`jix.fixHash`).
+- **Clickable Code Lenses & inline color swatches:** `textDocument/codeLens` renders clickable **`⚡ Auto-update <attr> with jix fix-hash`** links right above placeholder hashes and **`▶ Eval` / `🔨 Build`** lenses on `flake.nix` outputs (`jix.evalTarget` / `jix.buildTarget` with `$/progress` reporting); `textDocument/documentColor` & `colorPresentation` render interactive color picker swatches for hex (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) and `rgb(...)`/`rgba(...)` strings across themes and `'' ... ''` config blocks.
 - **Semantic tokens (`semanticTokens/full`):** Full semantic highlighting that preserves sub-language syntax injections (e.g., bash, YAML, Python) inside indented `'' ... ''` strings while highlighting `${ ... }` Nix interpolations.
 - **NixOS, `nix-darwin` & Home Manager options:** Autocomplete (including `bool`, `enum`, and `nullOr` option values), hover documentation, declaration go-to-definition, and live option validation across `nixosConfigurations`, `darwinConfigurations`, and `homeConfigurations`.
 - **Rich static + live hover, `with pkgs;` & `jpetrucciani/hex` support:** Static hover & completions work offline for local nested attrsets (`cfg.`, `cfg.server.`), cross-file `import ./lib.nix` exports, `with` scopes, relative `./` / `../` paths, `#` and RFC 145 `/** ... */` docblocks, inferred types, RHS snippets, and parameter defaults. With `jixd`, evaluates live hover previews (15 s TTL cache without negative-caching warmup timeouts), enriches `nixpkgs.lib.*` / `with pkgs;` hovers with upstream RFC 145 docblocks, resolves `{ hex, ... }:` spells via flake inputs or `.jix-lsp.toml`, chases local `let` aliases, completes call-site `{ ... }` args via `builtins.functionArgs`, jumps to definitions via `unsafeGetAttrPos`, and renders **live Kubernetes YAML hover previews** on `hex` `.build { ... }` / `toYAMLDoc` calls.
-- **IDE navigation, refactoring & protocol polish:** Lexically scoped local, `with`, nested attrset, cross-file `import ./lib.nix`, and `flake.nix` ↔ `flake.lock` go-to-definition; workspace-wide cross-file `references` and `rename` (with safe `inherit` expansion); `documentHighlight`; `signatureHelp`; hierarchical `documentSymbol` outline & breadcrumbs; `foldingRange`; `selectionRange`; clickable `documentLink`s; `inlayHint` (including `flake.nix` lock-revision hints); incremental sync (`change: 2`); async `$/cancelRequest` + debounced background diagnostics; `$/progress` warmup reporting; dynamic `didChangeWatchedFiles` registration; `initializationOptions` / `didChangeConfiguration` settings; and document formatting.
+- **IDE navigation, refactoring & protocol polish:** Lexically scoped local, `with`, nested attrset, cross-file `import ./lib.nix`, and `flake.nix` ↔ `flake.lock` go-to-definition; workspace-wide cross-file `references` and `rename` (with safe `inherit` expansion); `documentHighlight`; `signatureHelp`; hierarchical `documentSymbol` outline & breadcrumbs; `foldingRange`; `selectionRange`; clickable `documentLink`s; `inlayHint` + lazy `inlayHint/resolve` tooltips (`let` types, `flake.nix` lock-revision/date/`narHash` details, and nested-`with` origin hints); incremental sync (`change: 2`); async `$/cancelRequest` + debounced background diagnostics; `$/progress` warmup & command reporting; dynamic `didChangeWatchedFiles` registration; `initializationOptions` / `didChangeConfiguration` settings (`flake`, `host`, `homeUser`, `formatter`, `inlayHints`, `codeLens`, `colorSwatches`, `lint`, `autoStartDaemon`, `bindings`); and document formatting.
 
 ### Editor setup
 

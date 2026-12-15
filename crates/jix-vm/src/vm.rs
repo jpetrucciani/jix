@@ -3,19 +3,21 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use jix_arena::{ArenaSlice, FxHashMap, FxHashSet, Interner, StringId};
 use jix_cache::{EvalCache, L15Reader, TracedVfs};
 use jix_ir::{
-    AttrKeyStep, CaptureSource, Chunk, ChunkId, CompilerScratch, Constant, DynAttrEntry,
-    FlatCompiledChunks, FormalDefault, Op, compile_flat_into, decode_program_into, default_globals,
-    encode_flat_program,
+    AttrKeyStep, CaptureSource, Chunk, ChunkId, CompilerScratch, Constant, DeferredChunkDesc,
+    DynAttrEntry, FlatCompiledChunks, FormalDefault, Op, compile_deferred_expr_into,
+    compile_flat_into_opts, decode_program_into, default_globals, encode_flat_program,
 };
-use jix_syntax::{Span, parse};
+use jix_syntax::{Ast, Span, parse};
 use jix_value::{
     AttrEntry, AttrSetId, ClosureId, ContextElement, ListId, ThunkClaim, ThunkId, Value, ValueHeap,
     ValueTag,
 };
+use rayon::prelude::*;
 
 use crate::builtins::{BuiltinId, DERIVATION_NIX, FETCHURL_NIX};
 use crate::config::JixConfig;
@@ -65,6 +67,116 @@ pub(crate) enum FrameUpvalues {
     None,
     Closure(ClosureId),
     Thunk(ThunkId),
+    /// Stack-fused upvalues stored at `vm.fused_upvalues[start..]` for a zero-alloc
+    /// curried 2-arg call `((outer arg1) arg2)` whose `with_stack` comes from `outer_cid`.
+    Fused(usize, ClosureId),
+}
+
+/// Precomputed fusion descriptor for a curried 2-arg outer lambda (`a: b: body`) whose
+/// entire body allocates an inner closure and returns it, allowing `call_value2` /
+/// `Op::Call2` / `Op::TailCall2` to skip the outer frame AND intermediate `Closure` alloc!
+#[derive(Clone, Debug)]
+struct Curried2Plan {
+    inner_chunk: ChunkId,
+    /// Capture sources for `inner_chunk`: bit 15 (`0x8000`) = outer closure upvalue `src & 0x7FFF`,
+    /// otherwise `0` = outer param `arg1`.
+    sources: Box<[u16]>,
+}
+
+fn detect_curried2_plan(ch: &Chunk, code: &[Op]) -> Option<Curried2Plan> {
+    if !matches!(ch.param, Some(jix_ir::ParamSpec::Simple(_))) {
+        return None;
+    }
+    match code {
+        [
+            Op::MakeClosure12 {
+                dst,
+                chunk: inner,
+                cap0,
+                cap1,
+            },
+            Op::Return { src },
+        ] if dst == src => {
+            let valid = |c: u16| (c & 0x8000) != 0 || c == 0;
+            if !valid(*cap0) {
+                return None;
+            }
+            if *cap1 == 0xFFFF {
+                Some(Curried2Plan {
+                    inner_chunk: *inner,
+                    sources: Box::new([*cap0]),
+                })
+            } else if valid(*cap1) {
+                Some(Curried2Plan {
+                    inner_chunk: *inner,
+                    sources: Box::new([*cap0, *cap1]),
+                })
+            } else {
+                None
+            }
+        }
+        [
+            Op::MakeClosure {
+                dst,
+                chunk: inner,
+                upvalues_start,
+                upvalues_len,
+            },
+            Op::Return { src },
+        ] if dst == src => {
+            if *upvalues_len == 0 {
+                Some(Curried2Plan {
+                    inner_chunk: *inner,
+                    sources: Box::new([]),
+                })
+            } else if *upvalues_len == 1 && *upvalues_start == 0 {
+                Some(Curried2Plan {
+                    inner_chunk: *inner,
+                    sources: Box::new([0]),
+                })
+            } else {
+                None
+            }
+        }
+        [
+            Op::Move { dst: u, src: 0 },
+            Op::MakeClosure {
+                dst,
+                chunk: inner,
+                upvalues_start,
+                upvalues_len: 1,
+            },
+            Op::Return { src },
+        ] if dst == src && u == upvalues_start => Some(Curried2Plan {
+            inner_chunk: *inner,
+            sources: Box::new([0]),
+        }),
+        [
+            Op::MakeClosureCaptures {
+                dst,
+                chunk: inner,
+                plan_const,
+            },
+            Op::Return { src },
+        ] if dst == src => {
+            let Constant::CapturePlan(plan) = ch.constants.get(*plan_const as usize)? else {
+                return None;
+            };
+            let mut sources = Vec::with_capacity(plan.len());
+            for &cap in plan {
+                match cap {
+                    CaptureSource::Local(0) => sources.push(0),
+                    CaptureSource::Upvalue(u) if u < 0x8000 => sources.push(0x8000 | u),
+                    _ => return None,
+                }
+            }
+            Some(Curried2Plan {
+                inner_chunk: *inner,
+                sources: sources.into_boxed_slice(),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Compact 8-byte bit-packed provenance of an `AttrSet` for `builtins.unsafeGetAttrPos`.
@@ -177,6 +289,7 @@ pub(crate) struct WellKnownSyms {
     pub dir_symlink: StringId,
     pub dir_unknown: StringId,
     pub ignore_nulls: StringId,
+    pub dunder_ignore_nulls: StringId,
     pub structured_attrs: StringId,
     pub r#type: StringId,
     pub derivation: StringId,
@@ -189,6 +302,8 @@ pub(crate) struct WellKnownSyms {
     pub start_set: StringId,
     pub operator: StringId,
     pub key: StringId,
+    pub pat_nix_ident: StringId,
+    pub pat_angle_placeholder: StringId,
 }
 
 impl WellKnownSyms {
@@ -216,6 +331,7 @@ impl WellKnownSyms {
             dir_symlink: interner.intern("symlink"),
             dir_unknown: interner.intern("unknown"),
             ignore_nulls: interner.intern("ignoreNulls"),
+            dunder_ignore_nulls: interner.intern("__ignoreNulls"),
             structured_attrs: interner.intern("__structuredAttrs"),
             r#type: interner.intern("type"),
             derivation: interner.intern("derivation"),
@@ -228,6 +344,8 @@ impl WellKnownSyms {
             start_set: interner.intern("startSet"),
             operator: interner.intern("operator"),
             key: interner.intern("key"),
+            pat_nix_ident: interner.intern("[a-zA-Z_][a-zA-Z0-9_'-]*"),
+            pat_angle_placeholder: interner.intern("<(.*)>"),
         }
     }
 
@@ -293,6 +411,16 @@ pub struct Vm {
     chunk_code_range: Vec<(u32, u32)>,
     /// Compact per-chunk `(num_regs, source_id)` table for cache-hot frame setup & tail calls.
     chunk_regs_source: Vec<(u16, SourceId)>,
+    /// Per-chunk precomputed curried-2 fusion plan (`a: b: body`) for zero-closure `call_value2`.
+    chunk_curried2: Vec<Option<Curried2Plan>>,
+    /// Reusable stack of fused upvalues backing `FrameUpvalues::Fused(start, outer_cid)`.
+    fused_upvalues: Vec<Value>,
+    /// Deferred lazily-compiled chunks inside giant static attrsets (`all-packages.nix`,
+    /// `hackage-packages.nix`, `python-packages.nix`), compiled on first `Vm::force()`.
+    deferred_chunks: FxHashMap<ChunkId, DeferredChunkDesc>,
+    /// Speculatively pre-read & pre-parsed immutable `/nix/store/` `.nix` files populated
+    /// in parallel across `rayon` workers when large module path lists are constructed.
+    preparsed_files: FxHashMap<PathBuf, (String, Arc<Ast>)>,
     /// Pre-allocated singleton empty list `[]` and empty attrset `{}` for zero-alloc fast paths.
     empty_list: Value,
     empty_attrset: Value,
@@ -324,9 +452,10 @@ pub struct Vm {
     base_nix_path: Vec<(String, PathBuf)>,
     pub(crate) base_dir: PathBuf,
     pub(crate) thread_id: u64,
-    /// Cached chunks for synthetic helper thunks (e.g. lazy `map` / `mapAttrs` call thunks).
+    /// Cached chunks for synthetic helper thunks (e.g. lazy `map` / `mapAttrs` / `inherit (src)` thunks).
     pub(crate) call1_thunk_chunk: ChunkId,
     pub(crate) call2_thunk_chunk: ChunkId,
+    pub(crate) select_attr_thunk_chunk: ChunkId,
     /// Cache of imported file evaluations by canonical path (when no extra scopedImport vars).
     import_cache: FxHashMap<PathBuf, Value>,
     /// Zero-syscall cache of imported file evaluations by raw input path (checked BEFORE `canonicalize()`).
@@ -351,6 +480,9 @@ pub struct Vm {
     pub(crate) list_to_attrs_origins: Vec<Box<[(StringId, AttrSetId)]>>,
     /// Compiled regex cache keyed by `(pattern_sid, anchored)` for `builtins.match` / `builtins.split`.
     pub(crate) regex_cache: FxHashMap<(StringId, bool), std::sync::Arc<regex::Regex>>,
+    /// Memoized `builtins.functionArgs` attrsets keyed by `ChunkId` (eliminates `param.clone()`,
+    /// `Vec<AttrEntry>`, sorting, and heap allocation across thousands of `callPackageWith` calls).
+    pub(crate) function_args_cache: FxHashMap<ChunkId, AttrSetId>,
     /// Cached sorted `StringId` lists for repeated `builtins.removeAttrs` calls (e.g. `make-derivation`).
     pub(crate) remove_attrs_list_cache: FxHashMap<ListId, Box<[StringId]>>,
     /// Reusable scratch `String` for `Op::ConcatStrings` and `ConcatStringsSep` (taken/restored for reentrancy).
@@ -366,6 +498,13 @@ pub struct Vm {
     pub allow_impure: bool,
     /// Local flake source directories allowed during pure evaluation.
     pub allowed_pure_roots: Vec<PathBuf>,
+    /// When `true` (default), `derivationStrict` retains full `.drv` ATerms in `pending_drvs`
+    /// for `jix build` / `why-rebuild` / IFD. Pure read-only evaluators (`jix eval`, `flake check
+    /// --no-build`) set this to `false` to skip ~100–150 MB of ATerm allocations and hash straight
+    /// into a reusable scratch buffer.
+    pub record_drvs: bool,
+    /// Reusable ATerm tail buffer used when `record_drvs == false` (zero per-drv `String` allocs).
+    pub(crate) aterm_tail_scratch: String,
     /// Recorded `.drv` ATerms evaluated in this VM session (for `jix build` via `nix-daemon`).
     pub pending_drvs: FxHashMap<String, PendingDrv>,
     /// Content-addressed immutable `drv_path -> modulo_hash` cache preserved across `jixd`
@@ -444,6 +583,10 @@ impl Vm {
             span_pool: Vec::new(),
             chunk_code_range: Vec::new(),
             chunk_regs_source: Vec::new(),
+            chunk_curried2: Vec::new(),
+            fused_upvalues: Vec::with_capacity(64),
+            deferred_chunks: FxHashMap::default(),
+            preparsed_files: FxHashMap::default(),
             empty_list,
             empty_attrset,
             profile: VmProfile::default(),
@@ -467,6 +610,7 @@ impl Vm {
             thread_id: 1,
             call1_thunk_chunk: 0,
             call2_thunk_chunk: 0,
+            select_attr_thunk_chunk: 0,
             import_cache: FxHashMap::default(),
             raw_import_cache: FxHashMap::default(),
             canon_path_cache: FxHashMap::default(),
@@ -479,6 +623,7 @@ impl Vm {
             attrset_origins: Vec::new(),
             list_to_attrs_origins: Vec::new(),
             regex_cache: FxHashMap::default(),
+            function_args_cache: FxHashMap::default(),
             remove_attrs_list_cache: FxHashMap::default(),
             str_scratch: String::with_capacity(256),
             scratch_val_pool: Vec::with_capacity(8),
@@ -486,6 +631,8 @@ impl Vm {
             pure_eval: false,
             allow_impure: false,
             allowed_pure_roots: Vec::new(),
+            record_drvs: true,
+            aterm_tail_scratch: String::new(),
             pending_drvs: FxHashMap::default(),
             drv_modulo_cache: FxHashMap::default(),
             pending_text_files: FxHashMap::default(),
@@ -684,6 +831,7 @@ impl Vm {
         self.config = self.base_config.clone();
         self.nix_path = self.base_nix_path.clone();
         self.reg_stack.clear();
+        self.fused_upvalues.clear();
         self.with_stack.clear();
         self.with_base = 0;
         self.with_slice_cache = None;
@@ -717,6 +865,7 @@ impl Vm {
     /// thunks warm across parallel worker tasks in `jix flake check` / `jix eval-jobs`).
     pub fn clear_exec_stacks(&mut self) {
         self.reg_stack.clear();
+        self.fused_upvalues.clear();
         self.with_stack.clear();
         self.with_base = 0;
         self.with_slice_cache = None;
@@ -836,6 +985,17 @@ impl Vm {
                     ));
                 }
                 let dp = self.interner.resolve(drv_path);
+                if !self.record_drvs
+                    && !self.pending_drvs.contains_key(dp)
+                    && !Path::new(dp).exists()
+                {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::NeedsDrvRecording,
+                        format!("IFD realization of '{dp}' requires derivation recording"),
+                        source_id,
+                        span,
+                    ));
+                }
                 let out_name = self.interner.resolve(output);
                 let expected = self
                     .pending_drvs
@@ -1241,6 +1401,7 @@ impl Vm {
         let c1_end = self.code_pool.len() as u32;
         self.chunk_code_range.push((c1_start, c1_end));
         self.chunk_regs_source.push((c1.num_regs, c1.source_id));
+        self.chunk_curried2.push(None);
         c1.code = Vec::new();
         c1.spans = Vec::new();
         self.chunks.push(c1);
@@ -1281,6 +1442,7 @@ impl Vm {
         let c2_end = self.code_pool.len() as u32;
         self.chunk_code_range.push((c2_start, c2_end));
         self.chunk_regs_source.push((c2.num_regs, c2.source_id));
+        self.chunk_curried2.push(None);
         c2.code = Vec::new();
         c2.spans = Vec::new();
         self.chunks.push(c2);
@@ -1289,6 +1451,20 @@ impl Vm {
         #[cfg(feature = "jit")]
         self.call_counts.push(0);
         self.call2_thunk_chunk = id2;
+
+        // select_attr_thunk_chunk: sentinel chunk for native inline `set.<key>` thunks (`inherit (src) ...`).
+        let id3 = self.chunks.len() as ChunkId;
+        let c3 = Chunk::new(id3, synthetic_src, span);
+        let c3_pos = self.code_pool.len() as u32;
+        self.chunk_code_range.push((c3_pos, c3_pos));
+        self.chunk_regs_source.push((0, c3.source_id));
+        self.chunk_curried2.push(None);
+        self.chunks.push(c3);
+        self.chunk_ic_base.push(self.ic_table.len());
+        self.chunk_const_base.push(self.key_slice_cache.len());
+        #[cfg(feature = "jit")]
+        self.call_counts.push(0);
+        self.select_attr_thunk_chunk = id3;
     }
 
     fn init_globals(&mut self) {
@@ -1651,20 +1827,39 @@ impl Vm {
                 self.compile_source(source_id, &[], Some(canon_str))?
             }
         } else {
-            let t_io = std::time::Instant::now();
-            let text = self.vfs_read_to_string(&canon).map_err(|e| {
-                EvalError::runtime(
-                    RuntimeErrorKind::IoError,
-                    format!("cannot import '{}': {e}", canon.display()),
-                    caller_source_id,
-                    span,
-                )
-            })?;
-            self.profile.io_ns += t_io.elapsed().as_nanos() as u64;
-            self.profile.files_loaded += 1;
-            let source_id = self
-                .sources
-                .add(canon_str.clone(), Some(canon.clone()), text);
+            let preparsed = if is_immutable_store {
+                self.preparsed_files
+                    .remove(path)
+                    .or_else(|| self.preparsed_files.remove(&canon))
+            } else {
+                None
+            };
+            let (source_id, preparsed_ast) = if let Some((text, ast)) = preparsed {
+                if let Some(ref mut vfs) = self.vfs_trace {
+                    vfs.record_immutable_store_file(&canon);
+                }
+                self.profile.files_loaded += 1;
+                let sid = self
+                    .sources
+                    .add(canon_str.clone(), Some(canon.clone()), text);
+                (sid, Some(ast))
+            } else {
+                let t_io = std::time::Instant::now();
+                let text = self.vfs_read_to_string(&canon).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!("cannot import '{}': {e}", canon.display()),
+                        caller_source_id,
+                        span,
+                    )
+                })?;
+                self.profile.io_ns += t_io.elapsed().as_nanos() as u64;
+                self.profile.files_loaded += 1;
+                let sid = self
+                    .sources
+                    .add(canon_str.clone(), Some(canon.clone()), text);
+                (sid, None)
+            };
             let extra_names: Vec<StringId> = extra_scope.iter().map(|&(k, _)| k).collect();
             let cache_key = if is_immutable_store && self.l15_reader.is_some() {
                 Some(canon_str)
@@ -1672,7 +1867,10 @@ impl Vm {
                 None
             };
             let base_chunk_before = self.chunks.len();
-            let cid = self.compile_source(source_id, &extra_names, cache_key)?;
+            let cid = match preparsed_ast {
+                Some(ast) => self.compile_parsed_source(source_id, ast, &extra_names, cache_key)?,
+                None => self.compile_source(source_id, &extra_names, cache_key)?,
+            };
             if !extra_scope.is_empty() {
                 let mut scope_map = FxHashMap::default();
                 for &(k, v) in extra_scope {
@@ -1705,14 +1903,30 @@ impl Vm {
         extra_globals: &[StringId],
         l15_cache_key: Option<String>,
     ) -> Result<ChunkId, EvalError> {
-        let base_chunk_id = self.chunks.len() as ChunkId;
-        let (flat, parse_ns, comp_ns) = {
+        let (ast, parse_ns) = {
             let text = &self.sources.get(source_id).unwrap().text;
             let t_parse = std::time::Instant::now();
             let ast = parse(text).map_err(|err| EvalError::Parse { err, source_id })?;
             let parse_ns = t_parse.elapsed().as_nanos() as u64;
+            (Arc::new(ast), parse_ns)
+        };
+        self.profile.parse_ns += parse_ns;
+        self.compile_parsed_source(source_id, ast, extra_globals, l15_cache_key)
+    }
+
+    fn compile_parsed_source(
+        &mut self,
+        source_id: SourceId,
+        ast: Arc<Ast>,
+        extra_globals: &[StringId],
+        l15_cache_key: Option<String>,
+    ) -> Result<ChunkId, EvalError> {
+        let base_chunk_id = self.chunks.len() as ChunkId;
+        let allow_lazy = extra_globals.is_empty();
+        let (flat, comp_ns) = {
+            let text = &self.sources.get(source_id).unwrap().text;
             let t_comp = std::time::Instant::now();
-            let flat = compile_flat_into(
+            let flat = compile_flat_into_opts(
                 &ast,
                 text,
                 &self.interner,
@@ -1720,18 +1934,23 @@ impl Vm {
                 base_chunk_id,
                 &self.base_globals,
                 extra_globals,
+                allow_lazy,
                 &mut self.compiler_scratch,
                 &mut self.code_pool,
                 &mut self.span_pool,
             )
             .map_err(|err| EvalError::Compile { err, source_id })?;
             let comp_ns = t_comp.elapsed().as_nanos() as u64;
-            (flat, parse_ns, comp_ns)
+            (flat, comp_ns)
         };
-        self.profile.parse_ns += parse_ns;
         self.profile.compile_ns += comp_ns;
 
-        if let Some(key) = l15_cache_key {
+        if !flat.deferred.is_empty() {
+            // Retain `Arc<Ast>` so deferred attrset thunks can compile on demand on first force.
+            // Skip L1.5 serialization for lazy files — on-demand compilation only touches forced
+            // attributes (~0.1 ms) and avoids writing thousands of unused chunks into `eval.redb`.
+            self.sources.set_ast(source_id, ast);
+        } else if let Some(key) = l15_cache_key {
             let blob = encode_flat_program(
                 &flat,
                 &self.code_pool,
@@ -1745,24 +1964,76 @@ impl Vm {
         Ok(self.load_flat_chunks(flat))
     }
 
-    fn load_flat_chunks(&mut self, flat: FlatCompiledChunks) -> ChunkId {
-        let num_chunks = flat.chunks.len();
-        self.chunks.reserve(num_chunks);
-        self.chunk_code_range.reserve(num_chunks);
-        self.chunk_regs_source.reserve(num_chunks);
-        self.chunk_ic_base.reserve(num_chunks);
-        self.chunk_const_base.reserve(num_chunks);
-        let mut total_ic = 0usize;
-        let mut total_consts = 0usize;
-        for c in &flat.chunks {
-            total_ic += c.num_ic_slots as usize;
-            total_consts += c.constants.len();
+    fn compile_deferred_chunk(&mut self, chunk_id: ChunkId) -> Result<(), EvalError> {
+        let Some(desc) = self.deferred_chunks.remove(&chunk_id) else {
+            return Ok(());
+        };
+        let (ast, text) = {
+            let sf = self
+                .sources
+                .get(desc.source_id)
+                .expect("deferred chunk source must exist");
+            (
+                Arc::clone(
+                    sf.ast
+                        .as_ref()
+                        .expect("deferred chunk source must retain Arc<Ast>"),
+                ),
+                Arc::clone(&sf.text),
+            )
+        };
+        let next_chunk_id = self.chunks.len() as ChunkId;
+        let t_comp = std::time::Instant::now();
+        let flat = compile_deferred_expr_into(
+            &ast,
+            &text,
+            &self.interner,
+            &desc,
+            next_chunk_id,
+            &self.base_globals,
+            &mut self.compiler_scratch,
+            &mut self.code_pool,
+            &mut self.span_pool,
+        )
+        .map_err(|err| EvalError::Compile {
+            err,
+            source_id: desc.source_id,
+        })?;
+        self.profile.compile_ns += t_comp.elapsed().as_nanos() as u64;
+
+        let mut chunks_iter = flat.chunks.into_iter();
+        let mut ranges_iter = flat.code_ranges.into_iter();
+        if let (Some(root_ch), Some(root_range)) = (chunks_iter.next(), ranges_iter.next()) {
+            let idx = chunk_id as usize;
+            let plan = detect_curried2_plan(
+                &root_ch,
+                &self.code_pool[root_range.0 as usize..root_range.1 as usize],
+            );
+            self.chunk_code_range[idx] = root_range;
+            self.chunk_regs_source[idx] = (root_ch.num_regs, root_ch.source_id);
+            self.chunk_curried2[idx] = plan;
+
+            let ic_len = root_ch.num_ic_slots as usize;
+            let ic_base = self.ic_table.len();
+            self.chunk_ic_base[idx] = ic_base;
+            self.ic_table.resize(ic_base + ic_len, (0, 0));
+
+            let const_len = root_ch.constants.len();
+            let const_base = self.key_slice_cache.len();
+            self.chunk_const_base[idx] = const_base;
+            self.key_slice_cache
+                .resize(const_base + const_len, KeySliceEntry::Uninit);
+
+            self.chunks[idx] = root_ch;
         }
-        self.ic_table.reserve(total_ic);
-        self.key_slice_cache.reserve(total_consts);
-        for (ch, range) in flat.chunks.into_iter().zip(flat.code_ranges) {
+
+        // Append any nested sub-chunks compiled inside this attribute's expression.
+        for (ch, range) in chunks_iter.zip(ranges_iter) {
+            let plan =
+                detect_curried2_plan(&ch, &self.code_pool[range.0 as usize..range.1 as usize]);
             self.chunk_code_range.push(range);
             self.chunk_regs_source.push((ch.num_regs, ch.source_id));
+            self.chunk_curried2.push(plan);
 
             let ic_len = ch.num_ic_slots as usize;
             let ic_base = self.ic_table.len();
@@ -1778,6 +2049,53 @@ impl Vm {
             #[cfg(feature = "jit")]
             self.call_counts.push(0);
             self.chunks.push(ch);
+        }
+        for sub_desc in flat.deferred {
+            self.deferred_chunks.insert(sub_desc.chunk_id, sub_desc);
+        }
+        Ok(())
+    }
+
+    fn load_flat_chunks(&mut self, flat: FlatCompiledChunks) -> ChunkId {
+        let num_chunks = flat.chunks.len();
+        self.chunks.reserve(num_chunks);
+        self.chunk_code_range.reserve(num_chunks);
+        self.chunk_regs_source.reserve(num_chunks);
+        self.chunk_curried2.reserve(num_chunks);
+        self.chunk_ic_base.reserve(num_chunks);
+        self.chunk_const_base.reserve(num_chunks);
+        let mut total_ic = 0usize;
+        let mut total_consts = 0usize;
+        for c in &flat.chunks {
+            total_ic += c.num_ic_slots as usize;
+            total_consts += c.constants.len();
+        }
+        self.ic_table.reserve(total_ic);
+        self.key_slice_cache.reserve(total_consts);
+        for (ch, range) in flat.chunks.into_iter().zip(flat.code_ranges) {
+            let plan =
+                detect_curried2_plan(&ch, &self.code_pool[range.0 as usize..range.1 as usize]);
+            self.chunk_code_range.push(range);
+            self.chunk_regs_source.push((ch.num_regs, ch.source_id));
+            self.chunk_curried2.push(plan);
+
+            let ic_len = ch.num_ic_slots as usize;
+            let ic_base = self.ic_table.len();
+            self.chunk_ic_base.push(ic_base);
+            self.ic_table.resize(ic_base + ic_len, (0, 0));
+
+            let const_len = ch.constants.len();
+            let const_base = self.key_slice_cache.len();
+            self.chunk_const_base.push(const_base);
+            self.key_slice_cache
+                .resize(const_base + const_len, KeySliceEntry::Uninit);
+
+            #[cfg(feature = "jit")]
+            self.call_counts.push(0);
+            self.chunks.push(ch);
+        }
+        for desc in flat.deferred {
+            self.deferred_chunks.insert(desc.chunk_id, desc);
         }
         flat.root_chunk
     }
@@ -1867,9 +2185,33 @@ impl Vm {
                         let uvs = self.heap.thunk_upvalues(tid);
                         (uvs[0], uvs[1], uvs[2])
                     };
-                self.call_value(func, arg1, Span::default(), 0)
-                    .and_then(|partial| self.call_value(partial, arg2, Span::default(), 0))
+                self.call_value2(func, arg1, arg2, Span::default(), 0)
+            } else if chunk_id == self.select_attr_thunk_chunk {
+                let (set_val, key_sid) = self
+                    .heap
+                    .thunk_select_attr(tid)
+                    .expect("select_attr_thunk_chunk expects INLINE_SELECT_ATTR_FLAG");
+                match self.expect_attrset(set_val, Span::default(), 0) {
+                    Ok(aid) => match self.heap.attrset_get(aid, key_sid) {
+                        Some(v) => Ok(v),
+                        None => Err(EvalError::runtime(
+                            RuntimeErrorKind::MissingAttribute,
+                            format!("attribute '{}' missing", self.interner.resolve(key_sid)),
+                            0,
+                            Span::default(),
+                        )),
+                    },
+                    Err(e) => Err(e),
+                }
             } else {
+                let (cs, ce) = self.chunk_code_range[chunk_id as usize];
+                if cs == ce
+                    && self.deferred_chunks.contains_key(&chunk_id)
+                    && let Err(e) = self.compile_deferred_chunk(chunk_id)
+                {
+                    self.heap.reset_thunk_on_error_unsync(tid);
+                    return Err(e);
+                }
                 self.run_chunk(chunk_id, FrameUpvalues::Thunk(tid), None)
             };
 
@@ -2003,6 +2345,58 @@ impl Vm {
 
     /// Speculatively evaluate unevaluated thunks in `vals` in parallel across `rayon` workers
     /// when enough thunks are present to amortize thread-pool wakeup.
+    /// Speculatively read + parse large lists of immutable `/nix/store/` `.nix` module paths
+    /// (e.g. `nixos/modules/module-list.nix`, `home-manager/modules/modules.nix`) in parallel
+    /// across CPU cores via `rayon` before `lib/modules.nix` imports them sequentially.
+    #[inline(never)]
+    fn maybe_speculative_preparse_list(&mut self, reg_start: usize, len: usize) {
+        let mut to_parse: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for &v in &self.reg_stack[reg_start..reg_start + len] {
+            let Some(pid) = v.as_path() else {
+                continue;
+            };
+            let pstr = self.heap.path(pid);
+            if !pstr.ends_with(".nix") || !pstr.starts_with("/nix/store/") {
+                continue;
+            }
+            let p = Path::new(pstr);
+            if self.raw_import_cache.contains_key(p) || self.preparsed_files.contains_key(p) {
+                continue;
+            }
+            let host = match self.resolve_store_path(p) {
+                ResolvedStorePath::Direct(dp) => dp.to_path_buf(),
+                ResolvedStorePath::VirtualMount(vp) => vp,
+                ResolvedStorePath::Pending { .. } | ResolvedStorePath::FilteredOut => continue,
+            };
+            to_parse.push((p.to_path_buf(), host));
+        }
+        if to_parse.len() < 24 {
+            return;
+        }
+        // Skip speculative parsing if L1.5 bytecode cache is already warm for this module list.
+        if let Some(ref reader) = self.l15_reader
+            && let Some((first_logical, _)) = to_parse.first()
+            && let Some(first_str) = first_logical.to_str()
+            && reader.get_bytecode(first_str).is_some()
+        {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let parsed: Vec<(PathBuf, String, Arc<Ast>)> = to_parse
+            .into_par_iter()
+            .filter_map(|(logical, host)| {
+                let text = std::fs::read_to_string(&host).ok()?;
+                let ast = parse(&text).ok()?;
+                Some((logical, text, Arc::new(ast)))
+            })
+            .collect();
+        self.profile.parse_ns += t0.elapsed().as_nanos() as u64;
+        self.preparsed_files.reserve(parsed.len());
+        for (logical, text, ast) in parsed {
+            self.preparsed_files.insert(logical, (text, ast));
+        }
+    }
+
     pub(crate) fn speculative_parallel_force_values(&self, vals: &[Value], min_thunks: usize) {
         if vals.len() < min_thunks {
             return;
@@ -2025,6 +2419,12 @@ impl Vm {
         }
     }
 
+    #[inline]
+    pub(crate) fn chunk_code(&self, chunk_id: ChunkId) -> &[Op] {
+        let (s, e) = self.chunk_code_range[chunk_id as usize];
+        &self.code_pool[s as usize..e as usize]
+    }
+
     #[cfg(feature = "jit")]
     pub(crate) fn try_get_int1_jit(
         &mut self,
@@ -2038,8 +2438,10 @@ impl Vm {
         let compiled = if let Some(cached) = self.jit.as_ref().and_then(|j| j.get(chunk_id)) {
             cached
         } else {
+            let (cs, ce) = self.chunk_code_range[chunk_id as usize];
+            let code = &self.code_pool[cs as usize..ce as usize];
             let chunk = &self.chunks[chunk_id as usize];
-            if !jix_jit::JitEngine::is_int1_candidate(chunk) {
+            if !jix_jit::JitEngine::is_int1_candidate_code(chunk, code) {
                 return None;
             }
             if !self.jit_init_attempted {
@@ -2047,7 +2449,7 @@ impl Vm {
                 self.jit = jix_jit::JitEngine::new().ok();
             }
             let jit = self.jit.as_mut()?;
-            jit.try_compile(&self.chunks[chunk_id as usize])?
+            jit.try_compile_code(&self.chunks[chunk_id as usize], code)?
         };
         if let Some(self_idx) = compiled.self_upvalue_idx {
             let upvals = self.heap.closure_upvalues(cid);
@@ -2077,9 +2479,23 @@ impl Vm {
         if let Some(cached) = self.jit.as_ref().and_then(|j| j.get_curried2(outer_id)) {
             return Some(cached);
         }
+        let (os, oe) = self.chunk_code_range[outer_id as usize];
+        let outer_code = &self.code_pool[os as usize..oe as usize];
         let outer = &self.chunks[outer_id as usize];
+        let code_pool = &self.code_pool;
+        let ranges = &self.chunk_code_range;
+        let get_code = |id: ChunkId| {
+            ranges
+                .get(id as usize)
+                .map(|&(s, e)| &code_pool[s as usize..e as usize])
+        };
         // Cheap static shape guard: NEVER initialize Cranelift for non-numeric nixpkgs combinators!
-        if !jix_jit::JitEngine::is_curried2_candidate(outer, &self.chunks) {
+        if !jix_jit::JitEngine::is_curried2_candidate_code(
+            outer,
+            outer_code,
+            &self.chunks,
+            get_code,
+        ) {
             return None;
         }
         if !self.jit_init_attempted {
@@ -2087,7 +2503,7 @@ impl Vm {
             self.jit = jix_jit::JitEngine::new().ok();
         }
         let jit = self.jit.as_mut()?;
-        jit.try_compile_curried2(outer, &self.chunks)
+        jit.try_compile_curried2_code(outer, outer_code, &self.chunks, get_code)
     }
 
     pub(crate) fn make_call_thunk(
@@ -2143,11 +2559,15 @@ impl Vm {
         let saved_with_base = self.with_base;
         let saved_with_len = self.with_stack.len();
         let saved_with_cache = self.with_slice_cache;
+        let fused_cleanup_len = match frame_upvalues {
+            FrameUpvalues::Fused(start, _) => start,
+            _ => self.fused_upvalues.len(),
+        };
         self.with_base = saved_with_len;
         self.with_slice_cache = None;
         match frame_upvalues {
             FrameUpvalues::None => {}
-            FrameUpvalues::Closure(cid) => {
+            FrameUpvalues::Closure(cid) | FrameUpvalues::Fused(_, cid) => {
                 let ws = self.heap.closure_with_stack(cid);
                 if !ws.is_empty() {
                     self.with_stack.extend_from_slice(ws);
@@ -2175,7 +2595,7 @@ impl Vm {
         } else {
             0
         };
-        let result = self.exec_loop(chunk_id, source_id, base, frame_upvalues);
+        let result = self.exec_loop(chunk_id, source_id, base, frame_upvalues, fused_cleanup_len);
         if self.debug_mode {
             self.debug_exit_frame(&result, saved_debug_len);
         }
@@ -2186,6 +2606,7 @@ impl Vm {
         self.with_stack.truncate(saved_with_len);
         self.with_base = saved_with_base;
         self.with_slice_cache = saved_with_cache;
+        self.fused_upvalues.truncate(fused_cleanup_len);
         self.reg_stack.truncate(base);
         result
     }
@@ -2211,6 +2632,7 @@ impl Vm {
         mut source_id: SourceId,
         base: usize,
         mut frame_upvalues: FrameUpvalues,
+        fused_tail_base: usize,
     ) -> Result<Value, EvalError> {
         let mut pc: usize = self.chunk_code_range[chunk_id as usize].0 as usize;
         let mut tail_calls: u32 = 0;
@@ -2289,6 +2711,7 @@ impl Vm {
                             self.heap.closure_upvalues(cid)[idx as usize]
                         }
                         FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalue(tid, idx as usize),
+                        FrameUpvalues::Fused(start, _) => self.fused_upvalues[start + idx as usize],
                         FrameUpvalues::None => unreachable!("LoadUpvalue without closure/thunk"),
                     };
                     self.reg_stack[base + dst as usize] = v;
@@ -2563,6 +2986,9 @@ impl Vm {
                         self.reg_stack[base + dst as usize] = self.empty_list;
                     } else {
                         let s = base + start as usize;
+                        if len >= 24 {
+                            self.maybe_speculative_preparse_list(s, len as usize);
+                        }
                         let lid = self.heap.alloc_list(&self.reg_stack[s..s + len as usize]);
                         self.reg_stack[base + dst as usize] = Value::list(lid);
                     }
@@ -2930,7 +3356,9 @@ impl Vm {
                             self.debug_on_tail_call(next_chunk, next_source_id, call_span);
                         }
                         let next_regs = next_regs_u16 as usize;
-                        self.reg_stack.resize(base + next_regs, Value::null());
+                        if self.reg_stack.len() < base + next_regs {
+                            self.reg_stack.resize(base + next_regs, Value::null());
+                        }
                         if next_regs > 0 {
                             self.reg_stack[base] = a;
                         }
@@ -2948,6 +3376,96 @@ impl Vm {
                         let span = self.span_pool[op_pc];
                         return self.call_value(f, a, span, source_id);
                     }
+                }
+                Op::Call2 {
+                    dst,
+                    callee,
+                    arg1,
+                    arg2,
+                } => {
+                    let f = self.reg_stack[base + callee as usize];
+                    let a1 = self.reg_stack[base + arg1 as usize];
+                    let a2 = self.reg_stack[base + arg2 as usize];
+                    let span = self.span_pool[op_pc];
+                    let res = self.call_value2(f, a1, a2, span, source_id)?;
+                    self.reg_stack[base + dst as usize] = res;
+                }
+                Op::TailCall2 { callee, arg1, arg2 } => {
+                    let fv = self.reg_stack[base + callee as usize];
+                    let f = if fv.is_thunk() { self.force(fv)? } else { fv };
+                    let a1 = self.reg_stack[base + arg1 as usize];
+                    let a2 = self.reg_stack[base + arg2 as usize];
+                    if !self.debug_mode
+                        && let Some(cid) = f.as_closure()
+                        && let outer_chunk = self.heap.closure_chunk(cid)
+                        && let Some(ref plan) = self.chunk_curried2[outer_chunk as usize]
+                    {
+                        tail_calls += 1;
+                        if tail_calls > MAX_TAIL_CALLS {
+                            let span = self.span_pool[op_pc];
+                            return Err(EvalError::runtime(
+                                RuntimeErrorKind::InfiniteRecursion,
+                                "infinite recursion encountered (max tail call depth exceeded)",
+                                source_id,
+                                span,
+                            ));
+                        }
+                        let inner_chunk = plan.inner_chunk;
+                        let outer_uvs = self.heap.closure_upvalues(cid);
+                        self.fused_upvalues.truncate(fused_tail_base);
+                        self.fused_upvalues.reserve(plan.sources.len());
+                        for &src in &plan.sources {
+                            let v = if (src & 0x8000) != 0 {
+                                outer_uvs[(src & 0x7FFF) as usize]
+                            } else {
+                                a1
+                            };
+                            self.fused_upvalues.push(v);
+                        }
+                        let (next_regs_u16, next_source_id) =
+                            self.chunk_regs_source[inner_chunk as usize];
+                        let next_regs = next_regs_u16 as usize;
+                        if self.reg_stack.len() < base + next_regs {
+                            self.reg_stack.resize(base + next_regs, Value::null());
+                        }
+                        if next_regs > 0 {
+                            self.reg_stack[base] = a2;
+                        }
+                        self.with_stack.truncate(self.with_base);
+                        self.with_slice_cache = None;
+                        let ws = self.heap.closure_with_stack(cid);
+                        if !ws.is_empty() {
+                            self.with_stack.extend_from_slice(ws);
+                        }
+                        chunk_id = inner_chunk;
+                        source_id = next_source_id;
+                        frame_upvalues = FrameUpvalues::Fused(fused_tail_base, cid);
+                        pc = self.chunk_code_range[inner_chunk as usize].0 as usize;
+                    } else {
+                        let span = self.span_pool[op_pc];
+                        return self.call_value2(f, a1, a2, span, source_id);
+                    }
+                }
+                Op::MakeSelectThunk { dst, set, key } => {
+                    let set_val = self.reg_stack[base + set as usize];
+                    let tid = self.heap.alloc_select_attr_thunk(
+                        self.select_attr_thunk_chunk,
+                        set_val,
+                        key,
+                    );
+                    self.reg_stack[base + dst as usize] = Value::thunk(tid);
+                }
+                Op::InitSelectThunk { thunk, set, key } => {
+                    let tid = self.reg_stack[base + thunk as usize]
+                        .as_thunk()
+                        .expect("InitSelectThunk expects placeholder thunk");
+                    let set_val = self.reg_stack[base + set as usize];
+                    self.heap.init_select_attr_thunk(
+                        tid,
+                        self.select_attr_thunk_chunk,
+                        set_val,
+                        key,
+                    );
                 }
                 Op::Assert { cond } => {
                     let v = self.reg_stack[base + cond as usize];
@@ -3094,6 +3612,9 @@ impl Vm {
                             self.heap.closure_upvalues(cid)[uv_idx as usize]
                         }
                         FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalue(tid, uv_idx as usize),
+                        FrameUpvalues::Fused(start, _) => {
+                            self.fused_upvalues[start + uv_idx as usize]
+                        }
                         FrameUpvalues::None => {
                             unreachable!("LoadUpvalueAttrSelect without closure/thunk")
                         }
@@ -3334,6 +3855,7 @@ impl Vm {
         let parent_uvs: &[Value] = match frame_upvalues {
             FrameUpvalues::Closure(cid) => self.heap.closure_upvalues(cid),
             FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalues(tid),
+            FrameUpvalues::Fused(start, _) => &self.fused_upvalues[start..],
             FrameUpvalues::None => &[],
         };
         let v0 = if (cap0 & 0x8000) == 0 {
@@ -3367,6 +3889,7 @@ impl Vm {
         let parent_uvs: &[Value] = match frame_upvalues {
             FrameUpvalues::Closure(cid) => self.heap.closure_upvalues(cid),
             FrameUpvalues::Thunk(ptid) => self.heap.thunk_upvalues(ptid),
+            FrameUpvalues::Fused(start, _) => &self.fused_upvalues[start..],
             FrameUpvalues::None => &[],
         };
         let v0 = if (cap0 & 0x8000) == 0 {
@@ -3399,6 +3922,7 @@ impl Vm {
         let parent_uvs: &[Value] = match frame_upvalues {
             FrameUpvalues::Closure(cid) => self.heap.closure_upvalues(cid),
             FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalues(tid),
+            FrameUpvalues::Fused(start, _) => &self.fused_upvalues[start..],
             FrameUpvalues::None => &[],
         };
         let v0 = if (cap0 & 0x8000) == 0 {
@@ -3572,6 +4096,7 @@ impl Vm {
         let parent_uvs: &[Value] = match frame_upvalues {
             FrameUpvalues::Closure(cid) => self.heap.closure_upvalues(cid),
             FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalues(tid),
+            FrameUpvalues::Fused(start, _) => &self.fused_upvalues[start..],
             FrameUpvalues::None => &[],
         };
         let len = plan.len();
@@ -3881,17 +4406,23 @@ impl Vm {
                 if !self.debug_mode
                     && let Some(arg_int) = arg.as_inline_int()
                 {
-                    const HOT_JIT_THRESHOLD: u32 = 32;
+                    const HOT_JIT_THRESHOLD: u32 = 16;
                     let cnt = &mut self.call_counts[chunk_id as usize];
                     *cnt = cnt.saturating_add(1);
                     if *cnt >= HOT_JIT_THRESHOLD {
                         let compiled = if *cnt == HOT_JIT_THRESHOLD {
-                            if !self.jit_init_attempted {
-                                self.jit_init_attempted = true;
-                                self.jit = jix_jit::JitEngine::new().ok();
-                            }
+                            let (cs, ce) = self.chunk_code_range[chunk_id as usize];
+                            let code = &self.code_pool[cs as usize..ce as usize];
                             let ch = &self.chunks[chunk_id as usize];
-                            self.jit.as_mut().and_then(|j| j.try_compile(ch))
+                            if jix_jit::JitEngine::is_jit_candidate_code(ch, code) {
+                                if !self.jit_init_attempted {
+                                    self.jit_init_attempted = true;
+                                    self.jit = jix_jit::JitEngine::new().ok();
+                                }
+                                self.jit.as_mut().and_then(|j| j.try_compile_code(ch, code))
+                            } else {
+                                None
+                            }
                         } else {
                             self.jit.as_ref().and_then(|j| j.get(chunk_id))
                         };
@@ -3978,8 +4509,7 @@ impl Vm {
                 // Nix functor protocol: `{ __functor = self: x: ...; }`
                 let aid = callee.as_attrset().unwrap();
                 if let Some(functor) = self.heap.attrset_get(aid, self.syms.functor) {
-                    let applied = self.call_value(functor, callee, span, source_id)?;
-                    self.call_value(applied, arg, span, source_id)
+                    self.call_value2(functor, callee, arg, span, source_id)
                 } else {
                     Err(EvalError::runtime(
                         RuntimeErrorKind::TypeError,
@@ -3998,6 +4528,105 @@ impl Vm {
                 source_id,
                 span,
             )),
+        }
+    }
+
+    /// Fused 2-argument curried call `((callee arg1) arg2)`.
+    ///
+    /// When `callee` is a curried 2-arg closure (`a: b: body`) or a >=2-arg builtin,
+    /// skips the outer frame and intermediate `Closure` / `PartialBuiltin` heap allocation!
+    pub(crate) fn call_value2(
+        &mut self,
+        callee: Value,
+        arg1: Value,
+        arg2: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        if self.debug_mode {
+            let partial = self.call_value(callee, arg1, span, source_id)?;
+            return self.call_value(partial, arg2, span, source_id);
+        }
+        let callee = if callee.is_thunk() {
+            self.force(callee)?
+        } else {
+            callee
+        };
+        match callee.tag() {
+            ValueTag::Closure => {
+                let cid = callee.as_closure().unwrap();
+                let outer_chunk = self.heap.closure_chunk(cid);
+                if let Some(ref plan) = self.chunk_curried2[outer_chunk as usize] {
+                    let inner_chunk = plan.inner_chunk;
+                    let fused_base = self.fused_upvalues.len();
+                    let outer_uvs = self.heap.closure_upvalues(cid);
+                    self.fused_upvalues.reserve(plan.sources.len());
+                    for &src in &plan.sources {
+                        let v = if (src & 0x8000) != 0 {
+                            outer_uvs[(src & 0x7FFF) as usize]
+                        } else {
+                            arg1
+                        };
+                        self.fused_upvalues.push(v);
+                    }
+                    // `run_chunk` always truncates `self.fused_upvalues` back to `fused_base`.
+                    return self
+                        .run_chunk(
+                            inner_chunk,
+                            FrameUpvalues::Fused(fused_base, cid),
+                            Some(arg2),
+                        )
+                        .map_err(|mut e| {
+                            e.push_trace(StackFrameInfo {
+                                description: "while calling a function".into(),
+                                source_id,
+                                span,
+                            });
+                            e
+                        });
+                }
+                let partial = self.call_value(callee, arg1, span, source_id)?;
+                self.call_value(partial, arg2, span, source_id)
+            }
+            ValueTag::Builtin => {
+                let (raw_id, partial_opt) = callee.as_builtin().unwrap();
+                let bid = builtin_from_u16_fast(raw_id).expect("valid builtin id");
+                let arity = bid.arity();
+                let mut args_buf = [Value::null(); 4];
+                let mut n = 0usize;
+                if let Some(pid) = partial_opt {
+                    let prev = self.heap.partial_builtin_args(pid);
+                    n = prev.len();
+                    args_buf[..n].copy_from_slice(prev);
+                }
+                if n + 2 == arity {
+                    args_buf[n] = arg1;
+                    args_buf[n + 1] = arg2;
+                    return self
+                        .exec_builtin(bid, &args_buf[..arity], span, source_id)
+                        .map_err(|mut e| {
+                            e.push_trace(StackFrameInfo {
+                                description: format!("while calling builtin '{}'", bid.name()),
+                                source_id,
+                                span,
+                            });
+                            e
+                        });
+                }
+                if n + 2 < arity {
+                    args_buf[n] = arg1;
+                    args_buf[n + 1] = arg2;
+                    let pid = self.heap.alloc_partial_builtin(raw_id, &args_buf[..n + 2]);
+                    return Ok(Value::partial_builtin(raw_id, pid));
+                }
+                // `n + 1 == arity`: builtin returns a function which is then called with `arg2`.
+                let partial = self.call_value(callee, arg1, span, source_id)?;
+                self.call_value(partial, arg2, span, source_id)
+            }
+            _ => {
+                let partial = self.call_value(callee, arg1, span, source_id)?;
+                self.call_value(partial, arg2, span, source_id)
+            }
         }
     }
 
@@ -6265,5 +6894,105 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_deferred_chunk_compilation_preserves_closures_and_with() {
+        // Build a >128-entry static non-rec attrset so deferred compilation activates.
+        let mut entries = String::new();
+        for i in 0..150 {
+            if i == 10 {
+                entries.push_str("  k10 = x: x + base + bonus;\n");
+            } else if i == 140 {
+                entries.push_str("  k140 = let f = a: b: a * b + base; in f 3 7;\n");
+            } else {
+                entries.push_str(&format!("  k{i} = {i} + base;\n"));
+            }
+        }
+        let expr = format!(
+            "let base = 100; in with {{ bonus = 5; }}; let big = {{\n{entries}}}; in [ (big.k10 2) big.k140 big.k0 ]"
+        );
+        let mut vm = Vm::new();
+        let val = vm.eval_str(&expr).unwrap();
+        let formatted = vm.format_value(val, true).unwrap();
+        assert_eq!(formatted, "[ 107 121 100 ]");
+        // Most of the 150 entries were never forced, so deferred chunks must remain uncompiled.
+        assert!(
+            vm.deferred_chunks.len() >= 140,
+            "expected >=140 untouched entries to stay deferred, got {}",
+            vm.deferred_chunks.len()
+        );
+    }
+
+    #[test]
+    fn tail_call2_runs_constant_space_and_frees_fused_upvalues() {
+        let mut vm = Vm::new();
+        // Force `acc` at each step (`acc >= 0`) so we test O(1) TailCall2 stack usage
+        // rather than building a 20,000-deep lazy `(0 + 1) + 1 + ...` thunk chain.
+        let expr = r#"
+            let
+              go = acc: n: if n == 0 then acc else if acc >= 0 then go (acc + 1) (n - 1) else 0;
+            in
+              go 0 20000
+        "#;
+        let val = vm.eval_str(expr).unwrap();
+        assert_eq!(vm.format_value(val, true).unwrap(), "20000");
+        assert!(
+            vm.fused_upvalues.is_empty(),
+            "fused_upvalues leaked after TailCall2: {}",
+            vm.fused_upvalues.len()
+        );
+    }
+
+    #[test]
+    fn inline_select_thunk_handles_inherit_and_missing_attr() {
+        assert_eq!(
+            eval_fmt("let s = { a = 10; b = 32; }; in let inherit (s) a b; in a + b"),
+            "42"
+        );
+        assert_eq!(
+            eval_fmt("let s = { a = 1; b = 2; }; in { inherit (s) a b; }.b"),
+            "2"
+        );
+        assert_eq!(
+            eval_fmt("let s = { a = 1; c = throw \"unused\"; }; in let inherit (s) a c; in a"),
+            "1"
+        );
+        let mut vm = Vm::new();
+        let err = vm
+            .eval_str("let s = { a = 1; }; in let inherit (s) missing; in missing")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EvalError::Runtime {
+                    kind: RuntimeErrorKind::MissingAttribute,
+                    ..
+                }
+            ),
+            "expected MissingAttribute, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn record_drvs_false_matches_drv_path_without_retaining_aterm() {
+        let expr = r#"
+            let
+              d1 = derivation { name = "dep"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo dep > $out" ]; };
+              d2 = derivation { name = "top"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ${d1} > $out" ]; };
+            in
+              [ d2.drvPath d2.outPath ]
+        "#;
+        let mut vm_rec = Vm::new();
+        let v1 = vm_rec.eval_str(expr).unwrap();
+        let s1 = vm_rec.format_value(v1, true).unwrap();
+        assert_eq!(vm_rec.pending_drvs.len(), 2);
+
+        let mut vm_norec = Vm::new();
+        vm_norec.record_drvs = false;
+        let v2 = vm_norec.eval_str(expr).unwrap();
+        let s2 = vm_norec.format_value(v2, true).unwrap();
+        assert_eq!(s1, s2);
+        assert!(vm_norec.pending_drvs.is_empty());
     }
 }

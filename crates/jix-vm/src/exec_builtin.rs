@@ -579,8 +579,7 @@ impl Vm {
                     acc = acc_forced;
                     for i in idx..len {
                         let item = self.heap.list(lid)[i];
-                        let partial = self.call_value(op, acc, span, source_id)?;
-                        acc = self.call_value(partial, item, span, source_id)?;
+                        acc = self.call_value2(op, acc, item, span, source_id)?;
                         acc = self.force(acc)?;
                     }
                     return Ok(acc);
@@ -612,8 +611,7 @@ impl Vm {
                     }
                     acc = acc_forced;
                     for &item in &items[idx..] {
-                        let partial = self.call_value(op, acc, span, source_id)?;
-                        acc = self.call_value(partial, item, span, source_id)?;
+                        acc = self.call_value2(op, acc, item, span, source_id)?;
                         acc = self.force(acc)?;
                     }
                     return Ok(acc);
@@ -621,8 +619,7 @@ impl Vm {
 
                 for i in 0..len {
                     let item = self.heap.list(lid)[i];
-                    let partial = self.call_value(op, acc, span, source_id)?;
-                    acc = self.call_value(partial, item, span, source_id)?;
+                    acc = self.call_value2(op, acc, item, span, source_id)?;
                     acc = self.force(acc)?;
                 }
                 Ok(acc)
@@ -1215,15 +1212,30 @@ impl Vm {
             // --- AttrSets & Functions ---
             BuiltinId::AttrNames => {
                 let aid = self.expect_attrset(args[0], span, source_id)?;
-                // Sort directly by interned `&str` without allocating a single `String`!
-                let mut keys: Vec<StringId> = self.heap.attrset_keys(aid).to_vec();
+                let len = self.heap.attrset_len(aid);
+                if len == 0 {
+                    return Ok(self.empty_list_val());
+                }
+                // Sort directly by interned `&str` using pooled scratch buffers — zero heap allocs!
+                let mut keys = self.take_scratch_keys(len);
+                keys.extend_from_slice(self.heap.attrset_keys(aid));
                 let interner = &self.interner;
                 keys.sort_unstable_by(|&a, &b| interner.resolve(a).cmp(interner.resolve(b)));
-                let vals: Vec<Value> = keys.into_iter().map(Value::string_plain).collect();
-                Ok(Value::list(self.heap.alloc_list(&vals)))
+                let mut vals = self.take_scratch_vals(len);
+                for &k in &keys {
+                    vals.push(Value::string_plain(k));
+                }
+                let res = Value::list(self.heap.alloc_list(&vals));
+                self.return_scratch_vals(vals);
+                self.return_scratch_keys(keys);
+                Ok(res)
             }
             BuiltinId::AttrValues => {
                 let aid = self.expect_attrset(args[0], span, source_id)?;
+                let len = self.heap.attrset_len(aid);
+                if len == 0 {
+                    return Ok(self.empty_list_val());
+                }
                 // Sort `(StringId, Value)` directly by `&str` — zero `String` allocations!
                 let mut pairs: Vec<(StringId, Value)> = self
                     .heap
@@ -1236,8 +1248,13 @@ impl Vm {
                 pairs.sort_unstable_by(|&(a, _), &(b, _)| {
                     interner.resolve(a).cmp(interner.resolve(b))
                 });
-                let vals: Vec<Value> = pairs.into_iter().map(|(_, v)| v).collect();
-                Ok(Value::list(self.heap.alloc_list(&vals)))
+                let mut vals = self.take_scratch_vals(len);
+                for (_, v) in pairs {
+                    vals.push(v);
+                }
+                let res = Value::list(self.heap.alloc_list(&vals));
+                self.return_scratch_vals(vals);
+                Ok(res)
             }
             BuiltinId::GetAttr => {
                 let (key, _) = self.expect_string(args[0], span, source_id)?;
@@ -1260,11 +1277,14 @@ impl Vm {
             BuiltinId::RemoveAttrs => {
                 let aid = self.expect_attrset(args[0], span, source_id)?;
                 let lid = self.expect_list(args[1], span, source_id)?;
+                if self.heap.attrset_len(aid) == 0 || self.heap.list(lid).is_empty() {
+                    return Ok(Value::attrset(aid));
+                }
                 let res = if let Some(cached) = self.remove_attrs_list_cache.get(&lid) {
                     self.heap.attrset_remove_sorted(aid, cached)
                 } else {
                     let len = self.heap.list(lid).len();
-                    let mut remove_syms = Vec::with_capacity(len);
+                    let mut remove_syms = self.take_scratch_keys(len);
                     for i in 0..len {
                         let rv = self.heap.list(lid)[i];
                         let (k, _) = self.expect_string(rv, span, source_id)?;
@@ -1275,8 +1295,9 @@ impl Vm {
                     let res = self.heap.attrset_remove_sorted(aid, &remove_syms);
                     if len >= 4 {
                         self.remove_attrs_list_cache
-                            .insert(lid, remove_syms.into_boxed_slice());
+                            .insert(lid, remove_syms.as_slice().into());
                     }
+                    self.return_scratch_keys(remove_syms);
                     res
                 };
                 if res != aid && self.has_attrset_origin(aid) {
@@ -1320,25 +1341,29 @@ impl Vm {
                     ValueTag::Closure => {
                         let cid = f.as_closure().unwrap();
                         let chunk_id = self.heap.closure_chunk(cid);
-                        let param = self.chunks[chunk_id as usize].param.clone();
-                        match param {
+                        if let Some(&cached_aid) = self.function_args_cache.get(&chunk_id) {
+                            return Ok(Value::attrset(cached_aid));
+                        }
+                        let res_aid = match &self.chunks[chunk_id as usize].param {
                             Some(ParamSpec::Pattern { formals, .. }) => {
                                 let entries: Vec<AttrEntry> = formals
-                                    .into_iter()
+                                    .iter()
                                     .map(|fp| AttrEntry {
                                         key: fp.name,
                                         value: Value::bool(fp.has_default),
                                     })
                                     .collect();
-                                let res_aid = self.heap.alloc_attrset(entries);
+                                let aid = self.heap.alloc_attrset(entries);
                                 self.record_attrset_origin(
-                                    res_aid,
+                                    aid,
                                     crate::vm::AttrSetOrigin::function_args(chunk_id),
                                 );
-                                Ok(Value::attrset(res_aid))
+                                self.function_args_cache.insert(chunk_id, aid);
+                                aid
                             }
-                            _ => Ok(Value::attrset(self.heap.alloc_attrset_sorted(&[]))),
-                        }
+                            _ => return Ok(self.empty_attrset_val()),
+                        };
+                        Ok(Value::attrset(res_aid))
                     }
                     ValueTag::Builtin => {
                         if let Some((bid, _)) = f.as_builtin()
@@ -1350,7 +1375,7 @@ impl Vm {
                             }]);
                             Ok(Value::attrset(aid))
                         } else {
-                            Ok(Value::attrset(self.heap.alloc_attrset_sorted(&[])))
+                            Ok(self.empty_attrset_val())
                         }
                     }
                     ValueTag::AttrSet => {
@@ -1507,9 +1532,36 @@ impl Vm {
             BuiltinId::Match => {
                 let (pat_sid, _) = self.expect_string(args[0], span, source_id)?;
                 let (text_sid, ctx) = self.expect_string(args[1], span, source_id)?;
-                let re = if let Some(cached) = self.regex_cache.get(&(pat_sid, true)) {
-                    std::sync::Arc::clone(cached)
-                } else {
+                let text = self.interner.resolve(text_sid);
+                // Hot NixOS/nixpkgs fast paths (300k+ calls per NixOS config in `lib/options.nix`
+                // and `lib/strings.nix` — zero regex engine, zero HashMap lookup, zero allocation!):
+                if pat_sid == self.syms.pat_nix_ident {
+                    let bytes = text.as_bytes();
+                    let ok = !bytes.is_empty()
+                        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+                        && bytes[1..].iter().all(|&b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'' | b'-')
+                        });
+                    return Ok(if ok {
+                        self.empty_list_val()
+                    } else {
+                        Value::null()
+                    });
+                }
+                if pat_sid == self.syms.pat_angle_placeholder {
+                    let bytes = text.as_bytes();
+                    if bytes.len() >= 2
+                        && bytes[0] == b'<'
+                        && bytes[bytes.len() - 1] == b'>'
+                        && !bytes[1..bytes.len() - 1].contains(&b'\n')
+                    {
+                        let inner_sid = self.interner.intern(&text[1..text.len() - 1]);
+                        let inner_val = self.heap.make_string(inner_sid, ctx);
+                        return Ok(Value::list(self.heap.alloc_list(&[inner_val])));
+                    }
+                    return Ok(Value::null());
+                }
+                if !self.regex_cache.contains_key(&(pat_sid, true)) {
                     let pat = self.interner.resolve(pat_sid);
                     let anchored = format!("^(?:{pat})$");
                     let compiled = Regex::new(&anchored).map_err(|e| {
@@ -1520,12 +1572,19 @@ impl Vm {
                             span,
                         )
                     })?;
-                    let arc = std::sync::Arc::new(compiled);
                     self.regex_cache
-                        .insert((pat_sid, true), std::sync::Arc::clone(&arc));
-                    arc
-                };
-                let text = self.interner.resolve(text_sid);
+                        .insert((pat_sid, true), std::sync::Arc::new(compiled));
+                }
+                let re = &self.regex_cache[&(pat_sid, true)];
+                // Zero-capture regex fast path: use SIMD DFA `is_match` + singleton `[]`!
+                if re.captures_len() == 1 {
+                    return Ok(if re.is_match(text) {
+                        self.empty_list_val()
+                    } else {
+                        Value::null()
+                    });
+                }
+                let re = std::sync::Arc::clone(re);
                 if let Some(caps) = re.captures(text) {
                     let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
                     for i in 1..caps.len() {
@@ -2568,11 +2627,21 @@ impl Vm {
         {
             return None;
         }
-        let outer = self.chunks.get(self.heap.closure_chunk(cid) as usize)?;
+        let outer_id = self.heap.closure_chunk(cid);
+        let outer = self.chunks.get(outer_id as usize)?;
         if !matches!(outer.param, Some(jix_ir::ParamSpec::Simple(_))) {
             return None;
         }
-        let inner_id = match outer.code.as_slice() {
+        let inner_id = match self.chunk_code(outer_id) {
+            [
+                jix_ir::Op::MakeClosure12 {
+                    dst,
+                    chunk,
+                    cap0: 0,
+                    cap1: 0xFFFF,
+                },
+                jix_ir::Op::Return { src },
+            ] if dst == src => *chunk,
             [
                 jix_ir::Op::MakeClosure {
                     dst,
@@ -2598,7 +2667,7 @@ impl Vm {
         if !matches!(inner.param, Some(jix_ir::ParamSpec::Simple(_))) {
             return None;
         }
-        Some(inner.code.as_slice())
+        Some(self.chunk_code(inner_id))
     }
 
     fn detect_simple_curried2_arith(&self, func: Value) -> Option<SimpleBinArith> {
@@ -2667,8 +2736,7 @@ impl Vm {
         let right = items[mid..].to_vec();
         let (mut i, mut j, mut k) = (0, 0, 0);
         while i < left.len() && j < right.len() {
-            let partial = self.call_value(cmp, right[j], span, source_id)?;
-            let res = self.call_value(partial, left[i], span, source_id)?;
+            let res = self.call_value2(cmp, right[j], left[i], span, source_id)?;
             if self.expect_bool(res, span, source_id)? {
                 // right[j] < left[i] -> take right[j] (preserves stability for equal elements)
                 items[k] = right[j];
@@ -3666,13 +3734,10 @@ impl Vm {
 
         let ignore_nulls = if let Some(v) = self.heap.attrset_get(aid, self.syms.ignore_nulls) {
             self.expect_bool(v, span, source_id)?
+        } else if let Some(v) = self.heap.attrset_get(aid, self.syms.dunder_ignore_nulls) {
+            self.expect_bool(v, span, source_id)?
         } else {
-            let dunder_ign = self.interner.intern("__ignoreNulls");
-            if let Some(v) = self.heap.attrset_get(aid, dunder_ign) {
-                self.expect_bool(v, span, source_id)?
-            } else {
-                false
-            }
+            false
         };
 
         let structured_attrs =
@@ -3698,7 +3763,7 @@ impl Vm {
         let n_attrs = self.heap.attrset_len(aid);
         for idx in 0..n_attrs {
             let entry_key = self.heap.attrset_keys(aid)[idx];
-            if entry_key == self.syms.ignore_nulls {
+            if entry_key == self.syms.ignore_nulls || entry_key == self.syms.dunder_ignore_nulls {
                 continue;
             }
             let entry_val = self.heap.attrset_values(aid)[idx];
@@ -3710,9 +3775,6 @@ impl Vm {
                 continue;
             }
             let k_str = self.interner.resolve(entry_key);
-            if k_str == "__ignoreNulls" {
-                continue;
-            }
             match k_str {
                 "args" => {
                     let lid = self.expect_list(val, span, source_id)?;
@@ -3903,30 +3965,55 @@ impl Vm {
             })
             .collect();
 
-        let final_aterm = build_aterm(
-            &out_tuples,
-            &input_drvs,
-            &input_srcs,
-            &system,
-            &builder,
-            &drv_args,
-            &env,
-        );
-        let drv_text_hash = sha256_hex(final_aterm.as_bytes());
-        let modulo_hash = if let Some(fm) = fods_modulo {
-            fm
-        } else if input_drvs.is_empty() {
-            drv_text_hash.clone()
-        } else {
-            hash_aterm_sha256(
+        let (drv_text_hash, modulo_hash, final_aterm_opt) = if self.record_drvs {
+            let (final_aterm, tail_offset) = build_aterm_with_tail_offset(
                 &out_tuples,
-                &modulo_input_drvs,
+                &input_drvs,
                 &input_srcs,
                 &system,
                 &builder,
                 &drv_args,
                 &env,
-            )
+            );
+            let drv_text_hash = sha256_hex(final_aterm.as_bytes());
+            let modulo_hash = if let Some(fm) = fods_modulo {
+                fm
+            } else if input_drvs.is_empty() {
+                drv_text_hash.clone()
+            } else {
+                hash_aterm_prefix_and_tail_sha256(
+                    &out_tuples,
+                    &modulo_input_drvs,
+                    &final_aterm.as_bytes()[tail_offset..],
+                )
+            };
+            (drv_text_hash, modulo_hash, Some(final_aterm))
+        } else if fods_modulo.is_some() || input_drvs.is_empty() {
+            // Pure eval fast path: hash directly without allocating an ATerm `String`!
+            let drv_text_hash = hash_aterm_sha256(
+                &out_tuples,
+                &input_drvs,
+                &input_srcs,
+                &system,
+                &builder,
+                &drv_args,
+                &env,
+            );
+            let modulo_hash = fods_modulo.unwrap_or_else(|| drv_text_hash.clone());
+            (drv_text_hash, modulo_hash, None)
+        } else {
+            // Pure eval fast path with `input_drvs`: format the shared tail ONCE into our
+            // reusable `aterm_tail_scratch` buffer (zero per-drv String allocation!) and
+            // hash both `final_aterm` and `modulo_hash` against it!
+            let mut tail = std::mem::take(&mut self.aterm_tail_scratch);
+            tail.clear();
+            write_aterm_tail(&mut tail, &input_srcs, &system, &builder, &drv_args, &env);
+            let drv_text_hash =
+                hash_aterm_prefix_and_tail_sha256(&out_tuples, &input_drvs, tail.as_bytes());
+            let modulo_hash =
+                hash_aterm_prefix_and_tail_sha256(&out_tuples, &modulo_input_drvs, tail.as_bytes());
+            self.aterm_tail_scratch = tail;
+            (drv_text_hash, modulo_hash, None)
         };
         // Nix `makeTextPath` includes all sorted references (`input_srcs ∪ input_drvs.keys()`):
         // `"text"` if empty, otherwise `"text:ref1:ref2:..."`.
@@ -3946,18 +4033,20 @@ impl Vm {
         let drv_path = make_store_path(store_dir, &text_kind, &drv_text_hash, &suffix);
         self.drv_modulo_cache
             .insert(drv_path.clone(), modulo_hash.clone());
-        self.pending_drvs.insert(
-            drv_path.clone(),
-            crate::daemon::PendingDrv {
-                drv_path: drv_path.clone(),
-                suffix,
-                aterm: final_aterm,
-                modulo_hash,
-                refs: drv_refs,
-                input_drvs: input_drvs.keys().cloned().collect(),
-                outputs: out_paths.clone(),
-            },
-        );
+        if let Some(final_aterm) = final_aterm_opt {
+            self.pending_drvs.insert(
+                drv_path.clone(),
+                crate::daemon::PendingDrv {
+                    drv_path: drv_path.clone(),
+                    suffix,
+                    aterm: final_aterm,
+                    modulo_hash,
+                    refs: drv_refs,
+                    input_drvs: input_drvs.keys().cloned().collect(),
+                    outputs: out_paths.clone(),
+                },
+            );
+        }
         let drv_path_sid = self.interner.intern(&drv_path);
 
         let mut res_entries = Vec::with_capacity(outputs.len() + 1);
@@ -3967,7 +4056,7 @@ impl Vm {
             .single(ContextElement::AllDrvOutputs(drv_path_sid));
         let drv_val = self.heap.make_string(drv_path_sid, drv_ctx);
         res_entries.push(AttrEntry {
-            key: self.interner.intern("drvPath"),
+            key: self.syms.drv_path,
             value: drv_val,
         });
 
@@ -4198,12 +4287,66 @@ impl AtermSink for String {
     }
 }
 
-struct Sha256AtermSink(Sha256);
+struct Sha256AtermSink {
+    hasher: Sha256,
+    buf: [u8; 2048],
+    len: usize,
+}
+
+impl Sha256AtermSink {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            buf: [0u8; 2048],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        self.flush();
+        let digest = self.hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+}
 
 impl AtermSink for Sha256AtermSink {
     #[inline]
     fn write_bytes(&mut self, b: &[u8]) {
-        self.0.update(b);
+        if b.len() <= self.buf.len() - self.len {
+            self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+            self.len += b.len();
+        } else {
+            self.flush();
+            if b.len() < self.buf.len() {
+                self.buf[..b.len()].copy_from_slice(b);
+                self.len = b.len();
+            } else {
+                self.hasher.update(b);
+            }
+        }
+    }
+
+    #[inline]
+    fn write_byte(&mut self, b: u8) {
+        if self.len == self.buf.len() {
+            self.flush();
+        }
+        self.buf[self.len] = b;
+        self.len += 1;
     }
 }
 
@@ -4213,36 +4356,30 @@ fn write_aterm_escaped<S: AtermSink>(sink: &mut S, s: &str) {
     let bytes = s.as_bytes();
     let mut last = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
-        let esc: &[u8] = match b {
-            b'\\' => b"\\\\",
-            b'"' => b"\\\"",
-            b'\n' => b"\\n",
-            b'\r' => b"\\r",
-            b'\t' => b"\\t",
+        let esc: &str = match b {
+            b'\\' => "\\\\",
+            b'"' => "\\\"",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
             _ => continue,
         };
         if i > last {
-            sink.write_bytes(&bytes[last..i]);
+            sink.write_str(&s[last..i]);
         }
-        sink.write_bytes(esc);
+        sink.write_str(esc);
         last = i + 1;
     }
     if last < bytes.len() {
-        sink.write_bytes(&bytes[last..]);
+        sink.write_str(&s[last..]);
     }
     sink.write_byte(b'"');
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_aterm<S: AtermSink, K: AsRef<str>, O: AsRef<str>>(
+fn write_aterm_prefix<S: AtermSink, K: AsRef<str>, O: AsRef<str>>(
     sink: &mut S,
     outputs: &[(&str, &str, &str, &str)],
     input_drvs: &BTreeMap<K, BTreeSet<O>>,
-    input_srcs: &BTreeSet<String>,
-    system: &str,
-    builder: &str,
-    args: &[String],
-    env: &BTreeMap<String, String>,
 ) {
     sink.write_str("Derive([");
     for (i, &(name, path, hash_algo, hash)) in outputs.iter().enumerate() {
@@ -4275,6 +4412,16 @@ fn write_aterm<S: AtermSink, K: AsRef<str>, O: AsRef<str>>(
         }
         sink.write_str("])");
     }
+}
+
+fn write_aterm_tail<S: AtermSink>(
+    sink: &mut S,
+    input_srcs: &BTreeSet<String>,
+    system: &str,
+    builder: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) {
     sink.write_str("],[");
     for (i, src) in input_srcs.iter().enumerate() {
         if i > 0 {
@@ -4307,7 +4454,22 @@ fn write_aterm<S: AtermSink, K: AsRef<str>, O: AsRef<str>>(
     sink.write_str("])");
 }
 
-fn build_aterm(
+#[allow(clippy::too_many_arguments)]
+fn write_aterm<S: AtermSink, K: AsRef<str>, O: AsRef<str>>(
+    sink: &mut S,
+    outputs: &[(&str, &str, &str, &str)],
+    input_drvs: &BTreeMap<K, BTreeSet<O>>,
+    input_srcs: &BTreeSet<String>,
+    system: &str,
+    builder: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) {
+    write_aterm_prefix(sink, outputs, input_drvs);
+    write_aterm_tail(sink, input_srcs, system, builder, args, env);
+}
+
+fn build_aterm_with_tail_offset(
     outputs: &[(&str, &str, &str, &str)],
     input_drvs: &BTreeMap<String, BTreeSet<String>>,
     input_srcs: &BTreeSet<String>,
@@ -4315,16 +4477,16 @@ fn build_aterm(
     builder: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
-) -> String {
+) -> (String, usize) {
     let est = 256
         + input_drvs.len() * 64
         + input_srcs.len() * 56
         + env.values().map(|v| v.len() + 24).sum::<usize>();
     let mut s = String::with_capacity(est);
-    write_aterm(
-        &mut s, outputs, input_drvs, input_srcs, system, builder, args, env,
-    );
-    s
+    write_aterm_prefix(&mut s, outputs, input_drvs);
+    let tail_offset = s.len();
+    write_aterm_tail(&mut s, input_srcs, system, builder, args, env);
+    (s, tail_offset)
 }
 
 fn hash_aterm_sha256<K: AsRef<str>, O: AsRef<str>>(
@@ -4336,17 +4498,22 @@ fn hash_aterm_sha256<K: AsRef<str>, O: AsRef<str>>(
     args: &[String],
     env: &BTreeMap<String, String>,
 ) -> String {
-    let mut sink = Sha256AtermSink(Sha256::new());
+    let mut sink = Sha256AtermSink::new();
     write_aterm(
         &mut sink, outputs, input_drvs, input_srcs, system, builder, args, env,
     );
-    let digest = sink.0.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    sink.finalize_hex()
+}
+
+fn hash_aterm_prefix_and_tail_sha256<K: AsRef<str>, O: AsRef<str>>(
+    outputs: &[(&str, &str, &str, &str)],
+    input_drvs: &BTreeMap<K, BTreeSet<O>>,
+    tail_bytes: &[u8],
+) -> String {
+    let mut sink = Sha256AtermSink::new();
+    write_aterm_prefix(&mut sink, outputs, input_drvs);
+    sink.write_bytes(tail_bytes);
+    sink.finalize_hex()
 }
 
 fn dir_of_str(s: &str) -> String {

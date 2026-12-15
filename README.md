@@ -30,25 +30,32 @@ A Nix evaluator, flake CLI, and dev-env tool written in Rust. `drvPath` and `out
 
 ## Benchmarks
 
-Measured with `jix 0.2.5` (`--release --features jit`) on `x86_64-linux` against Nix 2.34.9 on `github:jpetrucciani/nix` targets (`uv2nix`, overlays, `nix-darwin`, NixOS — all verified bit-for-bit identical):
+Measured with `jix 0.4.1` (`--release --features jit`) on `x86_64-linux` against **Nix 2.34.9**, **Lix 2.95.4**, and **Snix** (`2de54893`, `--release --features mimalloc`) — every workload verified bit-for-bit identical:
 
-| Workload                                              |  Nix 2.34.9 |                `jix` (cold) |              `jix` (warm L1.5) | `jix --cache` _(warm L2)_ |
-| ----------------------------------------------------- | ----------: | --------------------------: | -----------------------------: | ------------------------: |
-| `getFlake` (locked inputs)                            |    695.3 ms |         **4.3 ms** _(162×)_ |            **4.0 ms** _(174×)_ |      **2.28 ms** _(305×)_ |
-| `pkgs.hello.outPath`                                  |  1,276.5 ms |      **158.5 ms** _(8.05×)_ |         **159.6 ms** _(8.00×)_ |      **2.67 ms** _(478×)_ |
-| `pkgs.zaddy.zaddyPlugins`                             |    872.2 ms |       **99.1 ms** _(8.80×)_ |         **110.8 ms** _(7.87×)_ |      **3.12 ms** _(280×)_ |
-| `lib.overlayDelta.x86_64-linux` (`unsafeGetAttrPos`)  |    922.6 ms |      **118.5 ms** _(7.79×)_ |         **116.9 ms** _(7.89×)_ |      **2.75 ms** _(335×)_ |
-| `pkgs.vllm.drvPath` (`uv2nix`)                        |  4,446.5 ms |      **786.5 ms** _(5.65×)_ |         **825.9 ms** _(5.38×)_ |    **3.69 ms** _(1,205×)_ |
-| `lib.customPackageDrvPaths` (all custom packages)     | 11,791.1 ms |    **3,667.5 ms** _(3.21×)_ |       **2,886.3 ms** _(4.09×)_ |    **4.28 ms** _(2,755×)_ |
-| macOS `nix-darwin` `pluto` `system.drvPath`           |  9,876.4 ms |    **3,238.0 ms** _(3.05×)_ |       **3,387.8 ms** _(2.92×)_ |    **3.80 ms** _(2,599×)_ |
-| Full NixOS `voyager` `toplevel.drvPath`               | 13,168.0 ms |    **4,808.2 ms** _(2.74×)_ |       **4,421.2 ms** _(2.98×)_ |    **3.68 ms** _(3,578×)_ |
-| Nix-less `JIX_NO_NIX=1` (`cfg#hello.outPath`)         |  1,276.5 ms |                           — | **156.2 ms** _(8.17×, no Nix)_ |                         — |
-| Dev-env (`default.nix` vs `nix-shell`)                |  6,503.8 ms |    **4,093.3 ms** _(1.59×)_ |                              — |    **2.53 ms** _(2,566×)_ |
-| `jix diff-closures /run/current-system`               |           — | **425.7 ms** _(native BFS)_ |                              — |                         — |
-| `jix which jq` (`nix-index-database` + `comma-flake`) |           — |  **9.92 ms** _(redb index)_ |                              — |                         — |
-| `jix lint` (`flake.nix`, `default.nix`, `nix/`)       |           — |    **3.00 ms** _(AST lint)_ |                              — |                         — |
+### Core Language & `nixpkgs` (`nix-instantiate` / `snix-eval` / `jix eval`)
 
-See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for methodology and full results.
+| Benchmark | Nix 2.34.9 | Lix 2.95.4 | Snix (HEAD) | `jix` Cold _(no cache)_ | `jix --cache` _(L2)_ | Cold Speedup _(vs Nix / Lix / Snix)_ |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `fib-30` | 259.4 ms | 244.6 ms | 3,770.3 ms | **13.4 ms** | **11.1 ms** | **19.4×** / **18.3×** / **282×** |
+| `list-pipeline` | 34.1 ms | 28.2 ms | 41.8 ms | **5.9 ms** | **5.4 ms** | **5.8×** / **4.8×** / **7.1×** |
+| `nixpkgs-lib` | 43.2 ms | 38.6 ms | 32.6 ms | **9.5 ms** | **3.7 ms** | **4.6×** / **4.1×** / **3.4×** |
+| `nixpkgs-hello-outPath` | 210.0 ms | 208.4 ms | 724.9 ms | **138.9 ms** | **3.8 ms** | **1.5×** / **1.5×** / **5.2×** |
+| `nixpkgs-ripgrep-outPath` | 375.9 ms | 375.3 ms | 1,302.4 ms | **230.4 ms** | **7.9 ms** | **1.6×** / **1.6×** / **5.7×** |
+| `nixpkgs-python3-outPath` | 500.2 ms | 501.6 ms | 2,069.3 ms | **349.6 ms** | **7.7 ms** | **1.4×** / **1.4×** / **5.9×** |
+
+### Real-World Flakes, NixOS & `nix-darwin` (`github:jpetrucciani/nix`)
+
+| Workload | Nix 2.34.9 | Lix 2.95.4 | `jix` Cold | `jix` Warm L1.5 | `jix --cache` _(L2)_ |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `cfg#hello.outPath` | 1,168.8 ms | 1,279.8 ms | **218.3 ms** _(5.4×)_ | **215.8 ms** _(5.4×)_ | **5.2 ms** _(226×)_ |
+| `cfg#lib.overlayDelta.x86_64-linux` | 815.4 ms | 810.7 ms | **108.2 ms** _(7.5×)_ | **101.0 ms** _(8.1×)_ | **4.7 ms** _(174×)_ |
+| `cfg#lib.customPackageDrvPaths` | 20,443.8 ms | 21,610.9 ms | **4,680.2 ms** _(4.4×)_ | **4,476.2 ms** _(4.6×)_ | **5.8 ms** _(3,519×)_ |
+| NixOS `terra` `toplevel.drvPath` (GRUB+ZFS) | 12,158.5 ms | 19,238.1 ms | **6,076.0 ms** _(2.0×)_ | **5,055.1 ms** _(2.4×)_ | **5.2 ms** _(2,338×)_ |
+| NixOS `voyager` `toplevel.drvPath` | 10,444.8 ms | 17,543.8 ms | **3,934.3 ms** _(2.7×)_ | **3,923.8 ms** _(2.7×)_ | **5.5 ms** _(1,889×)_ |
+| macOS `nix-darwin` `pluto` `system.drvPath` | 7,942.9 ms | 14,274.4 ms | **2,732.0 ms** _(2.9×)_ | **2,752.6 ms** _(2.9×)_ | **4.9 ms** _(1,628×)_ |
+| `flake check --no-build` (`~/cfg`) | 12,168.5 ms | 14,624.7 ms | **7,107.5 ms** _(1.7×)_ | **7,408.6 ms** _(1.6×)_ | — |
+
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for methodology, full 4-way results, and generational history.
 
 ## Install
 
@@ -118,6 +125,7 @@ jix cache import https://example.com/nixpkgs.jixl15.gz
 
 # Inspect, debug, and clean up
 jix why-rebuild --base origin/main .#default
+jix why-rebuild --tui .#default
 jix why-changed .#pkgA .#pkgB
 jix options services.caddy --flake .#voyager
 jix graph .#default --format mermaid

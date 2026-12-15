@@ -178,7 +178,10 @@ impl Vm {
     /// `rec { a = b; b = a; }.a`).
     #[inline(never)]
     pub(crate) fn debug_record_thunk_unwind(&mut self, chunk_id: ChunkId) {
-        if chunk_id == self.call1_thunk_chunk || chunk_id == self.call2_thunk_chunk {
+        if chunk_id == self.call1_thunk_chunk
+            || chunk_id == self.call2_thunk_chunk
+            || chunk_id == self.select_attr_thunk_chunk
+        {
             return;
         }
         if self.last_debug_trace.len() >= MAX_DEBUG_TRACE_FRAMES {
@@ -228,7 +231,7 @@ impl Vm {
                     let val_opt = arg_aid
                         .and_then(|aid| self.heap.attrset_get(aid, formal.name))
                         .or_else(|| {
-                            find_formal_register(chunk, formal.name)
+                            find_formal_register(chunk, self.chunk_code(chunk.id), formal.name)
                                 .and_then(|r| regs.get(r as usize).copied())
                         });
                     if let Some(v) = val_opt {
@@ -455,7 +458,7 @@ impl Vm {
     }
 }
 
-fn find_formal_register(chunk: &Chunk, key: StringId) -> Option<u16> {
+fn find_formal_register(chunk: &Chunk, code: &[Op], key: StringId) -> Option<u16> {
     for c in &chunk.constants {
         if let jix_ir::Constant::FormalTable(entries) = c
             && let Ok(idx) = entries.binary_search_by_key(&key, |e| e.name)
@@ -463,7 +466,7 @@ fn find_formal_register(chunk: &Chunk, key: StringId) -> Option<u16> {
             return Some(entries[idx].dst_reg);
         }
     }
-    for &op in &chunk.code {
+    for &op in code {
         match op {
             Op::SelectAttrOrJump { dst, key: k, .. } | Op::RequireAttr { dst, key: k, .. }
                 if k == key =>
