@@ -9918,9 +9918,9 @@ mod tests {
         let fake_store_dir = tmp.join("pkgdir");
         fs::create_dir_all(&fake_store_dir).unwrap();
         let pad = "# ".to_owned() + &"a".repeat(2200) + "\n";
-        for i in 0..8 {
+        for i in 0usize..8 {
             // Even modules >= 2KB (cached in L1.5), odd modules tiny < 2KB (skipped to avoid redb bloat)
-            let body = if i % 2 == 0 {
+            let body = if i.is_multiple_of(2) {
                 format!("{pad}x: x + {}", i * 10)
             } else {
                 format!("x: x + {}", i * 10)

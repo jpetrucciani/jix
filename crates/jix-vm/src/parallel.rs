@@ -738,7 +738,7 @@ pub(crate) fn parallel_force_values(
             bailed.load(AtomicOrdering::Relaxed),
             AtomicOrdering::Relaxed,
         ) + bailed.load(AtomicOrdering::Relaxed);
-        if b <= 30 || b % 100 == 0 || ns > 5_000_000 {
+        if b <= 30 || b.is_multiple_of(100) || ns > 5_000_000 {
             let mut top: Vec<(String, usize)> = merged_bails.into_iter().collect();
             top.sort_by_key(|a| std::cmp::Reverse(a.1));
             top.truncate(4);
