@@ -221,12 +221,10 @@ fn extract_output_name(vm: &mut Vm, aid: jix_value::AttrSetId) -> String {
     let on_sym = vm.interner.intern("outputName");
     if let Some(ov) = vm.heap.attrset_get(aid, on_sym)
         && let Ok(ov) = vm.force(ov)
-        && let Some((sid, _)) = vm.heap.get_string(ov)
+        && let Some((s, _)) = vm.heap.get_str(ov, &vm.interner)
+        && !s.is_empty()
     {
-        let s = vm.interner.resolve(sid);
-        if !s.is_empty() {
-            return s.to_owned();
-        }
+        return s.to_owned();
     }
     "out".to_owned()
 }
@@ -250,8 +248,16 @@ fn collect_drvs_from_value(
         .map_err(|e| crate::diagnostics::format_eval_error(vm, &e, false))?;
     if let Some(lid) = v.as_list() {
         let items: Vec<_> = vm.heap.list(lid).to_vec();
-        for item in items {
+        let mut par_triggered = false;
+        for (i, &item) in items.iter().enumerate() {
+            let t0 = (!par_triggered && i < 4 && items.len() >= 4).then(std::time::Instant::now);
             collect_drvs_from_value(vm, item, add_to_path, dst, extract_drv_fn, depth + 1)?;
+            if let Some(start) = t0
+                && Vm::should_parallel_force(items.len() - i, start.elapsed().as_nanos() as u64)
+            {
+                par_triggered = true;
+                vm.speculative_parallel_force_drvs(&items[i + 1..], 2);
+            }
         }
         return Ok(());
     }
@@ -284,9 +290,9 @@ fn collect_drvs_from_value(
                         let oitems: Vec<_> = vm.heap.list(olid).to_vec();
                         for oi in oitems {
                             if let Ok(oiv) = vm.force(oi)
-                                && let Some((sid, _)) = vm.heap.get_string(oiv)
+                                && let Some((s, _)) = vm.heap.get_str(oiv, &vm.interner)
                             {
-                                let s = vm.interner.resolve(sid).to_owned();
+                                let s = s.to_owned();
                                 if s != out_name && !extra_outs.contains(&s) {
                                     extra_outs.push(s);
                                 }
@@ -328,7 +334,7 @@ fn collect_drvs_from_value(
         }
         return Ok(());
     }
-    if let Some((_, ctx_id)) = vm.heap.get_string(v)
+    if let Some((_, ctx_id)) = vm.heap.get_str(v, &vm.interner)
         && ctx_id != 0
     {
         push_drv_from_context(vm, ctx_id, add_to_path, dst);
@@ -940,11 +946,11 @@ pub fn compute_dev_env_in_vm(
                 let msg = crate::diagnostics::format_eval_error(vm, &e, false);
                 clear_on_err(format!("failed to evaluate `shellHook`: {msg}"))
             })?;
-            if let Some((sid, ctx_id)) = vm.heap.get_string(hv) {
+            if let Some((s, ctx_id)) = vm.heap.get_str(hv, &vm.interner) {
+                let h = s.trim().to_owned();
                 if ctx_id != 0 {
                     push_drv_from_context(vm, ctx_id, false, &mut input_drvs_to_realize);
                 }
-                let h = vm.interner.resolve(sid).trim().to_owned();
                 if !h.is_empty() {
                     shell_hook = Some(h);
                 }
@@ -967,7 +973,8 @@ pub fn compute_dev_env_in_vm(
                             let msg = crate::diagnostics::format_eval_error(vm, &e, false);
                             clear_on_err(format!("failed to evaluate `env.{kname}`: {msg}"))
                         })?;
-                        if let Some((sid, ctx_id)) = vm.heap.get_string(kv) {
+                        if let Some((s, ctx_id)) = vm.heap.get_str(kv, &vm.interner) {
+                            let val_owned = s.to_owned();
                             if ctx_id != 0 {
                                 push_drv_from_context(
                                     vm,
@@ -976,7 +983,7 @@ pub fn compute_dev_env_in_vm(
                                     &mut input_drvs_to_realize,
                                 );
                             }
-                            exported_vars.insert(kname, vm.interner.resolve(sid).to_owned());
+                            exported_vars.insert(kname, val_owned);
                         } else if let Some(n) = vm.heap.get_int(kv) {
                             exported_vars.insert(kname, n.to_string());
                         }
@@ -996,76 +1003,185 @@ pub fn compute_dev_env_in_vm(
         vm.heap.attrset_get(aid, drv_sym).is_some()
     });
     if is_derivation {
-        let (drv_path, _out_path, _) = extract_drv_fn(vm, val).map_err(|e| {
-            if show_progress {
-                finish_status_line(&format!("jix-env: failed evaluating {label}"));
-            }
-            format!("failed to evaluate devShell derivation: {e}")
-        })?;
-        let parsed = load_drv(vm, &drv_path).map_err(|e| {
-            if show_progress {
-                finish_status_line(&format!("jix-env: failed evaluating {label}"));
-            }
-            format!("failed to load devShell derivation '{drv_path}': {e}")
-        })?;
-        if let Some(json_str) = parsed.env.get("__json") {
-            extract_structured_attrs_env(json_str, &mut exported_vars, &mut shell_hook);
-        }
-        for (k, v) in &parsed.env {
-            if !SKIP_ENV_KEYS.contains(&k.as_str()) && is_valid_shell_ident(k) {
-                exported_vars.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-        }
-        if shell_hook.is_none()
-            && let Some(h) = parsed.env.get("shellHook")
-        {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                shell_hook = Some(trimmed.to_owned());
-            }
-        }
-
         let has_path_inputs = input_drvs_to_realize.iter().any(|d| d.add_to_path);
 
-        // Collect every `/nix/store/<hash>-<name>` path referenced in `shellHook` or exported env vars
-        // (handles ATerm / `__structuredAttrs` strings like `${pkgs.busybox}/bin/tr` and `${_UV_SITE}`
-        // whose derivations are in `parsed.input_drvs` rather than `buildInputs`).
-        let mut referenced_store_paths = BTreeSet::new();
-        if let Some(ref hook) = shell_hook {
-            extract_store_paths_from_text(hook, &mut referenced_store_paths);
-        }
-        for v in exported_vars.values() {
-            extract_store_paths_from_text(v, &mut referenced_store_paths);
-        }
+        // Fast path for `buildEnv` / `mkShell`: when we ALREADY collected the PATH input
+        // derivations AND `val.drvAttrs` is a standard (non-`__structuredAttrs`, default-outputs)
+        // derivation, extract custom env vars, `shellHook`, and string-context deps directly from
+        // `drvAttrs` (skipping `SKIP_ENV_KEYS` like `builder`, `pkgs`, `buildCommand`, `stdenv`)!
+        // This avoids forcing `buildEnv.drvPath` (which otherwise forces `perl`, `stdenvNoCC`,
+        // `builtins.toJSON` of all `paths`, and `derivationStrict` of the wrapper derivation that
+        // `jix print-dev-env` never builds!).
+        let mut handled_via_drv_attrs = false;
+        if has_path_inputs
+            && let Some(aid) = val.as_attrset()
+            && let Some(dav) = vm.heap.attrset_get(aid, vm.interner.intern("drvAttrs"))
+            && let Ok(dav_forced) = vm.force(dav)
+            && let Some(daid) = dav_forced.as_attrset()
+        {
+            let sa_sym = vm.interner.intern("__structuredAttrs");
+            let is_structured = vm
+                .heap
+                .attrset_get(daid, sa_sym)
+                .and_then(|v| vm.force(v).ok())
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let outs_sym = vm.interner.intern("outputs");
+            let has_custom_outputs = vm.heap.attrset_get(daid, outs_sym).is_some_and(|ov| {
+                let Ok(ov) = vm.force(ov) else {
+                    return true;
+                };
+                let Some(lid) = ov.as_list() else {
+                    return true;
+                };
+                let items = vm.heap.list(lid);
+                if items.len() != 1 {
+                    return true;
+                }
+                let Ok(first) = vm.force(items[0]) else {
+                    return true;
+                };
+                vm.heap
+                    .get_str(first, &vm.interner)
+                    .map(|(s, _)| s != "out")
+                    .unwrap_or(true)
+            });
 
-        if !has_path_inputs || !referenced_store_paths.is_empty() {
-            for (dep_drv, req_outputs) in &parsed.input_drvs {
-                let Ok(dep_parsed) = load_drv(vm, dep_drv) else {
-                    continue;
-                };
-                let outs: Vec<&str> = if req_outputs.is_empty() {
-                    vec!["out"]
-                } else {
-                    req_outputs.iter().map(String::as_str).collect()
-                };
-                for out_name in outs {
-                    let Some((op, _, _)) = dep_parsed.outputs.get(out_name) else {
+            if !is_structured && !has_custom_outputs {
+                let ignore_nulls = vm
+                    .heap
+                    .attrset_get(daid, vm.interner.intern("ignoreNulls"))
+                    .or_else(|| {
+                        vm.heap
+                            .attrset_get(daid, vm.interner.intern("__ignoreNulls"))
+                    })
+                    .and_then(|v| vm.force(v).ok())
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let keys: Vec<_> = vm.heap.attrset_keys(daid).to_vec();
+                for k in keys {
+                    let kname = vm.interner.resolve(k).to_owned();
+                    let is_hook = kname == "shellHook";
+                    if !is_hook
+                        && (kname == "ignoreNulls"
+                            || SKIP_ENV_KEYS.contains(&kname.as_str())
+                            || !is_valid_shell_ident(&kname))
+                    {
+                        continue;
+                    }
+                    if is_hook && shell_hook.is_some() {
+                        continue;
+                    }
+                    if !is_hook && exported_vars.contains_key(&kname) {
+                        continue;
+                    }
+                    let Some(kv) = vm.heap.attrset_get(daid, k) else {
                         continue;
                     };
-                    if !has_path_inputs {
-                        input_drvs_to_realize.push(DevInputDrv {
-                            drv_path: dep_drv.clone(),
-                            output_name: out_name.to_owned(),
-                            out_path: op.clone(),
-                            add_to_path: true,
-                        });
-                    } else if referenced_store_paths.contains(op) {
-                        input_drvs_to_realize.push(DevInputDrv {
-                            drv_path: dep_drv.clone(),
-                            output_name: out_name.to_owned(),
-                            out_path: op.clone(),
-                            add_to_path: false,
-                        });
+                    let kv = vm.force(kv).map_err(|e| {
+                        if show_progress {
+                            finish_status_line(&format!("jix-env: failed evaluating {label}"));
+                        }
+                        let msg = crate::diagnostics::format_eval_error(vm, &e, false);
+                        format!("failed to evaluate devShell derivation: {msg}")
+                    })?;
+                    if ignore_nulls && kv.is_null() {
+                        continue;
+                    }
+                    let (val_str, ctx_id) = vm.coerce_drv_env_value(kv).map_err(|e| {
+                        if show_progress {
+                            finish_status_line(&format!("jix-env: failed evaluating {label}"));
+                        }
+                        let msg = crate::diagnostics::format_eval_error(vm, &e, false);
+                        format!("failed to evaluate devShell derivation: {msg}")
+                    })?;
+                    if ctx_id != 0 {
+                        push_drv_from_context(vm, ctx_id, false, &mut input_drvs_to_realize);
+                    }
+                    if is_hook {
+                        let trimmed = val_str.trim();
+                        if !trimmed.is_empty() {
+                            shell_hook = Some(trimmed.to_owned());
+                        }
+                    } else {
+                        exported_vars.entry(kname).or_insert(val_str);
+                    }
+                }
+                handled_via_drv_attrs = true;
+            }
+        }
+
+        if !handled_via_drv_attrs {
+            let (drv_path, _out_path, _) = extract_drv_fn(vm, val).map_err(|e| {
+                if show_progress {
+                    finish_status_line(&format!("jix-env: failed evaluating {label}"));
+                }
+                format!("failed to evaluate devShell derivation: {e}")
+            })?;
+            let parsed = load_drv(vm, &drv_path).map_err(|e| {
+                if show_progress {
+                    finish_status_line(&format!("jix-env: failed evaluating {label}"));
+                }
+                format!("failed to load devShell derivation '{drv_path}': {e}")
+            })?;
+            if let Some(json_str) = parsed.env.get("__json") {
+                extract_structured_attrs_env(json_str, &mut exported_vars, &mut shell_hook);
+            }
+            for (k, v) in &parsed.env {
+                if !SKIP_ENV_KEYS.contains(&k.as_str()) && is_valid_shell_ident(k) {
+                    exported_vars.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            if shell_hook.is_none()
+                && let Some(h) = parsed.env.get("shellHook")
+            {
+                let trimmed = h.trim();
+                if !trimmed.is_empty() {
+                    shell_hook = Some(trimmed.to_owned());
+                }
+            }
+
+            // Collect every `/nix/store/<hash>-<name>` path referenced in `shellHook` or exported env vars
+            // (handles ATerm / `__structuredAttrs` strings like `${pkgs.busybox}/bin/tr` and `${_UV_SITE}`
+            // whose derivations are in `parsed.input_drvs` rather than `buildInputs`).
+            let mut referenced_store_paths = BTreeSet::new();
+            if let Some(ref hook) = shell_hook {
+                extract_store_paths_from_text(hook, &mut referenced_store_paths);
+            }
+            for v in exported_vars.values() {
+                extract_store_paths_from_text(v, &mut referenced_store_paths);
+            }
+
+            if !has_path_inputs || !referenced_store_paths.is_empty() {
+                for (dep_drv, req_outputs) in &parsed.input_drvs {
+                    let Ok(dep_parsed) = load_drv(vm, dep_drv) else {
+                        continue;
+                    };
+                    let outs: Vec<&str> = if req_outputs.is_empty() {
+                        vec!["out"]
+                    } else {
+                        req_outputs.iter().map(String::as_str).collect()
+                    };
+                    for out_name in outs {
+                        let Some((op, _, _)) = dep_parsed.outputs.get(out_name) else {
+                            continue;
+                        };
+                        if !has_path_inputs {
+                            input_drvs_to_realize.push(DevInputDrv {
+                                drv_path: dep_drv.clone(),
+                                output_name: out_name.to_owned(),
+                                out_path: op.clone(),
+                                add_to_path: true,
+                            });
+                        } else if referenced_store_paths.contains(op) {
+                            input_drvs_to_realize.push(DevInputDrv {
+                                drv_path: dep_drv.clone(),
+                                output_name: out_name.to_owned(),
+                                out_path: op.clone(),
+                                add_to_path: false,
+                            });
+                        }
                     }
                 }
             }
@@ -1089,15 +1205,25 @@ pub fn compute_dev_env_in_vm(
         }
     }
 
-    // Pre-check all input derivations on a single `nix-daemon` connection first so we know
-    // up front how many missing inputs need parallel batch realization.
+    // Pre-check all input derivations in ONE batched `wopQueryValidPaths` RPC on `nix-daemon`
+    // (collapsing N sequential round-trips into a single RPC!).
     let mut resolved_outputs: Vec<Option<String>> = vec![None; ordered_inputs.len()];
     let mut missing_indices: Vec<usize> = Vec::new();
     let mut daemon_check = NixDaemonClient::connect_configured(store_override, &vm.config).ok();
+    let valid_set = if let Some(ref mut c) = daemon_check {
+        let candidates: Vec<String> = ordered_inputs
+            .iter()
+            .filter(|it| !it.out_path.is_empty())
+            .map(|it| it.out_path.clone())
+            .collect();
+        c.query_valid_paths(&candidates).ok()
+    } else {
+        None
+    };
     for (idx, item) in ordered_inputs.iter().enumerate() {
         let already_valid = if !item.out_path.is_empty() {
-            if let Some(ref mut c) = daemon_check {
-                c.is_valid_path(&item.out_path).unwrap_or(false)
+            if let Some(ref vset) = valid_set {
+                vset.contains(&item.out_path)
             } else {
                 Path::new(&item.out_path).exists()
             }
@@ -1572,10 +1698,14 @@ pub fn compute_dev_env(
     let mut vm = Vm::new();
     apply_overrides_fn(&mut vm, store_override, cli_options, cli_override_inputs);
     vm.enable_vfs_tracing();
-    if let Some((ref db, _)) = cache_handle
-        && vm.config.enable_l15_cache
-    {
-        vm.attach_l15_cache(db);
+    let mut l15_standalone_db: Option<EvalCache> = None;
+    if vm.config.enable_l15_cache {
+        if let Some((ref db, _)) = cache_handle {
+            vm.attach_l15_cache(db);
+        } else if let Ok(db) = EvalCache::open(cache_path) {
+            vm.attach_l15_cache(&db);
+            l15_standalone_db = Some(db);
+        }
     }
     apply_includes_fn(&mut vm, includes.to_vec());
 
@@ -1598,6 +1728,8 @@ pub fn compute_dev_env(
         if let Some(vfs) = vm.take_vfs_trace() {
             commit_cached_dev_env(&db, &key, &result, vfs);
         }
+    } else if let Some(db) = l15_standalone_db {
+        vm.flush_l15_cache(&db);
     }
 
     std::mem::forget(vm);
@@ -1682,6 +1814,7 @@ pub(crate) fn pin_gc_root_symlinks_with_client(
     // 1. Atomically create/replace desired symlinks FIRST (temp-symlink + `rename`: never
     //    leaves a missing-symlink gap and never hits `EEXIST`).
     let mut created = Vec::with_capacity(desired.len());
+    let mut newly_created = Vec::new();
     #[cfg(unix)]
     for (idx, (fname, target)) in desired.iter().enumerate() {
         let link = gc_dir.join(fname);
@@ -1695,6 +1828,7 @@ pub(crate) fn pin_gc_root_symlinks_with_client(
         let _ = std::fs::remove_file(&tmp);
         if std::os::unix::fs::symlink(target, &tmp).is_ok() {
             if std::fs::rename(&tmp, &link).is_ok() {
+                newly_created.push(link.clone());
                 created.push(link);
             } else {
                 let _ = std::fs::remove_file(&tmp);
@@ -1702,10 +1836,10 @@ pub(crate) fn pin_gc_root_symlinks_with_client(
         }
     }
 
-    // 2. Register indirect GC roots BEFORE pruning stale symlinks so GC can never observe a
-    //    zero-root gap during a devShell transition (`NoZeroRootGap`).
+    // 2. Register indirect GC roots for newly created/updated symlinks BEFORE pruning stale
+    //    symlinks so GC can never observe a zero-root gap during a devShell transition (`NoZeroRootGap`).
     if let Some(ref mut c) = client {
-        for link in &created {
+        for link in &newly_created {
             let _ = c.add_indirect_root(&link.to_string_lossy());
         }
     }

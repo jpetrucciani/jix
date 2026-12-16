@@ -47,8 +47,10 @@ jix eval --impure --argstr system x86_64-linux -f ./expr.nix
 ### L1.5 — Persistent Bytecode & `readDir` Cache (`eval.redb`)
 
 - Stored in `<cache_dir>/eval.redb` (defaults to `~/.cache/jix/eval.redb`).
-- Immutable `/nix/store/` entries are keyed strictly by **store path + bytecode codec version** (`v5`), so editing local repo files or upgrading `jix` patch versions never invalidates cached `nixpkgs` bytecode.
-- Enabled by default (`l15-cache = true`).
+- Immutable `/nix/store/` entries are keyed strictly by **store path + bytecode codec version** (`v9`), so editing local repo files never invalidates cached `nixpkgs` bytecode.
+- **Parallel & smart-sized (`v0.5.0`)**: `ParWorker` threads read and populate L1.5 concurrently (90–98% hit rate across NixOS & heavy `buildEnv` evals). Files smaller than **2 KB** skip L1.5 serialization since parallel parse+compile is faster than a `redb` lookup and avoids DB bloat.
+- **Standalone warm attach**: enabled by default (`l15-cache = true`), and `jix eval` automatically attaches an existing `eval.redb` even without `--cache`.
+- **Bounded size & store-root LRU auto-GC**: defaults to **512 MiB** (`l15-max-size-mb` in `jix.conf` / `--option`). When `eval.redb` exceeds the cap during a commit, `jix` automatically prunes dead `/nix/store/` roots, stale IR codec blobs, and oldest-used store roots (tracked in `root_lru_l15_v1` with zero overhead on warm reads) down to 70% of the cap.
 
 ### L2 — Zero-Write Result Cache (`--cache`)
 
@@ -97,9 +99,15 @@ jix cache export store-l15.jixl15.gz --filter "-source"
 jix cache import nixpkgs-l15.jixl15.gz
 jix cache import https://static.g7c.us/jix/nixpkgs-l15.jixl15.gz
 
-# Prune L1.5 & L2 entries whose /nix/store paths were garbage-collected and compact eval.redb
+# Preview dead /nix/store roots, stale codec blobs, and LRU evictions without modifying disk
 jix cache gc --dry-run
+
+# Prune dead roots, stale codecs, and oldest LRU roots (default 512 MiB cap) & compact eval.redb
 jix cache gc
+
+# Override the size cap (in MiB), or pass 0 to disable LRU cap and only prune dead roots + stale codecs
+jix cache gc --max-size-mb 256
+jix cache gc --max-size-mb 0
 ```
 
 ### Automatic remote bootstrap (`JIX_L15_CACHE_URL`)
@@ -126,3 +134,23 @@ How it works:
 - Needed locked inputs are downloaded over in-process Rust HTTPS (`ureq` + `rustls` + embedded `webpki-roots`), unpacked **100% in pure Rust** (`.tar.zst`, `.tar.gz`, `.tar` — zero external binaries required, works even with `PATH=""`), verified against their locked NAR hash, stored atomically in `<cache_dir>/flake-sources/`, and mounted virtually at `/nix/store/<hash>-source`.
 - Produces bit-for-bit identical `.drvPath` and `outPath` values to upstream Nix.
 - Verified against concurrent runner races and L2 eviction in `tla/FlakeSourceCache.tla`.
+
+## Native Extensions (`builtins.jix.*`)
+
+`jix` exposes 21 pure, deterministic Rust builtins strictly under the **`builtins.jix`** namespace (never polluting top-level `builtins` or `__*` globals), so code can feature-detect `jix` and fall back cleanly when evaluated by upstream Nix:
+
+```nix
+let
+  jix = builtins.jix or { };
+  toYAML = jix.toYAML or (lib.generators.toYAML { });
+  deepMerge = jix.deepMerge or lib.recursiveUpdate;
+in
+  toYAML (deepMerge { a.x = 1; } { a.y = 2; })
+```
+
+| Category | Builtins | Notes |
+| --- | --- | --- |
+| **YAML 1.2** | `toYAML`, `toYAMLDoc`, `toYAMLDocs`, `fromYAML`, `fromYAMLDocs` | Full multi-doc Kubernetes stream parser (handles `---`/`...` markers safely without breaking inside block scalars `\|`/`>`, anchors `&a`/`*a`, merge keys `<<:`, flow collections). `fromYAML` rejects multi-doc input and points to `fromYAMLDocs`. |
+| **TOML & JSON** | `toTOML`, `fromTOML`, `toJSONPretty` | Zero-copy `fromTOML` symmetry alias + deterministic TOML v1.0 & 2-space pretty JSON serializers. |
+| **CSV / INI / `.env`** | `fromCSV`, `fromCSVRows`, `toCSV`, `fromINI`, `toINI`, `fromEnv` | RFC 4180 CSV (quoted commas, escaped `""`, embedded newlines), INI sections, and `.env` parsing (`export`, quotes, comments). |
+| **Encodings & Utils** | `toBase64`, `fromBase64`, `toHex`, `fromHex`, `urlEncode`, `urlDecode`, `globMatch`, `deepMerge`, `version` | Standard & URL-safe base64, RFC 3986 URL codec, `*`/`**`/`?`/`[a-z]` globs, and 100% lazy `deepMerge` (matching `lib.recursiveUpdate`, also parallel-safe inside `ParWorker`). |

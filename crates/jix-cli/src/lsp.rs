@@ -8604,6 +8604,7 @@ fn visit_scope_expr(
                 }
             }
         }
+        Expr::LazySource(_) => {}
     }
 }
 
@@ -9980,7 +9981,7 @@ fn infer_expr_type_hint(
             infer_expr_type_hint(ast, src, body, local_types, depth + 1)
         }
         Expr::Apply { func, .. } => infer_builtin_apply_type(ast, src, func).map(str::to_owned),
-        Expr::Select { .. } => None,
+        Expr::Select { .. } | Expr::LazySource(_) => None,
     }
 }
 
@@ -10726,6 +10727,7 @@ impl<'a> SemanticTokenCollector<'a> {
             } => {
                 self.visit_bindings(bindings, is_rec || is_legacy_let, with_depth);
             }
+            Expr::LazySource(_) => {}
         }
     }
 }

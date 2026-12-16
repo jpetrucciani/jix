@@ -352,7 +352,7 @@ impl Vm {
                 ThunkClaim::Cycle | ThunkClaim::Blackholed => {
                     return "<thunk (evaluating)>".to_owned();
                 }
-                ThunkClaim::Contended => {
+                ThunkClaim::Contended { .. } => {
                     return "<thunk>".to_owned();
                 }
             }
@@ -372,8 +372,7 @@ impl Vm {
             ValueTag::Int => self.heap.get_int(val).unwrap().to_string(),
             ValueTag::Float => format!("{}", val.as_float().unwrap()),
             ValueTag::String => {
-                let (sid, _) = self.heap.get_string(val).unwrap();
-                let s = self.interner.resolve(sid);
+                let (s, _) = self.heap.get_str(val, &self.interner).unwrap();
                 if s.len() > 100 {
                     let preview: String = s.chars().take(97).collect();
                     format!("{preview:?}... ({} bytes)", s.len())
@@ -442,7 +441,7 @@ impl Vm {
                 }
             }
             ValueTag::Builtin => {
-                let (raw_id, partial) = val.as_builtin().unwrap();
+                let (raw_id, partial) = self.heap.resolve_builtin(val).unwrap();
                 if let Some(bid) = BuiltinId::from_u16(raw_id) {
                     if partial.is_some() {
                         format!("<builtin '{}' (partial)>", bid.name())

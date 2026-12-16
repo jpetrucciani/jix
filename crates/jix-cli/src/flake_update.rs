@@ -3147,7 +3147,7 @@ fn eval_attr_drv_path(vm: &mut Vm, flake_ref: &str, attr_path: &str) -> Result<S
         .ok_or_else(|| format!("attribute '{attr_path}' has no 'drvPath'"))?;
     let drv_v = vm.force(drv_v).map_err(|e| e.to_string())?;
     vm.heap
-        .get_string(drv_v)
+        .get_string(drv_v, &vm.interner)
         .map(|(sid, _)| vm.interner.resolve(sid).to_owned())
         .ok_or_else(|| "'drvPath' is not a string".to_owned())
 }

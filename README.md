@@ -20,7 +20,8 @@ A Nix evaluator, flake CLI, and dev-env tool written in Rust. `drvPath` and `out
 
 ## Overview
 
-- **Evaluator & caches:** Register bytecode VM with an optional Cranelift JIT (`--features jit`), a persistent `redb` L1.5 bytecode/`readDir` cache keyed on immutable `/nix/store` paths, a lock-free zero-write L2 eval cache (`--cache`), and an optional resident warm daemon (`jix daemon`).
+- **Evaluator & caches:** Parallel multi-core register bytecode VM (`ParWorker` with parallel `import`, `derivationStrict`, `builtins.path`/`filterSource`, `toJSON`, list/attrset combinators, and `curried2` fusion), optional Cranelift Value-JIT with inline monomorphic shape PICs (`--features jit`), zero-copy `fromTOML`, a persistent `redb` L1.5 bytecode/`readDir` cache with store-root LRU & stale-codec auto-GC (`jix cache gc`), a lock-free zero-write L2 eval cache (`--cache`), and an optional resident warm daemon (`jix daemon`).
+- **Native `builtins.jix.*` extensions (safe upstream-Nix fallback):** 21 pure deterministic Rust builtins namespaced under `builtins.jix` — YAML 1.2 single & multi-doc (`toYAML`, `toYAMLDoc`, `toYAMLDocs`, `fromYAML`, `fromYAMLDocs`), `toTOML`/`fromTOML`, RFC 4180 CSV (`fromCSV`, `fromCSVRows`, `toCSV`), INI & `.env` (`fromINI`, `toINI`, `fromEnv`), `toJSONPretty`, Base64/Hex/URL codecs, `globMatch`, and lazy `deepMerge` — usable via `builtins.jix.toYAML or fallback` with zero top-level `builtins` pollution.
 - **Nix-less locked-flake eval (`JIX_NO_NIX=1`):** Evaluates locked flakes and pinned `fetchTarball`/`fetchurl` without a local Nix install or external binaries (even `PATH=""`), using in-process Rust HTTP (`rustls`) + pure-Rust `.tar.zst`/`.tar.gz`/`.tar` unpacking and virtual `/nix/store/<hash>-source` mounts.
 - **`direnv` & dev shells:** `jix print-dev-env --cache` and `jix develop --cache` handle flakes, `shell.nix`, and `default.nix` (`mkShell` and `buildEnv`), pin indirect GC roots in `.direnv/jix-gcroots/`, and return cached shells in ~2 ms. `jix build --dev` and `jix push --dev` realize and cache a full devShell closure.
 - **Parallel builds, checks & pushing:** Multi-target `jix build` (with a live `nom`-style TUI, `--keep-going`, `-L`, `--dry-run`), parallel `jix flake check --no-build` and `jix eval-jobs`, `jix flake archive --to <uri>`, and parallel `jix push` to `s3://`, `file://`, `cachix://`, and `ssh-ng://` with live progress, `--json`, and Ed25519 `.narinfo` signing.
@@ -30,7 +31,21 @@ A Nix evaluator, flake CLI, and dev-env tool written in Rust. `drvPath` and `out
 
 ## Benchmarks
 
-Measured with `jix 0.4.1` (`--release --features jit`) on `x86_64-linux` against **Nix 2.34.9**, **Lix 2.95.4**, and **Snix** (`2de54893`, `--release --features mimalloc`) — every workload verified bit-for-bit identical:
+### `v0.5.0` Highlights (`jix 0.5.0` vs `jix 0.4.2` & Nix 2.34.9)
+
+Measured on `x86_64-linux` (`--release --features jit`, median end-to-end process wall time) with **100% bit-for-bit identical output & `.drv` hashes**:
+
+| Workload | Nix 2.34.9 | `jix 0.4.2` | **`jix 0.5.0`** | Speedup vs Nix |
+| :--- | ---: | ---: | ---: | ---: |
+| Full NixOS `voyager` `toplevel.drvPath` *(cold, no cache)* | 12,102.2 ms | 3,410.7 ms | **1,979.0 ms** *(1,891.9 min L1.5)* | **6.12×** |
+| Heavy `buildEnv` (`medable/ops/default.nix`, warm tb, L2 miss) | 17,677.9 ms | — | **1,535.7 ms** *(1,379.1 min)* | **11.5×–12.8×** |
+| `jix` `buildEnv` (`default.nix`, warm tb, warm L1.5, L2 miss) | 5,048.4 ms | ~3,600 ms | **986.3 ms** *(941.7 min; ~2.6 ms L2)* | **5.12×–5.36×** |
+| `nixpkgs-hello-outPath` *(cold, no cache)* | 204.9 ms | 117.7 ms | **121.5 ms** | **1.69×** |
+| `nixpkgs-python3-outPath` *(cold, no cache)* | 220.6 ms | 131.9 ms | **141.3 ms** | **1.56×** |
+
+### 4-Way Evaluator Comparison (Nix 2.34.9 vs Lix 2.95.4 vs Snix vs `jix`)
+
+Measured on `x86_64-linux` against **Nix 2.34.9**, **Lix 2.95.4**, and **Snix** (`2de54893`, `--release --features mimalloc`) — every workload verified bit-for-bit identical:
 
 ### Core Language & `nixpkgs` (`nix-instantiate` / `snix-eval` / `jix eval`)
 
@@ -122,6 +137,8 @@ jix flake archive --to s3://my-bucket .
 jix push --progress=auto -j 8 --to s3://my-bucket .#default
 jix cache export nixpkgs.jixl15.gz --flake . --input nixpkgs
 jix cache import https://example.com/nixpkgs.jixl15.gz
+jix cache gc --dry-run          # preview dead roots, stale codecs & LRU eviction
+jix cache gc                    # prune & compact eval.redb (default 512 MiB cap)
 
 # Inspect, debug, and clean up
 jix why-rebuild --base origin/main .#default

@@ -816,7 +816,7 @@ in builtins.toJSON (builtins.filter (x: x != null) (map (n:
     if let Some(ref d) = db {
         vm.flush_l15_cache(d);
     }
-    let Some((sid, _)) = vm.heap.get_string(val) else {
+    let Some((sid, _)) = vm.heap.get_string(val, &vm.interner) else {
         return Err("flake package indexer did not return JSON string".to_owned());
     };
     let json_str = vm.interner.resolve(sid).to_owned();

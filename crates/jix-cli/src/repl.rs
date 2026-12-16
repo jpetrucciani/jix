@@ -692,14 +692,14 @@ fn extract_drv_from_val(vm: &mut Vm, val: jix_value::Value) -> Result<(String, S
     let dv = vm.force(dv).map_err(|e| e.to_string())?;
     let (dsid, _) = vm
         .heap
-        .get_string(dv)
+        .get_string(dv, &vm.interner)
         .ok_or_else(|| "'drvPath' is not a string".to_owned())?;
     let drv_path = vm.interner.resolve(dsid).to_owned();
     let out_path = vm
         .heap
         .attrset_get(aid, out_sym)
         .and_then(|ov| vm.force(ov).ok())
-        .and_then(|ov| vm.heap.get_string(ov))
+        .and_then(|ov| vm.heap.get_string(ov, &vm.interner))
         .map(|(s, _)| vm.interner.resolve(s).to_owned())
         .unwrap_or_default();
     Ok((drv_path, out_path))

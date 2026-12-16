@@ -3,7 +3,7 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::num::{NonZeroU32, NonZeroUsize};
 
-use lasso::{Capacity, Key, Spur, ThreadedRodeo};
+use lasso::{Capacity, Key, MemoryLimits, Spur, ThreadedRodeo};
 
 /// Fast non-cryptographic FxHash (`rustc-hash` algorithm) — 1 multiply per word instead of
 /// 16-round SipHash; ideal for short Nix identifiers, 4-byte `StringId`s, and `ThreadedRodeo`.
@@ -140,10 +140,17 @@ impl Default for Interner {
 
 impl Interner {
     pub fn new() -> Self {
-        // Pre-size for realistic Nix/nixpkgs workloads to avoid DashMap bucket resize storms.
+        // Pre-size for realistic Nix/nixpkgs workloads to avoid DashMap bucket resize storms,
+        // and lift lasso's 64 MiB default arena cap so large NixOS evaluations & parallel workers
+        // never fail allocation.
         let cap = Capacity::new(16_384, NonZeroUsize::new(512 * 1024).unwrap());
+        let limits = MemoryLimits::for_memory_usage(usize::MAX);
         Self {
-            rodeo: ThreadedRodeo::with_capacity_and_hasher(cap, FxBuildHasher),
+            rodeo: ThreadedRodeo::with_capacity_memory_limits_and_hasher(
+                cap,
+                limits,
+                FxBuildHasher,
+            ),
         }
     }
 

@@ -10,9 +10,9 @@ cranelift-frontend = "0.116"
 cranelift-jit = "0.116"
 cranelift-module = "0.116"
 cranelift-native = "0.116"
+jix-arena = { path = "../jix-arena" }
 jix-ir = { path = "../jix-ir" }
 jix-value = { path = "../jix-value" }
 
 [dev-dependencies]
-jix-arena = { path = "../jix-arena" }
 jix-syntax = { path = "../jix-syntax" }

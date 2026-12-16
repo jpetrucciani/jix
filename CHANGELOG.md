@@ -4,6 +4,38 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-16
+
+### Added
+
+- **Native `builtins.jix.*` Pure Extension Namespace** (`crates/jix-vm/src/jix_builtins.rs`, `crates/jix-vm/src/builtins.rs`, `crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/parallel.rs`, `docs/eval-and-daemon.md`):
+  - Exposes 21 pure, deterministic, `#![forbid(unsafe_code)]`, zero-dependency Rust builtins strictly under `builtins.jix` (never polluting top-level `builtins` or `__*` globals so `builtins.jix.<fn> or fallback` remains 100% compatible with upstream Nix):
+    - **YAML 1.2 (single & multi-document):** `toYAML`, `toYAMLDoc`, `toYAMLDocs`, `fromYAML`, `fromYAMLDocs` (proper top-level `---`/`...` stream framing that never splits inside `|`/`>` block scalars, anchors `&a`/`*a`, merge keys `<<:`, flow syntax, comments; 100 K8s manifests round-trip in ~2 ms eval / `7.55 ms` end-to-end).
+    - **TOML, JSON, CSV, INI & `.env`:** `toTOML`, `fromTOML` (symmetry alias of zero-copy `builtins.fromTOML`), `toJSONPretty`, `fromCSV`, `fromCSVRows`, `toCSV` (RFC 4180), `fromINI`, `toINI`, `fromEnv`.
+    - **Encodings & Utilities:** `toBase64`, `fromBase64` (standard + URL-safe), `toHex`, `fromHex`, `urlEncode`, `urlDecode`, `globMatch` (`*`, `**`, `?`, `[a-z]`/`[!0-9]`), 100% lazy `deepMerge` (matching `lib.recursiveUpdate`, also parallel-safe inside `ParWorker`), and `builtins.jix.version`.
+- **Cranelift Value-JIT with Monomorphic Inline Shape PICs** (`crates/jix-jit/src/value_jit.rs`, `crates/jix-value/src/attrset.rs`, `crates/jix-vm/src/vm.rs`):
+  - Compiles hot general Nix functions (`VALUE_JIT_THRESHOLD = 3_000`, up to 512 ops / 96 regs, including recursive `let`, dynamic attrsets/selects, pattern formals, and curried-2 calls) to native x86_64 machine code using 16-byte `#[repr(C)]` `AttrSet` inline shape PICs `(keys_ptr, len, idx)` with negative-hit (`u32::MAX`) caching.
+- **Store-Root LRU, Stale-Codec Pruning & Bounded Auto-GC for `eval.redb`** (`crates/jix-cache/src/lib.rs`, `crates/jix-vm/src/config.rs`, `crates/jix-cli/src/main.rs`, `docs/configuration.md`):
+  - Added `root_lru_l15_v1` tracking per `/nix/store/<hash>-<name>` root inside `commit_l15_batch` (zero overhead on warm reads), automatic stale IR codec blob pruning, and a configurable `l15-max-size-mb` cap (default **512 MiB**) that opportunistically prunes dead roots, stale codecs, and oldest LRU roots down to 70% high-watermark.
+  - Upgraded `jix cache gc` (`prune`) with `--max-size-mb <MB>`, stale-codec & LRU reporting, and unconditional `redb` compaction on non-dry runs.
+
+### Changed
+
+- **Full Multi-Core Parallel Evaluator (`ParWorker`) & Bounded Thread Pool** (`crates/jix-vm/src/parallel.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-vm/src/vm.rs`, `crates/jix-value/src/context.rs`):
+  - Expanded parallel evaluation to `import`, `derivationStrict`, `builtins.path`/`filterSource`/`storePath`, `readDir`, `toJSON`, `concatStringsSep`, `concatMap`, `filter`, `partition`, `groupBy`, `Op::ConcatStrings`, `curried2` fusion, local/cached `LazyFlakeInput`, and parallel L1.5 bytecode/`readDir` cache reads & writes (achieving 88–98% L1.5 hit rates on heavy workloads).
+  - Replaced global 48-thread Rayon fan-out with a dedicated bounded `eval_pool()` (`min(cores, 16)`, `JIX_THREADS` override, 16 MB stacks), reused worker `BumpArena`s (`take_worker_arenas(64)`), switched `ParSharedState::contexts` to `RwLock<StringContextTable>` with read-only fast lookups (`try_get_single`/`try_get_merge`), added spin-before-park in `ThunkWaitGraph`, and replaced retained `SourceFile` text with compact O(log L) ASCII `line_starts`.
+  - Benchmarks vs `v0.4.2` & Nix 2.34.9 (100% bit-for-bit parity): cold NixOS `voyager` `.drv` **`3,410.7 ms → 1,979.0 ms`** (**1.72× faster vs `0.4.2`, 6.12× vs Nix**); `jix` `buildEnv` warm-tarball/L1.5 **`986.3 ms` median (`941.7 ms` min, 5.12× vs Nix)**; heavy `medable/ops` `buildEnv` **`1,535.7 ms` median (`1,379.1 ms` min, 11.5–12.8× vs Nix)**.
+- **Zero-Copy `builtins.fromTOML` Parser** (`crates/jix-vm/src/toml.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-vm/src/parallel.rs`):
+  - Rewrote TOML parsing with zero-copy `Cow<'a, str>` byte scanning, flat indexed `TomlTable` arena + O(1) cursor, and direct VM/worker `Value` construction bypassing `serde_json::Value` (`oxalica/lib/rust-bin.nix` **`322.3 ms → 199.6 ms`, −38%**).
+- **Smart L1.5 Cache Defaults & Fast String Primitives** (`crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-cli/src/main.rs`):
+  - Gated L1.5 bytecode writes to `.nix` files `>= 2 KB` (`L15_MIN_SOURCE_BYTES = 2048`), auto-attached existing `eval.redb` in standalone `jix eval`, flushed `stdout` explicitly before L1.5/L2 commits, and added zero-alloc fast paths for plain-string `builtins.substring` and `builtins.stringLength`.
+
+### Fixed
+
+- **Heavy `buildEnv` & `ParWorker` Edge Cases** (`crates/jix-vm/src/parallel.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-cli/src/devenv.rs`):
+  - Fixed `medable/ops/default.nix` evaluation compatibility and eliminated `ParWorker` bails on `StringLength`/`Substring` path coercions, `nix_path` `<nix/...>` virtual imports, filtered `builtins.path`, and `unsafeGetAttrPos` foreign attrset origins.
+  - Outlined heavy list/string builtins (`filter`, `concatMap`, `partition`, `groupBy`, `concatStringsSep`) to keep debug stack frames compact and prevented `__structuredAttrs` single-dep derivations from over-speculating onto workers.
+
 ## [0.4.2] - 2026-12-14
 
 ### Added

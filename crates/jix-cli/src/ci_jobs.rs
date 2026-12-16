@@ -362,7 +362,7 @@ fn validate_task_value(
             let type_val = wvm.force(type_val).map_err(|e| e.to_string())?;
             let (tsid, _) = wvm
                 .heap
-                .get_string(type_val)
+                .get_string(type_val, &wvm.interner)
                 .ok_or_else(|| "app 'type' must be a string".to_owned())?;
             let tstr = wvm.interner.resolve(tsid);
             if tstr != "app" {
@@ -375,7 +375,7 @@ fn validate_task_value(
             let prog_val = wvm.force(prog_val).map_err(|e| e.to_string())?;
             let (psid, _) = wvm
                 .heap
-                .get_string(prog_val)
+                .get_string(prog_val, &wvm.interner)
                 .ok_or_else(|| "app 'program' must be a string".to_owned())?;
             Ok(wvm.interner.resolve(psid).to_owned())
         }
@@ -429,7 +429,7 @@ fn validate_task_value(
             let desc_val = wvm.force(desc_val).map_err(|e| e.to_string())?;
             let (dsid, _) = wvm
                 .heap
-                .get_string(desc_val)
+                .get_string(desc_val, &wvm.interner)
                 .ok_or_else(|| "template 'description' must be a string".to_owned())?;
             Ok(wvm.interner.resolve(dsid).to_owned())
         }
@@ -1158,13 +1158,13 @@ fn extract_drv_basic(vm: &mut Vm, val: Value) -> Result<(String, String, Option<
     let drv_val = vm.force(drv_val).map_err(|e| e.to_string())?;
     let (drv_sid, _) = vm
         .heap
-        .get_string(drv_val)
+        .get_string(drv_val, &vm.interner)
         .ok_or_else(|| "'drvPath' is not a string".to_owned())?;
     let drv_path = vm.interner.resolve(drv_sid).to_owned();
 
     let out_path = if let Some(ov) = vm.heap.attrset_get(aid, out_sym)
         && let Ok(ov) = vm.force(ov)
-        && let Some((sid, _)) = vm.heap.get_string(ov)
+        && let Some((sid, _)) = vm.heap.get_string(ov, &vm.interner)
     {
         vm.interner.resolve(sid).to_owned()
     } else {
@@ -1173,7 +1173,7 @@ fn extract_drv_basic(vm: &mut Vm, val: Value) -> Result<(String, String, Option<
 
     let name = if let Some(nv) = vm.heap.attrset_get(aid, name_sym)
         && let Ok(nv) = vm.force(nv)
-        && let Some((sid, _)) = vm.heap.get_string(nv)
+        && let Some((sid, _)) = vm.heap.get_string(nv, &vm.interner)
     {
         Some(vm.interner.resolve(sid).to_owned())
     } else {

@@ -8,7 +8,7 @@ mod strictness;
 pub use bytecode::{
     AttrKeyStep, CaptureSource, Chunk, ChunkId, CompiledProgram, Constant, DIRECT_BUILTINS,
     DeferredChunkDesc, DirectBuiltinSpec, DynAttrEntry, FlatCompiledChunks, FormalDefault,
-    FormalMatchEntry, FormalSpec, Op, ParamSpec, Reg, lookup_direct_builtin,
+    FormalMatchEntry, FormalSpec, LazyAttrTemplate, Op, ParamSpec, Reg, lookup_direct_builtin,
     lookup_global_direct_builtin,
 };
 pub use codec::{

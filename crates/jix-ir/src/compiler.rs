@@ -10,9 +10,13 @@ use thiserror::Error;
 use crate::bytecode::{
     AttrKeyStep, CaptureSource, Chunk, ChunkId, CompiledProgram, Constant, DeferredChunkDesc,
     DirectBuiltinSpec, DynAttrEntry, FlatCompiledChunks, FormalDefault, FormalMatchEntry,
-    FormalSpec, Op, ParamSpec, Reg, lookup_direct_builtin, lookup_global_direct_builtin,
+    FormalSpec, LazyAttrTemplate, Op, ParamSpec, Reg, lookup_direct_builtin,
+    lookup_global_direct_builtin,
 };
-use crate::strictness::{is_param_strict, is_pure_literal, is_trivially_whnf};
+use crate::strictness::{
+    is_param_strict, is_param_strict_with_builtins, is_pure_literal, is_pure_record_literal,
+    is_trivially_whnf,
+};
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{message}")]
@@ -369,14 +373,19 @@ pub fn compile_deferred_expr_into(
             span_pool,
             ranges: Vec::new(),
         }),
-        allow_lazy_chunks: true,
+        allow_lazy_chunks: desc.lazy_source_span.is_none(),
         deferred: Vec::new(),
         root_override_chunk_id: Some(desc.chunk_id),
         root_prebound_upvalues,
     };
 
     let has_with = desc.has_with;
-    match compiler.compile_unit(desc.expr_id, None, None, desc.span, |c| {
+    let root_expr = if desc.lazy_source_span.is_some() {
+        ast.root
+    } else {
+        desc.expr_id
+    };
+    match compiler.compile_unit(root_expr, None, None, desc.span, |c| {
         if has_with {
             c.cur_mut().with_depth = 1;
         }
@@ -1260,8 +1269,186 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
     }
 
     /// Compile an expression lazily (into a thunk unless strictly needed, trivially WHNF, or simple local/upvalue).
+    /// Returns `true` if `expr` is a small list or non-rec static attrset whose elements
+    /// compile with zero sub-thunks (already WHNF and cheaper than a wrapper thunk).
+    fn is_eager_whnf_container(&self, expr: ExprId) -> bool {
+        if let Expr::List(r) = self.ast.expr(expr)
+            && r.len <= 8
+            && self
+                .ast
+                .expr_list(r)
+                .iter()
+                .all(|&e| self.is_lazy_cheap_operand(e))
+        {
+            return true;
+        }
+        if let Expr::AttrSet {
+            is_rec: false,
+            is_legacy_let: false,
+            bindings,
+        } = self.ast.expr(expr)
+            && bindings.len <= 8
+            && self.ast.bindings(bindings).iter().all(|b| match *b {
+                Binding::Attr { path, value, .. } => {
+                    matches!(self.ast.attr_segments(path), [AttrSegment::Ident(_)])
+                        && self.is_lazy_cheap_operand(value)
+                }
+                Binding::Inherit {
+                    from: None, attrs, ..
+                } => self.ast.attr_segments(attrs).iter().all(|seg| {
+                    matches!(seg, AttrSegment::Ident(s) if self.is_lexical_or_global_var(s.slice(self.src)))
+                }),
+                Binding::Inherit { from: Some(_), .. } => false,
+            })
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Emit fused conditional jump(s) to the false target for `cond`, flattening `&&` chains
+    /// and emitting `JumpIfNotHasAttr`, `JumpIfNeqStr`, and `JumpIfNotTag` superinstructions.
+    fn compile_jump_if_false(
+        &mut self,
+        cond: ExprId,
+        false_jumps: &mut Vec<usize>,
+    ) -> Result<(), CompileError> {
+        let cspan = self.ast.span(cond);
+        match self.ast.expr(cond) {
+            Expr::Binary {
+                op: BinaryOp::And,
+                lhs,
+                rhs,
+            } => {
+                self.compile_jump_if_false(lhs, false_jumps)?;
+                self.compile_jump_if_false(rhs, false_jumps)?;
+                return Ok(());
+            }
+            Expr::HasAttr { target, path } => {
+                let segs = self.ast.attr_segments(path);
+                if segs.len() == 1
+                    && let Some(key) = self.try_static_attr(segs[0])
+                {
+                    let saved = self.cur().next_reg;
+                    let set_reg = self.compile_operand_reg(target, true)?;
+                    let jmp = self.emit(
+                        Op::JumpIfNotHasAttr {
+                            set: set_reg,
+                            key,
+                            offset: 0,
+                        },
+                        cspan,
+                    );
+                    self.cur_mut().next_reg = saved;
+                    false_jumps.push(jmp);
+                    return Ok(());
+                }
+            }
+            Expr::Binary {
+                op: BinaryOp::Eq,
+                lhs,
+                rhs,
+            } => {
+                if let Some(rhs_sym) = self.try_plain_string_lit(rhs) {
+                    let saved = self.cur().next_reg;
+                    let lhs_reg = self.compile_operand_reg(lhs, true)?;
+                    let jmp = self.emit(
+                        Op::JumpIfNeqStr {
+                            lhs: lhs_reg,
+                            rhs: rhs_sym,
+                            offset: 0,
+                        },
+                        cspan,
+                    );
+                    self.cur_mut().next_reg = saved;
+                    false_jumps.push(jmp);
+                    return Ok(());
+                }
+                if let Some(lhs_sym) = self.try_plain_string_lit(lhs) {
+                    let saved = self.cur().next_reg;
+                    let rhs_reg = self.compile_operand_reg(rhs, true)?;
+                    let jmp = self.emit(
+                        Op::JumpIfNeqStr {
+                            lhs: rhs_reg,
+                            rhs: lhs_sym,
+                            offset: 0,
+                        },
+                        cspan,
+                    );
+                    self.cur_mut().next_reg = saved;
+                    false_jumps.push(jmp);
+                    return Ok(());
+                }
+            }
+            Expr::Apply { func, arg } => {
+                if let Some(spec) = self.resolve_direct_builtin(func)
+                    && spec.arity == 1
+                    && spec.id <= 8
+                {
+                    let saved = self.cur().next_reg;
+                    let arg_reg = self.compile_operand_reg(arg, true)?;
+                    let jmp = self.emit(
+                        Op::JumpIfNotTag {
+                            src: arg_reg,
+                            tag: spec.id as u8,
+                            offset: 0,
+                        },
+                        cspan,
+                    );
+                    self.cur_mut().next_reg = saved;
+                    false_jumps.push(jmp);
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        let saved = self.cur().next_reg;
+        let cond_reg = self.compile_operand_reg(cond, true)?;
+        let jmp = self.emit(
+            Op::JumpIfFalse {
+                cond: cond_reg,
+                offset: 0,
+            },
+            cspan,
+        );
+        self.cur_mut().next_reg = saved;
+        false_jumps.push(jmp);
+        Ok(())
+    }
+
+    fn try_plain_string_lit(&self, expr: ExprId) -> Option<StringId> {
+        if let Expr::String(r) = self.ast.expr(expr) {
+            let parts = self.ast.string_parts(r);
+            if parts.is_empty() {
+                return Some(self.interner.intern(""));
+            }
+            if let [StringPart::Literal(sid)] = parts {
+                return Some(self.interner.intern(self.ast.str(*sid)));
+            }
+            if parts.iter().all(|p| matches!(p, StringPart::Literal(_))) {
+                let mut folded = String::new();
+                for p in parts {
+                    if let StringPart::Literal(sid) = *p {
+                        folded.push_str(self.ast.str(sid));
+                    }
+                }
+                return Some(self.interner.intern(&folded));
+            }
+        }
+        None
+    }
+
     fn compile_lazy(&mut self, expr: ExprId, dst: Reg) -> Result<(), CompileError> {
         let span = self.ast.span(expr);
+        // Unparsed lazy RHS (from `parse_lazy` on giant files): emit an on-demand deferred thunk!
+        if matches!(self.ast.expr(expr), Expr::LazySource(_))
+            && self.allow_lazy_chunks
+            && self.flat.is_some()
+        {
+            let mut env = self.snapshot_lazy_env();
+            self.emit_deferred_thunk(expr, dst, span, &mut env);
+            return Ok(());
+        }
         // Fast path: trivially WHNF values don't need a thunk wrapper.
         if is_trivially_whnf(self.ast, expr) {
             return self.compile_expr(expr, dst);
@@ -1292,41 +1479,9 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 }
             }
         }
-        // Fast path: small list literal whose elements all compile with zero sub-thunks
-        // (e.g. `[ x ]`, `[ a b ]`) is already WHNF and cheaper than a wrapper thunk!
-        if let Expr::List(r) = self.ast.expr(expr)
-            && r.len <= 8
-            && self
-                .ast
-                .expr_list(r)
-                .iter()
-                .all(|&e| self.is_lazy_cheap_operand(e))
-        {
-            return self.compile_expr(expr, dst);
-        }
-        // Fast path: small non-rec static attrset whose bindings all compile with zero sub-thunks
-        // (e.g. `{ _type = "if"; inherit condition content; }`, `{ file = ...; value = ...; }`).
-        if let Expr::AttrSet {
-            is_rec: false,
-            is_legacy_let: false,
-            bindings,
-        } = self.ast.expr(expr)
-            && bindings.len <= 8
-            && self.ast.bindings(bindings).iter().all(|b| match *b {
-                Binding::Attr { path, value, .. } => {
-                    matches!(self.ast.attr_segments(path), [AttrSegment::Ident(_)])
-                        && self.is_lazy_cheap_operand(value)
-                }
-                Binding::Inherit {
-                    from: None, attrs, ..
-                } => {
-                    self.ast.attr_segments(attrs).iter().all(|seg| {
-                        matches!(seg, AttrSegment::Ident(s) if self.is_lexical_or_global_var(s.slice(self.src)))
-                    })
-                }
-                Binding::Inherit { from: Some(_), .. } => false,
-            })
-        {
+        // Fast path: small list or non-rec static attrset whose elements compile with zero sub-thunks
+        // (e.g. `[ x ]`, `{ _type = "if"; inherit condition content; }`) is already WHNF!
+        if self.is_eager_whnf_container(expr) {
             return self.compile_expr(expr, dst);
         }
 
@@ -1607,22 +1762,16 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 then_branch,
                 else_branch,
             } => {
-                let saved = self.cur().next_reg;
-                let cond_reg = self.compile_operand_reg(cond, true)?;
-                let jmp_else = self.emit(
-                    Op::JumpIfFalse {
-                        cond: cond_reg,
-                        offset: 0,
-                    },
-                    self.ast.span(cond),
-                );
-                self.cur_mut().next_reg = saved;
+                let mut false_jumps = Vec::with_capacity(4);
+                self.compile_jump_if_false(cond, &mut false_jumps)?;
 
                 self.compile_expr_impl(then_branch, dst, force_select)?;
                 let jmp_end = self.emit(Op::Jump { offset: 0 }, span);
 
                 let else_pc = self.cur().chunk.code.len();
-                self.cur_mut().chunk.patch_jump(jmp_else, else_pc);
+                for jmp in false_jumps {
+                    self.cur_mut().chunk.patch_jump(jmp, else_pc);
+                }
                 self.compile_expr_impl(else_branch, dst, force_select)?;
 
                 let end_pc = self.cur().chunk.code.len();
@@ -1709,6 +1858,19 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 Ok(())
             }
             Expr::Binary { op, lhs, rhs } => self.compile_binary(op, lhs, rhs, dst, span),
+            Expr::LazySource(raw_span) => {
+                if self.allow_lazy_chunks && self.flat.is_some() {
+                    let mut env = self.snapshot_lazy_env();
+                    self.emit_deferred_thunk(id, dst, raw_span, &mut env);
+                    self.emit(Op::Force { dst, src: dst }, raw_span);
+                    Ok(())
+                } else {
+                    Err(CompileError {
+                        message: "lazy source expression requires deferred compilation".into(),
+                        span: raw_span,
+                    })
+                }
+            }
         }
     }
 
@@ -1859,28 +2021,15 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
         match op {
             BinaryOp::And => {
                 // lhs && rhs -> if lhs then (assertBool rhs) else false
-                self.compile_expr_impl(lhs, dst, true)?;
-                let jmp_false = self.emit(
-                    Op::JumpIfFalse {
-                        cond: dst,
-                        offset: 0,
-                    },
-                    span,
-                );
-                self.compile_expr_impl(rhs, dst, true)?;
-                // Verify RHS is boolean via JumpIfTrue/Force check:
-                let jmp_check = self.emit(
-                    Op::JumpIfFalse {
-                        cond: dst,
-                        offset: 0,
-                    },
-                    span,
-                );
+                let mut false_jumps = Vec::with_capacity(4);
+                self.compile_jump_if_false(lhs, &mut false_jumps)?;
+                self.compile_jump_if_false(rhs, &mut false_jumps)?;
                 self.emit(Op::LoadBool { dst, val: true }, span);
                 let jmp_end = self.emit(Op::Jump { offset: 0 }, span);
                 let false_pc = self.cur().chunk.code.len();
-                self.cur_mut().chunk.patch_jump(jmp_false, false_pc);
-                self.cur_mut().chunk.patch_jump(jmp_check, false_pc);
+                for jmp in false_jumps {
+                    self.cur_mut().chunk.patch_jump(jmp, false_pc);
+                }
                 self.emit(Op::LoadBool { dst, val: false }, span);
                 let end_pc = self.cur().chunk.code.len();
                 self.cur_mut().chunk.patch_jump(jmp_end, end_pc);
@@ -2674,6 +2823,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
         }
 
         let mut attr_slots: Vec<(StringId, Reg, StaticNode, bool)> = Vec::new();
+        let mut emitted_strict_let = false;
         for (sym, node) in attr_tree {
             if !bound_names.insert(sym) {
                 return Err(CompileError {
@@ -2713,19 +2863,61 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                     self.compile_expr(*expr_id, r)?;
                     already_emitted = true;
                 }
-                StaticNode::Leaf(expr_id, _)
+                StaticNode::Leaf(expr_id, bspan)
+                    if !expr_mentions_any_ident(self.ast, self.src, *expr_id, &all_let_names) =>
+                {
                     if matches!(self.ast.expr(*expr_id), Expr::Lambda { .. })
-                        && !expr_mentions_any_ident(
+                        || self.is_eager_whnf_container(*expr_id)
+                    {
+                        // Non-mutually-recursive lambda or trivially-WHNF container: emit directly!
+                        self.compile_expr(*expr_id, r)?;
+                        already_emitted = true;
+                    } else if !emitted_strict_let
+                        && is_param_strict_with_builtins(
                             self.ast,
                             self.src,
-                            *expr_id,
-                            &all_let_names,
-                        ) =>
-                {
-                    // Non-mutually-recursive `let` lambda: already WHNF, emit `MakeClosure`
-                    // directly with ZERO placeholder thunk and ZERO wrapper thunk chunk!
-                    self.compile_expr(*expr_id, r)?;
-                    already_emitted = true;
+                            self.interner.resolve(sym),
+                            body,
+                            builtins_unshadowed,
+                        )
+                    {
+                        // Sound compile-time strictness thunk elision: `sym` is guaranteed to be
+                        // forced FIRST in `body` before any other fallible/divergent expression,
+                        // and has no recursive dependency on sibling `let` bindings!
+                        emitted_strict_let = true;
+                        self.compile_expr_impl(*expr_id, r, true)?;
+                        already_emitted = true;
+                    } else if let Expr::Select {
+                        target,
+                        path,
+                        default: None,
+                    } = self.ast.expr(*expr_id)
+                        && let Expr::Ident(t_span) = self.ast.expr(target)
+                        && {
+                            let nm = t_span.slice(self.src);
+                            nm != "__curPos" && self.is_lexical_or_global_var(nm)
+                        }
+                        && let [seg] = self.ast.attr_segments(path)
+                        && let Some(key_sym) = self.try_static_attr(*seg)
+                    {
+                        // Non-recursive `let x = s.k;`: emit native 32-byte `MakeSelectThunk`
+                        // directly (zero placeholder thunk, zero compiled sub-chunk!).
+                        let saved = self.cur().next_reg;
+                        let src_reg = self.alloc_reg();
+                        self.compile_lazy(target, src_reg)?;
+                        self.emit(
+                            Op::MakeSelectThunk {
+                                dst: r,
+                                set: src_reg,
+                                key: key_sym,
+                            },
+                            *bspan,
+                        );
+                        self.cur_mut().next_reg = saved;
+                        already_emitted = true;
+                    } else {
+                        self.emit_alloc_thunk(r, span);
+                    }
                 }
                 _ => {
                     self.emit_alloc_thunk(r, span);
@@ -2902,6 +3094,69 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 }
             }
             if !has_dup {
+                // Giant flat static attrset (e.g. `hackage-packages.nix` = 18,000 bindings,
+                // `tlpdb.nix`, `python-packages.nix`, `perl-packages.nix`):
+                // emit a single zero-instantiation `Op::MakeLazyAttrSet` that reserves contiguous
+                // deferred chunks and allocates individual thunks ONLY on first attribute access!
+                // Skip all-pure-literal / pure-record tables like `maintainer-list.nix` (5,430
+                // static `{ name = ...; github = ...; }` records eagerly forced on every
+                // `import <nixpkgs> {}`) so they compile in one eager pass.
+                if self.allow_lazy_chunks
+                    && self.flat.is_some()
+                    && flat.len() >= 1024
+                    && (flat.len() >= 8192
+                        || flat
+                            .iter()
+                            .take(8)
+                            .any(|&(_, val, _)| !is_pure_record_literal(self.ast, val)))
+                {
+                    let env = self.snapshot_lazy_env();
+                    let n = flat.len();
+                    let mut keys = Vec::with_capacity(n);
+                    let mut kspans = Vec::with_capacity(n);
+                    let mut base_chunk_id: Option<ChunkId> = None;
+                    for (idx, (sym, value, kspan)) in flat.into_iter().enumerate() {
+                        keys.push(sym);
+                        kspans.push(kspan);
+                        let lazy_source_span = match self.ast.expr(value) {
+                            Expr::LazySource(raw_span) => Some(raw_span),
+                            _ => None,
+                        };
+                        let (_, cid) = self.reserve_chunk_slot(kspan);
+                        match base_chunk_id {
+                            None => base_chunk_id = Some(cid),
+                            Some(b) => debug_assert_eq!(cid, b + idx as ChunkId),
+                        }
+                        self.deferred.push(DeferredChunkDesc {
+                            chunk_id: cid,
+                            expr_id: value,
+                            source_id: self.source_id,
+                            span: self.ast.span(value),
+                            lazy_source_span,
+                            env_names: Arc::clone(&env.all_env_names),
+                            has_with: env.has_with,
+                        });
+                    }
+                    let keys_const = self.cur_mut().chunk.add_const(Constant::KeyList(keys));
+                    self.cur_mut().chunk.key_spans.push((keys_const, kspans));
+                    let template_const =
+                        self.cur_mut()
+                            .chunk
+                            .add_const(Constant::LazyAttrTemplate(Arc::new(LazyAttrTemplate {
+                                base_chunk_id: base_chunk_id.unwrap(),
+                                len: n as u32,
+                                env_plan: env.plan,
+                            })));
+                    self.emit(
+                        Op::MakeLazyAttrSet {
+                            dst,
+                            keys_const,
+                            template_const,
+                        },
+                        span,
+                    );
+                    return Ok(());
+                }
                 let saved = self.cur().next_reg;
                 let len = flat.len() as u16;
                 let vals_start = self.alloc_regs(len);
@@ -3556,7 +3811,10 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 span,
             );
         }
-        let plan_const = self.cur_mut().chunk.add_const(Constant::DynAttrPlan(plan));
+        let plan_const = self
+            .cur_mut()
+            .chunk
+            .add_const(Constant::DynAttrPlan(Arc::from(plan)));
         self.emit(
             Op::MakeDynAttrSet {
                 dst,
@@ -3816,7 +4074,7 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
 
     #[inline]
     fn should_defer_attr_value(&self, expr_id: ExprId) -> bool {
-        if is_pure_literal(self.ast, expr_id) {
+        if is_pure_record_literal(self.ast, expr_id) {
             return false;
         }
         !matches!(self.ast.expr(expr_id), Expr::Ident(_))
@@ -3962,12 +4220,17 @@ impl<'a, 's, 'p> Compiler<'a, 's, 'p> {
                 (arc_names, cap)
             }
         };
+        let lazy_source_span = match self.ast.expr(expr_id) {
+            Expr::LazySource(sp) => Some(sp),
+            _ => None,
+        };
         let (_local_idx, chunk_id) = self.reserve_chunk_slot(span);
         self.deferred.push(DeferredChunkDesc {
             chunk_id,
             source_id: self.source_id,
             expr_id,
             span,
+            lazy_source_span,
             env_names,
             has_with: env.has_with,
         });
@@ -4215,6 +4478,7 @@ fn expr_mentions_any_ident(ast: &Ast, src: &str, id: ExprId, names: &FxHashSet<&
                 || expr_mentions_any_ident(ast, src, body, names)
         }
         Expr::AttrSet { bindings, .. } => bindings_mention_any_ident(ast, src, bindings, names),
+        Expr::LazySource(_) => true,
     }
 }
 
@@ -4353,6 +4617,9 @@ fn collect_mentioned_env_mask(
         }
         Expr::AttrSet { bindings, .. } => {
             collect_bindings_env_mask(ast, src, bindings, name_strs, all_bits, mask);
+        }
+        Expr::LazySource(_) => {
+            *mask = all_bits;
         }
     }
 }

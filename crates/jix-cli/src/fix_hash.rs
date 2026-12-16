@@ -338,7 +338,7 @@ fn extract_meta_position_file(vm: &mut Vm, val: jix_value::Value) -> Option<Path
     let pos_sym = vm.interner.intern("position");
     let pos_val = vm.heap.attrset_get(meta_aid, pos_sym)?;
     let pos_forced = vm.force(pos_val).ok()?;
-    let (sid, _) = vm.heap.get_string(pos_forced)?;
+    let (sid, _) = vm.heap.get_string(pos_forced, &vm.interner)?;
     let pos = vm.interner.resolve(sid);
     let file_part = pos.rsplit_once(':').map(|(f, _)| f).unwrap_or(pos);
     if file_part.starts_with("/nix/store/") || file_part.is_empty() {

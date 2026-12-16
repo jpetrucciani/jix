@@ -3148,7 +3148,7 @@ pub fn run_flake_template(
     };
     let src_path_str = match vm.force(pv) {
         Ok(v) => {
-            if let Some((sid, _)) = vm.heap.get_string(v) {
+            if let Some((sid, _)) = vm.heap.get_string(v, &vm.interner) {
                 vm.interner.resolve(sid).to_owned()
             } else if let Some(pid) = v.as_path() {
                 vm.heap.path(pid).to_owned()
@@ -3175,7 +3175,7 @@ pub fn run_flake_template(
         vm.heap
             .attrset_get(taid, wsym)
             .and_then(|v| vm.force(v).ok())
-            .and_then(|v| vm.heap.get_string(v))
+            .and_then(|v| vm.heap.get_string(v, &vm.interner))
             .map(|(sid, _)| vm.interner.resolve(sid).to_owned())
     };
 
@@ -3378,7 +3378,7 @@ pub fn try_run_flake_app(
         .heap
         .attrset_get(aid, type_sym)
         .and_then(|v| vm.force(v).ok())
-        .and_then(|v| vm.heap.get_string(v))
+        .and_then(|v| vm.heap.get_string(v, &vm.interner))
         .is_some_and(|(sid, _)| vm.interner.resolve(sid) == "app");
     if !is_app {
         return Ok(None);
@@ -3389,7 +3389,7 @@ pub fn try_run_flake_app(
         return Err("flake app attribute set is missing `program`".to_owned());
     };
     let pv = vm.force(pv).map_err(|e| e.to_string())?;
-    let Some((sid, ctx_id)) = vm.heap.get_string(pv) else {
+    let Some((sid, ctx_id)) = vm.heap.get_string(pv, &vm.interner) else {
         return Err("flake app `program` must be a string".to_owned());
     };
     let program = vm.interner.resolve(sid).to_owned();
@@ -3425,7 +3425,7 @@ pub fn write_eval_value_to_dir(
     dest: &Path,
 ) -> Result<(), String> {
     let v = vm.force(val).map_err(|e| e.to_string())?;
-    if let Some((sid, _)) = vm.heap.get_string(v) {
+    if let Some((sid, _)) = vm.heap.get_string(v, &vm.interner) {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create '{}': {e}", parent.display()))?;

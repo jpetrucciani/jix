@@ -167,7 +167,7 @@ fn extract_meta_position(vm: &mut Vm, val: Value) -> Option<SourceLocation> {
     let pos_sym = vm.interner.intern("position");
     let pos_v = vm.heap.attrset_get(meta_aid, pos_sym)?;
     let pos_forced = vm.force(pos_v).ok()?;
-    let (sid, _) = vm.heap.get_string(pos_forced)?;
+    let (sid, _) = vm.heap.get_string(pos_forced, &vm.interner)?;
     parse_position_str(vm.interner.resolve(sid))
 }
 

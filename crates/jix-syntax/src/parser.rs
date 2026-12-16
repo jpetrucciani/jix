@@ -4,7 +4,7 @@ use crate::ast::{
     Ast, AttrSegment, BinaryOp, Binding, Expr, ExprId, FormalParam, Param, Range, StringPart,
     UnaryOp,
 };
-use crate::lexer::{LexError, tokenize};
+use crate::lexer::{LexError, tokenize, tokenize_lazy, tokenize_range};
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
 
@@ -27,6 +27,30 @@ impl From<LexError> for ParseError {
 /// Parse a Nix source string into a flat arena `Ast`.
 pub fn parse(src: &str) -> Result<Ast, ParseError> {
     let tokens = tokenize(src)?;
+    parse_tokens(src, tokens)
+}
+
+/// Parse a Nix source string while skipping top-level non-`rec` attrset binding RHS bodies
+/// into `Expr::LazySource(Span)` nodes (for giant immutable files like `hackage-packages.nix`
+/// and `all-packages.nix`). Automatically falls back to full `parse(src)` on any ambiguity.
+pub fn parse_lazy(src: &str) -> Result<Ast, ParseError> {
+    if let Some(tokens) = tokenize_lazy(src)?
+        && let Ok(ast) = parse_tokens(src, tokens)
+    {
+        return Ok(ast);
+    }
+    parse(src)
+}
+
+/// Parse ONLY byte slice `span` of `full_src`, preserving exact original file byte offsets
+/// in every AST node and span (so `unsafeGetAttrPos`, `__curPos`, and error locations are
+/// 100% identical to parsing the entire file).
+pub fn parse_slice(full_src: &str, span: Span) -> Result<Ast, ParseError> {
+    let tokens = tokenize_range(full_src, span.start as usize, span.end as usize)?;
+    parse_tokens(full_src, tokens)
+}
+
+fn parse_tokens(src: &str, tokens: Vec<Token>) -> Result<Ast, ParseError> {
     let est = tokens.len();
     let mut ast = Ast::new();
     ast.exprs.reserve(est / 2 + 8);
@@ -119,6 +143,29 @@ impl<'a> Parser<'a> {
     fn is_pattern_lambda(&self) -> bool {
         if self.peek().kind != TokenKind::LBrace {
             return false;
+        }
+        // O(1) prefix reject: a Nix pattern lambda `{ ... }:` / `{ ... }@args:` can ONLY
+        // begin with `}`, `...`, or `Ident` followed by `,` / `?` / `}`. Rejecting every
+        // `{ a = ...; }`, `{ a.b = ...; }`, `{ inherit ...; }`, `{ "k" = ...; }` in O(1)
+        // eliminates O(N * depth) token rescanning on giant attrsets like `all-packages.nix`
+        // and `hackage-packages.nix`.
+        match self.peek_at(1).kind {
+            TokenKind::RBrace => {
+                return matches!(self.peek_at(2).kind, TokenKind::Colon | TokenKind::At);
+            }
+            TokenKind::Ellipsis => {
+                return self.peek_at(2).kind == TokenKind::RBrace
+                    && matches!(self.peek_at(3).kind, TokenKind::Colon | TokenKind::At);
+            }
+            TokenKind::Ident => {
+                if !matches!(
+                    self.peek_at(2).kind,
+                    TokenKind::Comma | TokenKind::Question | TokenKind::RBrace
+                ) {
+                    return false;
+                }
+            }
+            _ => return false,
         }
         let mut i = self.pos + 1;
         let mut depth = 1u32;
@@ -620,6 +667,10 @@ impl<'a> Parser<'a> {
                 let start = self.bump().span;
                 self.parse_attrset(true, true, start)
             }
+            TokenKind::LazyRhs => {
+                self.bump();
+                Ok(self.ast.alloc_expr(Expr::LazySource(tok.span), tok.span))
+            }
             _ => Err(ParseError {
                 message: format!(
                     "unexpected token '{}'",
@@ -696,7 +747,12 @@ impl<'a> Parser<'a> {
                 let start = self.peek().span;
                 let (path, _) = self.parse_attrpath()?;
                 self.expect(TokenKind::Assign, "'='")?;
-                let value = self.parse_expr()?;
+                let value = if self.peek().kind == TokenKind::LazyRhs {
+                    let tok = self.bump();
+                    self.ast.alloc_expr(Expr::LazySource(tok.span), tok.span)
+                } else {
+                    self.parse_expr()?
+                };
                 let end = self.expect(TokenKind::Semi, "';'")?.span;
                 local_bindings.push(Binding::Attr {
                     path,
@@ -1178,5 +1234,128 @@ mod tests {
         assert!(parse("let x = 1; in x").is_ok());
         assert!(parse("let { body = x; x = 1; }").is_ok());
         assert!(parse("with pkgs; [ a b.c ]").is_ok());
+    }
+
+    #[test]
+    fn parse_lazy_and_slice_exact_spans() {
+        let src = r#"
+{ lib, pkgs }:
+let
+  helper = { a = 1; };
+in
+self: with self; {
+  inherit lib;
+  inherit (pkgs) hello;
+  simple = 1 + 2;
+  "quoted-key" = let x = "a;b \"${ { c = 3; }.c }\""; y = ''
+    indented; ''$ ''\n ''' ${ { d = 4; }.d }
+  ''; in x + y;
+  with_expr = with pkgs; assert true; let z = 1; in with lib; z;
+  nested.sub = ./path/with/in/let/file.nix;
+  legacy = let { body = 1; };
+  uri_val = https://example.com/with/let/in?a=1&b=2;
+  built_in_id = built-in + 1;
+  # comment with ; and {
+  /* block comment with ; and } */
+  call = callPackage ({ mkDerivation, base }: mkDerivation { pname = "x"; }) {};
+}
+"#;
+        let eager = parse(src).unwrap();
+        let lazy = parse_lazy(src).unwrap();
+
+        // Walk down to the AttrSet in both ASTs and compare every binding!
+        fn unwrap_to_attrset(ast: &Ast) -> Range {
+            let mut cur = ast.root;
+            loop {
+                match ast.expr(cur) {
+                    Expr::Lambda { body, .. }
+                    | Expr::LetIn { body, .. }
+                    | Expr::With { body, .. } => cur = body,
+                    Expr::AttrSet { bindings, .. } => return bindings,
+                    other => panic!("unexpected root node: {other:?}"),
+                }
+            }
+        }
+
+        let eager_bs = eager.bindings(unwrap_to_attrset(&eager));
+        let lazy_bs = lazy.bindings(unwrap_to_attrset(&lazy));
+        assert_eq!(eager_bs.len(), lazy_bs.len());
+
+        let mut lazy_count = 0usize;
+        for (eb, lb) in eager_bs.iter().zip(lazy_bs.iter()) {
+            match (eb, lb) {
+                (Binding::Inherit { span: es, .. }, Binding::Inherit { span: ls, .. }) => {
+                    assert_eq!(es, ls)
+                }
+                (
+                    Binding::Attr {
+                        value: ev,
+                        span: es,
+                        ..
+                    },
+                    Binding::Attr {
+                        value: lv,
+                        span: ls,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(es, ls);
+                    let Expr::LazySource(raw_span) = lazy.expr(*lv) else {
+                        panic!("expected LazySource, got {:?}", lazy.expr(*lv));
+                    };
+                    lazy_count += 1;
+                    let sub = parse_slice(src, raw_span).unwrap();
+                    assert_eq!(sub.span(sub.root), eager.span(*ev));
+                }
+                other => panic!("binding mismatch: {other:?}"),
+            }
+        }
+        assert_eq!(lazy_count, 8);
+    }
+
+    #[test]
+    fn parse_lazy_edge_cases() {
+        let src = r#"
+self: {
+  a = with let x = { y = 1; }; in x; y;
+  b = "foo $${not_interp} $$${ { z = 2; }.z }";
+  c = ''
+    $${not_interp}
+    $$${ { w = 3; }.w }
+  '';
+  d = rec { x = 1; y = x + 1; };
+  e = a // { b = 2; };
+  f = a/b/*comment*/;
+}
+"#;
+        let eager = parse(src).unwrap();
+        let lazy = parse_lazy(src).unwrap();
+        let Expr::Lambda { body: eb, .. } = eager.expr(eager.root) else {
+            panic!();
+        };
+        let Expr::Lambda { body: lb, .. } = lazy.expr(lazy.root) else {
+            panic!();
+        };
+        let Expr::AttrSet { bindings: er, .. } = eager.expr(eb) else {
+            panic!();
+        };
+        let Expr::AttrSet { bindings: lr, .. } = lazy.expr(lb) else {
+            panic!();
+        };
+        let ebs = eager.bindings(er);
+        let lbs = lazy.bindings(lr);
+        assert_eq!(ebs.len(), 6);
+        assert_eq!(lbs.len(), 6);
+        for (eb, lb) in ebs.iter().zip(lbs.iter()) {
+            let (Binding::Attr { value: ev, .. }, Binding::Attr { value: lv, .. }) = (eb, lb)
+            else {
+                panic!();
+            };
+            let Expr::LazySource(sp) = lazy.expr(*lv) else {
+                panic!("expected LazySource");
+            };
+            let sub = parse_slice(src, sp).unwrap();
+            assert_eq!(sub.span(sub.root), eager.span(*ev));
+        }
     }
 }

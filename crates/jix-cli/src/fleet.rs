@@ -787,7 +787,7 @@ fn first_target_host(vm: &mut Vm, sources: &[Option<jix_value::Value>]) -> Targe
         if child.is_null() {
             return TargetHostLookup::ExplicitNull;
         }
-        if let Some((sid, _)) = vm.heap.get_string(child) {
+        if let Some((sid, _)) = vm.heap.get_string(child, &vm.interner) {
             return TargetHostLookup::Found(vm.interner.resolve(sid).to_owned());
         }
     }
@@ -837,7 +837,7 @@ fn attr_get_forced(vm: &mut Vm, val: jix_value::Value, key: &str) -> Option<jix_
 
 fn attr_get_string(vm: &mut Vm, val: jix_value::Value, key: &str) -> Option<String> {
     let child = attr_get_forced(vm, val, key)?;
-    let (sid, _) = vm.heap.get_string(child)?;
+    let (sid, _) = vm.heap.get_string(child, &vm.interner)?;
     Some(vm.interner.resolve(sid).to_owned())
 }
 
@@ -850,7 +850,7 @@ fn extract_string_list(vm: &mut Vm, val: jix_value::Value) -> Vec<String> {
         .into_iter()
         .filter_map(|v| {
             let f = vm.force(v).ok()?;
-            let (sid, _) = vm.heap.get_string(f)?;
+            let (sid, _) = vm.heap.get_string(f, &vm.interner)?;
             Some(vm.interner.resolve(sid).to_owned())
         })
         .collect()

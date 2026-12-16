@@ -28,8 +28,8 @@ fn format_nix_rec(
     vm: &mut Vm,
     val: Value,
     strict: bool,
-    visited_sets: &mut BTreeSet<u32>,
-    visited_lists: &mut BTreeSet<u32>,
+    visited_sets: &mut BTreeSet<usize>,
+    visited_lists: &mut BTreeSet<usize>,
     out: &mut String,
 ) -> Result<(), EvalError> {
     let val = if strict {
@@ -56,9 +56,8 @@ fn format_nix_rec(
             format_nix_float(f, out);
         }
         ValueTag::String => {
-            let (sid, _) = vm.heap.get_string(val).unwrap();
-            let s = vm.interner.resolve(sid).to_owned();
-            escape_nix_string(&s, out);
+            let (s, _) = vm.heap.get_str(val, &vm.interner).unwrap();
+            escape_nix_string(s, out);
         }
         ValueTag::Path => {
             let pid = val.as_path().unwrap();
@@ -66,25 +65,28 @@ fn format_nix_rec(
         }
         ValueTag::List => {
             let lid = val.as_list().unwrap();
-            if !visited_lists.insert(lid.0) {
+            if !visited_lists.insert(lid.raw_addr()) {
                 out.push_str("«repeated»");
                 return Ok(());
             }
             let items: Vec<Value> = vm.heap.list(lid).to_vec();
-            if strict && items.len() >= 64 {
-                vm.speculative_parallel_force_values(&items, 64);
-            }
             out.push('[');
-            for item in items {
+            for (i, &item) in items.iter().enumerate() {
+                let t0 = (strict && i == 0 && items.len() >= 64).then(std::time::Instant::now);
                 out.push(' ');
                 format_nix_rec(vm, item, strict, visited_sets, visited_lists, out)?;
+                if let Some(start) = t0
+                    && Vm::should_parallel_force(items.len(), start.elapsed().as_nanos() as u64)
+                {
+                    vm.speculative_parallel_force_values(&items[1..], 32);
+                }
             }
             out.push_str(" ]");
-            visited_lists.remove(&lid.0);
+            visited_lists.remove(&lid.raw_addr());
         }
         ValueTag::AttrSet => {
             let aid = val.as_attrset().unwrap();
-            if !visited_sets.insert(aid.0) {
+            if !visited_sets.insert(aid.raw_addr()) {
                 out.push_str("«repeated»");
                 return Ok(());
             }
@@ -106,11 +108,11 @@ fn format_nix_rec(
                 out.push(';');
             }
             out.push_str(" }");
-            visited_sets.remove(&aid.0);
+            visited_sets.remove(&aid.raw_addr());
         }
         ValueTag::Closure => out.push_str("<LAMBDA>"),
         ValueTag::Builtin => {
-            if val.as_builtin().unwrap().1.is_some() {
+            if val.as_partial_builtin().is_some() {
                 out.push_str("<PRIMOP-APP>");
             } else {
                 out.push_str("<PRIMOP>");
@@ -271,11 +273,11 @@ fn write_xml_value(
             out.push_str("\" />\n");
         }
         ValueTag::String => {
-            let (sid, sctx) = vm.heap.get_string(val).unwrap();
+            let (s, sctx) = vm.heap.get_str(val, &vm.interner).unwrap();
+            let s_owned = s.to_owned();
             *ctx = vm.heap.contexts.merge(*ctx, sctx);
-            let s = vm.interner.resolve(sid).to_owned();
             out.push_str("<string value=\"");
-            xml_escape_attr(&s, out);
+            xml_escape_attr(&s_owned, out);
             out.push_str("\" />\n");
         }
         ValueTag::Path => {
@@ -360,11 +362,8 @@ pub fn value_to_json(
             Ok((serde_json::Value::Number(num), 0))
         }
         ValueTag::String => {
-            let (sid, ctx) = vm.heap.get_string(val).unwrap();
-            Ok((
-                serde_json::Value::String(vm.interner.resolve(sid).to_owned()),
-                ctx,
-            ))
+            let (s, ctx) = vm.heap.get_str(val, &vm.interner).unwrap();
+            Ok((serde_json::Value::String(s.to_owned()), ctx))
         }
         ValueTag::Path => {
             let (s, ctx) = vm.coerce_to_string(val, false, span, source_id)?;
@@ -375,10 +374,16 @@ pub fn value_to_json(
             let items: Vec<Value> = vm.heap.list(lid).to_vec();
             let mut arr = Vec::with_capacity(items.len());
             let mut ctx = 0u32;
-            for item in items {
+            for (i, &item) in items.iter().enumerate() {
+                let t0 = (i == 0 && items.len() >= 4).then(std::time::Instant::now);
                 let (jv, c) = value_to_json(vm, item, span, source_id)?;
                 arr.push(jv);
                 ctx = vm.heap.contexts.merge(ctx, c);
+                if let Some(start) = t0
+                    && Vm::should_parallel_force(items.len(), start.elapsed().as_nanos() as u64)
+                {
+                    vm.speculative_parallel_force_json(&items[1..], 3);
+                }
             }
             Ok((serde_json::Value::Array(arr), ctx))
         }
@@ -404,10 +409,40 @@ pub fn value_to_json(
 
             let mut map = serde_json::Map::with_capacity(pairs.len());
             let mut ctx = 0u32;
-            for (k, v) in pairs {
-                let (jv, c) = value_to_json(vm, v, span, source_id)?;
-                map.insert(k, jv);
-                ctx = vm.heap.contexts.merge(ctx, c);
+            if pairs.len() >= 32 {
+                let total = pairs.len();
+                let mut iter = pairs.into_iter();
+                let sample_ns = if let Some((k0, v0)) = iter.next() {
+                    let t0 = std::time::Instant::now();
+                    let (jv, c) = value_to_json(vm, v0, span, source_id)?;
+                    map.insert(k0, jv);
+                    ctx = vm.heap.contexts.merge(ctx, c);
+                    t0.elapsed().as_nanos() as u64
+                } else {
+                    0
+                };
+                if Vm::should_parallel_force(total, sample_ns) {
+                    let rest: Vec<(String, Value)> = iter.collect();
+                    let rest_vals: Vec<Value> = rest.iter().map(|(_, v)| *v).collect();
+                    vm.speculative_parallel_force_json(&rest_vals, 16);
+                    for (k, v) in rest {
+                        let (jv, c) = value_to_json(vm, v, span, source_id)?;
+                        map.insert(k, jv);
+                        ctx = vm.heap.contexts.merge(ctx, c);
+                    }
+                } else {
+                    for (k, v) in iter {
+                        let (jv, c) = value_to_json(vm, v, span, source_id)?;
+                        map.insert(k, jv);
+                        ctx = vm.heap.contexts.merge(ctx, c);
+                    }
+                }
+            } else {
+                for (k, v) in pairs {
+                    let (jv, c) = value_to_json(vm, v, span, source_id)?;
+                    map.insert(k, jv);
+                    ctx = vm.heap.contexts.merge(ctx, c);
+                }
             }
             Ok((serde_json::Value::Object(map), ctx))
         }
@@ -433,10 +468,7 @@ pub fn json_to_value(vm: &mut Vm, jv: &serde_json::Value) -> Value {
                 Value::float(n.as_f64().unwrap_or(0.0))
             }
         }
-        serde_json::Value::String(s) => {
-            let sid = vm.interner.intern(s);
-            Value::string_plain(sid)
-        }
+        serde_json::Value::String(s) => vm.heap.make_str(s, 0, &vm.interner),
         serde_json::Value::Array(arr) => {
             let vals: Vec<Value> = arr.iter().map(|v| json_to_value(vm, v)).collect();
             Value::list(vm.heap.alloc_list(&vals))

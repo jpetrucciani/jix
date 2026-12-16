@@ -57,6 +57,11 @@ impl<T> Clone for ArenaSlice<T> {
 
 impl<T> Copy for ArenaSlice<T> {}
 
+// SAFETY: `ArenaSlice<T>` is an immutable handle to bump-allocated elements that never move
+// for the lifetime of the owning `BumpArena`, just like `&[T]`.
+unsafe impl<T: Sync> Send for ArenaSlice<T> {}
+unsafe impl<T: Sync> Sync for ArenaSlice<T> {}
+
 impl<T> ArenaSlice<T> {
     #[inline]
     pub fn empty() -> Self {
@@ -174,6 +179,98 @@ impl BumpArena {
         ArenaSlice {
             ptr: NonNull::new(dst.as_mut_ptr()).expect("non-empty bump slice is non-null"),
             len,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Copy a slice into the arena, mutate the newly allocated copy in place via `f`,
+    /// and return its stable `ArenaSlice` (eliminates double-copying through scratch buffers).
+    #[inline]
+    pub fn alloc_slice_copy_with<T: Copy>(
+        &self,
+        src: &[T],
+        f: impl FnOnce(&mut [T]),
+    ) -> ArenaSlice<T> {
+        if src.is_empty() {
+            return ArenaSlice::empty();
+        }
+        let len = u32::try_from(src.len()).expect("slice length exceeds u32::MAX");
+        let dst: &mut [T] = self.bump.alloc_slice_copy(src);
+        f(dst);
+        ArenaSlice {
+            ptr: NonNull::new(dst.as_mut_ptr()).expect("non-empty bump slice is non-null"),
+            len,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Allocate a slice of `len` elements filled with `fill`, populate it via `f`,
+    /// and return its stable `ArenaSlice`.
+    #[inline]
+    pub fn alloc_slice_fill_with<T: Copy>(
+        &self,
+        len: usize,
+        fill: T,
+        f: impl FnOnce(&mut [T]),
+    ) -> ArenaSlice<T> {
+        if len == 0 {
+            return ArenaSlice::empty();
+        }
+        let len_u32 = u32::try_from(len).expect("slice length exceeds u32::MAX");
+        let dst: &mut [T] = self.bump.alloc_slice_fill_copy(len, fill);
+        f(dst);
+        ArenaSlice {
+            ptr: NonNull::new(dst.as_mut_ptr()).expect("non-empty bump slice is non-null"),
+            len: len_u32,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Allocate a single contiguous slice concatenating `a` and `b` directly in the arena
+    /// (single copy, zero intermediate scratch buffer).
+    #[inline]
+    pub fn alloc_slice_concat<T: Copy>(&self, a: &[T], b: &[T]) -> ArenaSlice<T> {
+        let total = a.len().checked_add(b.len()).expect("slice concat overflow");
+        if total == 0 {
+            return ArenaSlice::empty();
+        }
+        let len = u32::try_from(total).expect("slice length exceeds u32::MAX");
+        let layout = std::alloc::Layout::array::<T>(total).expect("slice layout overflow");
+        let ptr = self.bump.alloc_layout(layout).cast::<T>();
+        // SAFETY: `ptr` is valid and properly aligned for `total == a.len() + b.len()` elements of `T`,
+        // and does not overlap `a` or `b` because it was freshly allocated from `self.bump`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr(), ptr.as_ptr(), a.len());
+            std::ptr::copy_nonoverlapping(b.as_ptr(), ptr.as_ptr().add(a.len()), b.len());
+        }
+        ArenaSlice {
+            ptr,
+            len,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Allocate an uninitialized slice of `len` `Copy` elements and let `f` initialize all `len`
+    /// elements in place before returning the `ArenaSlice`.
+    ///
+    /// # Safety
+    /// `f` must initialize all `len` elements at the provided pointer before returning.
+    #[inline]
+    pub unsafe fn alloc_slice_uninit_with<T: Copy>(
+        &self,
+        len: usize,
+        f: impl FnOnce(*mut T),
+    ) -> ArenaSlice<T> {
+        if len == 0 {
+            return ArenaSlice::empty();
+        }
+        let len_u32 = u32::try_from(len).expect("slice length exceeds u32::MAX");
+        let layout = std::alloc::Layout::array::<T>(len).expect("slice layout overflow");
+        let ptr = self.bump.alloc_layout(layout).cast::<T>();
+        f(ptr.as_ptr());
+        ArenaSlice {
+            ptr,
+            len: len_u32,
             _marker: PhantomData,
         }
     }

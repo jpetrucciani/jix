@@ -189,6 +189,9 @@ pub enum Expr {
         lhs: ExprId,
         rhs: ExprId,
     },
+    /// Unparsed raw RHS expression span produced by `parse_lazy` for giant attrsets;
+    /// parsed on demand via `parse_slice(full_src, span)` on first `Vm::force()`.
+    LazySource(Span),
 }
 
 /// Flat, arena-allocated AST with parallel byte spans.

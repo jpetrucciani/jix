@@ -1113,12 +1113,16 @@ enum CacheCommands {
         json: bool,
     },
 
-    /// Prune L1.5 & L2 cache entries referencing GC'd `/nix/store/` roots and compact `eval.redb`
+    /// Prune dead `/nix/store/` roots, stale IR codec blobs, and oldest LRU roots, then compact `eval.redb`
     #[command(visible_alias = "prune")]
     Gc {
-        /// Preview dead roots and entries that would be removed without modifying the cache
+        /// Preview dead roots, stale codecs, and LRU evictions without modifying the cache
         #[arg(long)]
         dry_run: bool,
+
+        /// Maximum L1.5 cache size in MiB before LRU-evicting oldest store roots (0 = no size cap; default 512 MiB)
+        #[arg(long)]
+        max_size_mb: Option<u64>,
 
         /// Output machine-readable JSON
         #[arg(long)]
@@ -2202,12 +2206,12 @@ pub(crate) fn extract_drv_paths(
 
     let drv_path = vm
         .heap
-        .get_string(drv_v)
+        .get_string(drv_v, &vm.interner)
         .map(|(sid, _)| vm.interner.resolve(sid).to_owned())
         .ok_or_else(|| "'drvPath' is not a string".to_owned())?;
     let out_path = vm
         .heap
-        .get_string(out_v)
+        .get_string(out_v, &vm.interner)
         .map(|(sid, _)| vm.interner.resolve(sid).to_owned())
         .ok_or_else(|| "'outPath' is not a string".to_owned())?;
 
@@ -2221,7 +2225,7 @@ pub(crate) fn extract_drv_paths(
         let mp_sym = vm.interner.intern("mainProgram");
         if let Some(mpv) = vm.heap.attrset_get(maid, mp_sym)
             && let Ok(mpv) = vm.force(mpv)
-            && let Some((sid, _)) = vm.heap.get_string(mpv)
+            && let Some((sid, _)) = vm.heap.get_string(mpv, &vm.interner)
         {
             main_prog = Some(vm.interner.resolve(sid).to_owned());
         }
@@ -2230,7 +2234,7 @@ pub(crate) fn extract_drv_paths(
         let pname_sym = vm.interner.intern("pname");
         if let Some(pv) = vm.heap.attrset_get(aid, pname_sym)
             && let Ok(pv) = vm.force(pv)
-            && let Some((sid, _)) = vm.heap.get_string(pv)
+            && let Some((sid, _)) = vm.heap.get_string(pv, &vm.interner)
         {
             main_prog = Some(vm.interner.resolve(sid).to_owned());
         }
@@ -2239,7 +2243,7 @@ pub(crate) fn extract_drv_paths(
         let name_sym = vm.interner.intern("name");
         if let Some(nv) = vm.heap.attrset_get(aid, name_sym)
             && let Ok(nv) = vm.force(nv)
-            && let Some((sid, _)) = vm.heap.get_string(nv)
+            && let Some((sid, _)) = vm.heap.get_string(nv, &vm.interner)
         {
             let full = vm.interner.resolve(sid);
             main_prog = Some(full.split('-').next().unwrap_or(full).to_owned());
@@ -2316,14 +2320,14 @@ fn resolve_single_drv_output(
     if let Some(sub_v) = vm.heap.attrset_get(aid, sym)
         && let Ok(sub_forced) = vm.force(sub_v)
     {
-        if let Some((sid, _)) = vm.heap.get_string(sub_forced) {
+        if let Some((sid, _)) = vm.heap.get_string(sub_forced, &vm.interner) {
             return Ok(vm.interner.resolve(sid).to_owned());
         }
         if let Some(sub_aid) = sub_forced.as_attrset() {
             let out_sym = vm.interner.intern("outPath");
             if let Some(op_v) = vm.heap.attrset_get(sub_aid, out_sym)
                 && let Ok(op_forced) = vm.force(op_v)
-                && let Some((sid, _)) = vm.heap.get_string(op_forced)
+                && let Some((sid, _)) = vm.heap.get_string(op_forced, &vm.interner)
             {
                 return Ok(vm.interner.resolve(sid).to_owned());
             }
@@ -2376,7 +2380,7 @@ fn collect_all_drv_output_names(
             .into_iter()
             .filter_map(|it| {
                 let f = vm.force(it).ok()?;
-                let (sid, _) = vm.heap.get_string(f)?;
+                let (sid, _) = vm.heap.get_string(f, &vm.interner)?;
                 Some(vm.interner.resolve(sid).to_owned())
             })
             .collect();
@@ -2480,7 +2484,7 @@ pub(crate) fn collect_build_targets_with_outputs(
                         .heap
                         .attrset_get(aid, on_sym)
                         .and_then(|ov| vm.force(ov).ok())
-                        .and_then(|ov| vm.heap.get_string(ov))
+                        .and_then(|ov| vm.heap.get_string(ov, &vm.interner))
                         .map(|(sid, _)| vm.interner.resolve(sid).to_owned())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "out".to_owned());
@@ -3013,11 +3017,23 @@ fn main() -> ExitCode {
             if want_profile || flamegraph.is_some() {
                 vm.enable_profiling_with_stacks(flamegraph.is_some());
             }
+            let standalone_l15_db = if cache_handle.is_none() && vm.config.enable_l15_cache {
+                let db_path = cache_db_path(&vm.config);
+                if db_path.exists() {
+                    EvalCache::open(&db_path).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if let Some((ref db, _)) = cache_handle {
                 vm.enable_vfs_tracing();
                 if vm.config.enable_l15_cache {
                     vm.attach_l15_cache(db);
                 }
+            } else if let Some(ref db) = standalone_l15_db {
+                vm.attach_l15_cache(db);
             }
             apply_includes(&mut vm, include.clone());
 
@@ -3072,6 +3088,8 @@ fn main() -> ExitCode {
                     if retry_vm.config.enable_l15_cache {
                         retry_vm.attach_l15_cache(db);
                     }
+                } else if let Some(ref db) = standalone_l15_db {
+                    retry_vm.attach_l15_cache(db);
                 }
                 apply_includes(&mut retry_vm, include);
                 val_res = run_eval_once(&mut retry_vm);
@@ -3106,14 +3124,17 @@ fn main() -> ExitCode {
             }
 
             if raw {
-                if let Some((sid, _)) = vm.heap.get_string(val) {
+                if let Some((sid, _)) = vm.heap.get_string(val, &vm.interner) {
                     let out = vm.interner.resolve(sid).to_owned();
                     print!("{out}");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
                     if let Some((db, key)) = cache_handle {
                         vm.flush_l15_cache(&db);
                         if let Some(vfs) = vm.take_vfs_trace() {
                             let _ = db.commit(&key, &vfs.into_entry(out));
                         }
+                    } else if let Some(db) = standalone_l15_db {
+                        vm.flush_l15_cache(&db);
                     }
                     finish_profiling(&mut vm, want_profile, tui, flamegraph.as_deref());
                     if stats {
@@ -3135,11 +3156,14 @@ fn main() -> ExitCode {
             match out {
                 Ok(s) => {
                     println!("{s}");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
                     if let Some((db, key)) = cache_handle {
                         vm.flush_l15_cache(&db);
                         if let Some(vfs) = vm.take_vfs_trace() {
                             let _ = db.commit(&key, &vfs.into_entry(s));
                         }
+                    } else if let Some(db) = standalone_l15_db {
+                        vm.flush_l15_cache(&db);
                     }
                     finish_profiling(&mut vm, want_profile, tui, flamegraph.as_deref());
                     if stats {
@@ -5375,36 +5399,58 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                CacheCommands::Gc { dry_run, json } => match cache.gc_l15_and_l2(dry_run) {
-                    Ok(mut stats) => {
-                        if !dry_run
-                            && (stats.bytecode_removed > 0 || stats.readdir_removed > 0)
-                            && let Ok(after) = cache.compact_db()
-                        {
-                            stats.db_size_after_bytes = after;
-                        }
-                        if json {
-                            if let Ok(s) = serde_json::to_string_pretty(&stats) {
-                                println!("{s}");
+                CacheCommands::Gc {
+                    dry_run,
+                    max_size_mb,
+                    json,
+                } => {
+                    let max_bytes = match max_size_mb {
+                        Some(0) => None,
+                        Some(mb) => Some(mb.saturating_mul(1024 * 1024)),
+                        None => (cfg.l15_max_bytes > 0).then_some(cfg.l15_max_bytes),
+                    };
+                    let empty_protect = std::collections::BTreeSet::new();
+                    match cache.gc_l15_and_l2_with_policy(
+                        dry_run,
+                        Some(codec_ver),
+                        max_bytes,
+                        &empty_protect,
+                    ) {
+                        Ok(mut stats) => {
+                            if !dry_run && let Ok(after) = cache.compact_db() {
+                                stats.db_size_after_bytes = after;
                             }
-                        } else {
-                            let mode = if dry_run { " --dry-run" } else { "" };
-                            let before_mb = stats.db_size_before_bytes as f64 / (1024.0 * 1024.0);
-                            let after_mb = stats.db_size_after_bytes as f64 / (1024.0 * 1024.0);
-                            println!("jix cache gc{mode}");
-                            println!("  dead_store_roots: {}", stats.dead_store_roots);
-                            println!("  l15_bytecode:     {} removed", stats.bytecode_removed);
-                            println!("  l15_readdir:      {} removed", stats.readdir_removed);
-                            println!("  l2_entries:       {} removed", stats.l2_removed);
-                            println!("  l15_db_size:      {before_mb:.2} MiB -> {after_mb:.2} MiB");
+                            if json {
+                                if let Ok(s) = serde_json::to_string_pretty(&stats) {
+                                    println!("{s}");
+                                }
+                            } else {
+                                let mode = if dry_run { " --dry-run" } else { "" };
+                                let before_mb =
+                                    stats.db_size_before_bytes as f64 / (1024.0 * 1024.0);
+                                let after_mb = stats.db_size_after_bytes as f64 / (1024.0 * 1024.0);
+                                println!("jix cache gc{mode}");
+                                println!("  dead_store_roots:  {}", stats.dead_store_roots);
+                                println!(
+                                    "  stale_codec_blobs: {} removed",
+                                    stats.stale_codec_removed
+                                );
+                                println!("  lru_roots_evicted: {}", stats.lru_roots_evicted);
+                                println!("  l15_bytecode:      {} removed", stats.bytecode_removed);
+                                println!("  l15_readdir:       {} removed", stats.readdir_removed);
+                                println!("  l2_entries:        {} removed", stats.l2_removed);
+                                println!(
+                                    "  l15_db_size:       {before_mb:.2} MiB -> {after_mb:.2} MiB"
+                                );
+                            }
+                            ExitCode::SUCCESS
                         }
-                        ExitCode::SUCCESS
+                        Err(e) => {
+                            eprintln!("error: failed pruning cache: {e}");
+                            ExitCode::FAILURE
+                        }
                     }
-                    Err(e) => {
-                        eprintln!("error: failed pruning cache: {e}");
-                        ExitCode::FAILURE
-                    }
-                },
+                }
                 CacheCommands::Import { source, json } => {
                     let bytes = if source.starts_with("http://") || source.starts_with("https://") {
                         match jix_vm::http::get_bytes(
@@ -6995,8 +7041,13 @@ mod tests {
         let cli = Cli::try_parse_from(["jix", "cache", "gc", "--dry-run", "--json"]).unwrap();
         match cli.command {
             Commands::Cache { action } => match *action {
-                CacheCommands::Gc { dry_run, json } => {
+                CacheCommands::Gc {
+                    dry_run,
+                    max_size_mb,
+                    json,
+                } => {
                     assert!(dry_run);
+                    assert_eq!(max_size_mb, None);
                     assert!(json);
                 }
                 _ => panic!("expected Cache Gc"),

@@ -70,6 +70,10 @@ pub enum TokenKind {
     InterpStart,    // ${
     InterpEnd,      // } closing an interpolation
 
+    /// Raw skipped RHS source span inside a top-level non-`rec` attrset binding (`key = <RHS>;`)
+    /// produced by `tokenize_lazy` for giant files (parsed on demand on first `Vm::force`).
+    LazyRhs,
+
     Eof,
 }
 

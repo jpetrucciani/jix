@@ -246,7 +246,7 @@ fn run_once(
             let ok = match res {
                 Ok(val) => {
                     if *raw {
-                        if let Some((sid, _)) = vm.heap.get_string(val) {
+                        if let Some((sid, _)) = vm.heap.get_string(val, &vm.interner) {
                             print!("{}", vm.interner.resolve(sid));
                             true
                         } else {
@@ -618,12 +618,12 @@ fn extract_drv_and_out(vm: &mut Vm, val: Value) -> Result<(String, String), Stri
 
     let drv_path = vm
         .heap
-        .get_string(drv_v)
+        .get_string(drv_v, &vm.interner)
         .map(|(sid, _)| vm.interner.resolve(sid).to_owned())
         .ok_or_else(|| "'drvPath' is not a string".to_owned())?;
     let out_path = vm
         .heap
-        .get_string(out_v)
+        .get_string(out_v, &vm.interner)
         .map(|(sid, _)| vm.interner.resolve(sid).to_owned())
         .ok_or_else(|| "'outPath' is not a string".to_owned())?;
     Ok((drv_path, out_path))

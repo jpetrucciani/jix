@@ -282,29 +282,24 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
-    let mut bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    match bytes.len() % 4 {
-        0 => {}
-        2 => {
-            bytes.push(b'=');
-            bytes.push(b'=');
+    // Match upstream C++ Nix `base64Decode`: skip ASCII whitespace, stop at the first `=`,
+    // and stream 6-bit groups into 8-bit bytes (tolerating extra trailing `=` padding like `==`).
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
         }
-        3 => bytes.push(b'='),
-        _ => return None,
-    }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let (chunks, _) = bytes.as_chunks::<4>();
-    for chunk in chunks {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
+        if b == b'=' {
+            break;
+        }
+        let v = val(b)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
         }
     }
     Some(out)
@@ -502,6 +497,18 @@ mod tests {
         assert_eq!(
             hex,
             "0d5f60154382fee10b114a1c34e785d8b1f492073ae2d3a6f7b147687b366aa0"
+        );
+    }
+
+    #[test]
+    fn normalize_sri_tolerates_extra_trailing_padding() {
+        let (algo, hex) =
+            normalize_fod_hash("sha256-9LG/s8ebW7EbjSKKElBBY7TA2rTWeYKNj18mtstqs10==", None)
+                .unwrap();
+        assert_eq!(algo, "sha256");
+        assert_eq!(
+            hex,
+            "f4b1bfb3c79b5bb11b8d228a12504163b4c0dab4d679828d8f5f26b6cb6ab35d"
         );
     }
 }

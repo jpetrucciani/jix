@@ -6,6 +6,7 @@ use jix_arena::{FxBuildHasher, FxHashMap, FxHashSet, StringId};
 use jix_ir::ParamSpec;
 use jix_syntax::Span;
 use jix_value::{AttrEntry, AttrSetId, ContextElement, Value, ValueTag};
+use rayon::prelude::*;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
@@ -20,6 +21,155 @@ use crate::vm::{ResolvedStorePath, Vm, is_immutable_store_path, normalize_path_s
 
 impl Vm {
     pub(crate) fn exec_builtin(
+        &mut self,
+        id: BuiltinId,
+        args: &[Value],
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        match id {
+            BuiltinId::IsNull
+            | BuiltinId::IsBool
+            | BuiltinId::IsInt
+            | BuiltinId::IsFloat
+            | BuiltinId::IsString
+            | BuiltinId::IsPath
+            | BuiltinId::IsList
+            | BuiltinId::IsAttrs
+            | BuiltinId::IsFunction
+            | BuiltinId::TypeOf
+            | BuiltinId::Add
+            | BuiltinId::Sub
+            | BuiltinId::Mul
+            | BuiltinId::Div
+            | BuiltinId::LessThan
+            | BuiltinId::Floor
+            | BuiltinId::Ceil
+            | BuiltinId::BitAnd
+            | BuiltinId::BitOr
+            | BuiltinId::BitXor
+            | BuiltinId::Throw
+            | BuiltinId::Abort
+            | BuiltinId::TryEval
+            | BuiltinId::Seq
+            | BuiltinId::DeepSeq
+            | BuiltinId::Trace
+            | BuiltinId::AddErrorContext
+            | BuiltinId::Warn
+            | BuiltinId::TraceVerbose
+            | BuiltinId::Break
+            | BuiltinId::UnsafeGetAttrPos
+            | BuiltinId::GenericClosure => self.exec_builtin_core(id, args, span, source_id),
+
+            BuiltinId::Head
+            | BuiltinId::Tail
+            | BuiltinId::Length
+            | BuiltinId::Elem
+            | BuiltinId::ElemAt
+            | BuiltinId::Filter
+            | BuiltinId::Map
+            | BuiltinId::ConcatMap
+            | BuiltinId::ConcatLists
+            | BuiltinId::GenList
+            | BuiltinId::FoldlStrict
+            | BuiltinId::Sort
+            | BuiltinId::Partition
+            | BuiltinId::GroupBy
+            | BuiltinId::All
+            | BuiltinId::Any
+            | BuiltinId::ZipAttrsWith
+            | BuiltinId::CatAttrs
+            | BuiltinId::ListToAttrs
+            | BuiltinId::AttrNames
+            | BuiltinId::AttrValues
+            | BuiltinId::GetAttr
+            | BuiltinId::HasAttr
+            | BuiltinId::RemoveAttrs
+            | BuiltinId::IntersectAttrs
+            | BuiltinId::MapAttrs
+            | BuiltinId::FunctionArgs => self.exec_builtin_collections(id, args, span, source_id),
+
+            BuiltinId::StringLength
+            | BuiltinId::Substring
+            | BuiltinId::ConcatStringsSep
+            | BuiltinId::ReplaceStrings
+            | BuiltinId::Split
+            | BuiltinId::Match
+            | BuiltinId::ToString
+            | BuiltinId::HashString
+            | BuiltinId::HashFile
+            | BuiltinId::ParseDrvName
+            | BuiltinId::CompareVersions
+            | BuiltinId::SplitVersion
+            | BuiltinId::BaseNameOf
+            | BuiltinId::DirOf
+            | BuiltinId::UnsafeDiscardStringContext
+            | BuiltinId::UnsafeDiscardOutputDependency
+            | BuiltinId::HasContext
+            | BuiltinId::GetContext
+            | BuiltinId::AppendContext
+            | BuiltinId::Placeholder
+            | BuiltinId::AddDrvOutputDependencies
+            | BuiltinId::ToJSON
+            | BuiltinId::FromJSON
+            | BuiltinId::ToXML
+            | BuiltinId::FromTOML
+            | BuiltinId::ConvertHash => {
+                self.exec_builtin_strings_and_formats(id, args, span, source_id)
+            }
+
+            BuiltinId::Import
+            | BuiltinId::ScopedImport
+            | BuiltinId::PathExists
+            | BuiltinId::ReadFile
+            | BuiltinId::ReadDir
+            | BuiltinId::ReadFileType
+            | BuiltinId::ToPath
+            | BuiltinId::FindFile
+            | BuiltinId::GetEnv
+            | BuiltinId::ToFile
+            | BuiltinId::Path
+            | BuiltinId::FilterSource
+            | BuiltinId::StorePath
+            | BuiltinId::DerivationStrict
+            | BuiltinId::Derivation
+            | BuiltinId::GetFlake
+            | BuiltinId::FetchTarball
+            | BuiltinId::FetchGit
+            | BuiltinId::FetchTree
+            | BuiltinId::FetchUrl
+            | BuiltinId::ParseFlakeRef
+            | BuiltinId::FlakeRefToString
+            | BuiltinId::LazyFlakeInput => {
+                self.exec_builtin_io_and_flakes(id, args, span, source_id)
+            }
+
+            BuiltinId::JixToYAML
+            | BuiltinId::JixToYAMLDoc
+            | BuiltinId::JixToYAMLDocs
+            | BuiltinId::JixFromYAML
+            | BuiltinId::JixFromYAMLDocs
+            | BuiltinId::JixToTOML
+            | BuiltinId::JixToJSONPretty
+            | BuiltinId::JixFromCSV
+            | BuiltinId::JixFromCSVRows
+            | BuiltinId::JixToCSV
+            | BuiltinId::JixFromINI
+            | BuiltinId::JixToINI
+            | BuiltinId::JixFromEnv
+            | BuiltinId::JixToBase64
+            | BuiltinId::JixFromBase64
+            | BuiltinId::JixToHex
+            | BuiltinId::JixFromHex
+            | BuiltinId::JixUrlEncode
+            | BuiltinId::JixUrlDecode
+            | BuiltinId::JixDeepMerge
+            | BuiltinId::JixGlobMatch => self.exec_jix_builtin(id, args, span, source_id),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_builtin_core(
         &mut self,
         id: BuiltinId,
         args: &[Value],
@@ -168,8 +318,8 @@ impl Vm {
             }
             BuiltinId::Trace => {
                 let v = self.force(args[0])?;
-                if let Some((sid, _)) = self.heap.get_string(v) {
-                    eprintln!("trace: {}", self.interner.resolve(sid));
+                if let Some((s, _)) = self.heap.get_str(v, &self.interner) {
+                    eprintln!("trace: {s}");
                 } else {
                     let s = crate::format::format_nix_value(self, v, false)?;
                     eprintln!("trace: {s}");
@@ -253,7 +403,7 @@ impl Vm {
                     let k = self.force(k)?;
                     let dup = match k.tag() {
                         ValueTag::String => {
-                            let (sid, _) = self.heap.get_string(k).unwrap();
+                            let (sid, _) = self.heap.get_string(k, &self.interner).unwrap();
                             !seen_strings.insert(sid)
                         }
                         ValueTag::Int => {
@@ -335,7 +485,19 @@ impl Vm {
 
                 Ok(Value::list(self.heap.alloc_list(&result)))
             }
+            _ => unreachable!(),
+        }
+    }
 
+    #[inline(never)]
+    fn exec_builtin_collections(
+        &mut self,
+        id: BuiltinId,
+        args: &[Value],
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        match id {
             // --- Lists ---
             BuiltinId::Head => {
                 let lid = self.expect_list(args[0], span, source_id)?;
@@ -392,72 +554,7 @@ impl Vm {
                 }
                 self.force(slice[idx as usize])
             }
-            BuiltinId::Filter => {
-                let pred = self.force(args[0])?;
-                let lid = self.expect_list(args[1], span, source_id)?;
-                let len = self.heap.list(lid).len();
-                if len == 0 {
-                    return Ok(self.empty_list_val());
-                }
-                let mut out = self.take_scratch_vals(len);
-                #[allow(unused_mut)]
-                let mut start_idx = 0usize;
-                #[cfg(feature = "jit")]
-                if len >= 32
-                    && {
-                        let first = self.heap.list(lid)[0];
-                        first.as_inline_int().is_some() || first.as_thunk().is_some()
-                    }
-                    && let Some((c1, int_upvals)) = self.try_get_int1_jit(pred)
-                    && c1.returns_bool
-                {
-                    while start_idx < len {
-                        let item = self.heap.list(lid)[start_idx];
-                        let forced = match self.force(item) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                self.return_scratch_vals(out);
-                                return Err(e);
-                            }
-                        };
-                        let Some(x) = forced.as_inline_int() else {
-                            break;
-                        };
-                        let Some(keep) = jix_jit::JitEngine::call_int_with_upvals(
-                            c1,
-                            x,
-                            &int_upvals[..c1.num_int_upvalues as usize],
-                        ) else {
-                            break;
-                        };
-                        if keep != 0 {
-                            out.push(item);
-                        }
-                        start_idx += 1;
-                    }
-                }
-                for i in start_idx..len {
-                    let item = self.heap.list(lid)[i];
-                    let res = match self.call_value(pred, item, span, source_id) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            self.return_scratch_vals(out);
-                            return Err(e);
-                        }
-                    };
-                    match self.expect_bool(res, span, source_id) {
-                        Ok(true) => out.push(item),
-                        Ok(false) => {}
-                        Err(e) => {
-                            self.return_scratch_vals(out);
-                            return Err(e);
-                        }
-                    }
-                }
-                let res = Value::list(self.heap.alloc_list(&out));
-                self.return_scratch_vals(out);
-                Ok(res)
-            }
+            BuiltinId::Filter => self.exec_builtin_filter(args[0], args[1], span, source_id),
             BuiltinId::Map => {
                 let func = args[0];
                 let lid = self.expect_list(args[1], span, source_id)?;
@@ -476,19 +573,7 @@ impl Vm {
                 self.return_scratch_vals(out);
                 Ok(res)
             }
-            BuiltinId::ConcatMap => {
-                let func = self.force(args[0])?;
-                let lid = self.expect_list(args[1], span, source_id)?;
-                let len = self.heap.list(lid).len();
-                let mut out = Vec::new();
-                for i in 0..len {
-                    let item = self.heap.list(lid)[i];
-                    let mapped = self.call_value(func, item, span, source_id)?;
-                    let sub_lid = self.expect_list(mapped, span, source_id)?;
-                    out.extend_from_slice(self.heap.list(sub_lid));
-                }
-                Ok(Value::list(self.heap.alloc_list(&out)))
-            }
+            BuiltinId::ConcatMap => self.exec_builtin_concat_map(args[0], args[1], span, source_id),
             BuiltinId::ConcatLists => {
                 let lid = self.expect_list(args[0], span, source_id)?;
                 let len = self.heap.list(lid).len();
@@ -500,12 +585,10 @@ impl Vm {
                     let inner_lid = self.expect_list(elem, span, source_id)?;
                     return Ok(Value::list(inner_lid));
                 }
-                if len >= 64 {
-                    let elems = self.heap.list(lid).to_vec();
-                    self.speculative_parallel_force_values(&elems, 32);
-                }
                 let mut out = self.take_scratch_vals(len * 2);
+                let mut par_triggered = false;
                 for i in 0..len {
+                    let t0 = (!par_triggered && i < 4 && len >= 32).then(std::time::Instant::now);
                     let elem = self.heap.list(lid)[i];
                     let inner_lid = match self.expect_list(elem, span, source_id) {
                         Ok(id) => id,
@@ -515,6 +598,13 @@ impl Vm {
                         }
                     };
                     out.extend_from_slice(self.heap.list(inner_lid));
+                    if let Some(start) = t0
+                        && Vm::should_parallel_force(len - i, start.elapsed().as_nanos() as u64)
+                    {
+                        par_triggered = true;
+                        let rest = self.heap.list(lid)[i + 1..].to_vec();
+                        self.speculative_parallel_force_values(&rest, 16);
+                    }
                 }
                 let res = Value::list(self.heap.alloc_list(&out));
                 self.return_scratch_vals(out);
@@ -549,6 +639,20 @@ impl Vm {
                 let mut acc = args[1];
                 let lid = self.expect_list(args[2], span, source_id)?;
                 let len = self.heap.list(lid).len();
+
+                // Native O(N) fast path for `lib.lists.unique`:
+                // `foldl' (acc: e: if builtins.elem e acc then acc else acc ++ [ e ]) [ ] list`
+                // Eliminates O(N^2) `acc ++ [ e ]` slice copies and O(N^2) `elem` scans while
+                // preserving 100% exact Nix laziness, error order, and derivation `outPath` equality!
+                if len >= 2 && self.detect_unique_fold_op(op) {
+                    let init_forced = self.force(acc)?;
+                    if let Some(init_lid) = init_forced.as_list()
+                        && self.heap.list(init_lid).is_empty()
+                    {
+                        return self.exec_unique_list(lid, span, source_id);
+                    }
+                    acc = init_forced;
+                }
 
                 // Zero-init fast path for `a: b: a + b` / `a - b` / `a * b` (zero closure & vec allocs!)
                 if len >= 16
@@ -705,57 +809,8 @@ impl Vm {
                 self.merge_sort(&mut items, cmp, span, source_id)?;
                 Ok(Value::list(self.heap.alloc_list(&items)))
             }
-            BuiltinId::Partition => {
-                let pred = self.force(args[0])?;
-                let lid = self.expect_list(args[1], span, source_id)?;
-                let items: Vec<Value> = self.heap.list(lid).to_vec();
-                let mut right = Vec::new();
-                let mut wrong = Vec::new();
-                for item in items {
-                    let res = self.call_value(pred, item, span, source_id)?;
-                    if self.expect_bool(res, span, source_id)? {
-                        right.push(item);
-                    } else {
-                        wrong.push(item);
-                    }
-                }
-                let right_v = Value::list(self.heap.alloc_list(&right));
-                let wrong_v = Value::list(self.heap.alloc_list(&wrong));
-                let mut entries = [
-                    AttrEntry {
-                        key: self.syms.right,
-                        value: right_v,
-                    },
-                    AttrEntry {
-                        key: self.syms.wrong,
-                        value: wrong_v,
-                    },
-                ];
-                if entries[0].key > entries[1].key {
-                    entries.swap(0, 1);
-                }
-                let set = self.heap.alloc_attrset_sorted(&entries);
-                Ok(Value::attrset(set))
-            }
-            BuiltinId::GroupBy => {
-                let f = self.force(args[0])?;
-                let lid = self.expect_list(args[1], span, source_id)?;
-                let items: Vec<Value> = self.heap.list(lid).to_vec();
-                let mut groups: FxHashMap<StringId, Vec<Value>> = FxHashMap::default();
-                for item in items {
-                    let key_val = self.call_value(f, item, span, source_id)?;
-                    let (key_sid, _) = self.expect_string(key_val, span, source_id)?;
-                    groups.entry(key_sid).or_default().push(item);
-                }
-                let entries: Vec<AttrEntry> = groups
-                    .into_iter()
-                    .map(|(key, vals)| AttrEntry {
-                        key,
-                        value: Value::list(self.heap.alloc_list(&vals)),
-                    })
-                    .collect();
-                Ok(Value::attrset(self.heap.alloc_attrset(entries)))
-            }
+            BuiltinId::Partition => self.exec_builtin_partition(args[0], args[1], span, source_id),
+            BuiltinId::GroupBy => self.exec_builtin_group_by(args[0], args[1], span, source_id),
             BuiltinId::All => {
                 let pred = self.force(args[0])?;
                 let lid = self.expect_list(args[1], span, source_id)?;
@@ -957,7 +1012,8 @@ impl Vm {
                 // Input attrset keys are already sorted by `StringId`, so merging with stack
                 // arrays eliminates FxHashMap hashing, per-key `Vec` buckets, AND final sorting!
                 if num_sets <= 8 {
-                    let mut aids = [AttrSetId(0); 8];
+                    let empty_aid = self.empty_attrset_val().as_attrset().unwrap();
+                    let mut aids = [empty_aid; 8];
                     let mut lens = [0usize; 8];
                     let mut active = 0usize;
                     let mut max_len = 0usize;
@@ -1028,17 +1084,26 @@ impl Vm {
                     Many(Vec<Value>),
                 }
 
-                if num_sets >= 64 {
-                    let sets: Vec<Value> = self.heap.list(lid).to_vec();
-                    self.speculative_parallel_force_values(&sets, 32);
-                }
                 let mut set_ids = Vec::with_capacity(num_sets);
                 let mut max_keys = 0usize;
+                let mut par_triggered = false;
                 for i in 0..num_sets {
+                    let t0 =
+                        (!par_triggered && i < 4 && num_sets >= 16).then(std::time::Instant::now);
                     let s = self.heap.list(lid)[i];
                     let aid = self.expect_attrset(s, span, source_id)?;
                     max_keys = max_keys.max(self.heap.attrset_len(aid));
                     set_ids.push(aid);
+                    if let Some(start) = t0
+                        && Vm::should_parallel_force(
+                            num_sets - i,
+                            start.elapsed().as_nanos() as u64,
+                        )
+                    {
+                        par_triggered = true;
+                        let rest: Vec<Value> = self.heap.list(lid)[i + 1..].to_vec();
+                        self.speculative_parallel_force_values(&rest, 12);
+                    }
                 }
                 let mut by_key: FxHashMap<StringId, ZipBucket> =
                     FxHashMap::with_capacity_and_hasher(max_keys, FxBuildHasher);
@@ -1088,10 +1153,16 @@ impl Vm {
                 let lid = self.expect_list(args[1], span, source_id)?;
                 let sets: Vec<Value> = self.heap.list(lid).to_vec();
                 let mut out = Vec::new();
-                for s in sets {
+                for (i, &s) in sets.iter().enumerate() {
+                    let t0 = (i == 0 && sets.len() >= 32).then(std::time::Instant::now);
                     let aid = self.expect_attrset(s, span, source_id)?;
                     if let Some(v) = self.heap.attrset_get(aid, key) {
                         out.push(v);
+                    }
+                    if let Some(start) = t0
+                        && Vm::should_parallel_force(sets.len(), start.elapsed().as_nanos() as u64)
+                    {
+                        self.speculative_parallel_force_values(&sets[1..], 16);
                     }
                 }
                 Ok(Value::list(self.heap.alloc_list(&out)))
@@ -1106,6 +1177,31 @@ impl Vm {
                 let mut any_origin = false;
                 let mut uniform_origin: Option<(crate::vm::AttrSetOrigin, AttrSetId)> = None;
                 let mut is_uniform = true;
+                let mut record_elem_origin =
+                    |key: StringId,
+                     aid: AttrSetId,
+                     orig: crate::vm::AttrSetOrigin,
+                     entries_so_far: &[AttrEntry]| {
+                        if !orig.is_none() {
+                            any_origin = true;
+                        }
+                        if is_uniform {
+                            match uniform_origin {
+                                None => uniform_origin = Some((orig, aid)),
+                                Some((first_orig, first_aid)) if first_orig != orig => {
+                                    is_uniform = false;
+                                    elem_origins.reserve(len);
+                                    for prev in entries_so_far {
+                                        elem_origins.push((prev.key, first_aid));
+                                    }
+                                    elem_origins.push((key, aid));
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            elem_origins.push((key, aid));
+                        }
+                    };
                 if len <= 16 {
                     for i in 0..len {
                         let item = self.heap.list(lid)[i];
@@ -1130,27 +1226,29 @@ impl Vm {
                                 span,
                             )
                         })?;
-                        entries.push(AttrEntry { key, value: v_val });
                         let orig = self.attrset_origin(aid);
-                        if !orig.is_none() {
-                            any_origin = true;
-                        }
-                        if is_uniform {
-                            match uniform_origin {
-                                None => uniform_origin = Some((orig, aid)),
-                                Some((first_orig, _)) if first_orig != orig => {
-                                    is_uniform = false;
-                                }
-                                _ => {}
-                            }
-                        }
-                        elem_origins.push((key, aid));
+                        record_elem_origin(key, aid, orig, &entries);
+                        entries.push(AttrEntry { key, value: v_val });
                     }
                 } else {
                     let mut seen = FxHashSet::with_capacity_and_hasher(len, FxBuildHasher);
+                    let mut par_triggered = false;
                     for i in 0..len {
+                        let t0 =
+                            (!par_triggered && i < 4 && len >= 32).then(std::time::Instant::now);
                         let item = self.heap.list(lid)[i];
                         let aid = self.expect_attrset(item, span, source_id)?;
+                        if let Some(start) = t0 {
+                            let sample_ns = start.elapsed().as_nanos() as u64;
+                            if len >= 4096
+                                || (sample_ns >= 8_000
+                                    && Vm::should_parallel_force(len - i, sample_ns))
+                            {
+                                par_triggered = true;
+                                let rest: Vec<Value> = self.heap.list(lid)[i + 1..].to_vec();
+                                self.speculative_parallel_force_values(&rest, 16);
+                            }
+                        }
                         let n_val = self.heap.attrset_get(aid, name_sym).ok_or_else(|| {
                             EvalError::runtime(
                                 RuntimeErrorKind::MissingAttribute,
@@ -1172,21 +1270,9 @@ impl Vm {
                                 span,
                             )
                         })?;
-                        entries.push(AttrEntry { key, value: v_val });
                         let orig = self.attrset_origin(aid);
-                        if !orig.is_none() {
-                            any_origin = true;
-                        }
-                        if is_uniform {
-                            match uniform_origin {
-                                None => uniform_origin = Some((orig, aid)),
-                                Some((first_orig, _)) if first_orig != orig => {
-                                    is_uniform = false;
-                                }
-                                _ => {}
-                            }
-                        }
-                        elem_origins.push((key, aid));
+                        record_elem_origin(key, aid, orig, &entries);
+                        entries.push(AttrEntry { key, value: v_val });
                     }
                 }
                 let res = self.heap.alloc_attrset(entries);
@@ -1366,7 +1452,7 @@ impl Vm {
                         Ok(Value::attrset(res_aid))
                     }
                     ValueTag::Builtin => {
-                        if let Some((bid, _)) = f.as_builtin()
+                        if let Some((bid, _)) = self.heap.resolve_builtin(f)
                             && bid == BuiltinId::Derivation as u16
                         {
                             let aid = self.heap.alloc_attrset_sorted(&[AttrEntry {
@@ -1390,78 +1476,33 @@ impl Vm {
                     _ => Err(self.type_err("a function", f, span, source_id)),
                 }
             }
+            _ => unreachable!(),
+        }
+    }
 
+    #[inline(never)]
+    fn exec_builtin_strings_and_formats(
+        &mut self,
+        id: BuiltinId,
+        args: &[Value],
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        match id {
             // --- Strings, regex, versions, contexts ---
             BuiltinId::StringLength => {
-                let (s, _) = self.coerce_to_string(args[0], false, span, source_id)?;
+                let v = self.force(args[0])?;
+                if let Some((s, _)) = self.heap.get_str(v, &self.interner) {
+                    return Ok(self.heap.make_int(s.len() as i64));
+                }
+                let (s, _) = self.coerce_to_string(v, false, span, source_id)?;
                 Ok(self.heap.make_int(s.len() as i64))
             }
             BuiltinId::Substring => {
-                let start = self.expect_int(args[0], span, source_id)?;
-                let len = self.expect_int(args[1], span, source_id)?;
-                let (s, ctx) = self.coerce_to_string(args[2], false, span, source_id)?;
-                if start < 0 {
-                    return Err(EvalError::runtime(
-                        RuntimeErrorKind::Other,
-                        format!("negative start position {start} in 'substring'"),
-                        source_id,
-                        span,
-                    ));
-                }
-                let start_u = start as usize;
-                let bytes = s.as_bytes();
-                let slice = if start_u >= bytes.len() {
-                    ""
-                } else if len < 0 {
-                    std::str::from_utf8(&bytes[start_u..]).unwrap_or("")
-                } else {
-                    let end = start_u.saturating_add(len as usize).min(bytes.len());
-                    std::str::from_utf8(&bytes[start_u..end]).unwrap_or("")
-                };
-                let sid = self.interner.intern(slice);
-                Ok(self.heap.make_string(sid, ctx))
+                self.exec_builtin_substring(args[0], args[1], args[2], span, source_id)
             }
             BuiltinId::ConcatStringsSep => {
-                let (sep_sid, mut ctx) = self.expect_string(args[0], span, source_id)?;
-                let lid = self.expect_list(args[1], span, source_id)?;
-                let len = self.heap.list(lid).len();
-                let mut out = std::mem::take(&mut self.str_scratch);
-                out.clear();
-                let mut err = None;
-                for i in 0..len {
-                    if i > 0 {
-                        out.push_str(self.interner.resolve(sep_sid));
-                    }
-                    let item = self.heap.list(lid)[i];
-                    if let Some(sid) = item.as_plain_string() {
-                        out.push_str(self.interner.resolve(sid));
-                    } else if let Some((sid, pctx)) = self.heap.get_string(item) {
-                        out.push_str(self.interner.resolve(sid));
-                        ctx = self.heap.contexts.merge(ctx, pctx);
-                    } else {
-                        match self.coerce_to_string(item, false, span, source_id) {
-                            Ok((part, pctx)) => {
-                                out.push_str(&part);
-                                ctx = self.heap.contexts.merge(ctx, pctx);
-                            }
-                            Err(e) => {
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Some(e) = err {
-                    if out.capacity() <= 4096 {
-                        self.str_scratch = out;
-                    }
-                    return Err(e);
-                }
-                let sid = self.interner.intern(&out);
-                if out.capacity() <= 4096 {
-                    self.str_scratch = out;
-                }
-                Ok(self.heap.make_string(sid, ctx))
+                self.exec_builtin_concat_strings_sep(args[0], args[1], span, source_id)
             }
             BuiltinId::ReplaceStrings => {
                 let from_lid = self.expect_list(args[0], span, source_id)?;
@@ -1526,17 +1567,16 @@ impl Vm {
                         }
                     }
                 }
-                let sid = self.interner.intern(&out);
-                Ok(self.heap.make_string(sid, ctx))
+                Ok(self.heap.make_str(&out, ctx, &self.interner))
             }
             BuiltinId::Match => {
                 let (pat_sid, _) = self.expect_string(args[0], span, source_id)?;
-                let (text_sid, ctx) = self.expect_string(args[1], span, source_id)?;
-                let text = self.interner.resolve(text_sid);
+                let text_val = self.expect_string_val(args[1], span, source_id)?;
+                let (text_ref, ctx) = self.heap.get_str(text_val, &self.interner).unwrap();
                 // Hot NixOS/nixpkgs fast paths (300k+ calls per NixOS config in `lib/options.nix`
                 // and `lib/strings.nix` — zero regex engine, zero HashMap lookup, zero allocation!):
                 if pat_sid == self.syms.pat_nix_ident {
-                    let bytes = text.as_bytes();
+                    let bytes = text_ref.as_bytes();
                     let ok = !bytes.is_empty()
                         && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
                         && bytes[1..].iter().all(|&b| {
@@ -1549,14 +1589,14 @@ impl Vm {
                     });
                 }
                 if pat_sid == self.syms.pat_angle_placeholder {
-                    let bytes = text.as_bytes();
+                    let bytes = text_ref.as_bytes();
                     if bytes.len() >= 2
                         && bytes[0] == b'<'
                         && bytes[bytes.len() - 1] == b'>'
                         && !bytes[1..bytes.len() - 1].contains(&b'\n')
                     {
-                        let inner_sid = self.interner.intern(&text[1..text.len() - 1]);
-                        let inner_val = self.heap.make_string(inner_sid, ctx);
+                        let inner_owned = text_ref[1..text_ref.len() - 1].to_owned();
+                        let inner_val = self.heap.make_str(&inner_owned, ctx, &self.interner);
                         return Ok(Value::list(self.heap.alloc_list(&[inner_val])));
                     }
                     return Ok(Value::null());
@@ -1578,20 +1618,38 @@ impl Vm {
                 let re = &self.regex_cache[&(pat_sid, true)];
                 // Zero-capture regex fast path: use SIMD DFA `is_match` + singleton `[]`!
                 if re.captures_len() == 1 {
-                    return Ok(if re.is_match(text) {
+                    let (text_ref, _) = self.heap.get_str(text_val, &self.interner).unwrap();
+                    return Ok(if re.is_match(text_ref) {
                         self.empty_list_val()
                     } else {
                         Value::null()
                     });
                 }
                 let re = std::sync::Arc::clone(re);
-                if let Some(caps) = re.captures(text) {
-                    let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
-                    for i in 1..caps.len() {
-                        match caps.get(i) {
-                            Some(m) => {
-                                let sid = self.interner.intern(m.as_str());
-                                groups.push(self.heap.make_string(sid, ctx));
+                let matched_ranges: Option<Vec<Option<(usize, usize)>>> = {
+                    let (text_ref, _) = self.heap.get_str(text_val, &self.interner).unwrap();
+                    re.captures(text_ref).map(|caps| {
+                        (1..caps.len())
+                            .map(|i| caps.get(i).map(|m| (m.start(), m.end())))
+                            .collect()
+                    })
+                };
+                if let Some(ranges) = matched_ranges {
+                    let text_owned = self
+                        .heap
+                        .get_str(text_val, &self.interner)
+                        .unwrap()
+                        .0
+                        .to_owned();
+                    let mut groups = Vec::with_capacity(ranges.len());
+                    for r in ranges {
+                        match r {
+                            Some((s, e)) => {
+                                groups.push(self.heap.make_str(
+                                    &text_owned[s..e],
+                                    ctx,
+                                    &self.interner,
+                                ));
                             }
                             None => groups.push(Value::null()),
                         }
@@ -1603,7 +1661,7 @@ impl Vm {
             }
             BuiltinId::Split => {
                 let (pat_sid, _) = self.expect_string(args[0], span, source_id)?;
-                let (text_sid, ctx) = self.expect_string(args[1], span, source_id)?;
+                let (text, ctx) = self.expect_string_owned(args[1], span, source_id)?;
                 let re = if let Some(cached) = self.regex_cache.get(&(pat_sid, false)) {
                     std::sync::Arc::clone(cached)
                 } else {
@@ -1621,20 +1679,21 @@ impl Vm {
                         .insert((pat_sid, false), std::sync::Arc::clone(&arc));
                     arc
                 };
-                let text = self.interner.resolve(text_sid);
                 let mut out = Vec::new();
                 let mut last_end = 0usize;
                 let mut last_was_nonempty_at_end = false;
-                for caps in re.captures_iter(text) {
+                for caps in re.captures_iter(&text) {
                     let whole = caps.get(0).unwrap();
-                    let before = self.interner.intern(&text[last_end..whole.start()]);
-                    out.push(self.heap.make_string(before, ctx));
+                    out.push(self.heap.make_str(
+                        &text[last_end..whole.start()],
+                        ctx,
+                        &self.interner,
+                    ));
                     let mut groups = Vec::with_capacity(caps.len().saturating_sub(1));
                     for i in 1..caps.len() {
                         match caps.get(i) {
                             Some(m) => {
-                                let sid = self.interner.intern(m.as_str());
-                                groups.push(self.heap.make_string(sid, ctx));
+                                groups.push(self.heap.make_str(m.as_str(), ctx, &self.interner));
                             }
                             None => groups.push(Value::null()),
                         }
@@ -1653,22 +1712,19 @@ impl Vm {
                     for i in 1..caps.len() {
                         match caps.get(i) {
                             Some(m) => {
-                                let sid = self.interner.intern(m.as_str());
-                                groups.push(self.heap.make_string(sid, ctx));
+                                groups.push(self.heap.make_str(m.as_str(), ctx, &self.interner));
                             }
                             None => groups.push(Value::null()),
                         }
                     }
                     out.push(Value::list(self.heap.alloc_list(&groups)));
                 }
-                let tail = self.interner.intern(&text[last_end..]);
-                out.push(self.heap.make_string(tail, ctx));
+                out.push(self.heap.make_str(&text[last_end..], ctx, &self.interner));
                 Ok(Value::list(self.heap.alloc_list(&out)))
             }
             BuiltinId::ToString => {
                 let (s, ctx) = self.coerce_to_string(args[0], true, span, source_id)?;
-                let sid = self.interner.intern(&s);
-                Ok(self.heap.make_string(sid, ctx))
+                Ok(self.heap.make_str(&s, ctx, &self.interner))
             }
             BuiltinId::HashString => {
                 let (algo, _) = self.expect_string_owned(args[0], span, source_id)?;
@@ -1772,9 +1828,13 @@ impl Vm {
                 }
             }
             BuiltinId::UnsafeDiscardStringContext => {
-                let (s, _) = self.coerce_to_string(args[0], false, span, source_id)?;
-                let sid = self.interner.intern(&s);
-                Ok(Value::string_plain(sid))
+                let v = self.force(args[0])?;
+                if let Some(res) = self.heap.with_string_ctx(v, 0) {
+                    Ok(res)
+                } else {
+                    let (s, _) = self.coerce_to_string(v, false, span, source_id)?;
+                    Ok(self.heap.make_str(&s, 0, &self.interner))
+                }
             }
             BuiltinId::UnsafeDiscardOutputDependency => {
                 let (s, ctx) = self.coerce_to_string(args[0], false, span, source_id)?;
@@ -1792,15 +1852,16 @@ impl Vm {
                     })
                     .collect();
                 let new_ctx = self.heap.contexts.intern(new_elems);
-                let sid = self.interner.intern(&s);
-                Ok(self.heap.make_string(sid, new_ctx))
+                Ok(self.heap.make_str(&s, new_ctx, &self.interner))
             }
             BuiltinId::HasContext => {
-                let (_, ctx) = self.expect_string(args[0], span, source_id)?;
+                let sv = self.expect_string_val(args[0], span, source_id)?;
+                let (_, ctx) = self.heap.get_str(sv, &self.interner).unwrap();
                 Ok(Value::bool(ctx != 0))
             }
             BuiltinId::GetContext => {
-                let (_, ctx) = self.expect_string(args[0], span, source_id)?;
+                let sv = self.expect_string_val(args[0], span, source_id)?;
+                let (_, ctx) = self.heap.get_str(sv, &self.interner).unwrap();
                 let elems = self.heap.contexts.get(ctx).to_vec();
                 let mut by_path: BTreeMap<StringId, (bool, bool, Vec<StringId>)> = BTreeMap::new();
                 for elem in elems {
@@ -1858,7 +1919,8 @@ impl Vm {
                 Ok(Value::attrset(self.heap.alloc_attrset(entries)))
             }
             BuiltinId::AppendContext => {
-                let (sid, cur_ctx) = self.expect_string(args[0], span, source_id)?;
+                let sv = self.expect_string_val(args[0], span, source_id)?;
+                let (_, cur_ctx) = self.heap.get_str(sv, &self.interner).unwrap();
                 let aid = self.expect_attrset(args[1], span, source_id)?;
                 let mut elems: BTreeSet<ContextElement> =
                     self.heap.contexts.get(cur_ctx).iter().copied().collect();
@@ -1890,7 +1952,7 @@ impl Vm {
                     }
                 }
                 let new_ctx = self.heap.contexts.intern(elems);
-                Ok(self.heap.make_string(sid, new_ctx))
+                Ok(self.heap.with_string_ctx(sv, new_ctx).unwrap())
             }
             BuiltinId::Placeholder => {
                 let (out_name, _) = self.expect_string_owned(args[0], span, source_id)?;
@@ -1898,7 +1960,8 @@ impl Vm {
                 Ok(Value::string_plain(self.interner.intern(&ph)))
             }
             BuiltinId::AddDrvOutputDependencies => {
-                let (sid, ctx) = self.expect_string(args[0], span, source_id)?;
+                let sv = self.expect_string_val(args[0], span, source_id)?;
+                let (_, ctx) = self.heap.get_str(sv, &self.interner).unwrap();
                 let elems = self.heap.contexts.get(ctx);
                 if elems.len() != 1 {
                     return Err(EvalError::runtime(
@@ -1924,7 +1987,7 @@ impl Vm {
                 let mut new_elems = BTreeSet::new();
                 new_elems.insert(ContextElement::AllDrvOutputs(drv_path));
                 let new_ctx = self.heap.contexts.intern(new_elems);
-                Ok(self.heap.make_string(sid, new_ctx))
+                Ok(self.heap.with_string_ctx(sv, new_ctx).unwrap())
             }
 
             // --- JSON & XML ---
@@ -1933,8 +1996,7 @@ impl Vm {
                 let s = serde_json::to_string(&jv).map_err(|e| {
                     EvalError::runtime(RuntimeErrorKind::Other, e.to_string(), source_id, span)
                 })?;
-                let sid = self.interner.intern(&s);
-                Ok(self.heap.make_string(sid, ctx))
+                Ok(self.heap.make_str(&s, ctx, &self.interner))
             }
             BuiltinId::FromJSON => {
                 let (s, _) = self.expect_string_owned(args[0], span, source_id)?;
@@ -1950,20 +2012,18 @@ impl Vm {
             }
             BuiltinId::ToXML => {
                 let (xml, ctx) = value_to_xml(self, args[0], span, source_id)?;
-                let sid = self.interner.intern(&xml);
-                Ok(self.heap.make_string(sid, ctx))
+                Ok(self.heap.make_str(&xml, ctx, &self.interner))
             }
             BuiltinId::FromTOML => {
                 let (s, _) = self.expect_string_owned(args[0], span, source_id)?;
-                let jv = crate::toml::parse_toml(&s).map_err(|e| {
+                crate::toml::parse_toml_to_value(&s, &mut self.heap, &self.interner).map_err(|e| {
                     EvalError::runtime(
                         RuntimeErrorKind::Other,
                         format!("invalid TOML: {e}"),
                         source_id,
                         span,
                     )
-                })?;
-                Ok(json_to_value(self, &jv))
+                })
             }
             BuiltinId::ConvertHash => {
                 let aid = self.expect_attrset(args[0], span, source_id)?;
@@ -2005,7 +2065,19 @@ impl Vm {
                 })?;
                 Ok(Value::string_plain(self.interner.intern(&converted)))
             }
+            _ => unreachable!(),
+        }
+    }
 
+    #[inline(never)]
+    fn exec_builtin_io_and_flakes(
+        &mut self,
+        id: BuiltinId,
+        args: &[Value],
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        match id {
             // --- Files / Paths / Imports ---
             BuiltinId::Import => {
                 let path = self.extract_fs_path(args[0], span, source_id)?;
@@ -2041,7 +2113,7 @@ impl Vm {
                         span,
                     )
                 })?;
-                Ok(Value::string_plain(self.interner.intern(&text)))
+                Ok(self.heap.make_str(&text, 0, &self.interner))
             }
             BuiltinId::ReadDir => {
                 let t_rd = std::time::Instant::now();
@@ -2131,9 +2203,42 @@ impl Vm {
                         out
                     }
                     ReadDirMode::Regular(host_path) => {
-                        // L1.5 persistent immutable `/nix/store/` readDir cache hit:
-                        // skips 767 `pkgs/by-name` directory syscalls completely!
-                        if is_store_dir
+                        // In-memory parallel shard prefetch cache hit (e.g. `pkgs/by-name`'s 767 subdirs!).
+                        if is_store_dir && let Some(cached) = self.readdir_cache.remove(&path) {
+                            if let Some(ref mut vfs) = self.vfs_trace {
+                                vfs.record_immutable_store_dir(&path);
+                            }
+                            let record_l15 = self.l15_reader.is_some();
+                            let mut l15_items = if record_l15 {
+                                Vec::with_capacity(cached.len())
+                            } else {
+                                Vec::new()
+                            };
+                            let mut out = Vec::with_capacity(cached.len());
+                            for (key, kind_sym) in cached {
+                                if record_l15 {
+                                    let kind_u8 = if kind_sym == self.syms.dir_directory {
+                                        jix_cache::DIR_KIND_DIRECTORY
+                                    } else if kind_sym == self.syms.dir_regular {
+                                        jix_cache::DIR_KIND_REGULAR
+                                    } else if kind_sym == self.syms.dir_symlink {
+                                        jix_cache::DIR_KIND_SYMLINK
+                                    } else {
+                                        jix_cache::DIR_KIND_UNKNOWN
+                                    };
+                                    l15_items
+                                        .push((self.interner.resolve(key).to_owned(), kind_u8));
+                                }
+                                out.push(AttrEntry {
+                                    key,
+                                    value: Value::string_plain(kind_sym),
+                                });
+                            }
+                            if record_l15 {
+                                self.l15_pending_rd.push((path_str.into_owned(), l15_items));
+                            }
+                            out
+                        } else if is_store_dir
                             && let Some(ref reader) = self.l15_reader
                             && let Some(cached_entries) = reader.get_readdir(&path_str)
                         {
@@ -2171,9 +2276,13 @@ impl Vm {
                             } else {
                                 Vec::new()
                             };
+                            let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
                             for (name, kind) in raw_entries {
                                 let (kind_sym, kind_u8) = match kind.as_str() {
                                     "directory" => {
+                                        if is_store_dir {
+                                            subdirs.push((path.join(&name), host_path.join(&name)));
+                                        }
                                         (self.syms.dir_directory, jix_cache::DIR_KIND_DIRECTORY)
                                     }
                                     "regular" => {
@@ -2195,6 +2304,9 @@ impl Vm {
                             if record_l15 {
                                 self.l15_pending_rd.push((path_str.into_owned(), l15_items));
                             }
+                            if is_store_dir && subdirs.len() >= 64 {
+                                self.prefetch_store_subdirs_parallel(subdirs);
+                            }
                             out
                         } else {
                             // Direct zero-String-alloc read_dir fast path for cold evaluation!
@@ -2209,6 +2321,7 @@ impl Vm {
                             let mut out = Vec::with_capacity(32);
                             let record_l15 = is_store_dir && self.l15_reader.is_some();
                             let mut l15_items = Vec::new();
+                            let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
                             for entry in rd {
                                 let entry = entry.map_err(|e| {
                                     EvalError::runtime(
@@ -2240,6 +2353,9 @@ impl Vm {
                                     )
                                 })?;
                                 let (kind_sym, kind_u8) = if ft.is_dir() {
+                                    if is_store_dir {
+                                        subdirs.push((path.join(&fname), host_path.join(&fname)));
+                                    }
                                     (self.syms.dir_directory, jix_cache::DIR_KIND_DIRECTORY)
                                 } else if ft.is_symlink() {
                                     (self.syms.dir_symlink, jix_cache::DIR_KIND_SYMLINK)
@@ -2258,6 +2374,9 @@ impl Vm {
                             }
                             if record_l15 {
                                 self.l15_pending_rd.push((path_str.into_owned(), l15_items));
+                            }
+                            if is_store_dir && subdirs.len() >= 64 {
+                                self.prefetch_store_subdirs_parallel(subdirs);
                             }
                             out
                         }
@@ -2562,14 +2681,14 @@ impl Vm {
                     let drv_s = self
                         .heap
                         .attrset_get(aid, drv_sym)
-                        .and_then(|v| self.heap.get_string(v))
-                        .map(|(s, _)| self.interner.resolve(s).to_owned())
+                        .and_then(|v| self.heap.get_str(v, &self.interner))
+                        .map(|(s, _)| s.to_owned())
                         .unwrap_or_default();
                     let out_s = self
                         .heap
                         .attrset_get(aid, out_sym)
-                        .and_then(|v| self.heap.get_string(v))
-                        .map(|(s, _)| self.interner.resolve(s).to_owned())
+                        .and_then(|v| self.heap.get_str(v, &self.interner))
+                        .map(|(s, _)| s.to_owned())
                         .unwrap_or_default();
                     let name = drv_s
                         .rsplit('/')
@@ -2602,7 +2721,412 @@ impl Vm {
                 let node_idx = ((encoded as u64) & 0x00ff_ffff) as usize;
                 crate::flake::eval_locked_node_by_id(self, lock_id, node_idx, span, source_id)
             }
+            _ => unreachable!(),
         }
+    }
+
+    #[inline(never)]
+    fn exec_builtin_substring(
+        &mut self,
+        start_arg: Value,
+        len_arg: Value,
+        str_arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let start = self.expect_int(start_arg, span, source_id)?;
+        let len = self.expect_int(len_arg, span, source_id)?;
+        let v = self.force(str_arg)?;
+        if let Some((s, ctx)) = self.heap.get_str(v, &self.interner) {
+            if start < 0 {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::Other,
+                    format!("negative start position {start} in 'substring'"),
+                    source_id,
+                    span,
+                ));
+            }
+            let start_u = start as usize;
+            let bytes = s.as_bytes();
+            if start_u >= bytes.len() {
+                return Ok(self.heap.make_str("", ctx, &self.interner));
+            }
+            let end = if len < 0 {
+                bytes.len()
+            } else {
+                start_u.saturating_add(len as usize).min(bytes.len())
+            };
+            if start_u == 0 && end == bytes.len() {
+                return Ok(v);
+            }
+            let slice_bytes = &bytes[start_u..end];
+            let mut stack_buf = [0u8; 128];
+            if slice_bytes.len() <= stack_buf.len() {
+                stack_buf[..slice_bytes.len()].copy_from_slice(slice_bytes);
+                let slice = std::str::from_utf8(&stack_buf[..slice_bytes.len()]).unwrap_or("");
+                return Ok(self.heap.make_str(slice, ctx, &self.interner));
+            }
+            let owned = std::str::from_utf8(slice_bytes).unwrap_or("").to_owned();
+            return Ok(self.heap.make_str(&owned, ctx, &self.interner));
+        }
+        let (s, ctx) = self.coerce_to_string(v, false, span, source_id)?;
+        if start < 0 {
+            return Err(EvalError::runtime(
+                RuntimeErrorKind::Other,
+                format!("negative start position {start} in 'substring'"),
+                source_id,
+                span,
+            ));
+        }
+        let start_u = start as usize;
+        let bytes = s.as_bytes();
+        let slice = if start_u >= bytes.len() {
+            ""
+        } else if len < 0 {
+            std::str::from_utf8(&bytes[start_u..]).unwrap_or("")
+        } else {
+            let end = start_u.saturating_add(len as usize).min(bytes.len());
+            std::str::from_utf8(&bytes[start_u..end]).unwrap_or("")
+        };
+        Ok(self.heap.make_str(slice, ctx, &self.interner))
+    }
+
+    #[inline(never)]
+    fn exec_builtin_filter(
+        &mut self,
+        pred_arg: Value,
+        list_arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let pred = self.force(pred_arg)?;
+        let lid = self.expect_list(list_arg, span, source_id)?;
+        let len = self.heap.list(lid).len();
+        if len == 0 {
+            return Ok(self.empty_list_val());
+        }
+        let mut out = self.take_scratch_vals(len);
+        #[allow(unused_mut)]
+        let mut start_idx = 0usize;
+        #[cfg(feature = "jit")]
+        if len >= 32
+            && {
+                let first = self.heap.list(lid)[0];
+                first.as_inline_int().is_some() || first.as_thunk().is_some()
+            }
+            && let Some((c1, int_upvals)) = self.try_get_int1_jit(pred)
+            && c1.returns_bool
+        {
+            while start_idx < len {
+                let item = self.heap.list(lid)[start_idx];
+                let forced = match self.force(item) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.return_scratch_vals(out);
+                        return Err(e);
+                    }
+                };
+                let Some(x) = forced.as_inline_int() else {
+                    break;
+                };
+                let Some(keep) = jix_jit::JitEngine::call_int_with_upvals(
+                    c1,
+                    x,
+                    &int_upvals[..c1.num_int_upvalues as usize],
+                ) else {
+                    break;
+                };
+                if keep != 0 {
+                    out.push(item);
+                }
+                start_idx += 1;
+            }
+        }
+        let mut pred_thunks: Option<Vec<Value>> = None;
+        for i in start_idx..len {
+            let t0 = (pred_thunks.is_none() && i < start_idx + 4 && len.saturating_sub(i) >= 16)
+                .then(std::time::Instant::now);
+            let item = self.heap.list(lid)[i];
+            let res = if let Some(ref thunks) = pred_thunks {
+                let idx = i - (len - thunks.len());
+                match self.force(thunks[idx]) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.return_scratch_vals(out);
+                        return Err(e);
+                    }
+                }
+            } else {
+                match self.call_value(pred, item, span, source_id) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.return_scratch_vals(out);
+                        return Err(e);
+                    }
+                }
+            };
+            match self.expect_bool(res, span, source_id) {
+                Ok(true) => out.push(item),
+                Ok(false) => {}
+                Err(e) => {
+                    self.return_scratch_vals(out);
+                    return Err(e);
+                }
+            }
+            if let Some(start) = t0
+                && Vm::should_parallel_force(len - i, start.elapsed().as_nanos() as u64)
+            {
+                let rem = len - (i + 1);
+                let mut thunks = Vec::with_capacity(rem);
+                for j in (i + 1)..len {
+                    let it = self.heap.list(lid)[j];
+                    thunks.push(self.make_call_thunk(pred, it, span, source_id));
+                }
+                self.speculative_parallel_force_values(&thunks, 8);
+                pred_thunks = Some(thunks);
+            }
+        }
+        let res = Value::list(self.heap.alloc_list(&out));
+        self.return_scratch_vals(out);
+        Ok(res)
+    }
+
+    #[inline(never)]
+    fn exec_builtin_concat_map(
+        &mut self,
+        func_arg: Value,
+        list_arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let func = self.force(func_arg)?;
+        let lid = self.expect_list(list_arg, span, source_id)?;
+        let len = self.heap.list(lid).len();
+        let mut out = Vec::new();
+        let mut map_thunks: Option<Vec<Value>> = None;
+        for i in 0..len {
+            let t0 = (map_thunks.is_none() && i < 4 && len.saturating_sub(i) >= 12)
+                .then(std::time::Instant::now);
+            let mapped = if let Some(ref thunks) = map_thunks {
+                let idx = i - (len - thunks.len());
+                self.force(thunks[idx])?
+            } else {
+                let item = self.heap.list(lid)[i];
+                self.call_value(func, item, span, source_id)?
+            };
+            let sub_lid = self.expect_list(mapped, span, source_id)?;
+            out.extend_from_slice(self.heap.list(sub_lid));
+            if let Some(start) = t0
+                && Vm::should_parallel_force(len - i, start.elapsed().as_nanos() as u64)
+            {
+                let rem = len - (i + 1);
+                let mut thunks = Vec::with_capacity(rem);
+                for j in (i + 1)..len {
+                    let it = self.heap.list(lid)[j];
+                    thunks.push(self.make_call_thunk(func, it, span, source_id));
+                }
+                self.speculative_parallel_force_values(&thunks, 8);
+                map_thunks = Some(thunks);
+            }
+        }
+        Ok(Value::list(self.heap.alloc_list(&out)))
+    }
+
+    #[inline(never)]
+    fn exec_builtin_partition(
+        &mut self,
+        pred_arg: Value,
+        list_arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let pred = self.force(pred_arg)?;
+        let lid = self.expect_list(list_arg, span, source_id)?;
+        let items: Vec<Value> = self.heap.list(lid).to_vec();
+        let len = items.len();
+        let mut right = Vec::new();
+        let mut wrong = Vec::new();
+        let mut pred_thunks: Option<Vec<Value>> = None;
+        for (i, &item) in items.iter().enumerate() {
+            let t0 = (pred_thunks.is_none() && i < 4 && len.saturating_sub(i) >= 16)
+                .then(std::time::Instant::now);
+            let res = if let Some(ref thunks) = pred_thunks {
+                let idx = i - (len - thunks.len());
+                self.force(thunks[idx])?
+            } else {
+                self.call_value(pred, item, span, source_id)?
+            };
+            if self.expect_bool(res, span, source_id)? {
+                right.push(item);
+            } else {
+                wrong.push(item);
+            }
+            if let Some(start) = t0
+                && Vm::should_parallel_force(len - i, start.elapsed().as_nanos() as u64)
+            {
+                let thunks: Vec<Value> = items[i + 1..]
+                    .iter()
+                    .map(|&it| self.make_call_thunk(pred, it, span, source_id))
+                    .collect();
+                self.speculative_parallel_force_values(&thunks, 8);
+                pred_thunks = Some(thunks);
+            }
+        }
+        let right_v = Value::list(self.heap.alloc_list(&right));
+        let wrong_v = Value::list(self.heap.alloc_list(&wrong));
+        let mut entries = [
+            AttrEntry {
+                key: self.syms.right,
+                value: right_v,
+            },
+            AttrEntry {
+                key: self.syms.wrong,
+                value: wrong_v,
+            },
+        ];
+        if entries[0].key > entries[1].key {
+            entries.swap(0, 1);
+        }
+        let set = self.heap.alloc_attrset_sorted(&entries);
+        Ok(Value::attrset(set))
+    }
+
+    #[inline(never)]
+    fn exec_builtin_group_by(
+        &mut self,
+        fn_arg: Value,
+        list_arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let f = self.force(fn_arg)?;
+        let lid = self.expect_list(list_arg, span, source_id)?;
+        let len = self.heap.list(lid).len();
+        enum GroupBucket {
+            One(Value),
+            Two(Value, Value),
+            Many(Vec<Value>),
+        }
+        let mut groups: FxHashMap<StringId, GroupBucket> =
+            FxHashMap::with_capacity_and_hasher(len, FxBuildHasher);
+        let mut key_thunks: Option<Vec<Value>> = None;
+        for i in 0..len {
+            let t0 = (key_thunks.is_none() && i < 4 && len.saturating_sub(i) >= 16)
+                .then(std::time::Instant::now);
+            let item = self.heap.list(lid)[i];
+            let key_val = if let Some(ref thunks) = key_thunks {
+                let idx = i - (len - thunks.len());
+                self.force(thunks[idx])?
+            } else {
+                self.call_value(f, item, span, source_id)?
+            };
+            let (key_sid, _) = self.expect_string(key_val, span, source_id)?;
+            match groups.entry(key_sid) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(GroupBucket::One(item));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => match e.get_mut() {
+                    GroupBucket::One(v0) => {
+                        let v0 = *v0;
+                        *e.get_mut() = GroupBucket::Two(v0, item);
+                    }
+                    GroupBucket::Two(v0, v1) => {
+                        let (v0, v1) = (*v0, *v1);
+                        *e.get_mut() = GroupBucket::Many(vec![v0, v1, item]);
+                    }
+                    GroupBucket::Many(v) => v.push(item),
+                },
+            }
+            if let Some(start) = t0
+                && Vm::should_parallel_force(len - i, start.elapsed().as_nanos() as u64)
+            {
+                let rem = len - (i + 1);
+                let mut thunks = Vec::with_capacity(rem);
+                for j in (i + 1)..len {
+                    let it = self.heap.list(lid)[j];
+                    thunks.push(self.make_call_thunk(f, it, span, source_id));
+                }
+                self.speculative_parallel_force_values(&thunks, 8);
+                key_thunks = Some(thunks);
+            }
+        }
+        let mut entries = Vec::with_capacity(groups.len());
+        for (key, bucket) in groups {
+            let list_id = match bucket {
+                GroupBucket::One(v0) => self.heap.alloc_list(&[v0]),
+                GroupBucket::Two(v0, v1) => self.heap.alloc_list(&[v0, v1]),
+                GroupBucket::Many(vals) => self.heap.alloc_list(&vals),
+            };
+            entries.push(AttrEntry {
+                key,
+                value: Value::list(list_id),
+            });
+        }
+        Ok(Value::attrset(self.heap.alloc_attrset(entries)))
+    }
+
+    #[inline(never)]
+    fn exec_builtin_concat_strings_sep(
+        &mut self,
+        sep_arg: Value,
+        list_arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let sep_val = self.expect_string_val(sep_arg, span, source_id)?;
+        let (sep_owned, mut ctx) = {
+            let (s, c) = self.heap.get_str(sep_val, &self.interner).unwrap();
+            (s.to_owned(), c)
+        };
+        let lid = self.expect_list(list_arg, span, source_id)?;
+        let len = self.heap.list(lid).len();
+        let mut out = std::mem::take(&mut self.str_scratch);
+        out.clear();
+        let mut err = None;
+        let mut par_triggered = false;
+        for i in 0..len {
+            if i > 0 {
+                out.push_str(&sep_owned);
+            }
+            let item = self.heap.list(lid)[i];
+            if let Some(sid) = item.as_plain_string() {
+                out.push_str(self.interner.resolve(sid));
+            } else if let Some((s, pctx)) = self.heap.get_str(item, &self.interner) {
+                out.push_str(s);
+                ctx = self.heap.contexts.merge(ctx, pctx);
+            } else {
+                let t0 = (!par_triggered && i < 4 && len.saturating_sub(i) >= 8)
+                    .then(std::time::Instant::now);
+                match self.coerce_to_string(item, false, span, source_id) {
+                    Ok((part, pctx)) => {
+                        out.push_str(&part);
+                        ctx = self.heap.contexts.merge(ctx, pctx);
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                if let Some(start) = t0
+                    && Vm::should_parallel_force(len - i, start.elapsed().as_nanos() as u64)
+                {
+                    par_triggered = true;
+                    let rest = self.heap.list(lid)[i + 1..].to_vec();
+                    self.speculative_parallel_force_coerce(&rest, 4, false, true);
+                }
+            }
+        }
+        if let Some(e) = err {
+            if out.capacity() <= 4096 {
+                self.str_scratch = out;
+            }
+            return Err(e);
+        }
+        let res = self.heap.make_str(&out, ctx, &self.interner);
+        if out.capacity() <= 4096 {
+            self.str_scratch = out;
+        }
+        Ok(res)
     }
 }
 
@@ -2713,6 +3237,583 @@ impl Vm {
             },
             _ => None,
         }
+    }
+
+    /// Check whether `val` resolves (without side effects) to `builtins.elem`.
+    fn is_elem_builtin_val(&self, mut val: Value) -> bool {
+        for _ in 0..4 {
+            if let Some((bid, None)) = self.heap.resolve_builtin(val) {
+                return bid == BuiltinId::Elem as u16;
+            }
+            let Some(tid) = val.as_thunk() else {
+                return false;
+            };
+            if let Some(ev) = self.heap.thunk_evaluated_value(tid) {
+                val = ev;
+                continue;
+            }
+            if let Some((set_v, key_sid)) = self.heap.thunk_select_attr(tid) {
+                let Some(aid) = set_v.as_attrset() else {
+                    return false;
+                };
+                let Some(attr_v) = self.heap.attrset_get(aid, key_sid) else {
+                    return false;
+                };
+                val = attr_v;
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Detect the exact bytecode shape of `lib.lists.unique`'s folder:
+    /// - `acc: e: if builtins.elem e acc then acc else acc ++ [ e ]` (direct `CallBuiltin2`), OR
+    /// - `acc: e: if elem e acc then acc else acc ++ [ e ]` (nixpkgs `lib/lists.nix:1981`, where
+    ///   `elem` is captured as a single upvalue from `rec { inherit (builtins) elem; }`).
+    pub(crate) fn detect_unique_fold_op(&self, func: Value) -> bool {
+        let Some(cid) = func.as_closure() else {
+            return false;
+        };
+        if !self.heap.closure_with_stack(cid).is_empty() {
+            return false;
+        }
+        let outer_uvs = self.heap.closure_upvalues(cid);
+        let outer_id = self.heap.closure_chunk(cid);
+        let outer = &self.chunks[outer_id as usize];
+        if !matches!(outer.param, Some(jix_ir::ParamSpec::Simple(_))) {
+            return false;
+        }
+        let outer_code = self.chunk_code(outer_id);
+        let (inner_id, acc_uv, elem_uv): (jix_ir::ChunkId, u16, Option<u16>) =
+            if outer_uvs.is_empty() {
+                let id = match outer_code {
+                    [
+                        jix_ir::Op::MakeClosure12 {
+                            dst,
+                            chunk,
+                            cap0: 0,
+                            cap1: 0xFFFF,
+                        },
+                        jix_ir::Op::Return { src },
+                    ] if dst == src => *chunk,
+                    [
+                        jix_ir::Op::MakeClosure {
+                            dst,
+                            chunk,
+                            upvalues_start: 0,
+                            upvalues_len: 1,
+                        },
+                        jix_ir::Op::Return { src },
+                    ] if dst == src => *chunk,
+                    [
+                        jix_ir::Op::Move { dst: u, src: 0 },
+                        jix_ir::Op::MakeClosure {
+                            dst,
+                            chunk,
+                            upvalues_start,
+                            upvalues_len: 1,
+                        },
+                        jix_ir::Op::Return { src },
+                    ] if dst == src && u == upvalues_start => *chunk,
+                    _ => return false,
+                };
+                (id, 0, None)
+            } else if outer_uvs.len() == 1 && self.is_elem_builtin_val(outer_uvs[0]) {
+                match outer_code {
+                    [
+                        jix_ir::Op::MakeClosure12 {
+                            dst,
+                            chunk,
+                            cap0,
+                            cap1,
+                        },
+                        jix_ir::Op::Return { src },
+                    ] if dst == src => {
+                        if *cap0 == 0 && *cap1 == 0x8000 {
+                            (*chunk, 0, Some(1))
+                        } else if *cap0 == 0x8000 && *cap1 == 0 {
+                            (*chunk, 1, Some(0))
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            } else {
+                return false;
+            };
+
+        let Some(inner) = self.chunks.get(inner_id as usize) else {
+            return false;
+        };
+        if !matches!(inner.param, Some(jix_ir::ParamSpec::Simple(_))) {
+            return false;
+        }
+        let code = self.chunk_code(inner_id);
+        let elem_id = BuiltinId::Elem as u16;
+
+        // Parse condition prefix (`builtins.elem e acc` or `elem e acc`) -> `(r_cond, rest)`.
+        let (r_cond, rest): (u16, &[jix_ir::Op]) = match elem_uv {
+            None => match code {
+                [
+                    jix_ir::Op::LoadUpvalue { dst: r_acc, idx },
+                    jix_ir::Op::CallBuiltin2 {
+                        dst: r_cond,
+                        builtin,
+                        arg1: 0,
+                        arg2,
+                    },
+                    rest @ ..,
+                ] if *idx == acc_uv && *builtin == elem_id && *arg2 == *r_acc => (*r_cond, rest),
+                _ => return false,
+            },
+            Some(e_uv) => match code {
+                [
+                    jix_ir::Op::LoadUpvalue { dst: r1, idx: i1 },
+                    jix_ir::Op::LoadUpvalue { dst: r2, idx: i2 },
+                    jix_ir::Op::Call2 {
+                        dst: r_cond,
+                        callee,
+                        arg1: 0,
+                        arg2,
+                    },
+                    rest @ ..,
+                ] if (*i1 == e_uv && *i2 == acc_uv && *callee == *r1 && *arg2 == *r2)
+                    || (*i1 == acc_uv && *i2 == e_uv && *callee == *r2 && *arg2 == *r1) =>
+                {
+                    (*r_cond, rest)
+                }
+                [
+                    jix_ir::Op::LoadUpvalue {
+                        dst: r_elem,
+                        idx: i1,
+                    },
+                    jix_ir::Op::Call {
+                        dst: r_tmp,
+                        callee: c1,
+                        arg: 0,
+                    },
+                    jix_ir::Op::LoadUpvalue {
+                        dst: r_acc,
+                        idx: i2,
+                    },
+                    jix_ir::Op::Call {
+                        dst: r_cond,
+                        callee: c2,
+                        arg: a2,
+                    },
+                    rest @ ..,
+                ] if *i1 == e_uv
+                    && *i2 == acc_uv
+                    && *c1 == *r_elem
+                    && *c2 == *r_tmp
+                    && *a2 == *r_acc =>
+                {
+                    (*r_cond, rest)
+                }
+                _ => return false,
+            },
+        };
+
+        // Match branch + `then acc else acc ++ [ e ]` suffix.
+        // Tail-position `if` compiles `then` with `Return { src: r_res1 }`, while non-tail `if`
+        // uses `Jump { offset: 3 | 4 }`; accept both!
+        match rest {
+            [
+                jix_ir::Op::JumpIfFalse { cond, offset: 2 },
+                jix_ir::Op::LoadUpvalue {
+                    dst: r_res1,
+                    idx: i_then,
+                },
+                jix_ir::Op::Return { src: r_ret1 },
+                jix_ir::Op::LoadUpvalue {
+                    dst: r_lhs,
+                    idx: i_else,
+                },
+                jix_ir::Op::MakeList {
+                    dst: r_rhs,
+                    start: 0,
+                    len: 1,
+                },
+                jix_ir::Op::ListConcat {
+                    dst: r_res2,
+                    lhs,
+                    rhs,
+                },
+                jix_ir::Op::Return { src: r_ret2 },
+            ] => {
+                *cond == r_cond
+                    && *i_then == acc_uv
+                    && *i_else == acc_uv
+                    && *r_ret1 == *r_res1
+                    && *lhs == *r_lhs
+                    && *rhs == *r_rhs
+                    && *r_ret2 == *r_res2
+            }
+            [
+                jix_ir::Op::JumpIfFalse { cond, offset: 2 },
+                jix_ir::Op::LoadUpvalue {
+                    dst: r_res1,
+                    idx: i_then,
+                },
+                jix_ir::Op::Return { src: r_ret1 },
+                jix_ir::Op::LoadUpvalue {
+                    dst: r_lhs,
+                    idx: i_else,
+                },
+                jix_ir::Op::Move { dst: r_el, src: 0 },
+                jix_ir::Op::MakeList {
+                    dst: r_rhs,
+                    start,
+                    len: 1,
+                },
+                jix_ir::Op::ListConcat {
+                    dst: r_res2,
+                    lhs,
+                    rhs,
+                },
+                jix_ir::Op::Return { src: r_ret2 },
+            ] => {
+                *cond == r_cond
+                    && *i_then == acc_uv
+                    && *i_else == acc_uv
+                    && *r_ret1 == *r_res1
+                    && *start == *r_el
+                    && *lhs == *r_lhs
+                    && *rhs == *r_rhs
+                    && *r_ret2 == *r_res2
+            }
+            [
+                jix_ir::Op::JumpIfFalse { cond, offset: 2 },
+                jix_ir::Op::LoadUpvalue {
+                    dst: r_res1,
+                    idx: i_then,
+                },
+                jix_ir::Op::Jump { offset: 3 },
+                jix_ir::Op::LoadUpvalue {
+                    dst: r_lhs,
+                    idx: i_else,
+                },
+                jix_ir::Op::MakeList {
+                    dst: r_rhs,
+                    start: 0,
+                    len: 1,
+                },
+                jix_ir::Op::ListConcat {
+                    dst: r_res2,
+                    lhs,
+                    rhs,
+                },
+                jix_ir::Op::Return { src },
+            ] => {
+                *cond == r_cond
+                    && *i_then == acc_uv
+                    && *i_else == acc_uv
+                    && *lhs == *r_lhs
+                    && *rhs == *r_rhs
+                    && *r_res1 == *r_res2
+                    && *src == *r_res1
+            }
+            [
+                jix_ir::Op::JumpIfFalse { cond, offset: 2 },
+                jix_ir::Op::LoadUpvalue {
+                    dst: r_res1,
+                    idx: i_then,
+                },
+                jix_ir::Op::Jump { offset: 4 },
+                jix_ir::Op::LoadUpvalue {
+                    dst: r_lhs,
+                    idx: i_else,
+                },
+                jix_ir::Op::Move { dst: r_el, src: 0 },
+                jix_ir::Op::MakeList {
+                    dst: r_rhs,
+                    start,
+                    len: 1,
+                },
+                jix_ir::Op::ListConcat {
+                    dst: r_res2,
+                    lhs,
+                    rhs,
+                },
+                jix_ir::Op::Return { src },
+            ] => {
+                *cond == r_cond
+                    && *i_then == acc_uv
+                    && *i_else == acc_uv
+                    && *start == *r_el
+                    && *lhs == *r_lhs
+                    && *rhs == *r_rhs
+                    && *r_res1 == *r_res2
+                    && *src == *r_res1
+            }
+            _ => false,
+        }
+    }
+
+    /// O(N) hash-indexed implementation of `lib.lists.unique` preserving 100% exact Nix semantics
+    /// (first-occurrence order, lazy single-element bypass, derivation `outPath` equality,
+    /// `int == float` equality, and exact lazy error ordering).
+    fn exec_unique_list(
+        &mut self,
+        lid: jix_value::ListId,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let len = self.heap.list(lid).len();
+        let mut out: Vec<Value> = Vec::with_capacity(len.min(256));
+        if len == 0 {
+            return Ok(self.empty_list_val());
+        }
+        // First element is NEVER forced by `elem e []`!
+        let first = self.heap.list(lid)[0];
+        out.push(first);
+        if len == 1 {
+            return Ok(Value::list(self.heap.alloc_list(&out)));
+        }
+
+        let mut first_indexed = false;
+        let mut seen_strings: FxHashSet<StringId> = FxHashSet::default();
+        let mut seen_long_strings: FxHashSet<String> = FxHashSet::default();
+        let mut seen_ints: FxHashSet<i64> = FxHashSet::default();
+        let mut seen_bools: u8 = 0;
+        let mut seen_null = false;
+        let mut seen_float = false;
+        let mut seen_paths: FxHashSet<String> = FxHashSet::default();
+        // AttrSets whose `type`/`outPath` haven't been inspected yet (only inspected when another
+        // AttrSet is compared against `out`, preserving exact Nix laziness on mixed lists!).
+        let mut pending_attrsets: Vec<AttrSetId> = Vec::new();
+        let mut seen_drv_out_paths: FxHashSet<StringId> = FxHashSet::default();
+        let mut seen_other_attrsets: Vec<Value> = Vec::new();
+        let mut seen_lists: Vec<Value> = Vec::new();
+        let mut seen_floats: Vec<Value> = Vec::new();
+
+        for i in 1..len {
+            let item = self.heap.list(lid)[i];
+            // Nix `elem e acc` calls `values_equal(e, acc[0])`, which forces `e` FIRST!
+            let ef = self.force(item)?;
+
+            if !first_indexed {
+                first_indexed = true;
+                let f0 = self.force(out[0])?;
+                out[0] = f0;
+                match f0.tag() {
+                    ValueTag::String => {
+                        if let Some(sid) = f0.as_plain_string() {
+                            seen_strings.insert(sid);
+                        } else if f0.as_ctx_string().is_some() {
+                            let (sid, _) = self.heap.get_string(f0, &self.interner).unwrap();
+                            seen_strings.insert(sid);
+                        } else {
+                            let (s, _) = self.heap.get_str(f0, &self.interner).unwrap();
+                            seen_long_strings.insert(s.to_owned());
+                        }
+                    }
+                    ValueTag::Int => {
+                        seen_ints.insert(self.heap.get_int(f0).unwrap());
+                    }
+                    ValueTag::Bool => {
+                        seen_bools |= if f0.as_bool().unwrap() { 2 } else { 1 };
+                    }
+                    ValueTag::Null => {
+                        seen_null = true;
+                    }
+                    ValueTag::Path => {
+                        seen_paths.insert(self.heap.path(f0.as_path().unwrap()).to_owned());
+                    }
+                    ValueTag::AttrSet => {
+                        pending_attrsets.push(f0.as_attrset().unwrap());
+                    }
+                    ValueTag::List => {
+                        seen_lists.push(f0);
+                    }
+                    ValueTag::Float => {
+                        seen_float = true;
+                        seen_floats.push(f0);
+                    }
+                    ValueTag::Closure | ValueTag::Builtin | ValueTag::Thunk => {}
+                }
+            }
+
+            let dup = match ef.tag() {
+                ValueTag::String => {
+                    if let Some(sid) = ef.as_plain_string() {
+                        if seen_strings.contains(&sid)
+                            || (!seen_long_strings.is_empty()
+                                && seen_long_strings.contains(self.interner.resolve(sid)))
+                        {
+                            true
+                        } else {
+                            seen_strings.insert(sid);
+                            false
+                        }
+                    } else if ef.as_ctx_string().is_some() {
+                        let (sid, _) = self.heap.get_string(ef, &self.interner).unwrap();
+                        if seen_strings.contains(&sid)
+                            || (!seen_long_strings.is_empty()
+                                && seen_long_strings.contains(self.interner.resolve(sid)))
+                        {
+                            true
+                        } else {
+                            seen_strings.insert(sid);
+                            false
+                        }
+                    } else {
+                        let s = self.heap.get_str(ef, &self.interner).unwrap().0.to_owned();
+                        if seen_long_strings.contains(&s) {
+                            true
+                        } else if let Some(sid) = self.interner.get(&s)
+                            && seen_strings.contains(&sid)
+                        {
+                            true
+                        } else {
+                            seen_long_strings.insert(s);
+                            false
+                        }
+                    }
+                }
+                ValueTag::Int => {
+                    let n = self.heap.get_int(ef).unwrap();
+                    if seen_ints.contains(&n) {
+                        true
+                    } else if seen_float {
+                        let mut found = false;
+                        for &fv in &seen_floats {
+                            if self.values_equal(ef, fv, span, source_id)? {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            seen_ints.insert(n);
+                        }
+                        found
+                    } else {
+                        seen_ints.insert(n);
+                        false
+                    }
+                }
+                ValueTag::Bool => {
+                    let bit = if ef.as_bool().unwrap() { 2 } else { 1 };
+                    if (seen_bools & bit) != 0 {
+                        true
+                    } else {
+                        seen_bools |= bit;
+                        false
+                    }
+                }
+                ValueTag::Null => {
+                    if seen_null {
+                        true
+                    } else {
+                        seen_null = true;
+                        false
+                    }
+                }
+                ValueTag::Path => {
+                    let p = self.heap.path(ef.as_path().unwrap()).to_owned();
+                    !seen_paths.insert(p)
+                }
+                ValueTag::AttrSet => {
+                    let aid = ef.as_attrset().unwrap();
+                    if pending_attrsets.is_empty()
+                        && seen_drv_out_paths.is_empty()
+                        && seen_other_attrsets.is_empty()
+                    {
+                        pending_attrsets.push(aid);
+                        false
+                    } else {
+                        if !pending_attrsets.is_empty() {
+                            let to_promote = std::mem::take(&mut pending_attrsets);
+                            for paid in to_promote {
+                                if let Some(out_sid) = self.try_extract_drv_out_path_sid(paid)? {
+                                    seen_drv_out_paths.insert(out_sid);
+                                } else {
+                                    seen_other_attrsets.push(Value::attrset(paid));
+                                }
+                            }
+                        }
+                        if let Some(out_sid) = self.try_extract_drv_out_path_sid(aid)? {
+                            !seen_drv_out_paths.insert(out_sid)
+                        } else {
+                            let mut found = false;
+                            for &existing in &seen_other_attrsets {
+                                if self.values_equal(ef, existing, span, source_id)? {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if !found {
+                                seen_other_attrsets.push(ef);
+                            }
+                            found
+                        }
+                    }
+                }
+                ValueTag::List => {
+                    let mut found = false;
+                    for &existing in &seen_lists {
+                        if self.values_equal(ef, existing, span, source_id)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        seen_lists.push(ef);
+                    }
+                    found
+                }
+                ValueTag::Float => {
+                    seen_float = true;
+                    let mut found = false;
+                    let f = ef.as_float().unwrap();
+                    if f.fract() == 0.0 && f >= (i64::MIN as f64) && f < (i64::MAX as f64) {
+                        let as_i = f as i64;
+                        if (as_i as f64) == f && seen_ints.contains(&as_i) {
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        for &existing in &seen_floats {
+                            if self.values_equal(ef, existing, span, source_id)? {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !found {
+                        seen_floats.push(ef);
+                    }
+                    found
+                }
+                ValueTag::Closure | ValueTag::Builtin => false,
+                ValueTag::Thunk => unreachable!("forced above"),
+            };
+
+            if !dup {
+                out.push(ef);
+            }
+        }
+        Ok(Value::list(self.heap.alloc_list(&out)))
+    }
+
+    fn try_extract_drv_out_path_sid(
+        &mut self,
+        aid: AttrSetId,
+    ) -> Result<Option<StringId>, EvalError> {
+        let Some(tv) = self.heap.attrset_get(aid, self.syms.r#type) else {
+            return Ok(None);
+        };
+        let Some(ov) = self.heap.attrset_get(aid, self.syms.out_path) else {
+            return Ok(None);
+        };
+        let tf = self.force(tv)?;
+        if self.heap.get_str(tf, &self.interner).map(|(s, _)| s) != Some("derivation") {
+            return Ok(None);
+        }
+        let of = self.force(ov)?;
+        Ok(self.heap.get_string(of, &self.interner).map(|(sid, _)| sid))
     }
 }
 
@@ -3552,8 +4653,8 @@ impl Vm {
             let v = self.force(e.value)?;
             let s = match v.tag() {
                 ValueTag::String => {
-                    let (sid, _) = self.heap.get_string(v).unwrap();
-                    self.interner.resolve(sid).to_owned()
+                    let (s, _) = self.heap.get_str(v, &self.interner).unwrap();
+                    s.to_owned()
                 }
                 ValueTag::Int => {
                     let n = self.heap.get_int(v).unwrap();
@@ -3708,8 +4809,8 @@ impl Vm {
                 Ok(PathBuf::from(self.heap.path(pid)))
             }
             ValueTag::String => {
-                let (sid, ctx) = self.heap.get_string(v).unwrap();
-                let p = PathBuf::from(normalize_path_str(self.interner.resolve(sid)));
+                let (s, ctx) = self.heap.get_str(v, &self.interner).unwrap();
+                let p = PathBuf::from(normalize_path_str(s));
                 self.ensure_ifd_realized(ctx, &p, span, source_id)?;
                 Ok(p)
             }
@@ -3722,6 +4823,43 @@ impl Vm {
             }
             _ => Err(self.type_err("a path", v, span, source_id)),
         }
+    }
+
+    #[inline]
+    fn coerce_drv_val(
+        &mut self,
+        val: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<(DrvStr, u32), EvalError> {
+        let v = if val.is_thunk() {
+            self.force(val)?
+        } else {
+            val
+        };
+        if let Some(sid) = v.as_plain_string() {
+            return Ok((DrvStr::Interned(sid), 0));
+        }
+        if v.as_ctx_string().is_some() {
+            let (sid, ctx) = self.heap.get_string(v, &self.interner).unwrap();
+            return Ok((DrvStr::Interned(sid), ctx));
+        }
+        if let Some((s, ctx)) = self.heap.get_str(v, &self.interner) {
+            return Ok((DrvStr::Owned(s.to_owned()), ctx));
+        }
+        if v.is_null() {
+            return Ok((DrvStr::Static(""), 0));
+        }
+        if let Some(b) = v.as_bool() {
+            return Ok((DrvStr::Static(if b { "1" } else { "" }), 0));
+        }
+        if let Some(lid) = v.as_list()
+            && self.heap.list(lid).is_empty()
+        {
+            return Ok((DrvStr::Static(""), 0));
+        }
+        let (s, ctx) = self.coerce_to_string_opts(v, true, true, span, source_id)?;
+        Ok((DrvStr::Owned(s), ctx))
     }
 
     fn exec_derivation_strict(
@@ -3747,27 +4885,41 @@ impl Vm {
                 false
             };
 
-        let mut env: BTreeMap<String, String> = BTreeMap::new();
-        let mut json_map: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-        let mut drv_name: Option<String> = None;
-        let mut system: Option<String> = None;
-        let mut builder: Option<String> = None;
-        let mut drv_args: Vec<String> = Vec::new();
-        let mut outputs: Vec<String> = vec!["out".to_owned()];
-        let mut output_hash: Option<String> = None;
-        let mut output_hash_algo: Option<String> = None;
-        let mut output_hash_mode: String = "flat".to_owned();
-        let mut input_srcs: BTreeSet<String> = BTreeSet::new();
-        let mut input_drvs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
         let n_attrs = self.heap.attrset_len(aid);
+        // Speculatively evaluate independent top-level derivation attrs in parallel for the
+        // outermost 1–2 plain-env derivations (e.g. `nixos-system-voyager`'s `activationScript`,
+        // `etc`, `systemd`, `graphics-drivers`, `systemBuilderCommands`) so heavy independent
+        // subsystems overlap across cores. Skip `__structuredAttrs` (used by `hello`/`python3`
+        // where 1 `stdenv` thunk dominates; `buildEnv`/`home-manager-path` already parallelize
+        // their `pkgs = builtins.toJSON ...` inside `BuiltinId::ToJSON`).
+        if !structured_attrs && self.drv_depth <= 2 && n_attrs >= 8 {
+            let vals: Vec<Value> = self.heap.attrset_values(aid).to_vec();
+            self.speculative_parallel_force_coerce(&vals, 2, true, true);
+        }
+        let mut env_entries: Vec<(DrvStr, DrvStr)> = Vec::with_capacity(n_attrs + 4);
+        let mut json_map: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        let mut drv_name: Option<DrvStr> = None;
+        let mut system: Option<DrvStr> = None;
+        let mut builder: Option<DrvStr> = None;
+        let mut drv_args: Vec<DrvStr> = Vec::new();
+        let mut outputs: Vec<StringId> = vec![self.syms.out];
+        let mut output_hash: Option<DrvStr> = None;
+        let mut output_hash_algo: Option<DrvStr> = None;
+        let mut output_hash_mode: DrvStr = DrvStr::Static("flat");
+        let mut input_srcs_raw: Vec<StringId> = Vec::new();
+        let mut input_drvs_raw: FxHashMap<StringId, Vec<StringId>> = FxHashMap::default();
+
         for idx in 0..n_attrs {
             let entry_key = self.heap.attrset_keys(aid)[idx];
             if entry_key == self.syms.ignore_nulls || entry_key == self.syms.dunder_ignore_nulls {
                 continue;
             }
             let entry_val = self.heap.attrset_values(aid)[idx];
-            let val = self.force(entry_val)?;
+            let val = if entry_val.is_thunk() {
+                self.force(entry_val)?
+            } else {
+                entry_val
+            };
             if ignore_nulls && val.is_null() {
                 continue;
             }
@@ -3779,62 +4931,131 @@ impl Vm {
                 "args" => {
                     let lid = self.expect_list(val, span, source_id)?;
                     let alen = self.heap.list(lid).len();
-                    for ai in 0..alen {
-                        let item = self.heap.list(lid)[ai];
-                        let (s, ctx) =
-                            self.coerce_to_string_opts(item, true, true, span, source_id)?;
-                        self.collect_drv_context(ctx, &mut input_srcs, &mut input_drvs);
-                        drv_args.push(s);
+                    drv_args.reserve(alen);
+                    if alen >= 2 {
+                        let mut par_triggered = false;
+                        for ai in 0..alen {
+                            let item = self.heap.list(lid)[ai];
+                            let t0 = (!par_triggered && ai < 4 && alen - ai >= 2)
+                                .then(std::time::Instant::now);
+                            let (s, ctx) = self.coerce_drv_val(item, span, source_id)?;
+                            if ctx != 0 {
+                                self.collect_drv_context_ids(
+                                    ctx,
+                                    &mut input_srcs_raw,
+                                    &mut input_drvs_raw,
+                                );
+                            }
+                            drv_args.push(s);
+                            if let Some(start_t) = t0
+                                && start_t.elapsed().as_nanos() >= 2_000_000
+                            {
+                                par_triggered = true;
+                                let rest: Vec<Value> = self.heap.list(lid)[ai + 1..].to_vec();
+                                self.speculative_parallel_force_coerce(&rest, 2, true, true);
+                            }
+                        }
+                    } else {
+                        for ai in 0..alen {
+                            let item = self.heap.list(lid)[ai];
+                            let (s, ctx) = self.coerce_drv_val(item, span, source_id)?;
+                            if ctx != 0 {
+                                self.collect_drv_context_ids(
+                                    ctx,
+                                    &mut input_srcs_raw,
+                                    &mut input_drvs_raw,
+                                );
+                            }
+                            drv_args.push(s);
+                        }
                     }
                 }
                 "outputs" => {
                     let lid = self.expect_list(val, span, source_id)?;
                     let olen = self.heap.list(lid).len();
                     outputs.clear();
+                    outputs.reserve(olen);
                     for oi in 0..olen {
                         let item = self.heap.list(lid)[oi];
-                        let (s, _) = self.expect_string_owned(item, span, source_id)?;
-                        outputs.push(s);
+                        let (sid, _) = self.expect_string(item, span, source_id)?;
+                        outputs.push(sid);
                     }
                     if structured_attrs {
                         let (jv, ctx) = value_to_json(self, val, span, source_id)?;
-                        self.collect_drv_context(ctx, &mut input_srcs, &mut input_drvs);
+                        if ctx != 0 {
+                            self.collect_drv_context_ids(
+                                ctx,
+                                &mut input_srcs_raw,
+                                &mut input_drvs_raw,
+                            );
+                        }
                         json_map.insert("outputs".to_owned(), jv);
+                    } else if outputs.len() == 1 {
+                        env_entries
+                            .push((DrvStr::Interned(entry_key), DrvStr::Interned(outputs[0])));
                     } else {
-                        env.insert("outputs".to_owned(), outputs.join(" "));
+                        let joined = outputs
+                            .iter()
+                            .map(|&sid| self.interner.resolve(sid))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        env_entries.push((DrvStr::Interned(entry_key), DrvStr::Owned(joined)));
                     }
                 }
                 "name" | "system" | "builder" | "outputHash" | "outputHashAlgo"
                 | "outputHashMode" => {
-                    let k_owned = k_str.to_owned();
-                    let (s, ctx) = self.coerce_to_string_opts(val, true, true, span, source_id)?;
-                    self.collect_drv_context(ctx, &mut input_srcs, &mut input_drvs);
-                    match k_owned.as_str() {
-                        "name" => drv_name = Some(s.clone()),
-                        "system" => system = Some(s.clone()),
-                        "builder" => builder = Some(s.clone()),
-                        "outputHash" => output_hash = Some(s.clone()),
-                        "outputHashAlgo" => output_hash_algo = Some(s.clone()),
-                        "outputHashMode" => output_hash_mode = s.clone(),
-                        _ => {}
+                    let which = match k_str {
+                        "name" => 0u8,
+                        "system" => 1,
+                        "builder" => 2,
+                        "outputHash" => 3,
+                        "outputHashAlgo" => 4,
+                        _ => 5,
+                    };
+                    let (s, ctx) = self.coerce_drv_val(val, span, source_id)?;
+                    if ctx != 0 {
+                        self.collect_drv_context_ids(ctx, &mut input_srcs_raw, &mut input_drvs_raw);
+                    }
+                    match which {
+                        0 => drv_name = Some(s.clone()),
+                        1 => system = Some(s.clone()),
+                        2 => builder = Some(s.clone()),
+                        3 => output_hash = Some(s.clone()),
+                        4 => output_hash_algo = Some(s.clone()),
+                        _ => output_hash_mode = s.clone(),
                     }
                     if structured_attrs {
-                        json_map.insert(k_owned, serde_json::Value::String(s));
+                        let k_owned = self.interner.resolve(entry_key).to_owned();
+                        json_map.insert(
+                            k_owned,
+                            serde_json::Value::String(s.into_string(&self.interner)),
+                        );
                     } else {
-                        env.insert(k_owned, s);
+                        env_entries.push((DrvStr::Interned(entry_key), s));
                     }
                 }
                 _ => {
-                    let k_owned = k_str.to_owned();
                     if structured_attrs {
+                        let k_owned = k_str.to_owned();
                         let (jv, ctx) = value_to_json(self, val, span, source_id)?;
-                        self.collect_drv_context(ctx, &mut input_srcs, &mut input_drvs);
+                        if ctx != 0 {
+                            self.collect_drv_context_ids(
+                                ctx,
+                                &mut input_srcs_raw,
+                                &mut input_drvs_raw,
+                            );
+                        }
                         json_map.insert(k_owned, jv);
                     } else {
-                        let (s, ctx) =
-                            self.coerce_to_string_opts(val, true, true, span, source_id)?;
-                        self.collect_drv_context(ctx, &mut input_srcs, &mut input_drvs);
-                        env.insert(k_owned, s);
+                        let (s, ctx) = self.coerce_drv_val(val, span, source_id)?;
+                        if ctx != 0 {
+                            self.collect_drv_context_ids(
+                                ctx,
+                                &mut input_srcs_raw,
+                                &mut input_drvs_raw,
+                            );
+                        }
+                        env_entries.push((DrvStr::Interned(entry_key), s));
                     }
                 }
             }
@@ -3843,10 +5064,10 @@ impl Vm {
         if structured_attrs {
             let json_str = serde_json::to_string(&serde_json::Value::Object(json_map))
                 .unwrap_or_else(|_| "{}".to_owned());
-            env.insert("__json".to_owned(), json_str);
+            env_entries.push((DrvStr::Static("__json"), DrvStr::Owned(json_str)));
         }
 
-        let name = drv_name.ok_or_else(|| {
+        let name_val = drv_name.ok_or_else(|| {
             EvalError::runtime(
                 RuntimeErrorKind::MissingAttribute,
                 "required attribute 'name' missing in derivation",
@@ -3854,7 +5075,7 @@ impl Vm {
                 span,
             )
         })?;
-        let system = system.ok_or_else(|| {
+        let system_val = system.ok_or_else(|| {
             EvalError::runtime(
                 RuntimeErrorKind::MissingAttribute,
                 "required attribute 'system' missing in derivation",
@@ -3862,7 +5083,7 @@ impl Vm {
                 span,
             )
         })?;
-        let builder = builder.ok_or_else(|| {
+        let builder_val = builder.ok_or_else(|| {
             EvalError::runtime(
                 RuntimeErrorKind::MissingAttribute,
                 "required attribute 'builder' missing in derivation",
@@ -3871,82 +5092,123 @@ impl Vm {
             )
         })?;
 
+        let interner = &self.interner;
+        let name = name_val.as_str(interner);
+        let system = system_val.as_str(interner);
+        let builder = builder_val.as_str(interner);
+
+        // Sort & deduplicate `input_srcs` and `input_drvs` by `&str` (zero String clones!).
+        let mut input_srcs: Vec<&str> = input_srcs_raw
+            .iter()
+            .map(|&sid| interner.resolve(sid))
+            .collect();
+        input_srcs.sort_unstable();
+        input_srcs.dedup();
+
+        let mut input_drvs: Vec<(&str, Vec<&str>)> = Vec::with_capacity(input_drvs_raw.len());
+        for (drv_sid, outs_raw) in &input_drvs_raw {
+            let mut outs: Vec<&str> = outs_raw.iter().map(|&o| interner.resolve(o)).collect();
+            outs.sort_unstable();
+            outs.dedup();
+            input_drvs.push((interner.resolve(*drv_sid), outs));
+        }
+        input_drvs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        // Sort `env_entries` lexicographically by key `&str` once!
+        env_entries.sort_unstable_by(|a, b| a.0.as_str(interner).cmp(b.0.as_str(interner)));
+        let env_set = |entries: &mut Vec<(DrvStr, DrvStr)>, key_sid: StringId, val: DrvStr| {
+            let kstr = interner.resolve(key_sid);
+            match entries.binary_search_by(|(k, _)| k.as_str(interner).cmp(kstr)) {
+                Ok(idx) => entries[idx].1 = val,
+                Err(idx) => entries.insert(idx, (DrvStr::Interned(key_sid), val)),
+            }
+        };
+
         // ATerm `outputs` list is always sorted alphabetically by output name (`std::map` in Nix).
-        let mut sorted_outputs = outputs.clone();
-        sorted_outputs.sort();
+        let mut sorted_outputs: Vec<StringId> = outputs.clone();
+        sorted_outputs.sort_unstable_by(|&a, &b| interner.resolve(a).cmp(interner.resolve(b)));
 
         let store_dir = "/nix/store";
-        let mut out_paths: BTreeMap<String, String> = BTreeMap::new();
-        let mut modulo_input_drvs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut out_paths: Vec<(StringId, String)> = Vec::with_capacity(sorted_outputs.len());
+        let mut modulo_input_drvs: Vec<(&str, Vec<&str>)> = Vec::new();
         let mut fods_modulo: Option<String> = None;
         let mut fod_aterm_algo: Option<String> = None;
         let mut fod_aterm_hex: Option<String> = None;
 
         if let Some(ref oh) = output_hash {
             // Fixed-output derivation: normalize SRI / Nix-base32 / hex into lowercase hex!
-            let (algo, hex_hash) = crate::nar::normalize_fod_hash(oh, output_hash_algo.as_deref())
+            let oh_str = oh.as_str(interner);
+            let algo_opt = output_hash_algo.as_ref().map(|a| a.as_str(interner));
+            let (algo, hex_hash) = crate::nar::normalize_fod_hash(oh_str, algo_opt)
                 .map_err(|msg| EvalError::runtime(RuntimeErrorKind::Other, msg, source_id, span))?;
-            let is_recursive = output_hash_mode == "recursive";
+            let is_recursive = output_hash_mode.as_str(interner) == "recursive";
             let mode_prefix = if is_recursive { "r:" } else { "" };
             let out_path = if is_recursive && algo == "sha256" {
                 // Nix special case: recursive sha256 FODs use `"source"` hash type directly!
-                make_store_path(store_dir, "source", &hex_hash, &name)
+                make_store_path(store_dir, "source", &hex_hash, name)
             } else {
                 let prefix = format!("fixed:out:{mode_prefix}{algo}:{hex_hash}:");
                 let inner = sha256_hex(prefix.as_bytes());
-                make_store_path(store_dir, "output:out", &inner, &name)
+                make_store_path(store_dir, "output:out", &inner, name)
             };
             let mod_preimage = format!("fixed:out:{mode_prefix}{algo}:{hex_hash}:{out_path}");
             fods_modulo = Some(sha256_hex(mod_preimage.as_bytes()));
             fod_aterm_algo = Some(format!("{mode_prefix}{algo}"));
             fod_aterm_hex = Some(hex_hash);
-            out_paths.insert("out".to_owned(), out_path.clone());
-            env.insert("out".to_owned(), out_path);
+            let out_sym = self.syms.out;
+            out_paths.push((out_sym, out_path.clone()));
+            env_set(&mut env_entries, out_sym, DrvStr::Owned(out_path));
         } else {
             // Input-addressed derivation: Nix `hashDerivationModulo` replaces every child
             // `input_drv` path key with its `modulo_hash` before hashing the empty-output ATerm!
-            for o in &sorted_outputs {
-                env.insert(o.clone(), String::new());
+            for &o_sid in &sorted_outputs {
+                env_set(&mut env_entries, o_sid, DrvStr::Static(""));
             }
-            for (child_drv, outs) in &input_drvs {
-                let key: &str = self
-                    .drv_modulo_cache
-                    .get(child_drv)
-                    .map(String::as_str)
-                    .or_else(|| {
-                        self.pending_drvs
-                            .get(child_drv)
-                            .map(|d| d.modulo_hash.as_str())
-                    })
-                    .unwrap_or(child_drv.as_str());
-                modulo_input_drvs
-                    .entry(key)
-                    .or_default()
-                    .extend(outs.iter().map(String::as_str));
+            if !input_drvs.is_empty() {
+                let mut mod_map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+                for (child_drv, outs) in &input_drvs {
+                    let key: &str = self
+                        .drv_modulo_cache
+                        .get(*child_drv)
+                        .map(String::as_str)
+                        .or_else(|| {
+                            self.pending_drvs
+                                .get(*child_drv)
+                                .map(|d| d.modulo_hash.as_str())
+                        })
+                        .unwrap_or(*child_drv);
+                    mod_map.entry(key).or_default().extend(outs.iter().copied());
+                }
+                modulo_input_drvs = mod_map
+                    .into_iter()
+                    .map(|(k, s)| (k, s.into_iter().collect()))
+                    .collect();
             }
             let empty_outs: Vec<(&str, &str, &str, &str)> = sorted_outputs
                 .iter()
-                .map(|o| (o.as_str(), "", "", ""))
+                .map(|&o| (interner.resolve(o), "", "", ""))
                 .collect();
             let out_hash_modulo = hash_aterm_sha256(
                 &empty_outs,
                 &modulo_input_drvs,
                 &input_srcs,
-                &system,
-                &builder,
+                system,
+                builder,
                 &drv_args,
-                &env,
+                &env_entries,
+                interner,
             );
-            for o in &sorted_outputs {
+            for &o_sid in &sorted_outputs {
+                let o = interner.resolve(o_sid);
                 let out_name = if o == "out" {
-                    name.clone()
+                    Cow::Borrowed(name)
                 } else {
-                    format!("{name}-{o}")
+                    Cow::Owned(format!("{name}-{o}"))
                 };
                 let kind = format!("output:{o}");
                 let p = make_store_path(store_dir, &kind, &out_hash_modulo, &out_name);
-                out_paths.insert(o.clone(), p.clone());
-                env.insert(o.clone(), p);
+                out_paths.push((o_sid, p.clone()));
+                env_set(&mut env_entries, o_sid, DrvStr::Owned(p));
             }
         }
 
@@ -3955,12 +5217,17 @@ impl Vm {
         // for any parent derivations that depend on it!
         let out_tuples: Vec<(&str, &str, &str, &str)> = sorted_outputs
             .iter()
-            .map(|o| {
-                let p = out_paths.get(o).map(String::as_str).unwrap_or("");
+            .map(|&o_sid| {
+                let o = interner.resolve(o_sid);
+                let p = out_paths
+                    .iter()
+                    .find(|(k, _)| *k == o_sid)
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
                 if let (Some(algo), Some(hex)) = (&fod_aterm_algo, &fod_aterm_hex) {
-                    (o.as_str(), p, algo.as_str(), hex.as_str())
+                    (o, p, algo.as_str(), hex.as_str())
                 } else {
-                    (o.as_str(), p, "", "")
+                    (o, p, "", "")
                 }
             })
             .collect();
@@ -3970,10 +5237,11 @@ impl Vm {
                 &out_tuples,
                 &input_drvs,
                 &input_srcs,
-                &system,
-                &builder,
+                system,
+                builder,
                 &drv_args,
-                &env,
+                &env_entries,
+                interner,
             );
             let drv_text_hash = sha256_hex(final_aterm.as_bytes());
             let modulo_hash = if let Some(fm) = fods_modulo {
@@ -3994,10 +5262,11 @@ impl Vm {
                 &out_tuples,
                 &input_drvs,
                 &input_srcs,
-                &system,
-                &builder,
+                system,
+                builder,
                 &drv_args,
-                &env,
+                &env_entries,
+                interner,
             );
             let modulo_hash = fods_modulo.unwrap_or_else(|| drv_text_hash.clone());
             (drv_text_hash, modulo_hash, None)
@@ -4007,7 +5276,15 @@ impl Vm {
             // hash both `final_aterm` and `modulo_hash` against it!
             let mut tail = std::mem::take(&mut self.aterm_tail_scratch);
             tail.clear();
-            write_aterm_tail(&mut tail, &input_srcs, &system, &builder, &drv_args, &env);
+            write_aterm_tail(
+                &mut tail,
+                &input_srcs,
+                system,
+                builder,
+                &drv_args,
+                &env_entries,
+                interner,
+            );
             let drv_text_hash =
                 hash_aterm_prefix_and_tail_sha256(&out_tuples, &input_drvs, tail.as_bytes());
             let modulo_hash =
@@ -4017,23 +5294,35 @@ impl Vm {
         };
         // Nix `makeTextPath` includes all sorted references (`input_srcs ∪ input_drvs.keys()`):
         // `"text"` if empty, otherwise `"text:ref1:ref2:..."`.
-        let mut drv_refs: Vec<String> = input_srcs
-            .iter()
-            .chain(input_drvs.keys())
-            .cloned()
-            .collect();
-        drv_refs.sort();
-        drv_refs.dedup();
-        let text_kind = if drv_refs.is_empty() {
-            "text".to_owned()
+        let mut drv_ref_strs: Vec<&str> = Vec::with_capacity(input_srcs.len() + input_drvs.len());
+        drv_ref_strs.extend(input_srcs.iter().copied());
+        drv_ref_strs.extend(input_drvs.iter().map(|(k, _)| *k));
+        drv_ref_strs.sort_unstable();
+        drv_ref_strs.dedup();
+        let text_kind = if drv_ref_strs.is_empty() {
+            Cow::Borrowed("text")
         } else {
-            format!("text:{}", drv_refs.join(":"))
+            let mut tk = String::with_capacity(5 + drv_ref_strs.len() * 54);
+            tk.push_str("text:");
+            for (i, r) in drv_ref_strs.iter().enumerate() {
+                if i > 0 {
+                    tk.push(':');
+                }
+                tk.push_str(r);
+            }
+            Cow::Owned(tk)
         };
         let suffix = format!("{name}.drv");
         let drv_path = make_store_path(store_dir, &text_kind, &drv_text_hash, &suffix);
         self.drv_modulo_cache
             .insert(drv_path.clone(), modulo_hash.clone());
         if let Some(final_aterm) = final_aterm_opt {
+            let refs = drv_ref_strs.iter().map(|s| (*s).to_owned()).collect();
+            let input_drv_keys = input_drvs.iter().map(|(k, _)| (*k).to_owned()).collect();
+            let out_map: BTreeMap<String, String> = out_paths
+                .iter()
+                .map(|(k, v)| (self.interner.resolve(*k).to_owned(), v.clone()))
+                .collect();
             self.pending_drvs.insert(
                 drv_path.clone(),
                 crate::daemon::PendingDrv {
@@ -4041,9 +5330,9 @@ impl Vm {
                     suffix,
                     aterm: final_aterm,
                     modulo_hash,
-                    refs: drv_refs,
-                    input_drvs: input_drvs.keys().cloned().collect(),
-                    outputs: out_paths.clone(),
+                    refs,
+                    input_drvs: input_drv_keys,
+                    outputs: out_map,
                 },
             );
         }
@@ -4060,9 +5349,12 @@ impl Vm {
             value: drv_val,
         });
 
-        for o in &outputs {
-            let out_sym = self.interner.intern(o);
-            let out_path = &out_paths[o];
+        for &out_sym in &outputs {
+            let out_path = out_paths
+                .iter()
+                .find(|(k, _)| *k == out_sym)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
             let out_path_sid = self.interner.intern(out_path);
             let ctx = self.heap.contexts.single(ContextElement::DrvOutput {
                 drv_path: drv_path_sid,
@@ -4229,35 +5521,114 @@ impl Vm {
         Ok(first_out_val)
     }
 
-    fn collect_drv_context(
+    /// Parallelize `read_dir` + string interning across all child subdirectories of large
+    /// immutable `/nix/store/` shard trees (e.g. `pkgs/by-name`'s 767 shard directories).
+    #[inline(never)]
+    fn prefetch_store_subdirs_parallel(&mut self, subdirs: Vec<(PathBuf, PathBuf)>) {
+        // Skip if L1.5 cache is already warm for the first child directory.
+        if let Some(ref reader) = self.l15_reader
+            && let Some((first_logical, _)) = subdirs.first()
+            && let Some(first_str) = first_logical.to_str()
+            && reader.get_readdir(first_str).is_some()
+        {
+            return;
+        }
+        let interner = &self.interner;
+        let dir_directory = self.syms.dir_directory;
+        let dir_regular = self.syms.dir_regular;
+        let dir_symlink = self.syms.dir_symlink;
+        let dir_unknown = self.syms.dir_unknown;
+        let results: Vec<(PathBuf, Vec<(StringId, StringId)>)> = crate::parallel::eval_pool()
+            .install(|| {
+                subdirs
+                    .into_par_iter()
+                    .filter_map(|(logical, host)| {
+                        let rd = std::fs::read_dir(&host).ok()?;
+                        let mut entries = Vec::with_capacity(32);
+                        for ent in rd {
+                            let ent = ent.ok()?;
+                            let fname = ent.file_name();
+                            let key = if let Some(s) = fname.to_str() {
+                                interner.intern(s)
+                            } else {
+                                interner.intern(&fname.to_string_lossy())
+                            };
+                            let ft = ent.file_type().ok()?;
+                            let kind_sym = if ft.is_dir() {
+                                dir_directory
+                            } else if ft.is_symlink() {
+                                dir_symlink
+                            } else if ft.is_file() {
+                                dir_regular
+                            } else {
+                                dir_unknown
+                            };
+                            entries.push((key, kind_sym));
+                        }
+                        Some((logical, entries))
+                    })
+                    .collect()
+            });
+        self.readdir_cache.reserve(results.len());
+        for (logical, entries) in results {
+            self.readdir_cache.insert(logical, entries);
+        }
+    }
+
+    #[inline]
+    fn collect_drv_context_ids(
         &self,
         ctx_id: u32,
-        input_srcs: &mut BTreeSet<String>,
-        input_drvs: &mut BTreeMap<String, BTreeSet<String>>,
+        input_srcs: &mut Vec<StringId>,
+        input_drvs: &mut FxHashMap<StringId, Vec<StringId>>,
     ) {
+        let out_sym = self.syms.out;
         for &elem in self.heap.contexts.get(ctx_id) {
             match elem {
                 ContextElement::Plain(p) => {
-                    input_srcs.insert(self.interner.resolve(p).to_owned());
+                    input_srcs.push(p);
                 }
                 ContextElement::DrvOutput { drv_path, output } => {
-                    input_drvs
-                        .entry(self.interner.resolve(drv_path).to_owned())
-                        .or_default()
-                        .insert(self.interner.resolve(output).to_owned());
+                    input_drvs.entry(drv_path).or_default().push(output);
                 }
                 ContextElement::AllDrvOutputs(drv_path) => {
-                    input_drvs
-                        .entry(self.interner.resolve(drv_path).to_owned())
-                        .or_default()
-                        .insert("out".to_owned());
+                    input_drvs.entry(drv_path).or_default().push(out_sym);
                 }
             }
         }
     }
 }
 
-trait AtermSink {
+/// Zero-copy string representation for `derivationStrict` env/args/name (avoids cloning
+/// interned strings, bools, nulls, and empty lists across 17k+ derivations).
+#[derive(Clone)]
+pub(crate) enum DrvStr {
+    Interned(StringId),
+    Static(&'static str),
+    Owned(String),
+}
+
+impl DrvStr {
+    #[inline]
+    pub(crate) fn as_str<'a>(&'a self, interner: &'a jix_arena::Interner) -> &'a str {
+        match self {
+            DrvStr::Interned(sid) => interner.resolve(*sid),
+            DrvStr::Static(s) => s,
+            DrvStr::Owned(s) => s.as_str(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_string(self, interner: &jix_arena::Interner) -> String {
+        match self {
+            DrvStr::Interned(sid) => interner.resolve(sid).to_owned(),
+            DrvStr::Static(s) => s.to_owned(),
+            DrvStr::Owned(s) => s,
+        }
+    }
+}
+
+pub(crate) trait AtermSink {
     fn write_bytes(&mut self, b: &[u8]);
     #[inline]
     fn write_str(&mut self, s: &str) {
@@ -4376,10 +5747,10 @@ fn write_aterm_escaped<S: AtermSink>(sink: &mut S, s: &str) {
     sink.write_byte(b'"');
 }
 
-fn write_aterm_prefix<S: AtermSink, K: AsRef<str>, O: AsRef<str>>(
+fn write_aterm_prefix<S: AtermSink>(
     sink: &mut S,
     outputs: &[(&str, &str, &str, &str)],
-    input_drvs: &BTreeMap<K, BTreeSet<O>>,
+    input_drvs: &[(&str, Vec<&str>)],
 ) {
     sink.write_str("Derive([");
     for (i, &(name, path, hash_algo, hash)) in outputs.iter().enumerate() {
@@ -4402,25 +5773,26 @@ fn write_aterm_prefix<S: AtermSink, K: AsRef<str>, O: AsRef<str>>(
             sink.write_byte(b',');
         }
         sink.write_byte(b'(');
-        write_aterm_escaped(sink, drv.as_ref());
+        write_aterm_escaped(sink, drv);
         sink.write_str(",[");
         for (j, o) in outs.iter().enumerate() {
             if j > 0 {
                 sink.write_byte(b',');
             }
-            write_aterm_escaped(sink, o.as_ref());
+            write_aterm_escaped(sink, o);
         }
         sink.write_str("])");
     }
 }
 
-fn write_aterm_tail<S: AtermSink>(
+pub(crate) fn write_aterm_tail<S: AtermSink>(
     sink: &mut S,
-    input_srcs: &BTreeSet<String>,
+    input_srcs: &[&str],
     system: &str,
     builder: &str,
-    args: &[String],
-    env: &BTreeMap<String, String>,
+    args: &[DrvStr],
+    env: &[(DrvStr, DrvStr)],
+    interner: &jix_arena::Interner,
 ) {
     sink.write_str("],[");
     for (i, src) in input_srcs.iter().enumerate() {
@@ -4438,7 +5810,7 @@ fn write_aterm_tail<S: AtermSink>(
         if i > 0 {
             sink.write_byte(b',');
         }
-        write_aterm_escaped(sink, a);
+        write_aterm_escaped(sink, a.as_str(interner));
     }
     sink.write_str("],[");
     for (i, (k, v)) in env.iter().enumerate() {
@@ -4446,68 +5818,76 @@ fn write_aterm_tail<S: AtermSink>(
             sink.write_byte(b',');
         }
         sink.write_byte(b'(');
-        write_aterm_escaped(sink, k);
+        write_aterm_escaped(sink, k.as_str(interner));
         sink.write_byte(b',');
-        write_aterm_escaped(sink, v);
+        write_aterm_escaped(sink, v.as_str(interner));
         sink.write_byte(b')');
     }
     sink.write_str("])");
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_aterm<S: AtermSink, K: AsRef<str>, O: AsRef<str>>(
+fn write_aterm<S: AtermSink>(
     sink: &mut S,
     outputs: &[(&str, &str, &str, &str)],
-    input_drvs: &BTreeMap<K, BTreeSet<O>>,
-    input_srcs: &BTreeSet<String>,
+    input_drvs: &[(&str, Vec<&str>)],
+    input_srcs: &[&str],
     system: &str,
     builder: &str,
-    args: &[String],
-    env: &BTreeMap<String, String>,
+    args: &[DrvStr],
+    env: &[(DrvStr, DrvStr)],
+    interner: &jix_arena::Interner,
 ) {
     write_aterm_prefix(sink, outputs, input_drvs);
-    write_aterm_tail(sink, input_srcs, system, builder, args, env);
+    write_aterm_tail(sink, input_srcs, system, builder, args, env, interner);
 }
 
-fn build_aterm_with_tail_offset(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_aterm_with_tail_offset(
     outputs: &[(&str, &str, &str, &str)],
-    input_drvs: &BTreeMap<String, BTreeSet<String>>,
-    input_srcs: &BTreeSet<String>,
+    input_drvs: &[(&str, Vec<&str>)],
+    input_srcs: &[&str],
     system: &str,
     builder: &str,
-    args: &[String],
-    env: &BTreeMap<String, String>,
+    args: &[DrvStr],
+    env: &[(DrvStr, DrvStr)],
+    interner: &jix_arena::Interner,
 ) -> (String, usize) {
     let est = 256
         + input_drvs.len() * 64
         + input_srcs.len() * 56
-        + env.values().map(|v| v.len() + 24).sum::<usize>();
+        + env
+            .iter()
+            .map(|(_, v)| v.as_str(interner).len() + 24)
+            .sum::<usize>();
     let mut s = String::with_capacity(est);
     write_aterm_prefix(&mut s, outputs, input_drvs);
     let tail_offset = s.len();
-    write_aterm_tail(&mut s, input_srcs, system, builder, args, env);
+    write_aterm_tail(&mut s, input_srcs, system, builder, args, env, interner);
     (s, tail_offset)
 }
 
-fn hash_aterm_sha256<K: AsRef<str>, O: AsRef<str>>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hash_aterm_sha256(
     outputs: &[(&str, &str, &str, &str)],
-    input_drvs: &BTreeMap<K, BTreeSet<O>>,
-    input_srcs: &BTreeSet<String>,
+    input_drvs: &[(&str, Vec<&str>)],
+    input_srcs: &[&str],
     system: &str,
     builder: &str,
-    args: &[String],
-    env: &BTreeMap<String, String>,
+    args: &[DrvStr],
+    env: &[(DrvStr, DrvStr)],
+    interner: &jix_arena::Interner,
 ) -> String {
     let mut sink = Sha256AtermSink::new();
     write_aterm(
-        &mut sink, outputs, input_drvs, input_srcs, system, builder, args, env,
+        &mut sink, outputs, input_drvs, input_srcs, system, builder, args, env, interner,
     );
     sink.finalize_hex()
 }
 
-fn hash_aterm_prefix_and_tail_sha256<K: AsRef<str>, O: AsRef<str>>(
+pub(crate) fn hash_aterm_prefix_and_tail_sha256(
     outputs: &[(&str, &str, &str, &str)],
-    input_drvs: &BTreeMap<K, BTreeSet<O>>,
+    input_drvs: &[(&str, Vec<&str>)],
     tail_bytes: &[u8],
 ) -> String {
     let mut sink = Sha256AtermSink::new();

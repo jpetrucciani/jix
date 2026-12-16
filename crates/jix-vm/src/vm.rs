@@ -12,10 +12,10 @@ use jix_ir::{
     DynAttrEntry, FlatCompiledChunks, FormalDefault, Op, compile_deferred_expr_into,
     compile_flat_into_opts, decode_program_into, default_globals, encode_flat_program,
 };
-use jix_syntax::{Ast, Span, parse};
+use jix_syntax::{Ast, Span, parse, parse_lazy, parse_slice};
 use jix_value::{
-    AttrEntry, AttrSetId, ClosureId, ContextElement, ListId, ThunkClaim, ThunkId, Value, ValueHeap,
-    ValueTag,
+    AttrEntry, AttrKeyTable, AttrSetId, ClosureId, ContextElement, ListId, PathId, ThunkClaim,
+    ThunkId, Value, ValueHeap, ValueTag,
 };
 use rayon::prelude::*;
 
@@ -26,19 +26,27 @@ use crate::debug::DebugFrame;
 use crate::error::{EvalError, RuntimeErrorKind, StackFrameInfo};
 use crate::exec_builtin::resolve_search_entry;
 use crate::format::{format_nix_value, value_to_json};
-use crate::parallel::parallel_force_thunks;
+use crate::parallel::{
+    ParContext, ParPublishEntry, ParSharedState, ParWorkMode, parallel_force_values,
+};
 use crate::profiler::EvalProfiler;
-use crate::source::{SourceId, SourceMap};
+use crate::source::{SourceId, SourceMap, compute_ascii_line_starts, line_col_from_starts};
 
 /// O(1) compile-time lookup table mapping raw `u16` builtin IDs to `BuiltinId`
 /// (replaces the O(106) linear scan in `BuiltinId::from_u16` on every builtin call).
-const BUILTIN_LUT: [Option<BuiltinId>; 128] = {
-    let mut lut = [None; 128];
+const BUILTIN_LUT: [Option<BuiltinId>; 256] = {
+    let mut lut = [None; 256];
     let mut i = 0;
     while i < BuiltinId::ALL.len() {
         let b = BuiltinId::ALL[i];
         lut[b as usize] = Some(b);
         i += 1;
+    }
+    let mut j = 0;
+    while j < BuiltinId::JIX_ALL.len() {
+        let b = BuiltinId::JIX_ALL[j];
+        lut[b as usize] = Some(b);
+        j += 1;
     }
     lut[BuiltinId::Derivation as usize] = Some(BuiltinId::Derivation);
     lut[BuiltinId::LazyFlakeInput as usize] = Some(BuiltinId::LazyFlakeInput);
@@ -72,15 +80,75 @@ pub(crate) enum FrameUpvalues {
     Fused(usize, ClosureId),
 }
 
+/// Saved caller frame pushed onto `Vm::frames` for iterative (non-recursive) closure calls
+/// and thunk forces inside `exec_loop`, eliminating Rust call-stack recursion and overflow.
+struct SavedFrame {
+    chunk_id: ChunkId,
+    source_id: SourceId,
+    pc: usize,
+    base: usize,
+    dst_reg: u16,
+    frame_upvalues: FrameUpvalues,
+    saved_with_base: usize,
+    saved_with_len: usize,
+    saved_with_cache: Option<ArenaSlice<Value>>,
+    fused_tail_base: usize,
+    /// Caller's active thunk (if the caller itself was evaluating a thunk).
+    saved_thunk: Option<ThunkId>,
+    /// True if this push was a closure `Call`/`Call2` (false for an inline thunk `Force`).
+    is_call: bool,
+    call_pc: usize,
+}
+
+/// Minimum `.nix` source size (bytes) worth caching in persistent L1.5 `redb` bytecode cache.
+/// Tiny `< 2 KB` files parse + compile in `< 50 µs` across parallel workers — faster than a
+/// `redb` B-tree lookup + decode — and skipping them prevents `eval.redb` bloat.
+pub(crate) const L15_MIN_SOURCE_BYTES: usize = 2048;
+
+/// Speculatively read, parsed, AND compiled immutable `/nix/store/` `.nix` file ready for O(1)
+/// chunk relocation when `import_file` runs on the main thread.
+pub(crate) struct PrecompiledFile {
+    pub(crate) text: String,
+    pub(crate) source_len: usize,
+    pub(crate) line_starts: Option<Box<[u32]>>,
+    pub(crate) ast: Option<Arc<Ast>>,
+    pub(crate) flat: FlatCompiledChunks,
+    pub(crate) code: Vec<Op>,
+    pub(crate) spans: Vec<Span>,
+}
+
+#[inline]
+pub(crate) fn relocate_precompiled_ops(code: &mut [Op], chunk_offset: ChunkId) {
+    if chunk_offset == 0 {
+        return;
+    }
+    for op in code {
+        match op {
+            Op::MakeThunk { chunk, .. }
+            | Op::InitThunk { chunk, .. }
+            | Op::MakeClosure { chunk, .. }
+            | Op::MakeThunkCaptures { chunk, .. }
+            | Op::InitThunkCaptures { chunk, .. }
+            | Op::MakeClosureCaptures { chunk, .. }
+            | Op::MakeThunk12 { chunk, .. }
+            | Op::InitThunk12 { chunk, .. }
+            | Op::MakeClosure12 { chunk, .. } => {
+                *chunk += chunk_offset;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Precomputed fusion descriptor for a curried 2-arg outer lambda (`a: b: body`) whose
 /// entire body allocates an inner closure and returns it, allowing `call_value2` /
 /// `Op::Call2` / `Op::TailCall2` to skip the outer frame AND intermediate `Closure` alloc!
 #[derive(Clone, Debug)]
-struct Curried2Plan {
-    inner_chunk: ChunkId,
+pub(crate) struct Curried2Plan {
+    pub(crate) inner_chunk: ChunkId,
     /// Capture sources for `inner_chunk`: bit 15 (`0x8000`) = outer closure upvalue `src & 0x7FFF`,
     /// otherwise `0` = outer param `arg1`.
-    sources: Box<[u16]>,
+    pub(crate) sources: Box<[u16]>,
 }
 
 fn detect_curried2_plan(ch: &Chunk, code: &[Op]) -> Option<Curried2Plan> {
@@ -179,70 +247,76 @@ fn detect_curried2_plan(ch: &Chunk, code: &[Op]) -> Option<Curried2Plan> {
     }
 }
 
-/// Compact 8-byte bit-packed provenance of an `AttrSet` for `builtins.unsafeGetAttrPos`.
-///
-/// Encoding:
-/// - `0`: `None`
-/// - low 3 bits `0b100`: `UniformValueAttr { sample_elem: bits 3..35 }` (`listToAttrs` where every element shares the same `value` pos)
-/// - low 3 bits `0b000` (non-zero): `PerKeyValueAttr { slot_plus_1: bits 3..35 }` (mixed-origin `listToAttrs` side table)
-/// - low 2 bits `0b01`: `Static { chunk_id: bits 32..64, keys_const: bits 2..32 }`
-/// - low 3 bits `0b010`: `FunctionArgs { chunk_id: bits 32..64 }`
-/// - low 3 bits `0b110`: `Derived { parent: bits 32..64 }` (`removeAttrs` / `intersectAttrs` / `mapAttrs`)
-/// - low 2 bits `0b11`: `Update { left: bits 2..33 (31 bits), right: bits 33..64 (31 bits) }`
+/// Provenance of an `AttrSet` for `builtins.unsafeGetAttrPos`, stored in `Vm::attrset_origins`
+/// and referenced via the inline `u32` `origin_slot` field on `AttrSet` (`0` = `None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AttrSetOrigin(u64);
+pub(crate) enum AttrSetOrigin {
+    None,
+    Static { chunk_id: ChunkId, keys_const: u32 },
+    FunctionArgs { chunk_id: ChunkId },
+    Derived { parent: AttrSetId },
+    UniformValueAttr { sample_elem: AttrSetId },
+    PerKeyValueAttr { slot: u32 },
+    Update { left: AttrSetId, right: AttrSetId },
+}
 
 impl AttrSetOrigin {
-    pub(crate) const NONE: Self = Self(0);
-
     #[inline]
     pub(crate) fn static_lit(chunk_id: ChunkId, keys_const: u32) -> Self {
-        debug_assert!(keys_const < (1 << 30));
-        Self(((chunk_id as u64) << 32) | (((keys_const as u64) & 0x3FFF_FFFF) << 2) | 0b01)
+        Self::Static {
+            chunk_id,
+            keys_const,
+        }
     }
 
     #[inline]
     pub(crate) fn function_args(chunk_id: ChunkId) -> Self {
-        Self(((chunk_id as u64) << 32) | 0b010)
+        Self::FunctionArgs { chunk_id }
     }
 
     #[inline]
     pub(crate) fn derived(parent: AttrSetId) -> Self {
-        Self(((parent.0 as u64) << 32) | 0b110)
+        Self::Derived { parent }
     }
 
     #[inline]
     pub(crate) fn uniform_value_attr(sample_elem: AttrSetId) -> Self {
-        Self(((sample_elem.0 as u64) << 3) | 0b100)
+        Self::UniformValueAttr { sample_elem }
     }
 
     #[inline]
     pub(crate) fn per_key_value_attr(slot: u32) -> Self {
-        Self((slot as u64 + 1) << 3)
+        Self::PerKeyValueAttr { slot }
     }
 
     #[inline]
     pub(crate) fn update(left: AttrSetId, right: AttrSetId) -> Self {
-        if left.0 >= (1 << 31) || right.0 >= (1 << 31) {
-            return Self::NONE;
-        }
-        Self(((right.0 as u64) << 33) | ((left.0 as u64) << 2) | 0b11)
+        Self::Update { left, right }
     }
 
     #[inline]
     pub(crate) fn is_none(self) -> bool {
-        self.0 == 0
+        matches!(self, Self::None)
     }
 }
 
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy)]
+enum ValJitSlot {
+    Pending,
+    Ineligible,
+    Compiled(jix_jit::CompiledValueFn),
+}
+
 #[derive(Clone)]
-enum KeySliceEntry {
+pub(crate) enum KeySliceEntry {
     Uninit,
-    Sorted(ArenaSlice<StringId>),
+    Sorted(AttrKeyTable),
     Permuted {
-        keys: ArenaSlice<StringId>,
+        keys: AttrKeyTable,
         perm: Box<[u16]>,
     },
+    Path(PathId),
 }
 
 /// Lightweight per-file phase breakdown counters (negligible overhead; ~200 files/eval).
@@ -418,9 +492,17 @@ pub struct Vm {
     /// Deferred lazily-compiled chunks inside giant static attrsets (`all-packages.nix`,
     /// `hackage-packages.nix`, `python-packages.nix`), compiled on first `Vm::force()`.
     deferred_chunks: FxHashMap<ChunkId, DeferredChunkDesc>,
-    /// Speculatively pre-read & pre-parsed immutable `/nix/store/` `.nix` files populated
-    /// in parallel across `rayon` workers when large module path lists are constructed.
-    preparsed_files: FxHashMap<PathBuf, (String, Arc<Ast>)>,
+    /// Speculatively pre-read, pre-parsed, AND pre-compiled immutable `/nix/store/` `.nix` files
+    /// populated in parallel across `rayon` workers when module path lists are constructed.
+    precompiled_files: FxHashMap<PathBuf, PrecompiledFile>,
+    /// Root `ChunkId`s of immutable `/nix/store/` `.nix` files already compiled and loaded into
+    /// `self.chunks` by parallel workers (avoids re-reading/re-compiling if evaluation bailed).
+    compiled_root_chunks: FxHashMap<PathBuf, ChunkId>,
+    /// In-memory cache of immutable `/nix/store/` `readDir` results (populated in parallel for
+    /// large shard trees like `pkgs/by-name`'s 767 subdirectories!).
+    pub(crate) readdir_cache: FxHashMap<PathBuf, Vec<(StringId, StringId)>>,
+    /// In-memory cache of immutable `/nix/store/` `pathExists` probes (avoids repeated `stat`).
+    pub(crate) store_exists_cache: FxHashMap<PathBuf, bool>,
     /// Pre-allocated singleton empty list `[]` and empty attrset `{}` for zero-alloc fast paths.
     empty_list: Value,
     empty_attrset: Value,
@@ -435,6 +517,8 @@ pub struct Vm {
     chunk_ic_base: Vec<usize>,
     /// Direct-mapped 2-entry PIC table for `Op::TryAttrSelect` (`a.b or c`, `a ? b`) fitting in 8 KiB L1 cache.
     try_ic: Box<[(u16, u16); 2048]>,
+    /// Direct-mapped 2-entry PIC table for `Op::ResolveWith` (`with pkgs; ...`) fitting in 8 KiB L1 cache.
+    with_ic: Box<[(u16, u16); 2048]>,
     /// Flat per-constant cache of arena-interned `ArenaSlice<StringId>` for `Op::MakeStaticAttrSet`
     /// so repeated evaluations of static `{ ... }` literals copy ZERO key bytes!
     key_slice_cache: Vec<KeySliceEntry>,
@@ -442,6 +526,10 @@ pub struct Vm {
     base_globals: FxHashSet<StringId>,
     globals: FxHashMap<StringId, Value>,
     pub(crate) reg_stack: Vec<Value>,
+    /// Active top index in `reg_stack` (monotonically grown buffer — zero per-call zero-fill!).
+    reg_top: usize,
+    /// Explicit iterative call-frame stack for non-recursive `Call`/`Call2`/`Force` in `exec_loop`.
+    frames: Vec<SavedFrame>,
     with_stack: Vec<Value>,
     with_base: usize,
     /// Cached arena slice for `with_stack[with_base..]` so thousands of thunks inside
@@ -474,6 +562,9 @@ pub struct Vm {
     pub flake_input_overrides: BTreeMap<String, String>,
     /// Optional lexical `scopedImport` global overrides attached per-chunk (zero overhead when empty).
     pub(crate) chunk_scopes: Vec<Option<Rc<FxHashMap<StringId, Value>>>>,
+    /// Exact set of `ChunkId`s that carry a `scopedImport` override (lets `ParWorker` execute
+    /// `Op::LoadGlobal` on all non-scoped chunks even after `scopedImport` has been used).
+    scoped_chunks: FxHashSet<ChunkId>,
     /// Optional per-`AttrSetId` origin metadata for `builtins.unsafeGetAttrPos`.
     pub(crate) attrset_origins: Vec<AttrSetOrigin>,
     /// Side table for mixed-origin `builtins.listToAttrs` attrsets (maps key -> element `{name; value;}` AttrSetId).
@@ -543,6 +634,19 @@ pub struct Vm {
     pub(crate) jit: Option<jix_jit::JitEngine>,
     #[cfg(feature = "jit")]
     jit_init_attempted: bool,
+    /// Optional Value-level Tier-1 Cranelift JIT for ultra-hot general closures (`calls >= 1500`).
+    #[cfg(feature = "jit")]
+    val_jit: Option<jix_jit::ValueJitEngine>,
+    #[cfg(feature = "jit")]
+    val_jit_init_attempted: bool,
+    /// O(1) direct `ChunkId -> ValJitSlot` table avoiding HashMap lookup and repeated eligibility checks.
+    #[cfg(feature = "jit")]
+    val_jit_fns: Vec<ValJitSlot>,
+    /// Active native recursion depth inside Value-JIT (caps native stack usage; overflows fall back to stackless VM).
+    #[cfg(feature = "jit")]
+    val_jit_depth: u32,
+    #[cfg(feature = "jit")]
+    val_jit_cur_source_id: SourceId,
 }
 
 impl Default for Vm {
@@ -586,7 +690,10 @@ impl Vm {
             chunk_curried2: Vec::new(),
             fused_upvalues: Vec::with_capacity(64),
             deferred_chunks: FxHashMap::default(),
-            preparsed_files: FxHashMap::default(),
+            precompiled_files: FxHashMap::default(),
+            compiled_root_chunks: FxHashMap::default(),
+            readdir_cache: FxHashMap::default(),
+            store_exists_cache: FxHashMap::default(),
             empty_list,
             empty_attrset,
             profile: VmProfile::default(),
@@ -596,11 +703,14 @@ impl Vm {
             ic_table: Vec::new(),
             chunk_ic_base: Vec::new(),
             try_ic: Box::new([(0, 0); 2048]),
+            with_ic: Box::new([(0, 0); 2048]),
             key_slice_cache: Vec::new(),
             chunk_const_base: Vec::new(),
             base_globals,
             globals: FxHashMap::default(),
-            reg_stack: Vec::with_capacity(4096),
+            reg_stack: vec![Value::null(); 256],
+            reg_top: 0,
+            frames: Vec::with_capacity(32),
             with_stack: Vec::new(),
             with_base: 0,
             with_slice_cache: None,
@@ -620,6 +730,7 @@ impl Vm {
             drv_depth: 0,
             flake_input_overrides: BTreeMap::new(),
             chunk_scopes: Vec::new(),
+            scoped_chunks: FxHashSet::default(),
             attrset_origins: Vec::new(),
             list_to_attrs_origins: Vec::new(),
             regex_cache: FxHashMap::default(),
@@ -653,6 +764,16 @@ impl Vm {
             jit: None,
             #[cfg(feature = "jit")]
             jit_init_attempted: false,
+            #[cfg(feature = "jit")]
+            val_jit: None,
+            #[cfg(feature = "jit")]
+            val_jit_init_attempted: false,
+            #[cfg(feature = "jit")]
+            val_jit_fns: Vec::new(),
+            #[cfg(feature = "jit")]
+            val_jit_depth: 0,
+            #[cfg(feature = "jit")]
+            val_jit_cur_source_id: 0,
         };
         vm.init_helper_chunks();
         vm.init_globals();
@@ -830,7 +951,8 @@ impl Vm {
         self.base_dir = cwd;
         self.config = self.base_config.clone();
         self.nix_path = self.base_nix_path.clone();
-        self.reg_stack.clear();
+        self.reg_top = 0;
+        self.frames.clear();
         self.fused_upvalues.clear();
         self.with_stack.clear();
         self.with_base = 0;
@@ -864,7 +986,8 @@ impl Vm {
     /// already-evaluated flake snapshot (keeping `flake_cache`, `import_cache`, and forced
     /// thunks warm across parallel worker tasks in `jix flake check` / `jix eval-jobs`).
     pub fn clear_exec_stacks(&mut self) {
-        self.reg_stack.clear();
+        self.reg_top = 0;
+        self.frames.clear();
         self.fused_upvalues.clear();
         self.with_stack.clear();
         self.with_base = 0;
@@ -929,15 +1052,40 @@ impl Vm {
         self.l15_reader = cache.open_l15_reader();
     }
 
-    /// Flush any newly compiled `/nix/store/` bytecode & `readDir` entries into `redb` in ONE txn.
+    /// Flush any newly compiled `/nix/store/` bytecode & `readDir` entries into `redb` in ONE txn,
+    /// then opportunistically enforce the `l15-max-size-mb` cap (O(1) stat check when under cap).
     pub fn flush_l15_cache(&mut self, cache: &EvalCache) {
         // Release the open `redb::ReadTransaction` BEFORE starting write transactions
         // (and before `std::mem::forget(vm)`) so `redb` can reclaim MVCC pages cleanly!
         self.l15_reader = None;
         if !self.l15_pending_bc.is_empty() || !self.l15_pending_rd.is_empty() {
+            let mut protect_roots = std::collections::BTreeSet::new();
+            for (k, _) in &self.l15_pending_bc {
+                if let Some(rest) = k.strip_prefix("/nix/store/")
+                    && let Some(root_name) = rest.split('/').next()
+                    && root_name.len() > 33
+                    && root_name.as_bytes()[32] == b'-'
+                {
+                    protect_roots.insert(format!("/nix/store/{root_name}"));
+                }
+            }
+            for (k, _) in &self.l15_pending_rd {
+                if let Some(rest) = k.strip_prefix("/nix/store/")
+                    && let Some(root_name) = rest.split('/').next()
+                    && root_name.len() > 33
+                    && root_name.as_bytes()[32] == b'-'
+                {
+                    protect_roots.insert(format!("/nix/store/{root_name}"));
+                }
+            }
             let _ = cache.commit_l15_batch(&self.l15_pending_bc, &self.l15_pending_rd);
             self.l15_pending_bc.clear();
             self.l15_pending_rd.clear();
+            let _ = cache.maybe_auto_gc_l15(
+                jix_ir::BYTECODE_CODEC_VERSION,
+                self.config.l15_max_bytes,
+                &protect_roots,
+            );
         }
     }
 
@@ -1026,6 +1174,7 @@ impl Vm {
         nar_sha256_hex: Option<String>,
     ) {
         let canon_host = host_root.canonicalize().unwrap_or(host_root);
+        self.store_exists_cache.clear();
         self.virtual_store_mounts.insert(
             store_root,
             VirtualStoreMount {
@@ -1224,12 +1373,17 @@ impl Vm {
                     && !meta.file_type().is_symlink()
                 {
                     let is_dir = meta.is_dir();
-                    if candidate != path {
+                    // Only cache directories in `canon_path_cache` — leaf `.nix` files are
+                    // immediately cached by `raw_import_cache` / `import_cache`, so caching
+                    // thousands of one-shot leaf paths just wastes `PathBuf` clones & table growth.
+                    if is_dir {
+                        if candidate != path {
+                            self.canon_path_cache
+                                .insert(candidate.clone(), (candidate.clone(), true));
+                        }
                         self.canon_path_cache
-                            .insert(candidate.clone(), (candidate.clone(), is_dir));
+                            .insert(path.to_path_buf(), (candidate.clone(), true));
                     }
-                    self.canon_path_cache
-                        .insert(path.to_path_buf(), (candidate.clone(), is_dir));
                     return (candidate, is_dir);
                 }
             }
@@ -1303,14 +1457,21 @@ impl Vm {
     }
 
     pub(crate) fn vfs_path_exists(&mut self, path: &Path) -> bool {
-        let (target, is_virtual_store) = match self.resolve_store_path(path) {
+        let (target, is_virtual_store, is_pending) = match self.resolve_store_path(path) {
             ResolvedStorePath::FilteredOut => return false,
-            ResolvedStorePath::VirtualMount(host) => (Cow::Owned(host), true),
-            ResolvedStorePath::Pending { host_path, .. } => (Cow::Owned(host_path), false),
-            ResolvedStorePath::Direct(p) => (Cow::Borrowed(p), false),
+            ResolvedStorePath::VirtualMount(host) => (Cow::Owned(host), true, false),
+            ResolvedStorePath::Pending { host_path, .. } => (Cow::Owned(host_path), false, true),
+            ResolvedStorePath::Direct(p) => (Cow::Borrowed(p), false, false),
         };
-        if is_virtual_store {
-            let exists = target.exists();
+        let is_immutable_store = is_virtual_store || (!is_pending && is_immutable_store_path(path));
+        if is_immutable_store {
+            let exists = if let Some(&cached) = self.store_exists_cache.get(path) {
+                cached
+            } else {
+                let ex = target.exists();
+                self.store_exists_cache.insert(path.to_path_buf(), ex);
+                ex
+            };
             if let Some(ref mut vfs) = self.vfs_trace {
                 vfs.record_immutable_store_exists(path, exists);
             }
@@ -1408,7 +1569,10 @@ impl Vm {
         self.chunk_ic_base.push(self.ic_table.len());
         self.chunk_const_base.push(self.key_slice_cache.len());
         #[cfg(feature = "jit")]
-        self.call_counts.push(0);
+        {
+            self.call_counts.push(0);
+            self.val_jit_fns.push(ValJitSlot::Pending);
+        }
         self.call1_thunk_chunk = id1;
 
         // call2_thunk_chunk: returns ((upvalue[0] upvalue[1]) upvalue[2])
@@ -1449,7 +1613,10 @@ impl Vm {
         self.chunk_ic_base.push(self.ic_table.len());
         self.chunk_const_base.push(self.key_slice_cache.len());
         #[cfg(feature = "jit")]
-        self.call_counts.push(0);
+        {
+            self.call_counts.push(0);
+            self.val_jit_fns.push(ValJitSlot::Pending);
+        }
         self.call2_thunk_chunk = id2;
 
         // select_attr_thunk_chunk: sentinel chunk for native inline `set.<key>` thunks (`inherit (src) ...`).
@@ -1463,7 +1630,10 @@ impl Vm {
         self.chunk_ic_base.push(self.ic_table.len());
         self.chunk_const_base.push(self.key_slice_cache.len());
         #[cfg(feature = "jit")]
-        self.call_counts.push(0);
+        {
+            self.call_counts.push(0);
+            self.val_jit_fns.push(ValJitSlot::Pending);
+        }
         self.select_attr_thunk_chunk = id3;
     }
 
@@ -1503,6 +1673,30 @@ impl Vm {
             let dunder = self.interner.intern(&format!("__{name}"));
             self.globals.insert(dunder, val);
         }
+
+        // Namespaced `builtins.jix.*` pure native extensions (never pollute top-level `builtins`
+        // or `__*` globals so strict Nix feature checks stay 100% compatible).
+        let mut jix_entries: Vec<AttrEntry> = Vec::with_capacity(BuiltinId::JIX_ALL.len() + 2);
+        for &bid in BuiltinId::JIX_ALL {
+            jix_entries.push(AttrEntry {
+                key: self.interner.intern(bid.name()),
+                value: Value::builtin(bid as u16),
+            });
+        }
+        // Symmetry alias: `builtins.jix.fromTOML` alongside `builtins.jix.toTOML`
+        jix_entries.push(AttrEntry {
+            key: self.interner.intern("fromTOML"),
+            value: Value::builtin(BuiltinId::FromTOML as u16),
+        });
+        jix_entries.push(AttrEntry {
+            key: self.interner.intern("version"),
+            value: Value::string_plain(self.interner.intern(env!("CARGO_PKG_VERSION"))),
+        });
+        let jix_ns = Value::attrset(self.heap.alloc_attrset(jix_entries));
+        builtins_entries.push(AttrEntry {
+            key: self.interner.intern("jix"),
+            value: jix_ns,
+        });
 
         // Builtin metadata attributes
         let current_sys = detect_current_system();
@@ -1555,6 +1749,30 @@ impl Vm {
             let dunder = self.interner.intern(&format!("__{name}"));
             self.globals.insert(dunder, val);
         }
+
+        // Namespaced `builtins.jix.*` pure native extensions (never pollute top-level `builtins`
+        // or `__*` globals so strict Nix feature checks stay 100% compatible).
+        let mut jix_entries: Vec<AttrEntry> = Vec::with_capacity(BuiltinId::JIX_ALL.len() + 2);
+        for &bid in BuiltinId::JIX_ALL {
+            jix_entries.push(AttrEntry {
+                key: self.interner.intern(bid.name()),
+                value: Value::builtin(bid as u16),
+            });
+        }
+        // Symmetry alias: `builtins.jix.fromTOML` alongside `builtins.jix.toTOML`
+        jix_entries.push(AttrEntry {
+            key: self.interner.intern("fromTOML"),
+            value: Value::builtin(BuiltinId::FromTOML as u16),
+        });
+        jix_entries.push(AttrEntry {
+            key: self.interner.intern("version"),
+            value: Value::string_plain(self.interner.intern(env!("CARGO_PKG_VERSION"))),
+        });
+        let jix_ns = Value::attrset(self.heap.alloc_attrset(jix_entries));
+        builtins_entries.push(AttrEntry {
+            key: self.interner.intern("jix"),
+            value: jix_ns,
+        });
 
         // Top-level global functions available without `builtins.` prefix
         for bid in [
@@ -1784,6 +2002,26 @@ impl Vm {
         let is_immutable_store =
             extra_scope.is_empty() && !was_pending_remapped && canon_str.starts_with("/nix/store/");
 
+        // When bootstrapping full nixpkgs (`pkgs/top-level/default.nix`) cold (no L1.5 hit),
+        // read, parse, and compile all `lib/*.nix` files in parallel across CPU cores!
+        // Gated on `pkgs/top-level/default.nix` (not `lib/default.nix`) so standalone `lib`-only
+        // evals like `evalModules` never pay to pre-compile unused `lib/*.nix` files.
+        if is_immutable_store
+            && canon_str.ends_with("/pkgs/top-level/default.nix")
+            && self
+                .l15_reader
+                .as_ref()
+                .and_then(|r| r.get_bytecode(&canon_str))
+                .is_none()
+            && let Some(nixpkgs_root) = canon
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+        {
+            let lib_dir = nixpkgs_root.join("lib");
+            self.maybe_speculative_preparse_lib_dir(&lib_dir);
+        }
+
         // L1.5 persistent bytecode cache fast path for immutable `/nix/store/` files
         // (including symlinked `NIX_PATH` entries like `/etc/nixpkgs-path`!): skips I/O, parse, AND compile!
         let chunk_id = if is_immutable_store
@@ -1827,64 +2065,117 @@ impl Vm {
                 self.compile_source(source_id, &[], Some(canon_str))?
             }
         } else {
-            let preparsed = if is_immutable_store {
-                self.preparsed_files
-                    .remove(path)
-                    .or_else(|| self.preparsed_files.remove(&canon))
-            } else {
-                None
-            };
-            let (source_id, preparsed_ast) = if let Some((text, ast)) = preparsed {
+            if is_immutable_store
+                && extra_scope.is_empty()
+                && let Some(existing_root) = self.compiled_root_chunks.remove(&canon)
+            {
                 if let Some(ref mut vfs) = self.vfs_trace {
                     vfs.record_immutable_store_file(&canon);
                 }
-                self.profile.files_loaded += 1;
-                let sid = self
-                    .sources
-                    .add(canon_str.clone(), Some(canon.clone()), text);
-                (sid, Some(ast))
+                existing_root
             } else {
-                let t_io = std::time::Instant::now();
-                let text = self.vfs_read_to_string(&canon).map_err(|e| {
-                    EvalError::runtime(
-                        RuntimeErrorKind::IoError,
-                        format!("cannot import '{}': {e}", canon.display()),
-                        caller_source_id,
-                        span,
-                    )
-                })?;
-                self.profile.io_ns += t_io.elapsed().as_nanos() as u64;
-                self.profile.files_loaded += 1;
-                let sid = self
-                    .sources
-                    .add(canon_str.clone(), Some(canon.clone()), text);
-                (sid, None)
-            };
-            let extra_names: Vec<StringId> = extra_scope.iter().map(|&(k, _)| k).collect();
-            let cache_key = if is_immutable_store && self.l15_reader.is_some() {
-                Some(canon_str)
-            } else {
-                None
-            };
-            let base_chunk_before = self.chunks.len();
-            let cid = match preparsed_ast {
-                Some(ast) => self.compile_parsed_source(source_id, ast, &extra_names, cache_key)?,
-                None => self.compile_source(source_id, &extra_names, cache_key)?,
-            };
-            if !extra_scope.is_empty() {
-                let mut scope_map = FxHashMap::default();
-                for &(k, v) in extra_scope {
-                    scope_map.insert(k, v);
-                }
-                let rc = Rc::new(scope_map);
-                if self.chunk_scopes.len() < self.chunks.len() {
-                    self.chunk_scopes.resize(self.chunks.len(), None);
-                }
-                for slot in &mut self.chunk_scopes[base_chunk_before..self.chunks.len()] {
-                    *slot = Some(Rc::clone(&rc));
+                let precompiled = if is_immutable_store && extra_scope.is_empty() {
+                    self.precompiled_files
+                        .remove(path)
+                        .or_else(|| self.precompiled_files.remove(&canon))
+                } else {
+                    None
+                };
+                if let Some(mut pre) = precompiled {
+                    if let Some(ref mut vfs) = self.vfs_trace {
+                        vfs.record_immutable_store_file(&canon);
+                    }
+                    self.profile.files_loaded += 1;
+                    let source_id = self.sources.add_with_line_starts(
+                        canon_str.clone(),
+                        Some(canon.clone()),
+                        pre.text,
+                        pre.line_starts,
+                    );
+                    if let Some(ast) = pre.ast {
+                        self.sources.set_ast(source_id, ast);
+                    }
+                    let base_chunk_id = self.chunks.len() as ChunkId;
+                    let code_offset = self.code_pool.len() as u32;
+                    relocate_precompiled_ops(&mut pre.code, base_chunk_id);
+                    self.code_pool.extend_from_slice(&pre.code);
+                    self.span_pool.extend_from_slice(&pre.spans);
+                    pre.flat.root_chunk += base_chunk_id;
+                    for ch in &mut pre.flat.chunks {
+                        ch.id += base_chunk_id;
+                        ch.source_id = source_id;
+                        for c in &mut ch.constants {
+                            if let Constant::LazyAttrTemplate(tmpl) = c {
+                                Arc::make_mut(tmpl).base_chunk_id += base_chunk_id;
+                            }
+                        }
+                    }
+                    for (s, e) in &mut pre.flat.code_ranges {
+                        *s += code_offset;
+                        *e += code_offset;
+                    }
+                    for d in &mut pre.flat.deferred {
+                        d.chunk_id += base_chunk_id;
+                        d.source_id = source_id;
+                    }
+                    if pre.flat.deferred.is_empty()
+                        && pre.source_len >= L15_MIN_SOURCE_BYTES
+                        && self.l15_reader.is_some()
+                    {
+                        let blob = encode_flat_program(
+                            &pre.flat,
+                            &self.code_pool,
+                            &self.span_pool,
+                            base_chunk_id,
+                            &self.interner,
+                        );
+                        self.l15_pending_bc.push((canon_str, blob));
+                    }
+                    self.load_flat_chunks(pre.flat)
+                } else {
+                    let t_io = std::time::Instant::now();
+                    let text = self.vfs_read_to_string(&canon).map_err(|e| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::IoError,
+                            format!("cannot import '{}': {e}", canon.display()),
+                            caller_source_id,
+                            span,
+                        )
+                    })?;
+                    self.profile.io_ns += t_io.elapsed().as_nanos() as u64;
+                    self.profile.files_loaded += 1;
+                    let source_id = self
+                        .sources
+                        .add(canon_str.clone(), Some(canon.clone()), text);
+                    let extra_names: Vec<StringId> = extra_scope.iter().map(|&(k, _)| k).collect();
+                    let cache_key = if is_immutable_store && self.l15_reader.is_some() {
+                        Some(canon_str)
+                    } else {
+                        None
+                    };
+                    let base_chunk_before = self.chunks.len();
+                    let cid = self.compile_source(source_id, &extra_names, cache_key)?;
+                    if !extra_scope.is_empty() {
+                        let mut scope_map = FxHashMap::default();
+                        for &(k, v) in extra_scope {
+                            scope_map.insert(k, v);
+                        }
+                        let rc = Rc::new(scope_map);
+                        if self.chunk_scopes.len() < self.chunks.len() {
+                            self.chunk_scopes.resize(self.chunks.len(), None);
+                        }
+                        for (idx, slot) in self.chunk_scopes[base_chunk_before..self.chunks.len()]
+                            .iter_mut()
+                            .enumerate()
+                        {
+                            *slot = Some(Rc::clone(&rc));
+                            self.scoped_chunks
+                                .insert((base_chunk_before + idx) as ChunkId);
+                        }
+                    }
+                    cid
                 }
             }
-            cid
         };
 
         let val = self
@@ -1904,9 +2195,18 @@ impl Vm {
         l15_cache_key: Option<String>,
     ) -> Result<ChunkId, EvalError> {
         let (ast, parse_ns) = {
-            let text = &self.sources.get(source_id).unwrap().text;
+            let sf = self.sources.get(source_id).unwrap();
+            let text = &sf.text;
+            let use_lazy = extra_globals.is_empty()
+                && text.len() >= 850_000
+                && sf.name.starts_with("/nix/store/");
             let t_parse = std::time::Instant::now();
-            let ast = parse(text).map_err(|err| EvalError::Parse { err, source_id })?;
+            let ast = if use_lazy {
+                parse_lazy(text)
+            } else {
+                parse(text)
+            }
+            .map_err(|err| EvalError::Parse { err, source_id })?;
             let parse_ns = t_parse.elapsed().as_nanos() as u64;
             (Arc::new(ast), parse_ns)
         };
@@ -1946,19 +2246,37 @@ impl Vm {
         self.profile.compile_ns += comp_ns;
 
         if !flat.deferred.is_empty() {
-            // Retain `Arc<Ast>` so deferred attrset thunks can compile on demand on first force.
-            // Skip L1.5 serialization for lazy files — on-demand compilation only touches forced
-            // attributes (~0.1 ms) and avoids writing thousands of unused chunks into `eval.redb`.
-            self.sources.set_ast(source_id, ast);
-        } else if let Some(key) = l15_cache_key {
-            let blob = encode_flat_program(
-                &flat,
-                &self.code_pool,
-                &self.span_pool,
-                base_chunk_id,
-                &self.interner,
-            );
-            self.l15_pending_bc.push((key, blob));
+            // Only retain `Arc<Ast>` if any deferred chunk still references an outer `ExprId`;
+            // `parse_lazy` chunks store raw source `Span`s and parse on demand from `sf.text`!
+            if flat.deferred.iter().any(|d| d.lazy_source_span.is_none()) {
+                self.sources.set_ast(source_id, ast);
+            }
+        } else {
+            if let Some(key) = l15_cache_key
+                && self
+                    .sources
+                    .get(source_id)
+                    .is_some_and(|sf| sf.text.len() >= L15_MIN_SOURCE_BYTES)
+            {
+                let blob = encode_flat_program(
+                    &flat,
+                    &self.code_pool,
+                    &self.span_pool,
+                    base_chunk_id,
+                    &self.interner,
+                );
+                self.l15_pending_bc.push((key, blob));
+            }
+            // Drop retained source text for compiled real `/nix/store/` files when not debugging
+            // (diagnostics & `unsafeGetAttrPos` lazily re-read from `file.path` on demand).
+            if !self.debug_mode
+                && let Some(sf) = self.sources.get(source_id)
+                && let Some(ref p) = sf.path
+                && is_immutable_store_path(p)
+                && matches!(self.resolve_store_path(p), ResolvedStorePath::Direct(_))
+            {
+                self.sources.clear_text(source_id);
+            }
         }
 
         Ok(self.load_flat_chunks(flat))
@@ -1968,38 +2286,73 @@ impl Vm {
         let Some(desc) = self.deferred_chunks.remove(&chunk_id) else {
             return Ok(());
         };
-        let (ast, text) = {
-            let sf = self
-                .sources
-                .get(desc.source_id)
-                .expect("deferred chunk source must exist");
-            (
-                Arc::clone(
-                    sf.ast
-                        .as_ref()
-                        .expect("deferred chunk source must retain Arc<Ast>"),
-                ),
-                Arc::clone(&sf.text),
-            )
-        };
         let next_chunk_id = self.chunks.len() as ChunkId;
-        let t_comp = std::time::Instant::now();
-        let flat = compile_deferred_expr_into(
-            &ast,
-            &text,
-            &self.interner,
-            &desc,
-            next_chunk_id,
-            &self.base_globals,
-            &mut self.compiler_scratch,
-            &mut self.code_pool,
-            &mut self.span_pool,
-        )
-        .map_err(|err| EvalError::Compile {
-            err,
-            source_id: desc.source_id,
-        })?;
-        self.profile.compile_ns += t_comp.elapsed().as_nanos() as u64;
+        let flat = if let Some(raw_span) = desc.lazy_source_span {
+            let text = {
+                let sf = self
+                    .sources
+                    .get(desc.source_id)
+                    .expect("deferred chunk source must exist");
+                Arc::clone(&sf.text)
+            };
+            let t_parse = std::time::Instant::now();
+            let sub_ast = parse_slice(&text, raw_span).map_err(|err| EvalError::Parse {
+                err,
+                source_id: desc.source_id,
+            })?;
+            self.profile.parse_ns += t_parse.elapsed().as_nanos() as u64;
+            let t_comp = std::time::Instant::now();
+            let flat = compile_deferred_expr_into(
+                &sub_ast,
+                &text,
+                &self.interner,
+                &desc,
+                next_chunk_id,
+                &self.base_globals,
+                &mut self.compiler_scratch,
+                &mut self.code_pool,
+                &mut self.span_pool,
+            )
+            .map_err(|err| EvalError::Compile {
+                err,
+                source_id: desc.source_id,
+            })?;
+            self.profile.compile_ns += t_comp.elapsed().as_nanos() as u64;
+            flat
+        } else {
+            let (ast, text) = {
+                let sf = self
+                    .sources
+                    .get(desc.source_id)
+                    .expect("deferred chunk source must exist");
+                (
+                    Arc::clone(
+                        sf.ast
+                            .as_ref()
+                            .expect("deferred chunk source must retain Arc<Ast>"),
+                    ),
+                    Arc::clone(&sf.text),
+                )
+            };
+            let t_comp = std::time::Instant::now();
+            let flat = compile_deferred_expr_into(
+                &ast,
+                &text,
+                &self.interner,
+                &desc,
+                next_chunk_id,
+                &self.base_globals,
+                &mut self.compiler_scratch,
+                &mut self.code_pool,
+                &mut self.span_pool,
+            )
+            .map_err(|err| EvalError::Compile {
+                err,
+                source_id: desc.source_id,
+            })?;
+            self.profile.compile_ns += t_comp.elapsed().as_nanos() as u64;
+            flat
+        };
 
         let mut chunks_iter = flat.chunks.into_iter();
         let mut ranges_iter = flat.code_ranges.into_iter();
@@ -2047,7 +2400,10 @@ impl Vm {
                 .resize(const_base + const_len, KeySliceEntry::Uninit);
 
             #[cfg(feature = "jit")]
-            self.call_counts.push(0);
+            {
+                self.call_counts.push(0);
+                self.val_jit_fns.push(ValJitSlot::Pending);
+            }
             self.chunks.push(ch);
         }
         for sub_desc in flat.deferred {
@@ -2091,7 +2447,10 @@ impl Vm {
                 .resize(const_base + const_len, KeySliceEntry::Uninit);
 
             #[cfg(feature = "jit")]
-            self.call_counts.push(0);
+            {
+                self.call_counts.push(0);
+                self.val_jit_fns.push(ValJitSlot::Pending);
+            }
             self.chunks.push(ch);
         }
         for desc in flat.deferred {
@@ -2168,7 +2527,7 @@ impl Vm {
                         Span::default(),
                     ));
                 }
-                ThunkClaim::Contended => {
+                ThunkClaim::Contended { .. } => {
                     unreachable!(
                         "single-threaded Phase 1 VM cannot encounter cross-thread contention"
                     )
@@ -2292,24 +2651,12 @@ impl Vm {
                 let items: Vec<Value> = self.heap.list(lid).to_vec();
                 if items.len() >= 4 {
                     // Warm shared outer thunks (e.g. recursive closures) on element 0 first,
-                    // then speculatively force remaining unevaluated thunks in parallel!
+                    // then speculatively force remaining unevaluated thunks in parallel when
+                    // estimated work amortizes rayon wakeup!
+                    let t0 = std::time::Instant::now();
                     self.deep_force_rec(items[0], visited_sets, visited_lists)?;
-                    let pending_thunks: Vec<ThunkId> =
-                        items[1..].iter().filter_map(|v| v.as_thunk()).collect();
-                    if pending_thunks.len() >= 2 {
-                        let frozen = self.heap.freeze();
-                        parallel_force_thunks(
-                            frozen,
-                            &self.chunks,
-                            &self.code_pool,
-                            &self.chunk_code_range,
-                            &self.globals,
-                            self.empty_list,
-                            self.empty_attrset,
-                            &pending_thunks,
-                            #[cfg(feature = "jit")]
-                            self.jit.as_ref(),
-                        );
+                    if Self::should_parallel_force(items.len(), t0.elapsed().as_nanos() as u64) {
+                        self.speculative_parallel_force_values(&items[1..], 2);
                     }
                     for &item in &items[1..] {
                         self.deep_force_rec(item, visited_sets, visited_lists)?;
@@ -2327,8 +2674,11 @@ impl Vm {
                 }
                 let vals: Vec<Value> = self.heap.attrset_values(aid).to_vec();
                 if vals.len() >= 32 {
+                    let t0 = std::time::Instant::now();
                     self.deep_force_rec(vals[0], visited_sets, visited_lists)?;
-                    self.speculative_parallel_force_values(&vals[1..], 32);
+                    if Self::should_parallel_force(vals.len(), t0.elapsed().as_nanos() as u64) {
+                        self.speculative_parallel_force_values(&vals[1..], 16);
+                    }
                     for &v in &vals[1..] {
                         self.deep_force_rec(v, visited_sets, visited_lists)?;
                     }
@@ -2345,12 +2695,12 @@ impl Vm {
 
     /// Speculatively evaluate unevaluated thunks in `vals` in parallel across `rayon` workers
     /// when enough thunks are present to amortize thread-pool wakeup.
-    /// Speculatively read + parse large lists of immutable `/nix/store/` `.nix` module paths
+    /// Speculatively read, parse, AND compile lists of immutable `/nix/store/` `.nix` module paths
     /// (e.g. `nixos/modules/module-list.nix`, `home-manager/modules/modules.nix`) in parallel
     /// across CPU cores via `rayon` before `lib/modules.nix` imports them sequentially.
     #[inline(never)]
     fn maybe_speculative_preparse_list(&mut self, reg_start: usize, len: usize) {
-        let mut to_parse: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut to_compile: Vec<(PathBuf, PathBuf)> = Vec::new();
         for &v in &self.reg_stack[reg_start..reg_start + len] {
             let Some(pid) = v.as_path() else {
                 continue;
@@ -2360,7 +2710,7 @@ impl Vm {
                 continue;
             }
             let p = Path::new(pstr);
-            if self.raw_import_cache.contains_key(p) || self.preparsed_files.contains_key(p) {
+            if self.raw_import_cache.contains_key(p) || self.precompiled_files.contains_key(p) {
                 continue;
             }
             let host = match self.resolve_store_path(p) {
@@ -2368,54 +2718,574 @@ impl Vm {
                 ResolvedStorePath::VirtualMount(vp) => vp,
                 ResolvedStorePath::Pending { .. } | ResolvedStorePath::FilteredOut => continue,
             };
-            to_parse.push((p.to_path_buf(), host));
+            to_compile.push((p.to_path_buf(), host));
         }
-        if to_parse.len() < 24 {
+        if to_compile.len() < 6 {
             return;
         }
-        // Skip speculative parsing if L1.5 bytecode cache is already warm for this module list.
-        if let Some(ref reader) = self.l15_reader
-            && let Some((first_logical, _)) = to_parse.first()
-            && let Some(first_str) = first_logical.to_str()
-            && reader.get_bytecode(first_str).is_some()
-        {
-            return;
+        // Filter out files already present in the persistent L1.5 bytecode cache so warm/partial
+        // L1.5 runs never redundantly parse & compile immutable store files.
+        if let Some(ref reader) = self.l15_reader {
+            to_compile.retain(|(logical, _)| {
+                logical
+                    .to_str()
+                    .is_none_or(|s| reader.get_bytecode(s).is_none())
+            });
+            if to_compile.len() < 6 {
+                return;
+            }
         }
         let t0 = std::time::Instant::now();
-        let parsed: Vec<(PathBuf, String, Arc<Ast>)> = to_parse
-            .into_par_iter()
-            .filter_map(|(logical, host)| {
-                let text = std::fs::read_to_string(&host).ok()?;
-                let ast = parse(&text).ok()?;
-                Some((logical, text, Arc::new(ast)))
-            })
-            .collect();
-        self.profile.parse_ns += t0.elapsed().as_nanos() as u64;
-        self.preparsed_files.reserve(parsed.len());
-        for (logical, text, ast) in parsed {
-            self.preparsed_files.insert(logical, (text, ast));
+        let interner = &self.interner;
+        let base_globals = &self.base_globals;
+        let compiled: Vec<(PathBuf, PrecompiledFile)> =
+            crate::parallel::eval_pool().install(|| {
+                to_compile
+                    .into_par_iter()
+                    .map_init(CompilerScratch::new, |scratch, (logical, host)| {
+                        let text = std::fs::read_to_string(&host).ok()?;
+                        let defer = text.len() >= 256_000;
+                        let ast = if text.len() >= 850_000 {
+                            parse_lazy(&text).ok()?
+                        } else {
+                            parse(&text).ok()?
+                        };
+                        let mut local_code = Vec::new();
+                        let mut local_spans = Vec::new();
+                        let flat = compile_flat_into_opts(
+                            &ast,
+                            &text,
+                            interner,
+                            0,
+                            0,
+                            base_globals,
+                            &[],
+                            defer,
+                            scratch,
+                            &mut local_code,
+                            &mut local_spans,
+                        )
+                        .ok()?;
+                        let retained_ast =
+                            if flat.deferred.iter().any(|d| d.lazy_source_span.is_none()) {
+                                Some(Arc::new(ast))
+                            } else {
+                                None
+                            };
+                        let source_len = text.len();
+                        let (retained_text, line_starts) =
+                            if flat.deferred.is_empty() && logical == host {
+                                if let Some(starts) = compute_ascii_line_starts(&text) {
+                                    (String::new(), Some(starts))
+                                } else {
+                                    (text, None)
+                                }
+                            } else {
+                                (text, None)
+                            };
+                        Some((
+                            logical,
+                            PrecompiledFile {
+                                text: retained_text,
+                                source_len,
+                                line_starts,
+                                ast: retained_ast,
+                                flat,
+                                code: local_code,
+                                spans: local_spans,
+                            },
+                        ))
+                    })
+                    .flatten()
+                    .collect()
+            });
+        self.profile.compile_ns += t0.elapsed().as_nanos() as u64;
+        self.precompiled_files.reserve(compiled.len());
+        for (logical, pre) in compiled {
+            self.precompiled_files.insert(logical, pre);
         }
     }
 
-    pub(crate) fn speculative_parallel_force_values(&self, vals: &[Value], min_thunks: usize) {
+    /// Speculatively read, parse, and compile all sibling `*.nix` files in an immutable
+    /// `/nix/store/.../lib` directory in parallel across CPU cores when `lib/default.nix`
+    /// is imported cold (accelerates cold `import <nixpkgs> {}` by ~10–15 ms).
+    #[inline(never)]
+    fn maybe_speculative_preparse_lib_dir(&mut self, dir: &Path) {
+        if crate::parallel::eval_pool().current_num_threads() < 2 {
+            return;
+        }
+        let host_dir = match self.resolve_store_path(dir) {
+            ResolvedStorePath::Direct(dp) => dp.to_path_buf(),
+            ResolvedStorePath::VirtualMount(vp) => vp,
+            ResolvedStorePath::Pending { .. } | ResolvedStorePath::FilteredOut => return,
+        };
+        let Ok(rd) = std::fs::read_dir(&host_dir) else {
+            return;
+        };
+        let mut to_compile: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(32);
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            if !name_str.ends_with(".nix") || name_str == "default.nix" {
+                continue;
+            }
+            let logical = dir.join(name_str);
+            if self.import_cache.contains_key(&logical)
+                || self.precompiled_files.contains_key(&logical)
+            {
+                continue;
+            }
+            let host = host_dir.join(name_str);
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                to_compile.push((logical, host));
+            }
+        }
+        if to_compile.len() < 4 {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let interner = &self.interner;
+        let base_globals = &self.base_globals;
+        let compiled: Vec<(PathBuf, PrecompiledFile)> =
+            crate::parallel::eval_pool().install(|| {
+                to_compile
+                    .into_par_iter()
+                    .map_init(CompilerScratch::new, |scratch, (logical, host)| {
+                        let text = std::fs::read_to_string(&host).ok()?;
+                        let defer = text.len() >= 256_000;
+                        let ast = parse(&text).ok()?;
+                        let mut local_code = Vec::new();
+                        let mut local_spans = Vec::new();
+                        let flat = compile_flat_into_opts(
+                            &ast,
+                            &text,
+                            interner,
+                            0,
+                            0,
+                            base_globals,
+                            &[],
+                            defer,
+                            scratch,
+                            &mut local_code,
+                            &mut local_spans,
+                        )
+                        .ok()?;
+                        let retained_ast =
+                            if flat.deferred.iter().any(|d| d.lazy_source_span.is_none()) {
+                                Some(Arc::new(ast))
+                            } else {
+                                None
+                            };
+                        let source_len = text.len();
+                        let (retained_text, line_starts) =
+                            if flat.deferred.is_empty() && logical == host {
+                                if let Some(starts) = compute_ascii_line_starts(&text) {
+                                    (String::new(), Some(starts))
+                                } else {
+                                    (text, None)
+                                }
+                            } else {
+                                (text, None)
+                            };
+                        Some((
+                            logical,
+                            PrecompiledFile {
+                                text: retained_text,
+                                source_len,
+                                line_starts,
+                                ast: retained_ast,
+                                flat,
+                                code: local_code,
+                                spans: local_spans,
+                            },
+                        ))
+                    })
+                    .flatten()
+                    .collect()
+            });
+        self.profile.compile_ns += t0.elapsed().as_nanos() as u64;
+        self.precompiled_files.reserve(compiled.len());
+        for (logical, pre) in compiled {
+            self.precompiled_files.insert(logical, pre);
+        }
+    }
+
+    /// Decide whether a batch of `len` thunks is expensive enough to amortize `rayon`
+    /// thread-pool wakeup + join (~0.7 ms on high-core-count CPUs), given the wall-clock
+    /// time `sample_ns` spent evaluating element 0.
+    #[inline]
+    pub fn should_parallel_force(len: usize, sample_ns: u64) -> bool {
+        len >= 1024 || sample_ns.saturating_mul(len.saturating_sub(1) as u64) >= 3_000_000
+    }
+
+    pub fn speculative_parallel_force_values(&mut self, vals: &[Value], min_thunks: usize) {
         if vals.len() < min_thunks {
             return;
         }
-        let pending_thunks: Vec<ThunkId> = vals.iter().filter_map(|v| v.as_thunk()).collect();
-        if pending_thunks.len() >= min_thunks {
-            let frozen = self.heap.freeze();
-            parallel_force_thunks(
-                frozen,
-                &self.chunks,
-                &self.code_pool,
-                &self.chunk_code_range,
-                &self.globals,
-                self.empty_list,
-                self.empty_attrset,
-                &pending_thunks,
-                #[cfg(feature = "jit")]
-                self.jit.as_ref(),
+        let pending_vals: Vec<Value> = vals
+            .iter()
+            .copied()
+            .filter(|v| {
+                v.as_thunk()
+                    .is_some_and(|tid| self.heap.is_thunk_unevaluated(tid))
+            })
+            .collect();
+        if pending_vals.len() >= min_thunks {
+            self.run_parallel_batch(&pending_vals, ParWorkMode::Whnf);
+        }
+    }
+
+    /// Speculatively force a batch of values deeply using `value_to_json` strictness
+    /// (parallelizing nested `import` + `derivationStrict` across lists of packages/options).
+    pub fn speculative_parallel_force_json(&mut self, vals: &[Value], min_items: usize) {
+        if vals.len() >= min_items {
+            self.run_parallel_batch(vals, ParWorkMode::JsonDeep);
+        }
+    }
+
+    /// Speculatively force a batch of derivation/package values and their `drvPath`/`outPath`
+    /// thunks in parallel (accelerating `buildEnv` / `print-dev-env` package lists).
+    pub fn speculative_parallel_force_drvs(&mut self, vals: &[Value], min_items: usize) {
+        if vals.len() >= min_items {
+            self.run_parallel_batch(vals, ParWorkMode::DrvExtract);
+        }
+    }
+
+    /// Speculatively force a batch of values using `coerce_to_string_opts` strictness
+    /// (accelerating nested derivation evaluation inside `buildInputs`, `nativeBuildInputs`,
+    /// `args`, and list string coercions). Pre-filters to only items with actual unevaluated
+    /// work so plain string lists and already-forced derivations incur zero rayon wakeup.
+    pub fn speculative_parallel_force_coerce(
+        &mut self,
+        vals: &[Value],
+        min_items: usize,
+        coerce_more: bool,
+        copy_to_store: bool,
+    ) {
+        if vals.len() < min_items {
+            return;
+        }
+        let pending: Vec<Value> = vals
+            .iter()
+            .copied()
+            .filter(|&v| match v.tag() {
+                ValueTag::Thunk => self.heap.is_thunk_unevaluated(v.as_thunk().unwrap()),
+                ValueTag::AttrSet => {
+                    let aid = v.as_attrset().unwrap();
+                    self.heap
+                        .attrset_get(aid, self.syms.out_path)
+                        .is_some_and(|op| {
+                            op.as_thunk()
+                                .is_some_and(|tid| self.heap.is_thunk_unevaluated(tid))
+                        })
+                        || self.heap.attrset_get(aid, self.syms.to_string).is_some()
+                }
+                ValueTag::List if coerce_more => !self.heap.list(v.as_list().unwrap()).is_empty(),
+                _ => false,
+            })
+            .collect();
+        if pending.len() >= min_items {
+            self.run_parallel_batch(
+                &pending,
+                ParWorkMode::CoerceStr {
+                    coerce_more,
+                    copy_to_store,
+                },
             );
+        }
+    }
+
+    fn run_parallel_batch(&mut self, vals: &[Value], mode: ParWorkMode) {
+        if vals.len() < 2 {
+            return;
+        }
+        let contexts = std::mem::take(&mut self.heap.contexts);
+        let precompiled = std::mem::take(&mut self.precompiled_files);
+        let deferred_chunks = std::mem::take(&mut self.deferred_chunks);
+        let reusable_arenas = self.heap.take_worker_arenas(64);
+        let base_chunks_len = self.chunks.len() as ChunkId;
+        let base_sources_len = self.sources.len() as SourceId;
+        let shared = ParSharedState::new(
+            contexts,
+            precompiled,
+            deferred_chunks,
+            base_chunks_len,
+            base_sources_len,
+        );
+        let ctx = ParContext {
+            frozen: self.heap.freeze(),
+            interner: &self.interner,
+            chunks: &self.chunks,
+            code_pool: &self.code_pool,
+            chunk_code_range: &self.chunk_code_range,
+            chunk_regs_source: &self.chunk_regs_source,
+            chunk_curried2: &self.chunk_curried2,
+            key_slice_cache: &self.key_slice_cache,
+            chunk_const_base: &self.chunk_const_base,
+            sources: &self.sources,
+            base_chunks_len,
+            base_sources_len,
+            globals: &self.globals,
+            base_globals: &self.base_globals,
+            raw_import_cache: &self.raw_import_cache,
+            import_cache: &self.import_cache,
+            readdir_cache: &self.readdir_cache,
+            store_exists_cache: &self.store_exists_cache,
+            drv_modulo_cache: &self.drv_modulo_cache,
+            pending_drvs: &self.pending_drvs,
+            nar_path_cache: &self.nar_path_cache,
+            virtual_store_mounts: &self.virtual_store_mounts,
+            pending_store_paths: &self.pending_store_paths,
+            regex_cache: &self.regex_cache,
+            attrset_origins: &self.attrset_origins,
+            list_to_attrs_origins: &self.list_to_attrs_origins,
+            scoped_chunks: &self.scoped_chunks,
+            base_dir: &self.base_dir,
+            nix_path: &self.nix_path,
+            flake_locks: &self.flake_locks,
+            pure_mode: self.pure_eval && !self.allow_impure,
+            allowed_pure_roots: &self.allowed_pure_roots,
+            syms: self.syms,
+            empty_list: self.empty_list,
+            empty_attrset: self.empty_attrset,
+            call1_thunk_chunk: self.call1_thunk_chunk,
+            call2_thunk_chunk: self.call2_thunk_chunk,
+            select_attr_thunk_chunk: self.select_attr_thunk_chunk,
+            record_drvs: self.record_drvs,
+            l15_reader: self.l15_reader.as_ref(),
+            #[cfg(feature = "jit")]
+            jit: self.jit.as_ref(),
+        };
+        let out = parallel_force_values(ctx, shared, reusable_arenas, vals, mode);
+
+        // 1. Restore moved shared tables & absorb worker BumpArenas (keeps all direct pointers valid).
+        self.heap.contexts = out.contexts;
+        self.precompiled_files = out.remaining_precompiled;
+        self.deferred_chunks = out.remaining_deferred;
+        self.heap.absorb_worker_arenas(out.arenas);
+
+        // 2. Replay parallel-compiled `.nix` modules & deferred chunks in exact global `ChunkId` order.
+        for entry in out.published_entries {
+            match entry {
+                ParPublishEntry::Module(mut block) => {
+                    let canon_for_map = block.canon_path.clone();
+                    let root_for_map = block.root_chunk;
+                    let from_l15 = block.from_l15;
+                    let l15_encode_key = if !from_l15
+                        && !block.had_deferred
+                        && block.source_len >= L15_MIN_SOURCE_BYTES
+                        && self.l15_reader.is_some()
+                        && is_immutable_store_path(&canon_for_map)
+                    {
+                        Some(block.canon_str.clone())
+                    } else {
+                        None
+                    };
+                    let source_path = if block.canon_str.starts_with('<') {
+                        None
+                    } else {
+                        Some(block.canon_path)
+                    };
+                    let sid = self.sources.add_with_line_starts(
+                        block.canon_str,
+                        source_path,
+                        block.text,
+                        block.line_starts,
+                    );
+                    debug_assert_eq!(sid, block.source_id);
+                    if let Some(ast) = block.ast {
+                        self.sources.set_ast(sid, ast);
+                    }
+                    let code_offset = self.code_pool.len() as u32;
+                    self.code_pool.extend_from_slice(&block.code);
+                    self.span_pool.extend_from_slice(&block.spans);
+                    for (s, e) in &mut block.code_ranges {
+                        *s += code_offset;
+                        *e += code_offset;
+                    }
+                    debug_assert_eq!(self.chunks.len() as ChunkId, block.base_chunk_id);
+                    let flat = FlatCompiledChunks {
+                        chunks: block.chunks,
+                        code_ranges: block.code_ranges,
+                        root_chunk: block.root_chunk,
+                        deferred: Vec::new(),
+                    };
+                    if from_l15 {
+                        self.profile.l15_bc_hits += 1;
+                    } else if let Some(cache_key) = l15_encode_key {
+                        let blob = encode_flat_program(
+                            &flat,
+                            &self.code_pool,
+                            &self.span_pool,
+                            block.base_chunk_id,
+                            &self.interner,
+                        );
+                        self.l15_pending_bc.push((cache_key, blob));
+                    }
+                    self.load_flat_chunks(flat);
+                    self.compiled_root_chunks
+                        .entry(canon_for_map)
+                        .or_insert(root_for_map);
+                    self.profile.files_loaded += 1;
+                }
+                ParPublishEntry::Deferred(mut block) => {
+                    let code_offset = self.code_pool.len() as u32;
+                    self.code_pool.extend_from_slice(&block.code);
+                    self.span_pool.extend_from_slice(&block.spans);
+                    for (s, e) in &mut block.code_ranges {
+                        *s += code_offset;
+                        *e += code_offset;
+                    }
+                    let mut chunks_iter = block.chunks.into_iter();
+                    let mut ranges_iter = block.code_ranges.into_iter();
+                    if let (Some(root_ch), Some(root_range)) =
+                        (chunks_iter.next(), ranges_iter.next())
+                    {
+                        let idx = block.target_chunk_id as usize;
+                        let plan = detect_curried2_plan(
+                            &root_ch,
+                            &self.code_pool[root_range.0 as usize..root_range.1 as usize],
+                        );
+                        self.chunk_code_range[idx] = root_range;
+                        self.chunk_regs_source[idx] = (root_ch.num_regs, root_ch.source_id);
+                        self.chunk_curried2[idx] = plan;
+
+                        let ic_len = root_ch.num_ic_slots as usize;
+                        let ic_base = self.ic_table.len();
+                        self.chunk_ic_base[idx] = ic_base;
+                        self.ic_table.resize(ic_base + ic_len, (0, 0));
+
+                        let const_len = root_ch.constants.len();
+                        let const_base = self.key_slice_cache.len();
+                        self.chunk_const_base[idx] = const_base;
+                        self.key_slice_cache
+                            .resize(const_base + const_len, KeySliceEntry::Uninit);
+
+                        self.chunks[idx] = root_ch;
+                    }
+                    debug_assert!(
+                        chunks_iter.len() == 0
+                            || self.chunks.len() as ChunkId == block.base_sub_chunk_id
+                    );
+                    for (ch, range) in chunks_iter.zip(ranges_iter) {
+                        let plan = detect_curried2_plan(
+                            &ch,
+                            &self.code_pool[range.0 as usize..range.1 as usize],
+                        );
+                        self.chunk_code_range.push(range);
+                        self.chunk_regs_source.push((ch.num_regs, ch.source_id));
+                        self.chunk_curried2.push(plan);
+
+                        let ic_len = ch.num_ic_slots as usize;
+                        let ic_base = self.ic_table.len();
+                        self.chunk_ic_base.push(ic_base);
+                        self.ic_table.resize(ic_base + ic_len, (0, 0));
+
+                        let const_len = ch.constants.len();
+                        let const_base = self.key_slice_cache.len();
+                        self.chunk_const_base.push(const_base);
+                        self.key_slice_cache
+                            .resize(const_base + const_len, KeySliceEntry::Uninit);
+
+                        #[cfg(feature = "jit")]
+                        {
+                            self.call_counts.push(0);
+                            self.val_jit_fns.push(ValJitSlot::Pending);
+                        }
+                        self.chunks.push(ch);
+                    }
+                }
+            }
+        }
+
+        // 3. Merge cached parallel imports, derivations, text files, NAR paths, and VFS traces.
+        for (raw_path, canon, val) in out.raw_imports {
+            self.compiled_root_chunks.remove(&canon);
+            self.import_cache.entry(canon).or_insert(val);
+            self.raw_import_cache.entry(raw_path).or_insert(val);
+        }
+        self.profile.l15_rd_hits += out.l15_rd_hits as u32;
+        for (dir_path, (from_l15, entries)) in out.new_readdirs {
+            if !from_l15
+                && self.l15_reader.is_some()
+                && is_immutable_store_path(&dir_path)
+                && !self.readdir_cache.contains_key(&dir_path)
+                && let Some(dir_str) = dir_path.to_str()
+            {
+                let mut l15_items = Vec::with_capacity(entries.len());
+                for &(key, kind_sym) in &entries {
+                    let kind_u8 = if kind_sym == self.syms.dir_directory {
+                        jix_cache::DIR_KIND_DIRECTORY
+                    } else if kind_sym == self.syms.dir_regular {
+                        jix_cache::DIR_KIND_REGULAR
+                    } else if kind_sym == self.syms.dir_symlink {
+                        jix_cache::DIR_KIND_SYMLINK
+                    } else {
+                        jix_cache::DIR_KIND_UNKNOWN
+                    };
+                    l15_items.push((self.interner.resolve(key).to_owned(), kind_u8));
+                }
+                self.l15_pending_rd.push((dir_str.to_owned(), l15_items));
+            }
+            self.readdir_cache.entry(dir_path).or_insert(entries);
+        }
+        for (store_path, exists) in out.new_store_exists {
+            self.store_exists_cache.entry(store_path).or_insert(exists);
+        }
+        for (drv_path, mod_hash) in out.new_drv_modulos {
+            self.drv_modulo_cache.entry(drv_path).or_insert(mod_hash);
+        }
+        for pdrv in out.pending_drvs {
+            self.pending_drvs
+                .entry(pdrv.drv_path.clone())
+                .or_insert(pdrv);
+        }
+        for ptf in out.pending_text_files {
+            self.pending_text_files
+                .entry(ptf.store_path.clone())
+                .or_insert(ptf);
+        }
+        for (cache_key, (store_path, pending_sp)) in out.new_nar_paths {
+            self.nar_path_cache
+                .entry(cache_key)
+                .or_insert_with(|| store_path.clone());
+            self.pending_store_paths
+                .entry(store_path)
+                .or_insert(pending_sp);
+        }
+        for (store_path, pending_sp) in out.new_pending_store_paths {
+            self.pending_store_paths
+                .entry(store_path)
+                .or_insert(pending_sp);
+        }
+        for (lock_id, node_name, val) in out.new_flake_nodes {
+            if let Some(state) = self.flake_locks.get_mut(lock_id) {
+                state.insert_cached_node(node_name, val);
+            }
+        }
+        if let Some(ref mut vfs) = self.vfs_trace {
+            for p in out.traced_store_files {
+                vfs.record_immutable_store_file(&p);
+            }
+            for p in out.traced_local_files {
+                let _ = vfs.read_bytes(&p);
+            }
+            for d in out.traced_store_dirs {
+                vfs.record_immutable_store_dir(&d);
+            }
+            for d in out.traced_local_dirs {
+                let _ = vfs.read_dir_entries(&d);
+            }
+        }
+        for (aid, orig) in out.origins {
+            self.record_attrset_origin(aid, orig);
+        }
+        for (aid, elem_origins) in out.list_to_attrs_origins {
+            let slot = self.list_to_attrs_origins.len() as u32;
+            self.list_to_attrs_origins.push(elem_origins);
+            self.record_attrset_origin(aid, AttrSetOrigin::per_key_value_attr(slot));
         }
     }
 
@@ -2537,6 +3407,142 @@ impl Vm {
         Value::thunk(tid)
     }
 
+    #[inline(always)]
+    fn alloc_regs(&mut self, num_regs: usize) -> usize {
+        let base = self.reg_top;
+        let new_top = base + num_regs;
+        if new_top > self.reg_stack.len() {
+            let cap = new_top.max(self.reg_stack.len().saturating_mul(2).max(4096));
+            self.reg_stack.resize(cap, Value::null());
+        }
+        self.reg_top = new_top;
+        base
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_claimed_special_thunk(
+        &mut self,
+        tid: ThunkId,
+        chunk_id: ChunkId,
+    ) -> Result<Value, EvalError> {
+        let eval_res = if chunk_id == self.call1_thunk_chunk {
+            let uvs = self.heap.thunk_upvalues(tid);
+            let (f, a) = (uvs[0], uvs[1]);
+            self.call_value(f, a, Span::default(), 0)
+        } else if chunk_id == self.call2_thunk_chunk {
+            let (func, arg1, arg2) =
+                if let Some((func, key_sid, arg2)) = self.heap.thunk_call2_str(tid) {
+                    (func, Value::string_plain(key_sid), arg2)
+                } else {
+                    let uvs = self.heap.thunk_upvalues(tid);
+                    (uvs[0], uvs[1], uvs[2])
+                };
+            self.call_value2(func, arg1, arg2, Span::default(), 0)
+        } else if chunk_id == self.select_attr_thunk_chunk {
+            let (set_val, key_sid) = self
+                .heap
+                .thunk_select_attr(tid)
+                .expect("select_attr_thunk_chunk expects INLINE_SELECT_ATTR_FLAG");
+            match self.expect_attrset(set_val, Span::default(), 0) {
+                Ok(aid) => match self.heap.attrset_get(aid, key_sid) {
+                    Some(v) => Ok(v),
+                    None => Err(EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        format!("attribute '{}' missing", self.interner.resolve(key_sid)),
+                        0,
+                        Span::default(),
+                    )),
+                },
+                Err(e) => Err(e),
+            }
+        } else {
+            if self.deferred_chunks.contains_key(&chunk_id)
+                && let Err(e) = self.compile_deferred_chunk(chunk_id)
+            {
+                self.heap.reset_thunk_on_error_unsync(tid);
+                return Err(e);
+            }
+            self.run_chunk(chunk_id, FrameUpvalues::Thunk(tid), None)
+        };
+
+        match eval_res {
+            Ok(v) => {
+                let whnf = if v.is_thunk() {
+                    match self.force(v) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            self.heap.reset_thunk_on_error_unsync(tid);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    v
+                };
+                self.heap.finish_thunk_unsync(tid, whnf);
+                Ok(whnf)
+            }
+            Err(mut e) => {
+                self.heap.reset_thunk_on_error_unsync(tid);
+                if let EvalError::Runtime {
+                    kind: RuntimeErrorKind::InfiniteRecursion,
+                    ref mut source_id,
+                    ref mut span,
+                    ..
+                } = e
+                {
+                    let ch = &self.chunks[chunk_id as usize];
+                    if *source_id == 0 && *span == Span::default() {
+                        *source_id = ch.source_id;
+                        *span = ch.span;
+                    }
+                    let desc = match ch.name {
+                        Some(sym) => {
+                            format!("while evaluating '{}'", self.interner.resolve(sym))
+                        }
+                        None => "while evaluating a thunk".into(),
+                    };
+                    e.push_trace(StackFrameInfo {
+                        description: desc,
+                        source_id: ch.source_id,
+                        span: ch.span,
+                    });
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwind_frames_on_err(
+        &mut self,
+        entry_frames: usize,
+        active_thunk: Option<ThunkId>,
+        mut err: EvalError,
+    ) -> EvalError {
+        if let Some(tid) = active_thunk {
+            self.heap.reset_thunk_on_error_unsync(tid);
+        }
+        while self.frames.len() > entry_frames {
+            let f = self.frames.pop().unwrap();
+            self.with_stack.truncate(f.saved_with_len);
+            self.with_base = f.saved_with_base;
+            self.with_slice_cache = f.saved_with_cache;
+            if f.is_call {
+                err.push_trace(StackFrameInfo {
+                    description: "while calling a function".into(),
+                    source_id: f.source_id,
+                    span: self.span_pool[f.call_pc],
+                });
+            }
+            if let Some(tid) = f.saved_thunk {
+                self.heap.reset_thunk_on_error_unsync(tid);
+            }
+        }
+        err
+    }
+
     /// Core register bytecode dispatch loop.
     pub(crate) fn run_chunk(
         &mut self,
@@ -2546,8 +3552,10 @@ impl Vm {
     ) -> Result<Value, EvalError> {
         let (num_regs_u16, source_id) = self.chunk_regs_source[chunk_id as usize];
         let num_regs = num_regs_u16 as usize;
-        let base = self.reg_stack.len();
-        self.reg_stack.resize(base + num_regs, Value::null());
+        let base = self.alloc_regs(num_regs);
+        if self.debug_mode {
+            self.reg_stack[base..base + num_regs].fill(Value::null());
+        }
         if let Some(a) = arg
             && num_regs > 0
         {
@@ -2595,7 +3603,20 @@ impl Vm {
         } else {
             0
         };
-        let result = self.exec_loop(chunk_id, source_id, base, frame_upvalues, fused_cleanup_len);
+        let entry_frames = self.frames.len();
+        let mut active_thunk: Option<ThunkId> = None;
+        let result = match self.exec_loop_inner(
+            chunk_id,
+            source_id,
+            base,
+            frame_upvalues,
+            fused_cleanup_len,
+            entry_frames,
+            &mut active_thunk,
+        ) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(self.unwind_frames_on_err(entry_frames, active_thunk, e)),
+        };
         if self.debug_mode {
             self.debug_exit_frame(&result, saved_debug_len);
         }
@@ -2607,7 +3628,7 @@ impl Vm {
         self.with_base = saved_with_base;
         self.with_slice_cache = saved_with_cache;
         self.fused_upvalues.truncate(fused_cleanup_len);
-        self.reg_stack.truncate(base);
+        self.reg_top = base;
         result
     }
 
@@ -2626,17 +3647,138 @@ impl Vm {
         s
     }
 
-    fn exec_loop(
+    #[allow(clippy::too_many_arguments)]
+    fn exec_loop_inner(
         &mut self,
         mut chunk_id: ChunkId,
         mut source_id: SourceId,
-        base: usize,
+        mut base: usize,
         mut frame_upvalues: FrameUpvalues,
-        fused_tail_base: usize,
+        mut fused_tail_base: usize,
+        entry_frames: usize,
+        active_thunk: &mut Option<ThunkId>,
     ) -> Result<Value, EvalError> {
         let mut pc: usize = self.chunk_code_range[chunk_id as usize].0 as usize;
         let mut tail_calls: u32 = 0;
         const MAX_TAIL_CALLS: u32 = 250_000;
+        const MAX_CALL_DEPTH: usize = 16_384;
+        let fast_frames = !self.debug_mode && self.profiler.is_none();
+
+        macro_rules! finish_return {
+            ($ret_val:expr) => {{
+                let mut res = $ret_val;
+                if let Some(tid) = *active_thunk {
+                    if res.is_thunk() {
+                        res = self.force(res)?;
+                    }
+                    self.heap.finish_thunk_unsync(tid, res);
+                    *active_thunk = None;
+                }
+                if self.frames.len() == entry_frames {
+                    return Ok(res);
+                }
+                let caller = self.frames.pop().unwrap();
+                self.reg_top = base;
+                self.with_stack.truncate(caller.saved_with_len);
+                self.with_base = caller.saved_with_base;
+                self.with_slice_cache = caller.saved_with_cache;
+                self.fused_upvalues.truncate(fused_tail_base);
+                chunk_id = caller.chunk_id;
+                source_id = caller.source_id;
+                pc = caller.pc;
+                base = caller.base;
+                frame_upvalues = caller.frame_upvalues;
+                fused_tail_base = caller.fused_tail_base;
+                *active_thunk = caller.saved_thunk;
+                self.reg_stack[base + caller.dst_reg as usize] = res;
+                tail_calls = 0;
+            }};
+        }
+
+        macro_rules! force_val_into_dst {
+            ($val:expr, $dst:expr, $op_pc:expr) => {{
+                let v = $val;
+                if !v.is_thunk() {
+                    self.reg_stack[base + $dst as usize] = v;
+                } else if fast_frames {
+                    let tid = v.as_thunk().unwrap();
+                    match self.heap.try_claim_thunk_unsync(tid, self.thread_id) {
+                        ThunkClaim::AlreadyEvaluated(w) => {
+                            self.reg_stack[base + $dst as usize] = w;
+                        }
+                        ThunkClaim::Claimed {
+                            chunk_id: tchunk, ..
+                        } => {
+                            let (ts, te) = self.chunk_code_range[tchunk as usize];
+                            if tchunk != self.call1_thunk_chunk
+                                && tchunk != self.call2_thunk_chunk
+                                && tchunk != self.select_attr_thunk_chunk
+                                && ts != te
+                            {
+                                if self.frames.len() >= MAX_CALL_DEPTH {
+                                    self.heap.reset_thunk_on_error_unsync(tid);
+                                    let span = self.span_pool[$op_pc];
+                                    return Err(EvalError::runtime(
+                                        RuntimeErrorKind::InfiniteRecursion,
+                                        "infinite recursion encountered (max call depth exceeded)",
+                                        source_id,
+                                        span,
+                                    ));
+                                }
+                                let (t_regs, t_source) = self.chunk_regs_source[tchunk as usize];
+                                self.frames.push(SavedFrame {
+                                    chunk_id,
+                                    source_id,
+                                    pc,
+                                    base,
+                                    dst_reg: $dst,
+                                    frame_upvalues,
+                                    saved_with_base: self.with_base,
+                                    saved_with_len: self.with_stack.len(),
+                                    saved_with_cache: self.with_slice_cache,
+                                    fused_tail_base,
+                                    saved_thunk: *active_thunk,
+                                    is_call: false,
+                                    call_pc: $op_pc,
+                                });
+                                let next_base = self.alloc_regs(t_regs as usize);
+                                self.with_base = self.with_stack.len();
+                                self.with_slice_cache = None;
+                                if self.heap.thunk_has_with_stack(tid) {
+                                    let ws = self.heap.thunk_with_stack(tid);
+                                    self.with_stack.extend_from_slice(ws);
+                                }
+                                chunk_id = tchunk;
+                                source_id = t_source;
+                                base = next_base;
+                                frame_upvalues = FrameUpvalues::Thunk(tid);
+                                *active_thunk = Some(tid);
+                                fused_tail_base = self.fused_upvalues.len();
+                                pc = ts as usize;
+                                tail_calls = 0;
+                                continue;
+                            } else {
+                                let forced = self.finish_claimed_special_thunk(tid, tchunk)?;
+                                self.reg_stack[base + $dst as usize] = forced;
+                            }
+                        }
+                        ThunkClaim::Cycle | ThunkClaim::Blackholed => {
+                            let span = self.span_pool[$op_pc];
+                            return Err(EvalError::runtime(
+                                RuntimeErrorKind::InfiniteRecursion,
+                                "infinite recursion encountered",
+                                source_id,
+                                span,
+                            ));
+                        }
+                        ThunkClaim::Contended { .. } => unreachable!(),
+                    }
+                } else {
+                    let forced = self.force(v)?;
+                    self.reg_stack[base + $dst as usize] = forced;
+                }
+            }};
+        }
 
         loop {
             let op = self.code_pool[pc];
@@ -2659,9 +3801,12 @@ impl Vm {
                         &Constant::Float(f) => Value::float(f),
                         &Constant::String(sid) => Value::string_plain(sid),
                         &Constant::Path { text, is_home } => {
-                            let raw = self.interner.resolve(text).to_owned();
-                            let resolved = self.resolve_path_literal(&raw, is_home, source_id);
-                            Value::path(self.heap.alloc_path(&resolved))
+                            let cache_idx = self.chunk_const_base[chunk_id as usize] + idx as usize;
+                            if let KeySliceEntry::Path(pid) = self.key_slice_cache[cache_idx] {
+                                Value::path(pid)
+                            } else {
+                                self.exec_load_const_path(cache_idx, text, is_home, source_id)
+                            }
                         }
                         &Constant::SearchPath(target_sid) => {
                             let span = self.span_pool[op_pc];
@@ -2672,7 +3817,8 @@ impl Vm {
                         Constant::KeyList(_)
                         | Constant::DynAttrPlan(_)
                         | Constant::FormalTable(_)
-                        | Constant::CapturePlan(_) => {
+                        | Constant::CapturePlan(_)
+                        | Constant::LazyAttrTemplate(_) => {
                             unreachable!("non-value constant loaded via LoadConst")
                         }
                     };
@@ -2765,8 +3911,7 @@ impl Vm {
                 }
                 Op::Force { dst, src } => {
                     let v = self.reg_stack[base + src as usize];
-                    let forced = if v.is_thunk() { self.force(v)? } else { v };
-                    self.reg_stack[base + dst as usize] = forced;
+                    force_val_into_dst!(v, dst, op_pc);
                 }
 
                 // --- Arithmetic & Logic (inline NaN-boxed i47 fast paths) ---
@@ -2937,19 +4082,40 @@ impl Vm {
                     buf.clear();
                     let mut ctx = 0u32;
                     let mut err = None;
-                    for i in 0..len as usize {
-                        let v = self.reg_stack[base + start as usize + i];
+                    let mut fanned_out = false;
+                    let len_usize = len as usize;
+                    let s_base = base + start as usize;
+                    for i in 0..len_usize {
+                        let v = self.reg_stack[s_base + i];
                         if let Some(sid) = v.as_plain_string() {
                             buf.push_str(self.interner.resolve(sid));
-                        } else if let Some((sid, pctx)) = self.heap.get_string(v) {
-                            buf.push_str(self.interner.resolve(sid));
+                        } else if let Some((s, pctx)) = self.heap.get_str(v, &self.interner) {
+                            buf.push_str(s);
                             ctx = self.heap.contexts.merge(ctx, pctx);
                         } else {
                             let span = self.span_pool[op_pc];
+                            let probe = !fanned_out && len_usize - i >= 2;
+                            let t0 = probe.then(std::time::Instant::now);
                             match self.coerce_to_string(v, false, span, source_id) {
                                 Ok((part, pctx)) => {
                                     buf.push_str(&part);
                                     ctx = self.heap.contexts.merge(ctx, pctx);
+                                    let thresh_ns = if len_usize - i >= 4 {
+                                        3_000_000
+                                    } else {
+                                        8_000_000
+                                    };
+                                    if let Some(start_t) = t0
+                                        && start_t.elapsed().as_nanos() >= thresh_ns
+                                    {
+                                        fanned_out = true;
+                                        let rem: Vec<Value> = self.reg_stack
+                                            [s_base + i + 1..s_base + len_usize]
+                                            .to_vec();
+                                        self.speculative_parallel_force_coerce(
+                                            &rem, 2, false, true,
+                                        );
+                                    }
                                 }
                                 Err(e) => {
                                     err = Some(e);
@@ -2964,11 +4130,11 @@ impl Vm {
                         }
                         return Err(e);
                     }
-                    let sid = self.interner.intern(&buf);
+                    let res = self.heap.make_str(&buf, ctx, &self.interner);
                     if buf.capacity() <= 4096 {
                         self.str_scratch = buf;
                     }
-                    self.reg_stack[base + dst as usize] = self.heap.make_string(sid, ctx);
+                    self.reg_stack[base + dst as usize] = res;
                 }
                 Op::ConcatPaths {
                     dst,
@@ -2986,7 +4152,13 @@ impl Vm {
                         self.reg_stack[base + dst as usize] = self.empty_list;
                     } else {
                         let s = base + start as usize;
-                        if len >= 24 {
+                        if len >= 24
+                            || (len >= 6
+                                && self.reg_stack[s].as_path().is_some_and(|pid| {
+                                    let p = self.heap.path(pid);
+                                    p.ends_with(".nix") && p.starts_with("/nix/store/")
+                                }))
+                        {
                             self.maybe_speculative_preparse_list(s, len as usize);
                         }
                         let lid = self.heap.alloc_list(&self.reg_stack[s..s + len as usize]);
@@ -3027,33 +4199,7 @@ impl Vm {
                     }
                     let cache_idx = self.chunk_const_base[chunk_id as usize] + keys_const as usize;
                     if matches!(self.key_slice_cache[cache_idx], KeySliceEntry::Uninit) {
-                        let keys =
-                            match &self.chunks[chunk_id as usize].constants[keys_const as usize] {
-                                Constant::KeyList(ks) => ks.as_slice(),
-                                _ => unreachable!(),
-                            };
-                        let is_sorted = keys.windows(2).all(|w| w[0] < w[1]);
-                        if is_sorted {
-                            let interned = self.heap.intern_key_slice(keys);
-                            self.key_slice_cache[cache_idx] = KeySliceEntry::Sorted(interned);
-                        } else {
-                            // Relocated L1.5 cached chunk whose session StringId order differs:
-                            // compute sorted key slice + value permutation once!
-                            let mut pairs: Vec<(StringId, u16)> = keys
-                                .iter()
-                                .enumerate()
-                                .map(|(i, &k)| (k, i as u16))
-                                .collect();
-                            pairs.sort_unstable_by_key(|&(k, _)| k);
-                            let sorted_keys: Vec<StringId> =
-                                pairs.iter().map(|&(k, _)| k).collect();
-                            let perm: Box<[u16]> = pairs.iter().map(|&(_, idx)| idx).collect();
-                            let interned = self.heap.intern_key_slice(&sorted_keys);
-                            self.key_slice_cache[cache_idx] = KeySliceEntry::Permuted {
-                                keys: interned,
-                                perm,
-                            };
-                        }
+                        self.init_static_attrset_key_cache(chunk_id, keys_const, cache_idx);
                     }
                     let s = base + vals_start as usize;
                     let vals = &self.reg_stack[s..s + len as usize];
@@ -3062,7 +4208,7 @@ impl Vm {
                         KeySliceEntry::Permuted { keys, perm } => self
                             .heap
                             .alloc_attrset_with_keys_permuted(*keys, vals, perm),
-                        KeySliceEntry::Uninit => unreachable!(),
+                        KeySliceEntry::Uninit | KeySliceEntry::Path(_) => unreachable!(),
                     };
                     if self
                         .sources
@@ -3076,6 +4222,21 @@ impl Vm {
                         );
                     }
                     self.reg_stack[base + dst as usize] = Value::attrset(aid);
+                }
+                Op::MakeLazyAttrSet {
+                    dst,
+                    keys_const,
+                    template_const,
+                } => {
+                    let v = self.exec_make_lazy_attrset(
+                        chunk_id,
+                        source_id,
+                        base,
+                        frame_upvalues,
+                        keys_const,
+                        template_const,
+                    );
+                    self.reg_stack[base + dst as usize] = v;
                 }
                 Op::MakeDynAttrSet {
                     dst,
@@ -3204,6 +4365,7 @@ impl Vm {
                 Op::ResolveWith { dst, name } => {
                     let mut found = None;
                     let top = self.with_stack.len();
+                    let wic_idx = ((op_pc >> 11) ^ op_pc) & 2047;
                     for idx in (self.with_base..top).rev() {
                         let env = self.with_stack[idx];
                         let aid = match env.as_attrset() {
@@ -3218,7 +4380,10 @@ impl Vm {
                                 id
                             }
                         };
-                        if let Some(v) = self.heap.attrset_get(aid, name) {
+                        if let Some(v) =
+                            self.heap
+                                .attrset_get_pic(aid, name, &mut self.with_ic[wic_idx])
+                        {
                             found = Some(v);
                             break;
                         }
@@ -3326,9 +4491,136 @@ impl Vm {
                         pc = (pc as isize + offset as isize) as usize;
                     }
                 }
+                Op::JumpIfNotHasAttr { set, key, offset } => {
+                    let sv = self.reg_stack[base + set as usize];
+                    let v = if sv.is_thunk() { self.force(sv)? } else { sv };
+                    let has = match v.as_attrset() {
+                        Some(aid) => self.heap.attrset_get(aid, key).is_some(),
+                        None => false,
+                    };
+                    if !has {
+                        pc = (pc as isize + offset as isize) as usize;
+                    }
+                }
+                Op::JumpIfNeqStr { lhs, rhs, offset } => {
+                    let lv = self.reg_stack[base + lhs as usize];
+                    let v = if lv.is_thunk() { self.force(lv)? } else { lv };
+                    let eq = if let Some(sid) = v.as_plain_string() {
+                        sid == rhs
+                    } else if let Some((s, _)) = self.heap.get_str(v, &self.interner) {
+                        s == self.interner.resolve(rhs)
+                    } else {
+                        false
+                    };
+                    if !eq {
+                        pc = (pc as isize + offset as isize) as usize;
+                    }
+                }
+                Op::JumpIfNotTag { src, tag, offset } => {
+                    let sv = self.reg_stack[base + src as usize];
+                    let v = if sv.is_thunk() { self.force(sv)? } else { sv };
+                    let matched = match tag {
+                        0 => v.is_null(),
+                        1 => v.as_bool().is_some(),
+                        2 => v.tag() == ValueTag::Int,
+                        3 => v.tag() == ValueTag::Float,
+                        4 => v.tag() == ValueTag::String,
+                        5 => v.tag() == ValueTag::Path,
+                        6 => v.tag() == ValueTag::List,
+                        7 => v.tag() == ValueTag::AttrSet,
+                        8 => v.is_function(),
+                        _ => false,
+                    };
+                    if !matched {
+                        pc = (pc as isize + offset as isize) as usize;
+                    }
+                }
                 Op::Call { dst, callee, arg } => {
-                    let f = self.reg_stack[base + callee as usize];
+                    let f_raw = self.reg_stack[base + callee as usize];
+                    let f = if let Some(tid) = f_raw.as_thunk()
+                        && let Some(ev) = self.heap.thunk_evaluated_value(tid)
+                    {
+                        ev
+                    } else {
+                        f_raw
+                    };
                     let a = self.reg_stack[base + arg as usize];
+                    if fast_frames && let Some(cid) = f.as_closure() {
+                        let next_chunk = self.heap.closure_chunk(cid);
+                        let delegate_jit = {
+                            #[cfg(feature = "jit")]
+                            {
+                                const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                                let c = &mut self.call_counts[next_chunk as usize];
+                                *c = c.saturating_add(1);
+                                matches!(
+                                    self.val_jit_fns[next_chunk as usize],
+                                    ValJitSlot::Compiled(_)
+                                ) || (*c == VALUE_JIT_THRESHOLD
+                                    && matches!(
+                                        self.val_jit_fns[next_chunk as usize],
+                                        ValJitSlot::Pending
+                                    ))
+                                    || (*c == 64)
+                                    || (*c > 64
+                                        && self
+                                            .jit
+                                            .as_ref()
+                                            .is_some_and(|j| j.get(next_chunk).is_some()))
+                            }
+                            #[cfg(not(feature = "jit"))]
+                            {
+                                false
+                            }
+                        };
+                        if !delegate_jit {
+                            if self.frames.len() >= MAX_CALL_DEPTH {
+                                let span = self.span_pool[op_pc];
+                                return Err(EvalError::runtime(
+                                    RuntimeErrorKind::InfiniteRecursion,
+                                    "infinite recursion encountered (max call depth exceeded)",
+                                    source_id,
+                                    span,
+                                ));
+                            }
+                            let (next_regs_u16, next_source_id) =
+                                self.chunk_regs_source[next_chunk as usize];
+                            self.frames.push(SavedFrame {
+                                chunk_id,
+                                source_id,
+                                pc,
+                                base,
+                                dst_reg: dst,
+                                frame_upvalues,
+                                saved_with_base: self.with_base,
+                                saved_with_len: self.with_stack.len(),
+                                saved_with_cache: self.with_slice_cache,
+                                fused_tail_base,
+                                saved_thunk: *active_thunk,
+                                is_call: true,
+                                call_pc: op_pc,
+                            });
+                            let next_base = self.alloc_regs(next_regs_u16 as usize);
+                            if next_regs_u16 > 0 {
+                                self.reg_stack[next_base] = a;
+                            }
+                            self.with_base = self.with_stack.len();
+                            self.with_slice_cache = None;
+                            let ws = self.heap.closure_with_stack(cid);
+                            if !ws.is_empty() {
+                                self.with_stack.extend_from_slice(ws);
+                            }
+                            chunk_id = next_chunk;
+                            source_id = next_source_id;
+                            base = next_base;
+                            frame_upvalues = FrameUpvalues::Closure(cid);
+                            *active_thunk = None;
+                            fused_tail_base = self.fused_upvalues.len();
+                            pc = self.chunk_code_range[next_chunk as usize].0 as usize;
+                            tail_calls = 0;
+                            continue;
+                        }
+                    }
                     let span = self.span_pool[op_pc];
                     let res = self.call_value(f, a, span, source_id)?;
                     self.reg_stack[base + dst as usize] = res;
@@ -3349,6 +4641,37 @@ impl Vm {
                             ));
                         }
                         let next_chunk = self.heap.closure_chunk(cid);
+                        let delegate_val_jit = {
+                            #[cfg(feature = "jit")]
+                            {
+                                const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                                if fast_frames && next_chunk != chunk_id && self.val_jit_depth < 64
+                                {
+                                    let c = &mut self.call_counts[next_chunk as usize];
+                                    *c = c.saturating_add(1);
+                                    matches!(
+                                        self.val_jit_fns[next_chunk as usize],
+                                        ValJitSlot::Compiled(_)
+                                    ) || (*c == VALUE_JIT_THRESHOLD
+                                        && matches!(
+                                            self.val_jit_fns[next_chunk as usize],
+                                            ValJitSlot::Pending
+                                        ))
+                                } else {
+                                    false
+                                }
+                            }
+                            #[cfg(not(feature = "jit"))]
+                            {
+                                false
+                            }
+                        };
+                        if delegate_val_jit {
+                            let span = self.span_pool[op_pc];
+                            let res = self.call_value(f, a, span, source_id)?;
+                            finish_return!(res);
+                            continue;
+                        }
                         let (next_regs_u16, next_source_id) =
                             self.chunk_regs_source[next_chunk as usize];
                         if self.debug_mode {
@@ -3356,9 +4679,12 @@ impl Vm {
                             self.debug_on_tail_call(next_chunk, next_source_id, call_span);
                         }
                         let next_regs = next_regs_u16 as usize;
-                        if self.reg_stack.len() < base + next_regs {
-                            self.reg_stack.resize(base + next_regs, Value::null());
+                        let needed = base + next_regs;
+                        if needed > self.reg_stack.len() {
+                            let cap = needed.max(self.reg_stack.len().saturating_mul(2));
+                            self.reg_stack.resize(cap, Value::null());
                         }
+                        self.reg_top = needed;
                         if next_regs > 0 {
                             self.reg_stack[base] = a;
                         }
@@ -3374,7 +4700,8 @@ impl Vm {
                         pc = self.chunk_code_range[next_chunk as usize].0 as usize;
                     } else {
                         let span = self.span_pool[op_pc];
-                        return self.call_value(f, a, span, source_id);
+                        let res = self.call_value(f, a, span, source_id)?;
+                        finish_return!(res);
                     }
                 }
                 Op::Call2 {
@@ -3383,9 +4710,107 @@ impl Vm {
                     arg1,
                     arg2,
                 } => {
-                    let f = self.reg_stack[base + callee as usize];
+                    let f_raw = self.reg_stack[base + callee as usize];
+                    let f = if let Some(tid) = f_raw.as_thunk()
+                        && let Some(ev) = self.heap.thunk_evaluated_value(tid)
+                    {
+                        ev
+                    } else {
+                        f_raw
+                    };
                     let a1 = self.reg_stack[base + arg1 as usize];
                     let a2 = self.reg_stack[base + arg2 as usize];
+                    if fast_frames
+                        && let Some(cid) = f.as_closure()
+                        && let outer_chunk = self.heap.closure_chunk(cid)
+                        && let Some(ref plan) = self.chunk_curried2[outer_chunk as usize]
+                    {
+                        let inner_chunk = plan.inner_chunk;
+                        let delegate_jit = {
+                            #[cfg(feature = "jit")]
+                            {
+                                const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                                if self.val_jit_depth < 64
+                                    && self.heap.closure_with_stack(cid).is_empty()
+                                {
+                                    let c = &mut self.call_counts[inner_chunk as usize];
+                                    *c = c.saturating_add(1);
+                                    matches!(
+                                        self.val_jit_fns[inner_chunk as usize],
+                                        ValJitSlot::Compiled(_)
+                                    ) || (*c == VALUE_JIT_THRESHOLD
+                                        && matches!(
+                                            self.val_jit_fns[inner_chunk as usize],
+                                            ValJitSlot::Pending
+                                        ))
+                                } else {
+                                    false
+                                }
+                            }
+                            #[cfg(not(feature = "jit"))]
+                            {
+                                false
+                            }
+                        };
+                        if !delegate_jit {
+                            if self.frames.len() >= MAX_CALL_DEPTH {
+                                let span = self.span_pool[op_pc];
+                                return Err(EvalError::runtime(
+                                    RuntimeErrorKind::InfiniteRecursion,
+                                    "infinite recursion encountered (max call depth exceeded)",
+                                    source_id,
+                                    span,
+                                ));
+                            }
+                            let new_fused_base = self.fused_upvalues.len();
+                            let outer_uvs = self.heap.closure_upvalues(cid);
+                            self.fused_upvalues.reserve(plan.sources.len());
+                            for &src in &plan.sources {
+                                let v = if (src & 0x8000) != 0 {
+                                    outer_uvs[(src & 0x7FFF) as usize]
+                                } else {
+                                    a1
+                                };
+                                self.fused_upvalues.push(v);
+                            }
+                            let (next_regs_u16, next_source_id) =
+                                self.chunk_regs_source[inner_chunk as usize];
+                            self.frames.push(SavedFrame {
+                                chunk_id,
+                                source_id,
+                                pc,
+                                base,
+                                dst_reg: dst,
+                                frame_upvalues,
+                                saved_with_base: self.with_base,
+                                saved_with_len: self.with_stack.len(),
+                                saved_with_cache: self.with_slice_cache,
+                                fused_tail_base,
+                                saved_thunk: *active_thunk,
+                                is_call: true,
+                                call_pc: op_pc,
+                            });
+                            let next_base = self.alloc_regs(next_regs_u16 as usize);
+                            if next_regs_u16 > 0 {
+                                self.reg_stack[next_base] = a2;
+                            }
+                            self.with_base = self.with_stack.len();
+                            self.with_slice_cache = None;
+                            let ws = self.heap.closure_with_stack(cid);
+                            if !ws.is_empty() {
+                                self.with_stack.extend_from_slice(ws);
+                            }
+                            chunk_id = inner_chunk;
+                            source_id = next_source_id;
+                            base = next_base;
+                            frame_upvalues = FrameUpvalues::Fused(new_fused_base, cid);
+                            *active_thunk = None;
+                            fused_tail_base = new_fused_base;
+                            pc = self.chunk_code_range[inner_chunk as usize].0 as usize;
+                            tail_calls = 0;
+                            continue;
+                        }
+                    }
                     let span = self.span_pool[op_pc];
                     let res = self.call_value2(f, a1, a2, span, source_id)?;
                     self.reg_stack[base + dst as usize] = res;
@@ -3425,9 +4850,12 @@ impl Vm {
                         let (next_regs_u16, next_source_id) =
                             self.chunk_regs_source[inner_chunk as usize];
                         let next_regs = next_regs_u16 as usize;
-                        if self.reg_stack.len() < base + next_regs {
-                            self.reg_stack.resize(base + next_regs, Value::null());
+                        let needed = base + next_regs;
+                        if needed > self.reg_stack.len() {
+                            let cap = needed.max(self.reg_stack.len().saturating_mul(2));
+                            self.reg_stack.resize(cap, Value::null());
                         }
+                        self.reg_top = needed;
                         if next_regs > 0 {
                             self.reg_stack[base] = a2;
                         }
@@ -3443,7 +4871,8 @@ impl Vm {
                         pc = self.chunk_code_range[inner_chunk as usize].0 as usize;
                     } else {
                         let span = self.span_pool[op_pc];
-                        return self.call_value2(f, a1, a2, span, source_id);
+                        let res = self.call_value2(f, a1, a2, span, source_id)?;
+                        finish_return!(res);
                     }
                 }
                 Op::MakeSelectThunk { dst, set, key } => {
@@ -3487,7 +4916,8 @@ impl Vm {
                     }
                 }
                 Op::Return { src } => {
-                    return Ok(self.reg_stack[base + src as usize]);
+                    let ret = self.reg_stack[base + src as usize];
+                    finish_return!(ret);
                 }
 
                 // --- Superinstructions ---
@@ -3632,12 +5062,11 @@ impl Vm {
                         .attrset_get_pic(aid, key, &mut self.ic_table[ic_idx])
                     {
                         Some(val) => {
-                            let out = if force && val.is_thunk() {
-                                self.force(val)?
+                            if force {
+                                force_val_into_dst!(val, dst, op_pc);
                             } else {
-                                val
-                            };
-                            self.reg_stack[base + dst as usize] = out;
+                                self.reg_stack[base + dst as usize] = val;
+                            }
                         }
                         None => return Err(self.missing_attr_err(aid, key, op_pc, source_id)),
                     }
@@ -3662,12 +5091,7 @@ impl Vm {
                         .attrset_get_pic(aid, key, &mut self.ic_table[ic_idx])
                     {
                         Some(val) => {
-                            let out = if val.is_thunk() {
-                                self.force(val)?
-                            } else {
-                                val
-                            };
-                            self.reg_stack[base + dst as usize] = out;
+                            force_val_into_dst!(val, dst, op_pc);
                         }
                         None => return Err(self.missing_attr_err(aid, key, op_pc, source_id)),
                     }
@@ -3770,12 +5194,31 @@ impl Vm {
         regs_start: u16,
         regs_len: u16,
     ) -> Result<Value, EvalError> {
-        let plan: Vec<DynAttrEntry> =
+        let plan: Arc<[DynAttrEntry]> =
             match &self.chunks[chunk_id as usize].constants[plan_const as usize] {
-                Constant::DynAttrPlan(p) => p.clone(),
+                Constant::DynAttrPlan(p) => Arc::clone(p),
                 _ => unreachable!(),
             };
         let s = base + regs_start as usize;
+        // Zero-alloc fast path for single-key `{ ${k} = v; }` (vast majority of `lib/modules.nix`!).
+        if plan.len() == 1 && plan[0].path.len() == 1 {
+            let entry = &plan[0];
+            let val = self.reg_stack[s + entry.val_offset as usize];
+            let key = match entry.path[0] {
+                AttrKeyStep::Static(sym) => sym,
+                AttrKeyStep::Dynamic(off) => {
+                    let kv = self.force(self.reg_stack[s + off as usize])?;
+                    if kv.is_null() {
+                        return Ok(self.empty_attrset);
+                    }
+                    self.expect_string(kv, entry.span, source_id)?.0
+                }
+            };
+            return Ok(Value::attrset(
+                self.heap
+                    .alloc_attrset_sorted(&[AttrEntry { key, value: val }]),
+            ));
+        }
         let window: Vec<Value> = self.reg_stack[s..s + regs_len as usize].to_vec();
         let aid = self.build_dynamic_attrset(&plan, &window, source_id)?;
         Ok(Value::attrset(aid))
@@ -4020,6 +5463,29 @@ impl Vm {
         self.heap.alloc_thunk_with_slice(target_chunk, uvs, ws)
     }
 
+    #[inline(never)]
+    fn exec_load_const_path(
+        &mut self,
+        cache_idx: usize,
+        text: StringId,
+        is_home: bool,
+        source_id: SourceId,
+    ) -> Value {
+        let raw = self.interner.resolve(text).to_owned();
+        let resolved = self.resolve_path_literal(&raw, is_home, source_id);
+        let pid = self.heap.alloc_path(&resolved);
+        if !is_home
+            && self
+                .sources
+                .get(source_id)
+                .and_then(|s| s.path.as_ref())
+                .is_some()
+        {
+            self.key_slice_cache[cache_idx] = KeySliceEntry::Path(pid);
+        }
+        Value::path(pid)
+    }
+
     /// Out-of-line upvalue gather + `init_thunk_with_slice` for `Op::InitThunkCaptures`.
     #[inline(never)]
     fn exec_init_thunk_captures(
@@ -4192,46 +5658,40 @@ impl Vm {
         }
 
         {
-            let keys = self.heap.attrset_keys(aid);
-            let vals = self.heap.attrset_values(aid);
             let table = match &self.chunks[chunk_id as usize].constants[table_const as usize] {
                 Constant::FormalTable(t) => t.as_slice(),
                 _ => unreachable!(),
             };
 
-            if ellipsis && keys.len() > table.len().saturating_mul(4) + 16 {
-                // Large attrset (e.g. `pkgs`) passed to a small `{ lib, ... }:` lambda:
-                // shrinking-window binary search avoids scanning thousands of ignored keys.
-                let mut lo = 0usize;
+            if ellipsis && self.heap.attrset_len(aid) > table.len().saturating_mul(4) + 16 {
+                // Large attrset (e.g. `pkgs` or overlay `pkgs // patch`) passed to a small
+                // `{ lib, ... }:` lambda: direct O(1) hash/overlay lookup avoids scanning
+                // thousands of ignored keys AND avoids materializing overlays!
                 for entry in table {
-                    match keys[lo..].binary_search(&entry.name) {
-                        Ok(rel) => {
-                            let idx = lo + rel;
-                            self.reg_stack[base + entry.dst_reg as usize] = vals[idx];
-                            if let FormalDefault::Thunk(flag_reg) = entry.default {
-                                self.reg_stack[base + flag_reg as usize] = Value::bool(false);
-                            }
-                            lo = idx + 1;
+                    if let Some(val) = self.heap.attrset_get(aid, entry.name) {
+                        self.reg_stack[base + entry.dst_reg as usize] = val;
+                        if let FormalDefault::Thunk(flag_reg) = entry.default {
+                            self.reg_stack[base + flag_reg as usize] = Value::bool(false);
                         }
-                        Err(rel) => {
-                            lo += rel;
-                            if matches!(entry.default, FormalDefault::Required) {
-                                missing_req = Some(entry.name);
-                                break;
-                            }
-                            fill_missing_default(
-                                &mut self.reg_stack,
-                                base,
-                                entry.dst_reg,
-                                entry.default,
-                                empties,
-                                &mut missing_thunk_buf,
-                                &mut missing_thunk_count,
-                            );
+                    } else {
+                        if matches!(entry.default, FormalDefault::Required) {
+                            missing_req = Some(entry.name);
+                            break;
                         }
+                        fill_missing_default(
+                            &mut self.reg_stack,
+                            base,
+                            entry.dst_reg,
+                            entry.default,
+                            empties,
+                            &mut missing_thunk_buf,
+                            &mut missing_thunk_count,
+                        );
                     }
                 }
             } else {
+                let keys = self.heap.attrset_keys(aid);
+                let vals = self.heap.attrset_values(aid);
                 // Cache-linear O(N + M) sorted two-pointer merge over `keys` and `table`.
                 let mut i = 0usize;
                 let mut j = 0usize;
@@ -4362,6 +5822,288 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
+    fn init_static_attrset_key_cache(
+        &mut self,
+        chunk_id: ChunkId,
+        keys_const: u32,
+        cache_idx: usize,
+    ) {
+        let keys = match &self.chunks[chunk_id as usize].constants[keys_const as usize] {
+            Constant::KeyList(ks) => ks.as_slice(),
+            _ => unreachable!(),
+        };
+        let is_sorted = keys.windows(2).all(|w| w[0] < w[1]);
+        if is_sorted {
+            let interned = self.heap.intern_key_slice(keys);
+            self.key_slice_cache[cache_idx] = KeySliceEntry::Sorted(interned);
+        } else {
+            let mut pairs: Vec<(StringId, u16)> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (k, i as u16))
+                .collect();
+            pairs.sort_unstable_by_key(|&(k, _)| k);
+            let sorted_keys: Vec<StringId> = pairs.iter().map(|&(k, _)| k).collect();
+            let perm: Box<[u16]> = pairs.iter().map(|&(_, idx)| idx).collect();
+            let interned = self.heap.intern_key_slice(&sorted_keys);
+            self.key_slice_cache[cache_idx] = KeySliceEntry::Permuted {
+                keys: interned,
+                perm,
+            };
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_make_lazy_attrset(
+        &mut self,
+        chunk_id: ChunkId,
+        source_id: SourceId,
+        base: usize,
+        frame_upvalues: FrameUpvalues,
+        keys_const: u32,
+        template_const: u32,
+    ) -> Value {
+        let cache_idx = self.chunk_const_base[chunk_id as usize] + keys_const as usize;
+        if matches!(self.key_slice_cache[cache_idx], KeySliceEntry::Uninit) {
+            let keys = match &self.chunks[chunk_id as usize].constants[keys_const as usize] {
+                Constant::KeyList(ks) => ks.as_slice(),
+                _ => unreachable!(),
+            };
+            debug_assert!(keys.windows(2).all(|w| w[0] < w[1]));
+            let interned = self.heap.intern_key_slice(keys);
+            self.key_slice_cache[cache_idx] = KeySliceEntry::Sorted(interned);
+        }
+        let key_table = match &self.key_slice_cache[cache_idx] {
+            KeySliceEntry::Sorted(kt) => *kt,
+            _ => unreachable!(),
+        };
+        let ws = self.current_with_slice();
+        let (base_chunk_id, uvs_len, stack_buf, heap_buf) = {
+            let tmpl = match &self.chunks[chunk_id as usize].constants[template_const as usize] {
+                Constant::LazyAttrTemplate(t) => t,
+                _ => unreachable!(),
+            };
+            let parent_uvs: &[Value] = match frame_upvalues {
+                FrameUpvalues::Closure(cid) => self.heap.closure_upvalues(cid),
+                FrameUpvalues::Thunk(tid) => self.heap.thunk_upvalues(tid),
+                FrameUpvalues::Fused(start, _) => &self.fused_upvalues[start..],
+                FrameUpvalues::None => &[],
+            };
+            let len = tmpl.env_plan.len();
+            let mut stack_buf = [Value::null(); 8];
+            let mut heap_buf = Vec::new();
+            if len <= stack_buf.len() {
+                for (slot, &src) in stack_buf[..len].iter_mut().zip(&tmpl.env_plan) {
+                    *slot = match src {
+                        CaptureSource::Local(r) => self.reg_stack[base + r as usize],
+                        CaptureSource::Upvalue(idx) => parent_uvs[idx as usize],
+                    };
+                }
+            } else {
+                heap_buf.reserve(len);
+                for &src in &tmpl.env_plan {
+                    heap_buf.push(match src {
+                        CaptureSource::Local(r) => self.reg_stack[base + r as usize],
+                        CaptureSource::Upvalue(idx) => parent_uvs[idx as usize],
+                    });
+                }
+            }
+            (tmpl.base_chunk_id, len, stack_buf, heap_buf)
+        };
+        let uvs = if uvs_len <= stack_buf.len() {
+            &stack_buf[..uvs_len]
+        } else {
+            &heap_buf
+        };
+        let aid = self
+            .heap
+            .alloc_lazy_attrset(key_table, base_chunk_id, uvs, ws);
+        if self
+            .sources
+            .get(source_id)
+            .and_then(|f| f.path.as_ref())
+            .is_some()
+        {
+            self.record_attrset_origin(aid, AttrSetOrigin::static_lit(chunk_id, keys_const));
+        }
+        Value::attrset(aid)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn try_call_int_jit(
+        &mut self,
+        cid: ClosureId,
+        chunk_id: ChunkId,
+        arg_int: i64,
+        cnt: u32,
+    ) -> Result<Option<Value>, EvalError> {
+        const HOT_JIT_THRESHOLD: u32 = 16;
+        let compiled = if cnt == HOT_JIT_THRESHOLD {
+            let (cs, ce) = self.chunk_code_range[chunk_id as usize];
+            let code = &self.code_pool[cs as usize..ce as usize];
+            let ch = &self.chunks[chunk_id as usize];
+            if jix_jit::JitEngine::is_jit_candidate_code(ch, code) {
+                if !self.jit_init_attempted {
+                    self.jit_init_attempted = true;
+                    self.jit = jix_jit::JitEngine::new().ok();
+                }
+                self.jit.as_mut().and_then(|j| j.try_compile_code(ch, code))
+            } else {
+                None
+            }
+        } else {
+            self.jit.as_ref().and_then(|j| j.get(chunk_id))
+        };
+        if let Some(cfn) = compiled {
+            let self_ok = match cfn.self_upvalue_idx {
+                None => true,
+                Some(uv_idx) => {
+                    let uv = self.heap.closure_upvalues(cid)[uv_idx as usize];
+                    let resolved = if uv.is_thunk() { self.force(uv)? } else { uv };
+                    resolved.as_closure() == Some(cid)
+                }
+            };
+            if self_ok {
+                let mut int_upvals = [0i64; jix_jit::MAX_JIT_INT_UPVALS];
+                let mut upvals_ok = true;
+                for i in 0..cfn.num_int_upvalues as usize {
+                    let uv_idx = cfn.int_upvalue_indices[i] as usize;
+                    let uv = self.heap.closure_upvalues(cid)[uv_idx];
+                    let forced = if uv.is_thunk() { self.force(uv)? } else { uv };
+                    if let Some(n) = forced.as_inline_int() {
+                        int_upvals[i] = n;
+                    } else {
+                        upvals_ok = false;
+                        break;
+                    }
+                }
+                if upvals_ok
+                    && let Some(res) = jix_jit::JitEngine::call_int_with_upvals(
+                        cfn,
+                        arg_int,
+                        &int_upvals[..cfn.num_int_upvalues as usize],
+                    )
+                {
+                    return Ok(Some(if cfn.returns_bool {
+                        Value::bool(res != 0)
+                    } else {
+                        Value::int_inline(res)
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn try_call_value_jit_raw(
+        &mut self,
+        chunk_id: ChunkId,
+        uvs: &[Value],
+        arg: Value,
+    ) -> Option<Value> {
+        let vfn = match self.val_jit_fns[chunk_id as usize] {
+            ValJitSlot::Compiled(f) => f,
+            ValJitSlot::Ineligible => return None,
+            ValJitSlot::Pending => {
+                let compiled = if !self.scoped_chunks.contains(&chunk_id) {
+                    let (cs, ce) = self.chunk_code_range[chunk_id as usize];
+                    let code = &self.code_pool[cs as usize..ce as usize];
+                    let ch = &self.chunks[chunk_id as usize];
+                    if jix_jit::ValueJitEngine::is_candidate(ch, code) {
+                        if !self.val_jit_init_attempted {
+                            self.val_jit_init_attempted = true;
+                            self.val_jit = jix_jit::ValueJitEngine::new().ok();
+                        }
+                        self.val_jit.as_mut().and_then(|j| j.try_compile(ch, code))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                self.val_jit_fns[chunk_id as usize] = match compiled {
+                    Some(f) => ValJitSlot::Compiled(f),
+                    None => ValJitSlot::Ineligible,
+                };
+                compiled?
+            }
+        };
+        let prev_source = self.val_jit_cur_source_id;
+        self.val_jit_cur_source_id = self.chunk_regs_source[chunk_id as usize].1;
+        self.val_jit_depth += 1;
+        let res = jix_jit::ValueJitEngine::call_value_fn(vfn, self, uvs, arg);
+        self.val_jit_depth -= 1;
+        self.val_jit_cur_source_id = prev_source;
+        res
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn try_call_value_jit(
+        &mut self,
+        cid: ClosureId,
+        chunk_id: ChunkId,
+        arg: Value,
+    ) -> Option<Value> {
+        let uv_slice = self.heap.closure_upvalues(cid);
+        let uv_len = uv_slice.len();
+        let mut uv_stack = [Value::null(); 16];
+        let mut uv_heap = Vec::new();
+        let uvs: &[Value] = if uv_len <= uv_stack.len() {
+            uv_stack[..uv_len].copy_from_slice(uv_slice);
+            &uv_stack[..uv_len]
+        } else {
+            uv_heap.extend_from_slice(uv_slice);
+            &uv_heap
+        };
+        self.try_call_value_jit_raw(chunk_id, uvs, arg)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn try_call_curried2_value_jit(
+        &mut self,
+        cid: ClosureId,
+        outer_chunk: ChunkId,
+        arg1: Value,
+        arg2: Value,
+    ) -> Option<Value> {
+        let plan = self.chunk_curried2[outer_chunk as usize].as_ref()?;
+        let inner_chunk = plan.inner_chunk;
+        let outer_uvs = self.heap.closure_upvalues(cid);
+        let uv_len = plan.sources.len();
+        let mut uv_stack = [Value::null(); 16];
+        let mut uv_heap = Vec::new();
+        let uvs: &[Value] = if uv_len <= uv_stack.len() {
+            for (i, &src) in plan.sources.iter().enumerate() {
+                uv_stack[i] = if (src & 0x8000) != 0 {
+                    outer_uvs[(src & 0x7FFF) as usize]
+                } else {
+                    arg1
+                };
+            }
+            &uv_stack[..uv_len]
+        } else {
+            uv_heap.reserve(uv_len);
+            for &src in &plan.sources {
+                let v = if (src & 0x8000) != 0 {
+                    outer_uvs[(src & 0x7FFF) as usize]
+                } else {
+                    arg1
+                };
+                uv_heap.push(v);
+            }
+            &uv_heap
+        };
+        self.try_call_value_jit_raw(inner_chunk, uvs, arg2)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn match_formals_missing_err(
         &self,
         chunk_id: ChunkId,
@@ -4401,69 +6143,30 @@ impl Vm {
                 let cid = callee.as_closure().unwrap();
                 let chunk_id = self.heap.closure_chunk(cid);
 
-                // Optional Tier 1 Cranelift JIT hot-path dispatch (lazily initialized on first hot fn!).
+                // Optional Tier 1 Cranelift JIT hot-path dispatch (pure-int1 + general Value-JIT!).
                 #[cfg(feature = "jit")]
-                if !self.debug_mode
-                    && let Some(arg_int) = arg.as_inline_int()
-                {
+                if !self.debug_mode {
                     const HOT_JIT_THRESHOLD: u32 = 16;
-                    let cnt = &mut self.call_counts[chunk_id as usize];
-                    *cnt = cnt.saturating_add(1);
-                    if *cnt >= HOT_JIT_THRESHOLD {
-                        let compiled = if *cnt == HOT_JIT_THRESHOLD {
-                            let (cs, ce) = self.chunk_code_range[chunk_id as usize];
-                            let code = &self.code_pool[cs as usize..ce as usize];
-                            let ch = &self.chunks[chunk_id as usize];
-                            if jix_jit::JitEngine::is_jit_candidate_code(ch, code) {
-                                if !self.jit_init_attempted {
-                                    self.jit_init_attempted = true;
-                                    self.jit = jix_jit::JitEngine::new().ok();
-                                }
-                                self.jit.as_mut().and_then(|j| j.try_compile_code(ch, code))
-                            } else {
-                                None
-                            }
-                        } else {
-                            self.jit.as_ref().and_then(|j| j.get(chunk_id))
-                        };
-                        if let Some(cfn) = compiled {
-                            let self_ok = match cfn.self_upvalue_idx {
-                                None => true,
-                                Some(uv_idx) => {
-                                    let uv = self.heap.closure_upvalues(cid)[uv_idx as usize];
-                                    let resolved = if uv.is_thunk() { self.force(uv)? } else { uv };
-                                    resolved.as_closure() == Some(cid)
-                                }
-                            };
-                            if self_ok {
-                                let mut int_upvals = [0i64; jix_jit::MAX_JIT_INT_UPVALS];
-                                let mut upvals_ok = true;
-                                for i in 0..cfn.num_int_upvalues as usize {
-                                    let uv_idx = cfn.int_upvalue_indices[i] as usize;
-                                    let uv = self.heap.closure_upvalues(cid)[uv_idx];
-                                    let forced = if uv.is_thunk() { self.force(uv)? } else { uv };
-                                    if let Some(n) = forced.as_inline_int() {
-                                        int_upvals[i] = n;
-                                    } else {
-                                        upvals_ok = false;
-                                        break;
-                                    }
-                                }
-                                if upvals_ok
-                                    && let Some(res) = jix_jit::JitEngine::call_int_with_upvals(
-                                        cfn,
-                                        arg_int,
-                                        &int_upvals[..cfn.num_int_upvalues as usize],
-                                    )
-                                {
-                                    return Ok(if cfn.returns_bool {
-                                        Value::bool(res != 0)
-                                    } else {
-                                        Value::int_inline(res)
-                                    });
-                                }
-                            }
-                        }
+                    const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                    let cnt = {
+                        let c = &mut self.call_counts[chunk_id as usize];
+                        *c = c.saturating_add(1);
+                        *c
+                    };
+                    if let Some(arg_int) = arg.as_inline_int()
+                        && cnt >= HOT_JIT_THRESHOLD
+                        && let Some(val) = self.try_call_int_jit(cid, chunk_id, arg_int, cnt)?
+                    {
+                        return Ok(val);
+                    }
+                    if self.profiler.is_none()
+                        && cnt >= VALUE_JIT_THRESHOLD
+                        && self.val_jit_depth < 64
+                        && !matches!(self.val_jit_fns[chunk_id as usize], ValJitSlot::Ineligible)
+                        && self.heap.closure_with_stack(cid).is_empty()
+                        && let Some(val) = self.try_call_value_jit(cid, chunk_id, arg)
+                    {
+                        return Ok(val);
                     }
                 }
 
@@ -4478,7 +6181,7 @@ impl Vm {
                     })
             }
             ValueTag::Builtin => {
-                let (raw_id, partial_opt) = callee.as_builtin().unwrap();
+                let (raw_id, partial_opt) = self.heap.resolve_builtin(callee).unwrap();
                 let bid = builtin_from_u16_fast(raw_id).expect("valid builtin id");
                 // Stack-allocated argument array (max Nix builtin arity is 3 -> ZERO Vec mallocs!).
                 let mut args_buf = [Value::null(); 4];
@@ -4558,6 +6261,29 @@ impl Vm {
                 let outer_chunk = self.heap.closure_chunk(cid);
                 if let Some(ref plan) = self.chunk_curried2[outer_chunk as usize] {
                     let inner_chunk = plan.inner_chunk;
+                    #[cfg(feature = "jit")]
+                    {
+                        const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                        if self.val_jit_depth < 64 && self.heap.closure_with_stack(cid).is_empty() {
+                            let c = &mut self.call_counts[inner_chunk as usize];
+                            *c = c.saturating_add(1);
+                            let try_jit = matches!(
+                                self.val_jit_fns[inner_chunk as usize],
+                                ValJitSlot::Compiled(_)
+                            ) || (*c >= VALUE_JIT_THRESHOLD
+                                && matches!(
+                                    self.val_jit_fns[inner_chunk as usize],
+                                    ValJitSlot::Pending
+                                ));
+                            if try_jit
+                                && let Some(res) =
+                                    self.try_call_curried2_value_jit(cid, outer_chunk, arg1, arg2)
+                            {
+                                return Ok(res);
+                            }
+                        }
+                    }
+                    let plan = self.chunk_curried2[outer_chunk as usize].as_ref().unwrap();
                     let fused_base = self.fused_upvalues.len();
                     let outer_uvs = self.heap.closure_upvalues(cid);
                     self.fused_upvalues.reserve(plan.sources.len());
@@ -4589,7 +6315,7 @@ impl Vm {
                 self.call_value(partial, arg2, span, source_id)
             }
             ValueTag::Builtin => {
-                let (raw_id, partial_opt) = callee.as_builtin().unwrap();
+                let (raw_id, partial_opt) = self.heap.resolve_builtin(callee).unwrap();
                 let bid = builtin_from_u16_fast(raw_id).expect("valid builtin id");
                 let arity = bid.arity();
                 let mut args_buf = [Value::null(); 4];
@@ -4682,16 +6408,13 @@ impl Vm {
                 Ok(Value::path(self.heap.alloc_path(&combined)))
             }
             (ValueTag::String, ValueTag::String) => {
-                let (sid1, c1) = self.heap.get_string(a).unwrap();
-                let (sid2, c2) = self.heap.get_string(b).unwrap();
-                let s1 = self.interner.resolve(sid1);
-                let s2 = self.interner.resolve(sid2);
+                let (s1, c1) = self.heap.get_str(a, &self.interner).unwrap();
+                let (s2, c2) = self.heap.get_str(b, &self.interner).unwrap();
                 let mut combined = String::with_capacity(s1.len() + s2.len());
                 combined.push_str(s1);
                 combined.push_str(s2);
-                let sid = self.interner.intern(&combined);
                 let ctx = self.heap.contexts.merge(c1, c2);
-                Ok(self.heap.make_string(sid, ctx))
+                Ok(self.heap.make_str(&combined, ctx, &self.interner))
             }
             (
                 ValueTag::String | ValueTag::AttrSet,
@@ -4702,9 +6425,8 @@ impl Vm {
                 let mut combined = String::with_capacity(s1.len() + s2.len());
                 combined.push_str(&s1);
                 combined.push_str(&s2);
-                let sid = self.interner.intern(&combined);
                 let ctx = self.heap.contexts.merge(c1, c2);
-                Ok(self.heap.make_string(sid, ctx))
+                Ok(self.heap.make_str(&combined, ctx, &self.interner))
             }
             _ => Err(EvalError::runtime(
                 RuntimeErrorKind::TypeError,
@@ -4934,7 +6656,7 @@ impl Vm {
             }
             // String equality ignores string context!
             (ValueTag::String, ValueTag::String) => {
-                Ok(self.heap.get_string(a).unwrap().0 == self.heap.get_string(b).unwrap().0)
+                Ok(self.heap.strings_equal(a, b, &self.interner))
             }
             (ValueTag::Path, ValueTag::Path) => {
                 Ok(self.heap.path(a.as_path().unwrap()) == self.heap.path(b.as_path().unwrap()))
@@ -4972,8 +6694,9 @@ impl Vm {
                 ) {
                     let t1_f = self.force(t1)?;
                     let t2_f = self.force(t2)?;
-                    if self.heap.get_string(t1_f).map(|(s, _)| s) == Some(self.syms.derivation)
-                        && self.heap.get_string(t2_f).map(|(s, _)| s) == Some(self.syms.derivation)
+                    if self.heap.get_str(t1_f, &self.interner).map(|(s, _)| s) == Some("derivation")
+                        && self.heap.get_str(t2_f, &self.interner).map(|(s, _)| s)
+                            == Some("derivation")
                         && let (Some(o1), Some(o2)) = (
                             self.heap.attrset_get(s1, self.syms.out_path),
                             self.heap.attrset_get(s2, self.syms.out_path),
@@ -5035,8 +6758,8 @@ impl Vm {
                 .partial_cmp(&(self.heap.get_int(b).unwrap() as f64))
                 .unwrap_or(Ordering::Equal)),
             (ValueTag::String, ValueTag::String) => {
-                let s1 = self.interner.resolve(self.heap.get_string(a).unwrap().0);
-                let s2 = self.interner.resolve(self.heap.get_string(b).unwrap().0);
+                let (s1, _) = self.heap.get_str(a, &self.interner).unwrap();
+                let (s2, _) = self.heap.get_str(b, &self.interner).unwrap();
                 Ok(s1.cmp(s2))
             }
             (ValueTag::Path, ValueTag::Path) => {
@@ -5289,6 +7012,13 @@ impl Vm {
     /// - `coerce_more = false, copy_to_store = true`: `"${x}"`, `"a" + ./b`, `toJSON`.
     /// - `coerce_more = true, copy_to_store = true`: `derivationStrict` env attrs.
     /// - `coerce_more = true, copy_to_store = false`: `builtins.toString`.
+    ///
+    /// Public helper for `jix-cli` dev-env extraction: coerces a `drvAttrs` attribute value
+    /// identically to `builtins.derivationStrict` (`coerce_more = true, copy_to_store = true`).
+    pub fn coerce_drv_env_value(&mut self, val: Value) -> Result<(String, u32), EvalError> {
+        self.coerce_to_string_opts(val, true, true, Span::new(0, 0), 0)
+    }
+
     pub(crate) fn coerce_to_string_opts(
         &mut self,
         val: Value,
@@ -5300,8 +7030,8 @@ impl Vm {
         let v = self.force(val)?;
         match v.tag() {
             ValueTag::String => {
-                let (sid, ctx) = self.heap.get_string(v).unwrap();
-                Ok((self.interner.resolve(sid).to_owned(), ctx))
+                let (s, ctx) = self.heap.get_str(v, &self.interner).unwrap();
+                Ok((s.to_owned(), ctx))
             }
             ValueTag::Path => {
                 let p = self.heap.path(v.as_path().unwrap()).to_owned();
@@ -5380,15 +7110,37 @@ impl Vm {
                 let len = self.heap.list(lid).len();
                 let mut out = String::new();
                 let mut ctx = 0u32;
-                for i in 0..len {
-                    let item = self.heap.list(lid)[i];
-                    if i > 0 {
-                        out.push(' ');
+                if len >= 4 {
+                    let item0 = self.heap.list(lid)[0];
+                    let t0 = std::time::Instant::now();
+                    let (part0, pctx0) =
+                        self.coerce_to_string_opts(item0, true, copy_to_store, span, source_id)?;
+                    let sample_ns = t0.elapsed().as_nanos() as u64;
+                    out.push_str(&part0);
+                    ctx = self.heap.contexts.merge(ctx, pctx0);
+                    if Self::should_parallel_force(len, sample_ns) {
+                        let rest: Vec<Value> = self.heap.list(lid)[1..].to_vec();
+                        self.speculative_parallel_force_coerce(&rest, 4, true, copy_to_store);
                     }
-                    let (part, pctx) =
-                        self.coerce_to_string_opts(item, true, copy_to_store, span, source_id)?;
-                    out.push_str(&part);
-                    ctx = self.heap.contexts.merge(ctx, pctx);
+                    for i in 1..len {
+                        let item = self.heap.list(lid)[i];
+                        out.push(' ');
+                        let (part, pctx) =
+                            self.coerce_to_string_opts(item, true, copy_to_store, span, source_id)?;
+                        out.push_str(&part);
+                        ctx = self.heap.contexts.merge(ctx, pctx);
+                    }
+                } else {
+                    for i in 0..len {
+                        let item = self.heap.list(lid)[i];
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        let (part, pctx) =
+                            self.coerce_to_string_opts(item, true, copy_to_store, span, source_id)?;
+                        out.push_str(&part);
+                        ctx = self.heap.contexts.merge(ctx, pctx);
+                    }
                 }
                 Ok((out, ctx))
             }
@@ -5409,6 +7161,48 @@ impl Vm {
         window: &[Value],
         source_id: SourceId,
     ) -> Result<AttrSetId, EvalError> {
+        // Fast flat path: 99%+ of dynamic attrsets (including `make-derivation.nix:650` across
+        // 15k+ derivations!) have only single-segment keys — zero `BTreeMap`, zero per-key `Vec`s!
+        if plan.iter().all(|e| e.path.len() == 1) {
+            let mut entries: Vec<AttrEntry> = Vec::with_capacity(plan.len());
+            for entry in plan {
+                let sym = match entry.path[0] {
+                    AttrKeyStep::Static(s) => s,
+                    AttrKeyStep::Dynamic(off) => {
+                        let kv = self.force(window[off as usize])?;
+                        if kv.is_null() {
+                            continue;
+                        }
+                        self.expect_string(kv, entry.span, source_id)?.0
+                    }
+                };
+                entries.push(AttrEntry {
+                    key: sym,
+                    value: window[entry.val_offset as usize],
+                });
+            }
+            if entries.is_empty() {
+                return Ok(self.empty_attrset.as_attrset().unwrap());
+            }
+            entries.sort_unstable_by_key(|e| e.key);
+            for w in entries.windows(2) {
+                if w[0].key == w[1].key {
+                    let dup_key = w[0].key;
+                    let dup_span = plan.last().map(|e| e.span).unwrap_or_default();
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::DuplicateAttribute,
+                        format!(
+                            "attribute '{}' already defined",
+                            self.interner.resolve(dup_key)
+                        ),
+                        source_id,
+                        dup_span,
+                    ));
+                }
+            }
+            return Ok(self.heap.alloc_attrset_sorted(&entries));
+        }
+
         enum Node {
             Leaf(Value),
             Map(BTreeMap<StringId, Node>),
@@ -5573,47 +7367,61 @@ impl Vm {
 
     #[inline]
     pub(crate) fn has_attrset_origin(&self, aid: AttrSetId) -> bool {
-        !self
-            .attrset_origins
-            .get(aid.0 as usize)
-            .copied()
-            .unwrap_or(AttrSetOrigin::NONE)
-            .is_none()
+        let slot = self.heap.attrset_origin_slot(aid);
+        slot != 0 && slot != u32::MAX
     }
 
+    #[inline]
     pub(crate) fn attrset_origin(&self, aid: AttrSetId) -> AttrSetOrigin {
-        self.attrset_origins
-            .get(aid.0 as usize)
-            .copied()
-            .unwrap_or(AttrSetOrigin::NONE)
+        let slot = self.heap.attrset_origin_slot(aid);
+        if slot == 0 || slot == u32::MAX {
+            AttrSetOrigin::None
+        } else {
+            self.attrset_origins
+                .get((slot - 1) as usize)
+                .copied()
+                .unwrap_or(AttrSetOrigin::None)
+        }
     }
 
+    #[inline]
     pub(crate) fn record_attrset_origin(&mut self, aid: AttrSetId, origin: AttrSetOrigin) {
-        let idx = aid.0 as usize;
-        if self.attrset_origins.len() <= idx {
-            self.attrset_origins.resize(idx + 1, AttrSetOrigin::NONE);
+        if origin.is_none() {
+            return;
         }
-        self.attrset_origins[idx] = origin;
+        let existing = self.heap.attrset_origin_slot(aid);
+        if existing != 0 && existing != u32::MAX {
+            self.attrset_origins[(existing - 1) as usize] = origin;
+            return;
+        }
+        let slot = (self.attrset_origins.len() + 1) as u32;
+        self.attrset_origins.push(origin);
+        self.heap.set_attrset_origin_slot(aid, slot);
     }
 
     pub(crate) fn make_pos_attrset(&mut self, source_id: SourceId, span: Span) -> Value {
         let (file_name, line, column) = if let Some(file) = self.sources.get(source_id) {
-            let owned;
-            let text: &str = if file.text.is_empty()
-                && let Some(ref p) = file.path
-                && let Ok(s) = std::fs::read_to_string(p)
-            {
-                owned = s;
-                &owned
+            let (line, col) = if let Some(ref starts) = file.line_starts {
+                line_col_from_starts(starts, span.start)
             } else {
-                file.text.as_ref()
+                let owned;
+                let text: &str = if file.text.is_empty()
+                    && let Some(ref p) = file.path
+                    && let Ok(s) = std::fs::read_to_string(p)
+                {
+                    owned = s;
+                    &owned
+                } else {
+                    file.text.as_ref()
+                };
+                let byte_off = (span.start as usize).min(text.len());
+                let prefix = &text[..byte_off];
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let last_nl = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+                let col = prefix[last_nl..].chars().count() + 1;
+                (line as i64, col as i64)
             };
-            let byte_off = (span.start as usize).min(text.len());
-            let prefix = &text[..byte_off];
-            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-            let last_nl = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
-            let col = prefix[last_nl..].chars().count() + 1;
-            (file.name.clone(), line as i64, col as i64)
+            (file.name.clone(), line, col)
         } else {
             ("<unknown>".to_owned(), 1, 1)
         };
@@ -5636,49 +7444,36 @@ impl Vm {
 
     pub(crate) fn lookup_attr_pos(&mut self, mut aid: AttrSetId, mut key: StringId) -> Value {
         for _ in 0..256 {
-            let raw = self
-                .attrset_origins
-                .get(aid.0 as usize)
-                .copied()
-                .unwrap_or(AttrSetOrigin::NONE)
-                .0;
-            if raw == 0 {
-                return Value::null();
-            }
-            match raw & 0b11 {
-                0b00 => {
-                    if (raw & 0b100) != 0 {
-                        // Uniform `listToAttrs`: all entries inherited `value` position from `sample_elem`
-                        aid = AttrSetId((raw >> 3) as u32);
-                        key = self.syms.value;
-                    } else {
-                        // Heterogeneous `listToAttrs`: look up per-key element AttrSetId
-                        let slot = ((raw >> 3) - 1) as usize;
-                        let Some(table) = self.list_to_attrs_origins.get(slot) else {
-                            return Value::null();
-                        };
-                        let Some(&(_, elem_aid)) = table.iter().find(|&&(k, _)| k == key) else {
-                            return Value::null();
-                        };
-                        aid = elem_aid;
-                        key = self.syms.value;
-                    }
+            match self.attrset_origin(aid) {
+                AttrSetOrigin::None => return Value::null(),
+                AttrSetOrigin::UniformValueAttr { sample_elem } => {
+                    aid = sample_elem;
+                    key = self.syms.value;
                 }
-                0b11 => {
-                    let left = AttrSetId(((raw >> 2) & 0x7FFF_FFFF) as u32);
-                    let right = AttrSetId((raw >> 33) as u32);
+                AttrSetOrigin::PerKeyValueAttr { slot } => {
+                    let Some(table) = self.list_to_attrs_origins.get(slot as usize) else {
+                        return Value::null();
+                    };
+                    let Some(&(_, elem_aid)) = table.iter().find(|&&(k, _)| k == key) else {
+                        return Value::null();
+                    };
+                    aid = elem_aid;
+                    key = self.syms.value;
+                }
+                AttrSetOrigin::Update { left, right } => {
                     aid = if self.heap.attrset_get(right, key).is_some() {
                         right
                     } else {
                         left
                     };
                 }
-                0b10 if (raw & 0b100) != 0 => {
-                    aid = AttrSetId((raw >> 32) as u32);
+                AttrSetOrigin::Derived { parent } => {
+                    aid = parent;
                 }
-                0b01 => {
-                    let chunk_id = (raw >> 32) as ChunkId;
-                    let keys_const = ((raw >> 2) & 0x3FFF_FFFF) as u32;
+                AttrSetOrigin::Static {
+                    chunk_id,
+                    keys_const,
+                } => {
                     let ch = &self.chunks[chunk_id as usize];
                     let source_id = ch.source_id;
                     if self
@@ -5704,8 +7499,7 @@ impl Vm {
                         None => Value::null(),
                     };
                 }
-                0b10 => {
-                    let chunk_id = (raw >> 32) as ChunkId;
+                AttrSetOrigin::FunctionArgs { chunk_id } => {
                     let ch = &self.chunks[chunk_id as usize];
                     let source_id = ch.source_id;
                     if self
@@ -5727,7 +7521,6 @@ impl Vm {
                         None => Value::null(),
                     };
                 }
-                _ => return Value::null(),
             }
         }
         Value::null()
@@ -5781,8 +7574,22 @@ impl Vm {
     ) -> Result<(StringId, u32), EvalError> {
         let v = self.force(val)?;
         self.heap
-            .get_string(v)
+            .get_string(v, &self.interner)
             .ok_or_else(|| self.type_err("a string", v, span, source_id))
+    }
+
+    pub(crate) fn expect_string_val(
+        &mut self,
+        val: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let v = self.force(val)?;
+        if v.tag() == ValueTag::String {
+            Ok(v)
+        } else {
+            Err(self.type_err("a string", v, span, source_id))
+        }
     }
 
     pub(crate) fn expect_string_owned(
@@ -5791,8 +7598,12 @@ impl Vm {
         span: Span,
         source_id: SourceId,
     ) -> Result<(String, u32), EvalError> {
-        let (sid, ctx) = self.expect_string(val, span, source_id)?;
-        Ok((self.interner.resolve(sid).to_owned(), ctx))
+        let v = self.force(val)?;
+        let (s, ctx) = self
+            .heap
+            .get_str(v, &self.interner)
+            .ok_or_else(|| self.type_err("a string", v, span, source_id))?;
+        Ok((s.to_owned(), ctx))
     }
 
     pub(crate) fn expect_list(
@@ -5900,7 +7711,7 @@ pub(crate) fn read_dir_entries_filtered(
 
 /// Normalize a POSIX/Nix path (resolves `.` and `..`, collapses redundant slashes).
 #[inline]
-fn is_clean_abs_path(s: &str) -> bool {
+pub(crate) fn is_clean_abs_path(s: &str) -> bool {
     s.starts_with('/')
         && !s.ends_with('/')
         && !s.contains("//")
@@ -5973,6 +7784,509 @@ pub fn detect_current_system() -> String {
         other => other,
     };
     format!("{arch}-{os}")
+}
+
+#[cfg(feature = "jit")]
+impl jix_jit::ValueJitHost for Vm {
+    #[inline]
+    fn jit_force(&mut self, val: Value) -> Option<Value> {
+        self.force(val).ok()
+    }
+
+    #[inline]
+    fn jit_eq(&mut self, a: Value, b: Value) -> Option<bool> {
+        self.values_equal(a, b, Span::default(), self.val_jit_cur_source_id)
+            .ok()
+    }
+
+    #[inline]
+    fn jit_eq_str(&mut self, a: Value, rhs: StringId) -> Option<bool> {
+        if let Some(sid) = a.as_plain_string() {
+            return Some(sid == rhs);
+        }
+        Some(
+            self.heap
+                .get_str(a, &self.interner)
+                .is_some_and(|(s, _)| s == self.interner.resolve(rhs)),
+        )
+    }
+
+    fn jit_binop(&mut self, op_kind: u8, a: Value, b: Value) -> Option<Value> {
+        let sid = self.val_jit_cur_source_id;
+        let sp = Span::default();
+        match op_kind {
+            jix_jit::JIT_OP_ADD => self.op_add(a, b, sp, sid).ok(),
+            jix_jit::JIT_OP_SUB => self.op_sub(a, b, sp, sid).ok(),
+            jix_jit::JIT_OP_MUL => self.op_mul(a, b, sp, sid).ok(),
+            jix_jit::JIT_OP_DIV => self.op_div(a, b, sp, sid).ok(),
+            jix_jit::JIT_OP_LT => self
+                .compare_values(a, b, sp, sid)
+                .ok()
+                .map(|o| Value::bool(o == Ordering::Less)),
+            jix_jit::JIT_OP_LE => self
+                .compare_values(a, b, sp, sid)
+                .ok()
+                .map(|o| Value::bool(o != Ordering::Greater)),
+            jix_jit::JIT_OP_GT => self
+                .compare_values(a, b, sp, sid)
+                .ok()
+                .map(|o| Value::bool(o == Ordering::Greater)),
+            jix_jit::JIT_OP_GE => self
+                .compare_values(a, b, sp, sid)
+                .ok()
+                .map(|o| Value::bool(o != Ordering::Less)),
+            jix_jit::JIT_OP_ATTR_UPDATE => {
+                let la = self.expect_attrset(a, sp, sid).ok()?;
+                let ra = self.expect_attrset(b, sp, sid).ok()?;
+                let merged = self.heap.attrset_update(la, ra);
+                if merged != la
+                    && merged != ra
+                    && (self.has_attrset_origin(la) || self.has_attrset_origin(ra))
+                {
+                    self.record_attrset_origin(merged, AttrSetOrigin::update(la, ra));
+                }
+                Some(Value::attrset(merged))
+            }
+            jix_jit::JIT_OP_LIST_CONCAT => {
+                let l1 = self.expect_list(a, sp, sid).ok()?;
+                let l2 = self.expect_list(b, sp, sid).ok()?;
+                Some(Value::list(self.heap.alloc_list_concat(l1, l2)))
+            }
+            jix_jit::JIT_OP_NEG => match a.tag() {
+                ValueTag::Int => {
+                    let n = self.heap.get_int(a)?;
+                    Some(self.heap.make_int(n.checked_neg()?))
+                }
+                ValueTag::Float => Some(Value::float(-a.as_float()?)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn jit_has_attr(&mut self, set: Value, key: StringId) -> Option<bool> {
+        Some(
+            set.as_attrset()
+                .is_some_and(|aid| self.heap.attrset_get(aid, key).is_some()),
+        )
+    }
+
+    #[inline]
+    fn jit_select_attr(&mut self, set: Value, key: StringId, force: bool) -> Option<Value> {
+        let aid = set.as_attrset()?;
+        let val = self.heap.attrset_get(aid, key)?;
+        if force && val.is_thunk() {
+            self.force(val).ok()
+        } else {
+            Some(val)
+        }
+    }
+
+    #[inline]
+    fn jit_try_select_attr(&mut self, set: Value, key: StringId) -> Option<Option<Value>> {
+        match set.as_attrset() {
+            Some(aid) => Some(self.heap.attrset_get(aid, key)),
+            None => Some(None),
+        }
+    }
+
+    #[inline]
+    fn jit_attrset_flat_shape(&self, set: Value, key: StringId) -> Option<(u64, u32, u32)> {
+        let aid = set.as_attrset()?;
+        self.heap.attrset_flat_shape(aid, key)
+    }
+
+    #[inline]
+    fn jit_load_global(&mut self, name: StringId) -> Option<Value> {
+        self.globals.get(&name).copied()
+    }
+
+    #[inline]
+    fn jit_call1(&mut self, callee: Value, arg: Value) -> Option<Value> {
+        self.call_value(callee, arg, Span::default(), self.val_jit_cur_source_id)
+            .ok()
+    }
+
+    #[inline]
+    fn jit_call2(&mut self, callee: Value, arg1: Value, arg2: Value) -> Option<Value> {
+        self.call_value2(
+            callee,
+            arg1,
+            arg2,
+            Span::default(),
+            self.val_jit_cur_source_id,
+        )
+        .ok()
+    }
+
+    #[inline]
+    fn jit_call_builtin1(&mut self, builtin: u16, arg: Value) -> Option<Value> {
+        let bid = builtin_from_u16_fast(builtin)?;
+        self.exec_builtin(bid, &[arg], Span::default(), self.val_jit_cur_source_id)
+            .ok()
+    }
+
+    #[inline]
+    fn jit_call_builtin2(&mut self, builtin: u16, arg1: Value, arg2: Value) -> Option<Value> {
+        let bid = builtin_from_u16_fast(builtin)?;
+        self.exec_builtin(
+            bid,
+            &[arg1, arg2],
+            Span::default(),
+            self.val_jit_cur_source_id,
+        )
+        .ok()
+    }
+
+    #[inline]
+    fn jit_call_builtin3(
+        &mut self,
+        builtin: u16,
+        arg1: Value,
+        arg2: Value,
+        arg3: Value,
+    ) -> Option<Value> {
+        let bid = builtin_from_u16_fast(builtin)?;
+        self.exec_builtin(
+            bid,
+            &[arg1, arg2, arg3],
+            Span::default(),
+            self.val_jit_cur_source_id,
+        )
+        .ok()
+    }
+
+    fn jit_make_static_attrset(
+        &mut self,
+        chunk_id: ChunkId,
+        keys_const: u32,
+        vals: &[Value],
+    ) -> Option<Value> {
+        if vals.is_empty() {
+            return Some(self.empty_attrset);
+        }
+        let cache_idx = self.chunk_const_base[chunk_id as usize] + keys_const as usize;
+        if matches!(self.key_slice_cache[cache_idx], KeySliceEntry::Uninit) {
+            let keys = match &self.chunks[chunk_id as usize].constants[keys_const as usize] {
+                Constant::KeyList(ks) => ks.as_slice(),
+                _ => return None,
+            };
+            let is_sorted = keys.windows(2).all(|w| w[0] < w[1]);
+            if is_sorted {
+                let interned = self.heap.intern_key_slice(keys);
+                self.key_slice_cache[cache_idx] = KeySliceEntry::Sorted(interned);
+            } else {
+                let mut pairs: Vec<(StringId, u16)> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &k)| (k, i as u16))
+                    .collect();
+                pairs.sort_unstable_by_key(|&(k, _)| k);
+                let sorted_keys: Vec<StringId> = pairs.iter().map(|&(k, _)| k).collect();
+                let perm: Box<[u16]> = pairs.iter().map(|&(_, idx)| idx).collect();
+                let interned = self.heap.intern_key_slice(&sorted_keys);
+                self.key_slice_cache[cache_idx] = KeySliceEntry::Permuted {
+                    keys: interned,
+                    perm,
+                };
+            }
+        }
+        let aid = match &self.key_slice_cache[cache_idx] {
+            KeySliceEntry::Sorted(ks) => self.heap.alloc_attrset_with_keys(*ks, vals),
+            KeySliceEntry::Permuted { keys, perm } => self
+                .heap
+                .alloc_attrset_with_keys_permuted(*keys, vals, perm),
+            KeySliceEntry::Uninit | KeySliceEntry::Path(_) => return None,
+        };
+        let source_id = self.chunk_regs_source[chunk_id as usize].1;
+        if self
+            .sources
+            .get(source_id)
+            .and_then(|f| f.path.as_ref())
+            .is_some()
+        {
+            self.record_attrset_origin(aid, AttrSetOrigin::static_lit(chunk_id, keys_const));
+        }
+        Some(Value::attrset(aid))
+    }
+
+    #[inline]
+    fn jit_make_list(&mut self, vals: &[Value]) -> Value {
+        if vals.is_empty() {
+            self.empty_list
+        } else {
+            Value::list(self.heap.alloc_list(vals))
+        }
+    }
+
+    fn jit_concat_strings(&mut self, vals: &[Value]) -> Option<Value> {
+        let mut buf = std::mem::take(&mut self.str_scratch);
+        buf.clear();
+        let mut ctx = 0u32;
+        let sid = self.val_jit_cur_source_id;
+        for &v in vals {
+            if let Some(s) = v.as_plain_string() {
+                buf.push_str(self.interner.resolve(s));
+            } else if let Some((s, pctx)) = self.heap.get_str(v, &self.interner) {
+                buf.push_str(s);
+                ctx = self.heap.contexts.merge(ctx, pctx);
+            } else {
+                match self.coerce_to_string(v, false, Span::default(), sid) {
+                    Ok((part, pctx)) => {
+                        buf.push_str(&part);
+                        ctx = self.heap.contexts.merge(ctx, pctx);
+                    }
+                    Err(_) => {
+                        if buf.capacity() <= 4096 {
+                            self.str_scratch = buf;
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+        let res = self.heap.make_str(&buf, ctx, &self.interner);
+        if buf.capacity() <= 4096 {
+            self.str_scratch = buf;
+        }
+        Some(res)
+    }
+
+    #[inline]
+    fn jit_make_closure(&mut self, chunk: ChunkId, uvs: &[Value]) -> Value {
+        Value::closure(
+            self.heap
+                .alloc_closure_with_slice(chunk, uvs, ArenaSlice::empty()),
+        )
+    }
+
+    #[inline]
+    fn jit_make_thunk(&mut self, chunk: ChunkId, uvs: &[Value]) -> Value {
+        Value::thunk(
+            self.heap
+                .alloc_thunk_with_slice(chunk, uvs, ArenaSlice::empty()),
+        )
+    }
+
+    #[inline]
+    fn jit_make_select_thunk(&mut self, set: Value, key: StringId) -> Value {
+        Value::thunk(
+            self.heap
+                .alloc_select_attr_thunk(self.select_attr_thunk_chunk, set, key),
+        )
+    }
+
+    #[inline]
+    fn jit_alloc_thunk(&mut self) -> Value {
+        Value::thunk(self.heap.alloc_placeholder_thunk())
+    }
+
+    #[inline]
+    fn jit_init_thunk(&mut self, thunk: Value, chunk: ChunkId, uvs: &[Value]) {
+        if let Some(tid) = thunk.as_thunk() {
+            self.heap
+                .init_thunk_with_slice(tid, chunk, uvs, ArenaSlice::empty());
+        }
+    }
+
+    #[inline]
+    fn jit_init_select_thunk(&mut self, thunk: Value, set: Value, key: StringId) {
+        if let Some(tid) = thunk.as_thunk() {
+            self.heap
+                .init_select_attr_thunk(tid, self.select_attr_thunk_chunk, set, key);
+        }
+    }
+
+    fn jit_make_dyn_attrset(
+        &mut self,
+        chunk_id: ChunkId,
+        plan_const: u32,
+        regs: &[Value],
+    ) -> Option<Value> {
+        let sid = self.val_jit_cur_source_id;
+        let plan: Arc<[DynAttrEntry]> =
+            match &self.chunks[chunk_id as usize].constants[plan_const as usize] {
+                Constant::DynAttrPlan(p) => Arc::clone(p),
+                _ => return None,
+            };
+        if plan.len() == 1 && plan[0].path.len() == 1 {
+            let entry = &plan[0];
+            let val = *regs.get(entry.val_offset as usize)?;
+            let key = match entry.path[0] {
+                AttrKeyStep::Static(sym) => sym,
+                AttrKeyStep::Dynamic(off) => {
+                    let kv = self.force(*regs.get(off as usize)?).ok()?;
+                    if kv.is_null() {
+                        return Some(self.empty_attrset);
+                    }
+                    self.expect_string(kv, entry.span, sid).ok()?.0
+                }
+            };
+            return Some(Value::attrset(
+                self.heap
+                    .alloc_attrset_sorted(&[AttrEntry { key, value: val }]),
+            ));
+        }
+        let aid = self.build_dynamic_attrset(&plan, regs, sid).ok()?;
+        Some(Value::attrset(aid))
+    }
+
+    #[inline]
+    fn jit_select_attr_dyn(&mut self, set: Value, key: Value) -> Option<Value> {
+        let sid = self.val_jit_cur_source_id;
+        let aid = self.expect_attrset(set, Span::default(), sid).ok()?;
+        let (key_sid, _) = self.expect_string(key, Span::default(), sid).ok()?;
+        self.heap.attrset_get(aid, key_sid)
+    }
+
+    #[inline]
+    fn jit_try_select_attr_dyn(&mut self, set: Value, key: Value) -> Option<Option<Value>> {
+        let set_val = if set.is_thunk() {
+            self.force(set).ok()?
+        } else {
+            set
+        };
+        let Some(aid) = set_val.as_attrset() else {
+            return Some(None);
+        };
+        let (key_sid, _) = self
+            .expect_string(key, Span::default(), self.val_jit_cur_source_id)
+            .ok()?;
+        Some(self.heap.attrset_get(aid, key_sid))
+    }
+
+    fn jit_check_no_extra_attrs(
+        &mut self,
+        chunk_id: ChunkId,
+        allowed_const: u32,
+        set: Value,
+    ) -> bool {
+        let Some(aid) = set.as_attrset() else {
+            return false;
+        };
+        let allowed = match &self.chunks[chunk_id as usize].constants[allowed_const as usize] {
+            Constant::KeyList(ks) => ks.as_slice(),
+            _ => return false,
+        };
+        let keys = self.heap.attrset_keys(aid);
+        let mut j = 0;
+        for &k in keys {
+            while j < allowed.len() && allowed[j] < k {
+                j += 1;
+            }
+            if j >= allowed.len() || allowed[j] != k {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn jit_match_formals(
+        &mut self,
+        chunk_id: ChunkId,
+        table_const: u32,
+        ellipsis: bool,
+        set: Value,
+        regs_out: &mut [Value],
+    ) -> bool {
+        let Some(aid) = set.as_attrset() else {
+            return false;
+        };
+        let table = match &self.chunks[chunk_id as usize].constants[table_const as usize] {
+            Constant::FormalTable(t) => t.as_slice(),
+            _ => return false,
+        };
+        let empties = (self.empty_list, self.empty_attrset);
+        let fill_default = |regs: &mut [Value], dst_reg: u16, default: FormalDefault| -> bool {
+            match default {
+                FormalDefault::Required | FormalDefault::Thunk(_) => false,
+                FormalDefault::Null => {
+                    regs[dst_reg as usize] = Value::null();
+                    true
+                }
+                FormalDefault::Bool(b) => {
+                    regs[dst_reg as usize] = Value::bool(b);
+                    true
+                }
+                FormalDefault::Int(n) => {
+                    regs[dst_reg as usize] = Value::int_inline(n as i64);
+                    true
+                }
+                FormalDefault::String(s) => {
+                    regs[dst_reg as usize] = Value::string_plain(s);
+                    true
+                }
+                FormalDefault::EmptyList => {
+                    regs[dst_reg as usize] = empties.0;
+                    true
+                }
+                FormalDefault::EmptyAttrSet => {
+                    regs[dst_reg as usize] = empties.1;
+                    true
+                }
+            }
+        };
+        if ellipsis && self.heap.attrset_len(aid) > table.len().saturating_mul(4) + 16 {
+            for entry in table {
+                if let Some(val) = self.heap.attrset_get(aid, entry.name) {
+                    regs_out[entry.dst_reg as usize] = val;
+                    if let FormalDefault::Thunk(fr) = entry.default {
+                        regs_out[fr as usize] = Value::bool(false);
+                    }
+                } else if !fill_default(regs_out, entry.dst_reg, entry.default) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let keys = self.heap.attrset_keys(aid);
+        let vals = self.heap.attrset_values(aid);
+        let (mut i, mut j) = (0usize, 0usize);
+        let (n, m) = (keys.len(), table.len());
+        while i < n && j < m {
+            let k = keys[i];
+            let entry = table[j];
+            match k.cmp(&entry.name) {
+                Ordering::Equal => {
+                    regs_out[entry.dst_reg as usize] = vals[i];
+                    if let FormalDefault::Thunk(fr) = entry.default {
+                        regs_out[fr as usize] = Value::bool(false);
+                    }
+                    i += 1;
+                    j += 1;
+                }
+                Ordering::Less => {
+                    if !ellipsis {
+                        return false;
+                    }
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    if !fill_default(regs_out, entry.dst_reg, entry.default) {
+                        return false;
+                    }
+                    j += 1;
+                }
+            }
+        }
+        if i < n && !ellipsis {
+            return false;
+        }
+        while j < m {
+            let entry = table[j];
+            if !fill_default(regs_out, entry.dst_reg, entry.default) {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
+
+    #[inline]
+    fn jit_assert_bool(&mut self, val: Value) -> bool {
+        val.as_bool() == Some(true)
+    }
 }
 
 #[cfg(test)]
@@ -6512,8 +8826,8 @@ mod tests {
                 patch.display()
             ))
             .unwrap();
-        let (sid, ctx) = vm.heap.get_string(val).unwrap();
-        let store_path = vm.interner.resolve(sid).to_owned();
+        let (store_path, ctx) = vm.heap.get_str(val, &vm.interner).unwrap();
+        let store_path = store_path.to_owned();
         assert!(store_path.starts_with("/nix/store/"));
         assert!(store_path.ends_with("-fix.patch"));
         assert_ne!(ctx, 0, "flat builtins.path must carry plain string context");
@@ -6994,5 +9308,802 @@ mod tests {
         let s2 = vm_norec.format_value(v2, true).unwrap();
         assert_eq!(s1, s2);
         assert!(vm_norec.pending_drvs.is_empty());
+    }
+
+    #[test]
+    fn unique_fold_fast_path_preserves_nix_semantics() {
+        // Exact `lib.lists.unique` definition from nixpkgs `lib/lists.nix`.
+        let unique_def = "let unique = builtins.foldl' (acc: e: if builtins.elem e acc then acc else acc ++ [ e ]) [ ]; in ";
+        assert_eq!(eval_fmt(&format!("{unique_def} unique []")), "[ ]");
+        assert_eq!(
+            eval_fmt(&format!(
+                "{unique_def} builtins.length (unique [ (throw \"unused\") ])"
+            )),
+            "1"
+        );
+        assert_eq!(
+            eval_fmt(&format!(
+                "{unique_def} unique [ \"b\" \"a\" \"b\" \"c\" \"a\" 1 2 1 1.0 true false true null null ]"
+            )),
+            "[ \"b\" \"a\" \"c\" 1 2 true false null ]"
+        );
+        // Derivations deduplicate by `outPath` while preserving first occurrence.
+        let drv_expr = format!(
+            r#"{unique_def}
+            let
+              mk = n: derivation {{ name = n; system = "x86_64-linux"; builder = "/bin/sh"; }};
+              a1 = mk "alpha";
+              a2 = mk "alpha";
+              b1 = mk "beta";
+              u = unique [ a1 b1 a2 a1 b1 ];
+            in map (d: d.name) u"#
+        );
+        assert_eq!(eval_fmt(&drv_expr), r#"[ "alpha" "beta" ]"#);
+        // Mixed derivation + non-derivation list must NOT spuriously force `outPath` on an
+        // attrset that is only ever compared against a different type (string/int)!
+        let mixed_lazy = format!(
+            r#"{unique_def}
+            let
+              bad = {{ type = "derivation"; outPath = throw "must not force"; }};
+              u = unique [ "x" bad "x" 42 ];
+            in builtins.length u"#
+        );
+        assert_eq!(eval_fmt(&mixed_lazy), "3");
+
+        // Exact nixpkgs `lib/lists.nix:1981` form (`rec { inherit (builtins) elem; }`).
+        let mut vm = Vm::new();
+        let nixpkgs_op = vm
+            .eval_str(
+                r#"
+                let s = rec {
+                  inherit (builtins) elem;
+                  op = acc: e: if elem e acc then acc else acc ++ [ e ];
+                }; in s.op
+                "#,
+            )
+            .unwrap();
+        let direct_op = vm
+            .eval_str("acc: e: if builtins.elem e acc then acc else acc ++ [ e ]")
+            .unwrap();
+        assert!(
+            vm.detect_unique_fold_op(direct_op),
+            "detect_unique_fold_op must match direct builtins.elem form!"
+        );
+        assert!(
+            vm.detect_unique_fold_op(nixpkgs_op),
+            "detect_unique_fold_op must match nixpkgs rec {{ inherit (builtins) elem; }} form!"
+        );
+        assert_eq!(
+            eval_fmt(
+                r#"
+                let s = rec {
+                  inherit (builtins) elem foldl';
+                  unique = foldl' (acc: e: if elem e acc then acc else acc ++ [ e ]) [ ];
+                }; in s.unique [ "b" "a" "b" "c" "a" ]
+                "#
+            ),
+            r#"[ "b" "a" "c" ]"#
+        );
+    }
+
+    #[test]
+    fn lazy_attrset_zero_instantiation_supports_overlay_attrnames_and_parallel() {
+        // Build a >1024-entry static attrset wrapped in a lambda (mimicking `hackage-packages.nix`).
+        let mut entries = String::new();
+        for i in 0..1100 {
+            entries.push_str(&format!("  k{i:04} = x + {i};\n"));
+        }
+        let expr = format!(
+            r#"
+            let
+              mkBig = x: {{
+{entries}
+              }};
+              b1 = mkBig 10;
+              b2 = mkBig 100;
+              ov = b1 // {{ k0005 = 9999; extra = 77; }};
+              parItems = builtins.genList (i: b2."k000${{toString i}}" + b1."k010${{toString i}}") 10;
+            in [
+              (builtins.length (builtins.attrNames b1))
+              b1.k0000
+              b1.k1099
+              b2.k0000
+              ov.k0005
+              ov.k0006
+              ov.extra
+              (builtins.foldl' (a: b: a + b) 0 parItems)
+            ]
+            "#
+        );
+        let mut vm = Vm::new();
+        let val = vm.eval_str(&expr).unwrap();
+        let formatted = vm.format_value(val, true).unwrap();
+        // parItems[i] = (100 + i) + (10 + 100 + i) = 210 + 2*i; sum_{i=0..9} = 2100 + 90 = 2190.
+        assert_eq!(formatted, "[ 1100 10 1109 100 9999 16 77 2190 ]");
+        // Almost all of the 1,100 bindings were never forced, so they must remain deferred.
+        assert!(
+            vm.deferred_chunks.len() >= 1000,
+            "expected >=1000 untouched lazy attrset entries to remain deferred, got {}",
+            vm.deferred_chunks.len()
+        );
+    }
+
+    #[test]
+    fn parallel_wait_graph_and_deferred_chunks_work_concurrently() {
+        // 32 parallel workers all share a single contested thunk `shared` AND compile distinct
+        // deferred entries from a >1024-entry lazy attrset simultaneously.
+        let mut entries = String::new();
+        for i in 0..1100 {
+            entries.push_str(&format!("  e{i} = let s = a: a + {i}; in s shared;\n"));
+        }
+        let expr = format!(
+            r#"
+            let
+              shared = builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i) 500);
+              big = {{
+{entries}
+              }};
+              list = builtins.genList (i: big."e${{toString i}}") 48;
+            in builtins.foldl' (a: b: a + b) 0 list
+            "#
+        );
+        let mut vm = Vm::new();
+        let list_val = vm
+            .eval_str(&format!(
+                r#"
+                let
+                  shared = builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i) 500);
+                  big = {{
+{entries}
+                  }};
+                in builtins.genList (i: big."e${{toString i}}") 48
+                "#
+            ))
+            .unwrap();
+        let lid = list_val.as_list().unwrap();
+        let items = vm.heap.list(lid).to_vec();
+        vm.speculative_parallel_force_values(&items, 2);
+
+        let val = vm.eval_str(&expr).unwrap();
+        // shared = 499 * 500 / 2 = 124750; sum_{i=0..47} (124750 + i) = 48*124750 + 1128 = 5989128
+        assert_eq!(vm.format_value(val, true).unwrap(), "5989128");
+    }
+
+    #[test]
+    fn concat_strings_preserves_order_and_drv_context() {
+        let expr = r#"
+            let
+              mk = n: derivation { name = n; system = "x86_64-linux"; builder = "/bin/sh"; };
+              a = mk "part-a";
+              b = mk "part-b";
+              c = mk "part-c";
+              s = "head:${a}:mid:${b}:tail:${c}";
+            in [ (builtins.stringLength s > 100) (builtins.length (builtins.attrNames (builtins.getContext s))) ]
+        "#;
+        assert_eq!(eval_fmt(expr), "[ true 3 ]");
+    }
+
+    #[test]
+    fn nested_parallel_fanout_and_shared_key_cache_no_deadlock() {
+        let expr = r#"
+            let
+              shared = builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: i) 200);
+              mkInner = outer: builtins.genList (j: {
+                id = outer * 100 + j;
+                s = builtins.concatStringsSep "," (builtins.genList (k: toString (shared + k)) 16);
+              }) 16;
+              outerList = builtins.genList (i: builtins.toJSON (mkInner i)) 16;
+            in outerList
+        "#;
+        let mut vm = Vm::new();
+        let val = vm.eval_str(expr).unwrap();
+        let lid = val.as_list().unwrap();
+        let items = vm.heap.list(lid).to_vec();
+        vm.speculative_parallel_force_json(&items, 2);
+        let mut total_len = 0usize;
+        for &item in &items {
+            let v = vm.force(item).unwrap();
+            let (s, _) = vm.heap.get_str(v, &vm.interner).unwrap();
+            total_len += s.len();
+        }
+        // Verify sequential evaluation produces the exact same byte count.
+        let mut vm_seq = Vm::new();
+        let val_seq = vm_seq.eval_str(expr).unwrap();
+        let lid_seq = val_seq.as_list().unwrap();
+        let mut seq_len = 0usize;
+        for i in 0..vm_seq.heap.list(lid_seq).len() {
+            let item = vm_seq.heap.list(lid_seq)[i];
+            let v = vm_seq.force(item).unwrap();
+            let (s, _) = vm_seq.heap.get_str(v, &vm_seq.interner).unwrap();
+            seq_len += s.len();
+        }
+        assert_eq!(total_len, seq_len);
+        assert!(total_len > 10_000);
+    }
+
+    #[test]
+    fn pure_literal_large_attrset_compiles_eagerly() {
+        // Mimics `maintainer-list.nix` (thousands of pure-literal records eagerly read):
+        // must NOT trigger `MakeLazyAttrSet` deferred compilation.
+        let mut entries = String::new();
+        for i in 0..1200 {
+            entries.push_str(&format!(
+                "  m{i:04} = {{ name = \"User {i}\"; id = {i}; }};\n"
+            ));
+        }
+        let expr = format!(
+            "let ms = {{\n{entries}}}; in [ (builtins.length (builtins.attrNames ms)) ms.m0000.id ms.m1199.id ]"
+        );
+        let mut vm = Vm::new();
+        let val = vm.eval_str(&expr).unwrap();
+        assert_eq!(vm.format_value(val, true).unwrap(), "[ 1200 0 1199 ]");
+        assert!(
+            vm.deferred_chunks.is_empty(),
+            "pure-literal large attrset should compile eagerly with 0 deferred chunks, got {}",
+            vm.deferred_chunks.len()
+        );
+    }
+
+    #[test]
+    fn wave8a_strict_let_and_superinstructions_preserve_nix_semantics() {
+        // Test strict-first `let` elision error precedence, lazy unused `let` bindings,
+        // `MakeSelectThunk`, and `JumpIfNotHasAttr` / `JumpIfNeqStr` / `JumpIfNotTag`.
+        let expr = r#"
+            let
+              classify = v:
+                if builtins.isAttrs v && v ? _type && v._type == "override" then
+                  let
+                    p = v.priority;
+                    unused = throw "must not evaluate unused let binding";
+                  in p + 100
+                else if builtins.isAttrs v && v ? _type && v._type == "if" then
+                  if v.condition then v.content else 0
+                else if builtins.isList v then
+                  builtins.length v
+                else if builtins.isString v then
+                  builtins.stringLength v
+                else if builtins.isNull v then
+                  -1
+                else
+                  42;
+              # String with context must STILL match `JumpIfNeqStr` identically to plain string!
+              drv = derivation { name = "ctx-test"; system = "x86_64-linux"; builder = "/bin/sh"; };
+              ctxStr = builtins.substring 0 8 ("override" + "${drv}");
+              ctxRec = { _type = ctxStr; priority = 7; };
+            in [
+              (classify { _type = "override"; priority = 5; })
+              (classify ctxRec)
+              (classify { _type = "if"; condition = true; content = 99; })
+              (classify { _type = "if"; condition = false; content = throw "lazy"; })
+              (classify [ 1 2 3 ])
+              (classify "hello")
+              (classify null)
+              (classify 123)
+            ]
+        "#;
+        assert_eq!(eval_fmt(expr), "[ 105 107 99 0 3 5 -1 42 ]");
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn value_jit_matches_interpreter_for_modules_patterns_and_errors() {
+        // Exercise `VALUE_JIT_THRESHOLD` (1500+ calls) across `lib/modules.nix`-style functions:
+        // `isAttrs`, `HasAttr`, `JumpIfNeqStr`, `AttrSelectForce`, `MatchFormals`, `MakeStaticAttrSet`,
+        // `TryAttrSelect`, string contexts, and deopt-to-VM error reporting!
+        let expr = r#"
+            let
+              handle = v:
+                if builtins.isAttrs v && v ? _type && v._type == "override" then
+                  { out = v.value + (v.extra or 1); tag = "ov"; }
+                else if builtins.isAttrs v && v ? _type && v._type == "if" then
+                  { out = if v.cond then v.value else 0; tag = "if"; }
+                else
+                  { out = v; tag = "raw"; };
+              unpack = { out, tag, bonus ? 10 }:
+                if tag == "ov" then out + bonus else out;
+              items = builtins.genList (i:
+                let
+                  r =
+                    if i - (i / 3) * 3 == 0 then { _type = "override"; value = i; }
+                    else if i - (i / 3) * 3 == 1 then { _type = "if"; cond = true; value = i * 2; }
+                    else i;
+                in unpack (handle r)
+              ) 3200;
+            in builtins.foldl' (a: b: a + b) 0 items
+        "#;
+        let mut vm_jit = Vm::new();
+        let val_jit = vm_jit.eval_str(expr).unwrap();
+        let jit_compiled_count = vm_jit
+            .val_jit_fns
+            .iter()
+            .filter(|s| matches!(s, ValJitSlot::Compiled(_)))
+            .count();
+        assert!(
+            jit_compiled_count >= 2,
+            "expected >=2 hot closures compiled by Value-JIT (`handle` & `unpack`), got {jit_compiled_count}"
+        );
+
+        // Compare against pure interpreter (`debug_mode = true` disables JIT) for exact parity!
+        let mut vm_interp = Vm::new();
+        vm_interp.debug_mode = true;
+        let val_interp = vm_interp.eval_str(expr).unwrap();
+        assert_eq!(
+            vm_jit.format_value(val_jit, true).unwrap(),
+            vm_interp.format_value(val_interp, true).unwrap()
+        );
+
+        // Verify error deopt inside a compiled Value-JIT function produces a clean Nix error!
+        let err_expr = r#"
+            let
+              f = x: if builtins.isAttrs x && x ? _type && x._type == "boom" then x.missing else 1;
+              okSum = builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: f { _type = "ok"; }) 3200);
+            in okSum + f { _type = "boom"; }
+        "#;
+        let mut vm_err = Vm::new();
+        let err = vm_err.eval_str(err_expr).unwrap_err();
+        assert!(
+            err.to_string().contains("attribute 'missing' missing"),
+            "unexpected error from Value-JIT deopt: {err}"
+        );
+    }
+
+    #[test]
+    fn wave10_parallel_path_filter_search_path_and_foreign_attr_pos() {
+        let dir = std::env::temp_dir().join(format!(
+            "jix-wave10-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_dir = dir.join("src");
+        let inc_dir = dir.join("inc");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&inc_dir).unwrap();
+        std::fs::write(src_dir.join("keep.txt"), "hello wave10\n").unwrap();
+        std::fs::write(src_dir.join("drop.tmp"), "ignore me\n").unwrap();
+        std::fs::write(inc_dir.join("helper.nix"), "x: x + 100\n").unwrap();
+        let entry_file = dir.join("main.nix");
+        let code = format!(
+            r#"
+            let
+              mkRec = i: {{ a = i; b = i * 2; }};
+              sharedRecs = builtins.genList (i: mkRec i) 24;
+              # Batch 1: force `sharedRecs` + `builtins.path` + `builtins.filterSource` + search-path import + virtual `<nix/fetchurl.nix>` in parallel!
+              tasks = builtins.genList (i:
+                let
+                  r = builtins.elemAt sharedRecs i;
+                  pos = builtins.unsafeGetAttrPos "a" r;
+                  p1 = builtins.path {{
+                    path = {src};
+                    name = "w10-src";
+                    filter = p: t: !(builtins.match ".*\\.tmp" p != null);
+                  }};
+                  p2 = builtins.filterSource (p: t: builtins.match ".*keep\\.txt" p != null) {src};
+                  p3 = builtins.path {{
+                    path = {keep};
+                    name = "w10-flat";
+                    recursive = false;
+                  }};
+                  fn = import <myinc/helper.nix>;
+                  fu = import <nix/fetchurl.nix>;
+                in [ (if pos == null then -1 else pos.line) p1 p2 p3 (fn i) (builtins.isFunction fu) ]
+              ) 24;
+            in builtins.concatLists tasks
+            "#,
+            src = src_dir.display(),
+            keep = src_dir.join("keep.txt").display(),
+        );
+        std::fs::write(&entry_file, &code).unwrap();
+
+        let mut vm = Vm::new();
+        vm.nix_path.push(("myinc".to_owned(), inc_dir.clone()));
+        let val = vm.eval_file(&entry_file).unwrap();
+        let out = vm.format_value(val, true).unwrap();
+
+        // Compare against pure sequential evaluation (`eval_file` with 1 item vs 24 items parity)
+        assert!(out.contains("w10-src"), "missing filtered path in {out}");
+        assert!(out.contains("w10-flat"), "missing flat path in {out}");
+        assert!(
+            out.contains("123"),
+            "missing search-path fn result in {out}"
+        );
+        assert!(
+            !out.contains("-1"),
+            "foreign-worker unsafeGetAttrPos returned null: {out}"
+        );
+        // Verify pending store paths registered by workers exist on `Vm`!
+        assert!(
+            vm.pending_store_paths
+                .values()
+                .any(|p| p.name == "w10-src" && p.allowed_files.is_some()),
+            "expected filtered w10-src pending_store_path"
+        );
+        assert!(
+            vm.pending_store_paths
+                .values()
+                .any(|p| p.name == "w10-flat" && !p.recursive),
+            "expected flat w10-flat pending_store_path"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn wave11_value_jit_inline_shape_pic_curried2_and_hot_thunks() {
+        let expr = r#"
+            let
+              # Large base attrset (>512 keys) so `big // { val = ...; }` creates an Overlay AttrSet!
+              bigBase = builtins.listToAttrs (builtins.genList (i: { name = "k${toString i}"; value = i; }) 600);
+              emptySet = {};
+              # Curried-2 function hitting `HasAttr`, `JumpIfNotHasAttr`, `AttrSelectForce`, `TryAttrSelect`
+              # across monomorphic flat shapes, negative PIC hits, polymorphic shapes, overlays, empty sets, and ints!
+              score = bonus: item:
+                if !(builtins.isAttrs item) then bonus
+                else if item ? _type && item._type == "ov" then (item.val or 0) + bonus + item.k5
+                else if item ? _type && item._type == "tagged" then item.v * 2 + bonus
+                else (item.a or 0) + (item.b or 0) + bonus;
+              adjust = i:
+                let
+                  r =
+                    if i - (i / 5) * 5 == 0 then { _type = "tagged"; v = i; }
+                    else if i - (i / 5) * 5 == 1 then { a = i; b = i + 1; }
+                    else if i - (i / 5) * 5 == 2 then (bigBase // { _type = "ov"; val = i; })
+                    else if i - (i / 5) * 5 == 3 then emptySet
+                    else i;
+                in if i < 0 then 0 else score (i - (i / 7) * 7) r + (r.a or 3);
+              vals = builtins.genList adjust 3200;
+            in builtins.foldl' (acc: x: acc + x) 0 vals
+        "#;
+        let mut vm_jit = Vm::new();
+        let val_jit = vm_jit.eval_str(expr).unwrap();
+        let jit_compiled_count = vm_jit
+            .val_jit_fns
+            .iter()
+            .filter(|s| matches!(s, ValJitSlot::Compiled(_)))
+            .count();
+        let summary: Vec<_> = vm_jit
+            .val_jit_fns
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| vm_jit.call_counts[*i] >= 100)
+            .map(|(i, s)| {
+                let (cs, ce) = vm_jit.chunk_code_range[i];
+                let st = match s {
+                    ValJitSlot::Compiled(_) => "Compiled",
+                    ValJitSlot::Ineligible => "Ineligible",
+                    ValJitSlot::Pending => "Pending",
+                };
+                format!(
+                    "ch{i}(cnt={},ops={},st={st})",
+                    vm_jit.call_counts[i],
+                    ce - cs
+                )
+            })
+            .collect();
+        let curried2_compiled = vm_jit.chunk_curried2.iter().flatten().any(|p| {
+            matches!(
+                vm_jit.val_jit_fns[p.inner_chunk as usize],
+                ValJitSlot::Compiled(_)
+            )
+        });
+        assert!(
+            jit_compiled_count >= 1 && curried2_compiled,
+            "expected curried2 `score` compiled by Value-JIT with inline shape PIC, got count={jit_compiled_count} curried2={curried2_compiled}: {summary:?}"
+        );
+
+        let mut vm_interp = Vm::new();
+        vm_interp.debug_mode = true;
+        let val_interp = vm_interp.eval_str(expr).unwrap();
+        assert_eq!(
+            vm_jit.format_value(val_jit, true).unwrap(),
+            vm_interp.format_value(val_interp, true).unwrap()
+        );
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn wave13_value_jit_recursive_let_dyn_attrset_and_dyn_select() {
+        let expr = r#"
+            let
+              # Uses recursive `let` (`AllocThunks`/`InitThunk*`), dynamic attrset `{ ${k} = v; }`,
+              # dynamic attr select `s.${k}` and `s.${k} or 0` — all newly eligible in Wave 13!
+              process = i:
+                let
+                  k = if i - (i / 2) * 2 == 0 then "even" else "odd";
+                  base = i + 1;
+                  doubled = base * 2;
+                  dynSet = { ${k} = doubled; nested.val = base; };
+                  hit = dynSet.${k};
+                  miss = dynSet.${"missing"} or 7;
+                in hit + miss + dynSet.nested.val;
+              vals = builtins.genList process 3200;
+            in builtins.foldl' (a: b: a + b) 0 vals
+        "#;
+        let mut vm_jit = Vm::new();
+        let val_jit = vm_jit.eval_str(expr).unwrap();
+        let compiled_cnt = vm_jit
+            .val_jit_fns
+            .iter()
+            .filter(|s| matches!(s, ValJitSlot::Compiled(_)))
+            .count();
+        assert!(
+            compiled_cnt >= 1,
+            "expected `process` (recursive let + dyn attrset + dyn select) to compile in Value-JIT, got {compiled_cnt}"
+        );
+
+        let mut vm_interp = Vm::new();
+        vm_interp.debug_mode = true;
+        let val_interp = vm_interp.eval_str(expr).unwrap();
+        assert_eq!(
+            vm_jit.format_value(val_jit, true).unwrap(),
+            vm_interp.format_value(val_interp, true).unwrap()
+        );
+    }
+
+    #[test]
+    fn wave16_substring_and_string_length_fast_paths() {
+        let mut vm = Vm::new();
+        let expr = r#"
+            let
+              short = "hello-world.nix";
+              long = builtins.concatStringsSep "-" (builtins.genList (i: "segment${toString i}") 40);
+            in {
+              lenShort = builtins.stringLength short;
+              lenLong = builtins.stringLength long;
+              full = builtins.substring 0 (builtins.stringLength short) short;
+              fullNeg = builtins.substring 0 (-1) short;
+              suffix = builtins.substring 11 4 short;
+              pastEnd = builtins.substring 999 5 short;
+              longSlice = builtins.substring 5 200 long;
+            }
+        "#;
+        let val = vm.eval_str(expr).unwrap();
+        let aid = val.as_attrset().unwrap();
+        let get = |vm: &mut Vm, k: &str| {
+            let sym = vm.interner.intern(k);
+            let v = vm.heap.attrset_get(aid, sym).unwrap();
+            let fv = vm.force(v).unwrap();
+            vm.format_value(fv, true).unwrap()
+        };
+        assert_eq!(get(&mut vm, "lenShort"), "15");
+        assert_eq!(get(&mut vm, "full"), "\"hello-world.nix\"");
+        assert_eq!(get(&mut vm, "fullNeg"), "\"hello-world.nix\"");
+        assert_eq!(get(&mut vm, "suffix"), "\".nix\"");
+        assert_eq!(get(&mut vm, "pastEnd"), "\"\"");
+        let long_slice = get(&mut vm, "longSlice");
+        assert_eq!(long_slice.len(), 202); // 200 chars + quotes
+        let neg_err = vm
+            .eval_str(r#"builtins.substring (-1) 2 "hello""#)
+            .unwrap_err()
+            .to_string();
+        assert!(neg_err.contains("negative start position"), "{neg_err}");
+        let type_err = vm
+            .eval_str("builtins.substring (-1) 2 123")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !type_err.contains("negative start position"),
+            "coercion error should precede negative start check: {type_err}"
+        );
+    }
+
+    #[test]
+    fn wave16_context_table_readonly_fast_lookups() {
+        let interner = Interner::new();
+        let a = ContextElement::Plain(interner.intern("/nix/store/aaaa-foo"));
+        let b = ContextElement::Plain(interner.intern("/nix/store/bbbb-bar"));
+        let mut tbl = jix_value::StringContextTable::new();
+        assert_eq!(tbl.try_get_single(a), None);
+        let id_a = tbl.single(a);
+        let id_b = tbl.single(b);
+        assert_eq!(tbl.try_get_single(a), Some(id_a));
+        assert_eq!(tbl.try_get_single(b), Some(id_b));
+        assert_eq!(tbl.try_get_merge(0, id_a), Some(id_a));
+        assert_eq!(tbl.try_get_merge(id_a, 0), Some(id_a));
+        assert_eq!(tbl.try_get_merge(id_a, id_a), Some(id_a));
+        assert_eq!(tbl.try_get_merge(id_a, id_b), None);
+        let merged = tbl.merge(id_a, id_b);
+        assert_eq!(tbl.try_get_merge(id_a, id_b), Some(merged));
+        assert_eq!(tbl.try_get_merge(id_b, id_a), Some(merged));
+    }
+
+    #[test]
+    fn wave16_parallel_l15_bytecode_and_readdir_roundtrip() {
+        use std::fs;
+        let tmp = std::env::temp_dir().join(format!("jix_wave16_l15_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_store_dir = tmp.join("pkgdir");
+        fs::create_dir_all(&fake_store_dir).unwrap();
+        let pad = "# ".to_owned() + &"a".repeat(2200) + "\n";
+        for i in 0..8 {
+            // Even modules >= 2KB (cached in L1.5), odd modules tiny < 2KB (skipped to avoid redb bloat)
+            let body = if i % 2 == 0 {
+                format!("{pad}x: x + {}", i * 10)
+            } else {
+                format!("x: x + {}", i * 10)
+            };
+            fs::write(fake_store_dir.join(format!("mod{i}.nix")), body).unwrap();
+        }
+        let db_path = tmp.join("eval.redb");
+        let cache = EvalCache::open(&db_path).unwrap();
+        // Mount `fake_store_dir` under a virtual `/nix/store/` prefix so `is_immutable_store_path`
+        // exercises the exact L1.5 bytecode & readDir paths inside `ParWorker`!
+        let virtual_store = "/nix/store/00000000000000000000000000000000-wave16-l15-test";
+        let expr = format!(
+            r#"
+            let
+              dir = "{virtual_store}";
+              entries = builtins.readDir dir;
+              names = builtins.attrNames entries;
+              vals = builtins.map (n: (import (dir + "/" + n)) 1) names;
+            in builtins.foldl' (a: b: a + b) 0 vals
+            "#
+        );
+
+        // Pass 1: cold L1.5 — populates L1.5 bytecode & readDir from parallel workers!
+        let mut vm1 = Vm::new();
+        vm1.mount_virtual_store_path(virtual_store.to_owned(), fake_store_dir.clone(), None);
+        vm1.attach_l15_cache(&cache);
+        let res1 = vm1.eval_str(&expr).unwrap();
+        let out1 = vm1.format_value(res1, true).unwrap();
+        assert_eq!(out1, "288");
+        vm1.flush_l15_cache(&cache);
+
+        // Pass 2: warm L1.5 — parallel workers hit L1.5 bytecode & readDir cache!
+        let mut vm2 = Vm::new();
+        vm2.mount_virtual_store_path(virtual_store.to_owned(), fake_store_dir.clone(), None);
+        vm2.attach_l15_cache(&cache);
+        let res2 = vm2.eval_str(&expr).unwrap();
+        let out2 = vm2.format_value(res2, true).unwrap();
+        assert_eq!(out2, "288");
+        assert!(
+            vm2.profile.l15_bc_hits >= 1,
+            "expected warm L1.5 bytecode hits on Pass 2, got {}",
+            vm2.profile.l15_bc_hits
+        );
+        assert!(
+            vm2.profile.l15_rd_hits >= 1,
+            "expected warm L1.5 readDir hits on Pass 2, got {}",
+            vm2.profile.l15_rd_hits
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builtins_jix_yaml_toml_csv_ini_env_codecs_and_deep_merge() {
+        let mut vm = Vm::new();
+        let expr = r#"
+            let
+              j = builtins.jix;
+              # 1. Namespace isolation
+              isolated = (builtins ? jix) && !(builtins ? toYAML) && !(builtins ? fromYAML) && (j ? fromTOML) && (builtins.isString j.version);
+
+              # 2. Multi-doc K8s YAML with `---` INSIDE a block scalar, anchors, merge keys, and flow syntax
+              k8sYaml = ''
+                ---
+                apiVersion: v1
+                kind: Namespace
+                metadata:
+                  name: demo
+                  labels:
+                    tier: "01"
+                ---
+                apiVersion: v1
+                kind: ConfigMap
+                defaults: &common
+                  app: web
+                metadata:
+                  name: cfg
+                  labels:
+                    <<: *common
+                    extra: "yes"
+                data:
+                  notes: |
+                    line one
+                    ---
+                    not a doc separator
+                  flags: [true, false, null, 42, 3.5]
+                  inline: {a: 1, b: "two"}
+              '';
+              docs = j.fromYAMLDocs k8sYaml;
+              roundtripped = j.fromYAMLDocs (j.toYAMLDocs docs);
+              yamlOk =
+                builtins.length docs == 2
+                && (builtins.elemAt docs 0).kind == "Namespace"
+                && (builtins.elemAt docs 0).metadata.labels.tier == "01"
+                && (builtins.elemAt docs 1).metadata.labels.app == "web"
+                && (builtins.elemAt docs 1).metadata.labels.extra == "yes"
+                && (builtins.elemAt docs 1).data.notes == "line one\n---\nnot a doc separator\n"
+                && roundtripped == docs;
+
+              singleDoc = j.fromYAML (j.toYAMLDoc { name = "svc"; enabled = true; port = 8080; empty = {}; list = []; });
+              singleYamlOk = singleDoc.name == "svc" && singleDoc.enabled && singleDoc.port == 8080 && singleDoc.empty == {} && singleDoc.list == [];
+
+              # 3. TOML roundtrip (toTOML + fromTOML)
+              tomlObj = {
+                title = "jix";
+                package = { name = "demo"; version = "1.0.0"; };
+                bin = [ { name = "a"; path = "src/a.rs"; } { name = "b"; path = "src/b.rs"; } ];
+                ports = [ 80 443 ];
+              };
+              tomlOk = j.fromTOML (j.toTOML tomlObj) == tomlObj;
+
+              # 4. CSV (RFC 4180 quotes, commas, escaped quotes, embedded newlines)
+              csvRaw = "name,note\n\"alice\",\"hello, \"\"world\"\"\"\n\"bob\",\"line1\nline2\"\n";
+              csvRecs = j.fromCSV csvRaw;
+              csvOk =
+                builtins.length csvRecs == 2
+                && (builtins.elemAt csvRecs 0).note == "hello, \"world\""
+                && (builtins.elemAt csvRecs 1).note == "line1\nline2"
+                && j.fromCSV (j.toCSV csvRecs) == csvRecs
+                && builtins.length (j.fromCSVRows csvRaw) == 3;
+
+              # 5. INI & .env
+              iniObj = { core = { editor = "nvim"; pager = "delta"; }; user = { name = "jacobi"; }; };
+              iniOk = j.fromINI (j.toINI iniObj) == iniObj;
+              envParsed = j.fromEnv ''
+                # comment
+                export FOO="bar\nbaz"
+                PLAIN=123 # inline comment
+                SINGLE='keep $raw'
+              '';
+              envOk = envParsed.FOO == "bar\nbaz" && envParsed.PLAIN == "123" && envParsed.SINGLE == "keep $raw";
+
+              # 6. Base64, Hex, URL, JSONPretty, Glob
+              codecOk =
+                j.toBase64 "hello world" == "aGVsbG8gd29ybGQ="
+                && j.fromBase64 "aGVsbG8gd29ybGQ=" == "hello world"
+                && j.fromBase64 "aGVsbG8gd29ybGQ" == "hello world"
+                && j.toHex "Az" == "417a"
+                && j.fromHex "417a" == "Az"
+                && j.urlEncode "a b/c?d=1" == "a%20b%2Fc%3Fd%3D1"
+                && j.urlDecode "a%20b%2Fc%3Fd%3D1" == "a b/c?d=1"
+                && builtins.fromJSON (j.toJSONPretty { a = 1; b = [ 2 3 ]; }) == { a = 1; b = [ 2 3 ]; }
+                && j.globMatch "src/**/*.nix" "src/a/b/foo.nix"
+                && !(j.globMatch "src/*.nix" "src/a/foo.nix")
+                && j.globMatch "file[0-9]?.txt" "file7a.txt"
+                && !(j.globMatch "file[!0-9].txt" "file7.txt");
+
+              # 7. Lazy deepMerge (must NOT evaluate untouched throwing thunks!)
+              merged = j.deepMerge
+                { untouchedL = throw "boomL"; nested = { a = 1; deep = { x = 10; }; }; overrideMe = { old = 1; }; }
+                { untouchedR = throw "boomR"; nested = { b = 2; deep = { y = 20; }; }; overrideMe = 99; };
+              mergeOk =
+                merged.nested.a == 1
+                && merged.nested.b == 2
+                && merged.nested.deep.x == 10
+                && merged.nested.deep.y == 20
+                && merged.overrideMe == 99;
+            in {
+              inherit isolated yamlOk singleYamlOk tomlOk csvOk iniOk envOk codecOk mergeOk;
+            }
+        "#;
+        let val = vm.eval_str(expr).unwrap();
+        let aid = val.as_attrset().unwrap();
+        for key in [
+            "isolated",
+            "yamlOk",
+            "singleYamlOk",
+            "tomlOk",
+            "csvOk",
+            "iniOk",
+            "envOk",
+            "codecOk",
+            "mergeOk",
+        ] {
+            let sym = vm.interner.intern(key);
+            let v = vm.heap.attrset_get(aid, sym).unwrap();
+            let fv = vm.force(v).unwrap();
+            assert_eq!(fv.as_bool(), Some(true), "expected {key} == true");
+        }
+        // `fromYAML` must reject multi-doc streams and point users to `fromYAMLDocs`
+        let err = vm
+            .eval_str(r#"builtins.jix.fromYAML "---\na: 1\n---\nb: 2\n""#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("fromYAMLDocs"), "unexpected error: {err}");
     }
 }

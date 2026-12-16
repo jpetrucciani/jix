@@ -2,6 +2,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use jix_arena::{ArenaSlice, StringId};
 use parking_lot::{Condvar, Mutex};
@@ -116,12 +117,20 @@ union ThunkPayload {
 ///
 /// Packing state and owner into a single atomic word guarantees `OwnerConsistency`
 /// (`state == Evaluating <=> owner != 0`) with zero torn windows.
+#[repr(C)]
 pub struct Thunk {
     state_and_owner: AtomicU64,
     payload: UnsafeCell<ThunkPayload>,
 }
 
 const _: () = assert!(std::mem::size_of::<Thunk>() == 32);
+const _: () = assert!(std::mem::offset_of!(Thunk, state_and_owner) == 0);
+const _: () = assert!(std::mem::offset_of!(Thunk, payload) == 8);
+
+/// Byte offset of `Thunk::state_and_owner` for Tier-1 JIT inline thunk loads.
+pub const THUNK_STATE_OFFSET: i32 = 0;
+/// Byte offset of `Thunk::payload` (`result` when `(state & 3) == 2`) for Tier-1 JIT inline loads.
+pub const THUNK_RESULT_OFFSET: i32 = 8;
 
 // SAFETY: Access to `payload` (`body` before `Evaluated`, `result` once `Evaluated`)
 // is strictly synchronized by `state_and_owner` Acquire/Release atomic transitions
@@ -696,6 +705,18 @@ impl Thunk {
         );
     }
 
+    /// Return the cached WHNF result if this thunk has already been evaluated (zero side effects).
+    #[inline]
+    pub fn evaluated_value(&self) -> Option<Value> {
+        let word = self.state_and_owner.load(Ordering::Acquire);
+        if unpack_state(word) == ThunkState::Evaluated {
+            // SAFETY: `Evaluated` is published with `Release` after writing `result`.
+            Some(unsafe { (*self.payload.get()).result })
+        } else {
+            None
+        }
+    }
+
     /// Reset a thunk back to `(Unevaluated, 0)` when evaluation unwinds with a catchable error
     /// (e.g. inside `builtins.tryEval`).
     /// Maps directly to `ResetOnError` in `tla/ThunkForce.tla`.
@@ -712,16 +733,38 @@ impl Thunk {
 ///
 /// Formally verified in `tla/ThunkForce.tla` (`WaitOnThunk` / `DetectCrossThreadCycle`).
 /// Never touched on the uncontended fast path.
+#[inline(always)]
+fn thunk_bloom_bit(thunk: &Thunk) -> u64 {
+    let addr = (thunk as *const Thunk as usize) >> 5; // Thunk is 32 bytes
+    let h = addr.wrapping_mul(0x9E37_79B9_7F4A_7C15_usize);
+    1u64 << ((h >> 58) & 63)
+}
+
 #[derive(Default)]
 pub struct ThunkWaitGraph {
     inner: Mutex<WaitGraphInner>,
     cond: Condvar,
+    /// Bitmask of `owner_tid & 63` values that at least one worker is currently parked on.
+    waiter_owner_mask: AtomicU64,
+    /// 64-bit Bloom filter of `Thunk` pointers currently being waited on.
+    waiter_thunk_bloom: AtomicU64,
 }
 
-#[derive(Default)]
 struct WaitGraphInner {
     /// Maps waiting thread ID -> `(thunk_id, owner_tid_observed)`.
     waiting_on: HashMap<u64, (u32, u64)>,
+    owner_counts: [u32; 64],
+    thunk_counts: [u32; 64],
+}
+
+impl Default for WaitGraphInner {
+    fn default() -> Self {
+        Self {
+            waiting_on: HashMap::new(),
+            owner_counts: [0; 64],
+            thunk_counts: [0; 64],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -730,6 +773,18 @@ pub enum WaitDecision {
     Woken,
     /// Waiting would form a cross-thread deadlock cycle -> caller must raise `InfiniteRecursion`.
     CycleDetected,
+}
+
+/// Outcome of a bounded speculative wait on a contended thunk inside a `ParWorker`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeculativeWaitOutcome {
+    /// Thunk state or owner changed; caller should retry `try_claim`.
+    Woken,
+    /// Waiting would form a cross-thread waits-for cycle; caller must bail cleanly
+    /// without blackholing so the main thread handles any genuine cycle deterministically.
+    CycleDetected,
+    /// Bounded wait elapsed before the owner finished.
+    TimedOut,
 }
 
 impl ThunkWaitGraph {
@@ -771,6 +826,14 @@ impl ThunkWaitGraph {
             }
         }
 
+        let owner_slot = (owner_tid & 63) as usize;
+        let owner_bit = 1u64 << owner_slot;
+        let t_bit = thunk_bloom_bit(thunk);
+        let t_slot = t_bit.trailing_zeros() as usize;
+        guard.owner_counts[owner_slot] += 1;
+        guard.thunk_counts[t_slot] += 1;
+        self.waiter_owner_mask.fetch_or(owner_bit, Ordering::SeqCst);
+        self.waiter_thunk_bloom.fetch_or(t_bit, Ordering::SeqCst);
         guard.waiting_on.insert(my_tid, (thunk_id, owner_tid));
         while {
             let w = thunk.state_and_owner.load(Ordering::Acquire);
@@ -779,7 +842,103 @@ impl ThunkWaitGraph {
             self.cond.wait(&mut guard);
         }
         guard.waiting_on.remove(&my_tid);
+        guard.owner_counts[owner_slot] -= 1;
+        if guard.owner_counts[owner_slot] == 0 {
+            self.waiter_owner_mask
+                .fetch_and(!owner_bit, Ordering::Relaxed);
+        }
+        guard.thunk_counts[t_slot] -= 1;
+        if guard.thunk_counts[t_slot] == 0 {
+            self.waiter_thunk_bloom.fetch_and(!t_bit, Ordering::Relaxed);
+        }
         WaitDecision::Woken
+    }
+
+    /// Bounded speculative wait on a contended thunk owned by another parallel worker.
+    ///
+    /// Preserves the `NoWaitCycle` invariant from `tla/ThunkForce.tla` without blackholing
+    /// the thunk on cycle detection, so speculative workers can always bail cleanly to
+    /// deterministic main-thread evaluation.
+    pub fn wait_or_detect_cycle_speculative(
+        &self,
+        my_tid: u64,
+        owner_tid: u64,
+        thunk: &Thunk,
+        max_wait: Duration,
+    ) -> SpeculativeWaitOutcome {
+        // Brief user-space spin before taking the wait-graph Mutex / parking in the kernel:
+        // most contended Nix thunks finish in <1-3 us, avoiding thousands of futex context switches.
+        for _ in 0..32 {
+            let word = thunk.state_and_owner.load(Ordering::Acquire);
+            if unpack_state(word) != ThunkState::Evaluating || unpack_owner(word) != owner_tid {
+                return SpeculativeWaitOutcome::Woken;
+            }
+            std::hint::spin_loop();
+        }
+
+        let mut guard = self.inner.lock();
+
+        let word = thunk.state_and_owner.load(Ordering::Acquire);
+        if unpack_state(word) != ThunkState::Evaluating || unpack_owner(word) != owner_tid {
+            return SpeculativeWaitOutcome::Woken;
+        }
+
+        // Check transitive waits-for chain: owner_tid -> ... -> my_tid?
+        let mut cursor = owner_tid;
+        let mut hops = 0usize;
+        while let Some(&(_, next_owner)) = guard.waiting_on.get(&cursor) {
+            if next_owner == my_tid {
+                return SpeculativeWaitOutcome::CycleDetected;
+            }
+            cursor = next_owner;
+            hops += 1;
+            if hops > guard.waiting_on.len() + 1 {
+                return SpeculativeWaitOutcome::CycleDetected;
+            }
+        }
+
+        // Dekker pair with `notify_thunk_if_awaited`: publish `(owner_bit, thunk_bit)` with
+        // SeqCst BEFORE re-checking `thunk.state_and_owner` so no wakeup can be lost.
+        let owner_slot = (owner_tid & 63) as usize;
+        let owner_bit = 1u64 << owner_slot;
+        let t_bit = thunk_bloom_bit(thunk);
+        let t_slot = t_bit.trailing_zeros() as usize;
+        guard.owner_counts[owner_slot] += 1;
+        guard.thunk_counts[t_slot] += 1;
+        self.waiter_owner_mask.fetch_or(owner_bit, Ordering::SeqCst);
+        self.waiter_thunk_bloom.fetch_or(t_bit, Ordering::SeqCst);
+        guard.waiting_on.insert(my_tid, (0, owner_tid));
+        let deadline = Instant::now() + max_wait;
+        let mut outcome = SpeculativeWaitOutcome::Woken;
+        while {
+            let w = thunk.state_and_owner.load(Ordering::Acquire);
+            unpack_state(w) == ThunkState::Evaluating && unpack_owner(w) == owner_tid
+        } {
+            let now = Instant::now();
+            if now >= deadline {
+                outcome = SpeculativeWaitOutcome::TimedOut;
+                break;
+            }
+            let wait_res = self.cond.wait_for(&mut guard, deadline - now);
+            if wait_res.timed_out() {
+                let w = thunk.state_and_owner.load(Ordering::Acquire);
+                if unpack_state(w) == ThunkState::Evaluating && unpack_owner(w) == owner_tid {
+                    outcome = SpeculativeWaitOutcome::TimedOut;
+                }
+                break;
+            }
+        }
+        guard.waiting_on.remove(&my_tid);
+        guard.owner_counts[owner_slot] -= 1;
+        if guard.owner_counts[owner_slot] == 0 {
+            self.waiter_owner_mask
+                .fetch_and(!owner_bit, Ordering::Relaxed);
+        }
+        guard.thunk_counts[t_slot] -= 1;
+        if guard.thunk_counts[t_slot] == 0 {
+            self.waiter_thunk_bloom.fetch_and(!t_bit, Ordering::Relaxed);
+        }
+        outcome
     }
 
     /// Wake any threads parked on thunks after `finish`, `reset_on_error`, or blackholing.
@@ -787,6 +946,23 @@ impl ThunkWaitGraph {
     pub fn notify_all(&self) {
         let _guard = self.inner.lock();
         self.cond.notify_all();
+    }
+
+    /// Lock-free targeted wakeup: ONLY acquires the mutex and signals the condvar when a
+    /// waiter is actually parked on `(my_tid, thunk)` — eliminating futex storms!
+    ///
+    /// Must be called strictly AFTER `thunk.finish(...)` or `thunk.reset_on_error()`.
+    #[inline]
+    pub fn notify_thunk_if_awaited(&self, my_tid: u64, thunk: &Thunk) {
+        let owner_bit = 1u64 << (my_tid & 63);
+        let t_bit = thunk_bloom_bit(thunk);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if (self.waiter_owner_mask.load(Ordering::Relaxed) & owner_bit) != 0
+            && (self.waiter_thunk_bloom.load(Ordering::Relaxed) & t_bit) != 0
+        {
+            let _guard = self.inner.lock();
+            self.cond.notify_all();
+        }
     }
 }
 

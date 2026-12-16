@@ -23,6 +23,9 @@ cache = true
 # Enable persistent redb L1.5 bytecode & readDir cache (default: true)
 l15-cache = true
 
+# Max size (MiB) of eval.redb before automatic dead-root, stale-codec & store-root LRU eviction (default: 512; 0 = unlimited)
+l15-max-size-mb = 512
+
 # Auto-route evaluations through resident jixd daemon (default: false)
 use-daemon = false
 
@@ -51,6 +54,7 @@ use-daemon = false
 | Variable                   | Description                                                                   |
 | -------------------------- | ----------------------------------------------------------------------------- |
 | `JIX_CACHE_DIR`            | Override cache directory (default: `~/.cache/jix` or `$XDG_CACHE_HOME/jix`)   |
+| `JIX_THREADS`              | Override parallel evaluation thread pool size (default: `min(cores, 16)`)     |
 | `JIX_L15_CACHE_URL`        | Remote `.jixl15.gz` URL for automatic one-time L1.5 cache bootstrap           |
 | `JIX_NO_NIX`               | Set to `1` for pure-Rust Nix-less locked-flake evaluation                     |
 | `JIX_OVERRIDE_DIRENV`      | Set to `1` so `use nix` and `use flake` delegate to `jix` with safe fallback  |

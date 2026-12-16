@@ -18,6 +18,7 @@
 | **Gen 5 (Cold `nixpkgs` Stack Opts)**                        | Zero-dependency `FxHasher`/`FxBuildHasher` on `ThreadedRodeo` (16k pre-sized) + compiler/VM maps, packed **40B `Thunk`** (56B→40B) & **24B `Closure`** (40B→24B), shared immutable `ArenaSlice<StringId>` keys (`MakeStaticAttrSet`, `mapAttrs`, key-preserving `//`), shared `with_stack` arena slices, `[Value; 4]` stack builtin args, zero-alloc scratch buffers (`//`, `++`, `intersectAttrs`, `removeAttrs`), zero-`String`-alloc `readDir`/`attrNames`/`attrValues`, `O(n+m)` `CheckNoExtraAttrs`, flat static attrset compilation + empty `{}`/`[]` WHNF elimination, `Arc<str>` source map, lazy `JitEngine` init. |
 | **v0.2.5 (Superinstructions + Lazy Flakes + Zero-Write L2)** | 13 data-driven bytecode superinstructions (`CallBuiltin1/2/3` + `O(1)` `BUILTIN_LUT`, `MakeThunk12`/`MakeClosure12`, `LoadUpvalueAttrSelect`, `AttrSelectForce`, `HasAttr`, `AllocThunks`), compact `codec` v5 L1.5 bytecode/readDir store, lock-free zero-write atomic L2 cache, lazy `flake.lock` input thunks (`BuiltinId::LazyFlakeInput`), direct `curl`+NAR virtual-store fetching, and 6-spec `everystate` TLA+ verified concurrency/isolation.                                                                                                                                                                      |
 | **v0.2.10 – v0.3.0 (Streaming Archives + Smart Scheduling + VM Scratch Pools)** | Pure-Rust pooled HTTP (`ureq 3` + `rustls`), zero-buffer single-pass streaming `file://` archives (5×–16× less RAM), `is_valid_path` fast path on `path:` flake roots (5.6× faster warm archive), persistent cache for immutable `rev`-pinned `fetchGit`, priority-scheduled & shared-`pkgs` batched `jix flake check`, `x86-64-v3` static musl PGO builds, and stack-array k-way `zipAttrsWith` + pooled VM scratch buffers. |
+| **v0.5.0 (Parallel Eval + Value-JIT + Shape PICs + Zero-Copy TOML + Parallel L1.5)** | Full multi-core `ParWorker` (parallel `import`, `derivationStrict`, `builtins.path`/`filterSource`/`storePath`, `readDir`, `toJSON`, `concatMap`/`filter`/`partition`/`groupBy`/`concatStringsSep`, `curried2` fusion, bounded `eval_pool()`, `RwLock<StringContextTable>`, worker arena pooling), Cranelift Value-JIT with 16-byte monomorphic inline shape PICs, zero-copy `fromTOML`, parallel L1.5 cache with `>= 2 KB` threshold + store-root LRU/stale-codec auto-GC, and 21 native `builtins.jix.*` extensions. |
 
 ---
 
@@ -142,6 +143,25 @@ _(Snix does not yet implement flakes / `builtins.getFlake`.)_
 | `cfg#nixosConfigurations.voyager` `.drv` | 10,444.78 ms | 17,543.81 ms | **3,934.29 ms** | **3,923.79 ms** | **5.53 ms** | **2.7×** / **4.5×** _(L2: 1,889×)_ |
 | `cfg#darwinConfigurations.pluto` `.drv` | 7,942.89 ms | 14,274.37 ms | **2,731.95 ms** | **2,752.59 ms** | **4.88 ms** | **2.9×** / **5.2×** _(L2: 1,628×)_ |
 | `flake check --no-build` (`~/cfg`) | 12,168.47 ms | 14,624.65 ms | **7,107.50 ms** | **7,408.60 ms** | — | **1.71×** / **2.06×** |
+
+---
+
+## Table 7: `v0.5.0` vs `v0.4.2` & Upstream Nix 2.34.9 (Full Parallel Evaluator + Value-JIT + Parallel L1.5)
+
+Measured on `voyager` (`x86_64-linux`, AMD Ryzen Threadripper 9960X), median end-to-end process wall-clock time (`jix 0.5.0 --release --features jit` vs `jix 0.4.2` and upstream `nix 2.34.9`). Every single workload asserted **100% bit-for-bit identical output & `.drv` hashes** against upstream Nix:
+
+| Workload | Nix 2.34.9 | `jix 0.4.2` | **`jix 0.5.0`** | Gain vs `0.4.2` | Speedup vs Nix | Parity |
+| :--- | ---: | ---: | ---: | ---: | ---: | :----: |
+| Full NixOS `voyager` `toplevel.drvPath` *(cold, no cache)* | 12,102.2 ms | 3,410.7 ms | **1,979.0 ms** *(1,891.9 min L1.5)* | **1.72× (−42%)** | **6.12×** | EXACT |
+| Heavy `buildEnv` (`medable/ops/default.nix`, warm tb, L2 miss) | 17,677.9 ms | *(error)* | **1,535.7 ms** *(1,379.1 min)* | **Fixed** | **11.5×–12.8×** | EXACT |
+| `jix` `buildEnv` (`default.nix`, warm tb, warm L1.5, L2 miss) | 5,048.4 ms | ~3,600 ms | **986.3 ms** *(941.7 min; ~2.6 ms L2)* | **Sub-1s median** | **5.12×–5.36×** | EXACT |
+| `jix` `buildEnv` (`default.nix`, cold tarball, no cache) | 5,048.4 ms | 3,632.2 ms | **3,232.1 ms** | **1.12× (−400 ms)** | **1.56×** | EXACT |
+| `oxalica/lib/rust-bin.nix` *(zero-copy TOML)* | — | 322.3 ms | **199.6 ms** | **1.61× (−123 ms)** | — | EXACT |
+| `nixpkgs-hello-outPath` *(cold, no cache)* | 204.9 ms | 117.7 ms | **121.5 ms** | ~flat | **1.69×** | EXACT |
+| `nixpkgs-python3-outPath` *(cold, no cache)* | 220.6 ms | 131.9 ms | **141.3 ms** | ~flat | **1.56×** | EXACT |
+| `nixpkgs-evalModules` *(cold, no cache)* | 23.5 ms | 8.3 ms | **9.1 ms** | ~flat | **2.58×** | EXACT |
+| `attrset-heavy` *(cold, no cache)* | 20.1 ms | 4.2 ms | **4.6 ms** *(3.5 peak)* | ~flat | **4.39×** | EXACT |
+| `builtins.jix` 100 K8s docs (`toYAMLDocs` + `fromYAMLDocs`) | *(needs IFD)* | — | **7.55 ms** *(~2 ms eval)* | **New** | — | — |
 
 ---
 

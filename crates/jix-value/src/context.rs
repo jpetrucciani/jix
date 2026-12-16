@@ -1,6 +1,7 @@
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
-use jix_arena::StringId;
+use jix_arena::{FxHashMap, StringId};
 
 /// A single Nix string context element tracking build-time store dependencies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -23,7 +24,10 @@ pub enum ContextElement {
 #[derive(Default, Debug)]
 pub struct StringContextTable {
     entries: Vec<Vec<ContextElement>>,
-    dedup: HashMap<Vec<ContextElement>, u32>,
+    dedup: FxHashMap<Vec<ContextElement>, u32>,
+    single_dedup: FxHashMap<ContextElement, u32>,
+    merge_cache: FxHashMap<(u32, u32), u32>,
+    scratch: Vec<ContextElement>,
 }
 
 impl StringContextTable {
@@ -36,13 +40,29 @@ impl StringContextTable {
         if elements.is_empty() {
             return 0;
         }
+        if elements.len() == 1 {
+            return self.single(*elements.iter().next().unwrap());
+        }
         let vec: Vec<ContextElement> = elements.into_iter().collect();
         self.intern_sorted(vec)
     }
 
-    /// Intern a single context element.
+    /// Read-only fast lookup for a single context element (used under shared `RwLock::read()`).
+    #[inline]
+    pub fn try_get_single(&self, elem: ContextElement) -> Option<u32> {
+        self.single_dedup.get(&elem).copied()
+    }
+
+    /// Intern a single context element (O(1) FxHashMap hit, zero Vec alloc on hit).
+    #[inline]
     pub fn single(&mut self, elem: ContextElement) -> u32 {
-        self.intern_sorted(vec![elem])
+        if let Some(&id) = self.single_dedup.get(&elem) {
+            return id;
+        }
+        let vec = vec![elem];
+        let id = self.intern_sorted(vec);
+        self.single_dedup.insert(elem, id);
+        id
     }
 
     fn intern_sorted(&mut self, vec: Vec<ContextElement>) -> u32 {
@@ -53,6 +73,9 @@ impl StringContextTable {
             return id;
         }
         let id = (self.entries.len() as u32) + 1;
+        if vec.len() == 1 {
+            self.single_dedup.insert(vec[0], id);
+        }
         self.dedup.insert(vec.clone(), id);
         self.entries.push(vec);
         id
@@ -70,7 +93,21 @@ impl StringContextTable {
             .unwrap_or(&[])
     }
 
-    /// Merge two string context IDs with O(1) fast paths for empty or equal contexts.
+    /// Read-only fast lookup for merging two context IDs (used under shared `RwLock::read()`).
+    #[inline]
+    pub fn try_get_merge(&self, a: u32, b: u32) -> Option<u32> {
+        if a == 0 {
+            return Some(b);
+        }
+        if b == 0 || a == b {
+            return Some(a);
+        }
+        let key = if a < b { (a, b) } else { (b, a) };
+        self.merge_cache.get(&key).copied()
+    }
+
+    /// Merge two string context IDs with O(1) fast paths, pair memoization, and
+    /// zero-allocation two-pointer sorted merge (no `BTreeSet`!).
     #[inline]
     pub fn merge(&mut self, a: u32, b: u32) -> u32 {
         if a == 0 {
@@ -79,14 +116,67 @@ impl StringContextTable {
         if b == 0 || a == b {
             return a;
         }
-        let mut set = BTreeSet::new();
-        for &e in self.get(a) {
-            set.insert(e);
+        let key = if a < b { (a, b) } else { (b, a) };
+        if let Some(&cached) = self.merge_cache.get(&key) {
+            return cached;
         }
-        for &e in self.get(b) {
-            set.insert(e);
+        self.merge_slow(key.0, key.1)
+    }
+
+    #[inline(never)]
+    fn merge_slow(&mut self, a: u32, b: u32) -> u32 {
+        let sa = self
+            .entries
+            .get((a - 1) as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let sb = self
+            .entries
+            .get((b - 1) as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        self.scratch.clear();
+        self.scratch.reserve(sa.len() + sb.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < sa.len() && j < sb.len() {
+            match sa[i].cmp(&sb[j]) {
+                Ordering::Less => {
+                    self.scratch.push(sa[i]);
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    self.scratch.push(sb[j]);
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    self.scratch.push(sa[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
         }
-        self.intern(set)
+        if i < sa.len() {
+            self.scratch.extend_from_slice(&sa[i..]);
+        }
+        if j < sb.len() {
+            self.scratch.extend_from_slice(&sb[j..]);
+        }
+
+        let merged = if self.scratch.len() == sa.len() {
+            a
+        } else if self.scratch.len() == sb.len() {
+            b
+        } else if let Some(&existing) = self.dedup.get(&self.scratch) {
+            existing
+        } else {
+            let owned = self.scratch.clone();
+            let id = (self.entries.len() as u32) + 1;
+            self.dedup.insert(owned.clone(), id);
+            self.entries.push(owned);
+            id
+        };
+        self.merge_cache.insert((a, b), merged);
+        merged
     }
 
     /// Merge many context IDs.

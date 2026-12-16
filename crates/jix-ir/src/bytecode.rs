@@ -77,6 +77,15 @@ pub enum CaptureSource {
     Upvalue(u16),
 }
 
+/// Shared template for `Op::MakeLazyAttrSet`: maps key `i` in the paired `Constant::KeyList`
+/// to deferred `ChunkId = base_chunk_id + i` using a single shared `env_plan` capture slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LazyAttrTemplate {
+    pub base_chunk_id: ChunkId,
+    pub len: u32,
+    pub env_plan: Vec<CaptureSource>,
+}
+
 /// Compile-time metadata for direct Nix builtin dispatch (`CallBuiltin1`/`CallBuiltin2`/`CallBuiltin3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectBuiltinSpec {
@@ -1532,9 +1541,10 @@ pub enum Constant {
     Path { text: StringId, is_home: bool },
     SearchPath(StringId),
     KeyList(Vec<StringId>),
-    DynAttrPlan(Vec<DynAttrEntry>),
+    DynAttrPlan(std::sync::Arc<[DynAttrEntry]>),
     FormalTable(Vec<FormalMatchEntry>),
     CapturePlan(Vec<CaptureSource>),
+    LazyAttrTemplate(std::sync::Arc<LazyAttrTemplate>),
 }
 
 /// Register-based bytecode instruction set (Phase 1).
@@ -1912,6 +1922,34 @@ pub enum Op {
         set: Reg,
         key: StringId,
     },
+    /// Allocate a zero-instantiation lazy attrset backed by contiguous deferred `ChunkId`s
+    /// (`keys_const` -> `Constant::KeyList`, `template_const` -> `Constant::LazyAttrTemplate`).
+    MakeLazyAttrSet {
+        dst: Reg,
+        keys_const: u32,
+        template_const: u32,
+    },
+    /// Fused `HasAttr` + `JumpIfFalse` for `if set ? key && ...`: forces `set`, jumps by
+    /// `offset` if `set` is not an attrset or does not contain `key` (zero bool reg!).
+    JumpIfNotHasAttr {
+        set: Reg,
+        key: StringId,
+        offset: i32,
+    },
+    /// Fused `LoadConst(String)` + `Eq` + `JumpIfFalse` for `if lhs == "lit"`: forces `lhs`,
+    /// checks plain-string identity or content equality, jumps by `offset` if not equal!
+    JumpIfNeqStr {
+        lhs: Reg,
+        rhs: StringId,
+        offset: i32,
+    },
+    /// Fused `CallBuiltin1(isNull..isFunction)` + `JumpIfFalse`: forces `src`, checks
+    /// `ValueTag` (`0=Null..7=AttrSet, 8=Function`), jumps by `offset` on mismatch!
+    JumpIfNotTag {
+        src: Reg,
+        tag: u8,
+        offset: i32,
+    },
 }
 
 const _: () = assert!(std::mem::size_of::<Op>() <= 12);
@@ -1973,6 +2011,9 @@ impl Chunk {
             Op::Jump { offset: o }
             | Op::JumpIfFalse { offset: o, .. }
             | Op::JumpIfTrue { offset: o, .. }
+            | Op::JumpIfNotHasAttr { offset: o, .. }
+            | Op::JumpIfNeqStr { offset: o, .. }
+            | Op::JumpIfNotTag { offset: o, .. }
             | Op::TryAttrSelectDyn { on_missing: o, .. } => *o = offset,
             Op::TryAttrSelect { on_missing: o, .. }
             | Op::SelectAttrOrJump { on_missing: o, .. } => {
@@ -2000,6 +2041,9 @@ pub struct DeferredChunkDesc {
     pub source_id: u32,
     pub expr_id: jix_syntax::ExprId,
     pub span: Span,
+    /// When `Some(raw_span)`, the expression was skipped by `jix_syntax::parse_lazy` and
+    /// must be parsed on demand via `jix_syntax::parse_slice(&text, raw_span)` before compiling.
+    pub lazy_source_span: Option<Span>,
     /// Lexical environment visible at the attrset's definition site, in exact
     /// upvalue index order `0..env_names.len()`.
     pub env_names: std::sync::Arc<[StringId]>,

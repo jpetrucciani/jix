@@ -461,7 +461,7 @@ fn try_get_string_attr(vm: &mut Vm, aid: jix_value::AttrSetId, key: &str) -> Opt
     let sym = vm.interner.intern(key);
     let val = vm.heap.attrset_get(aid, sym)?;
     let forced = vm.force(val).ok()?;
-    let (sid, _) = vm.heap.get_string(forced)?;
+    let (sid, _) = vm.heap.get_string(forced, &vm.interner)?;
     Some(vm.interner.resolve(sid).to_owned())
 }
 

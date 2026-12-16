@@ -8,7 +8,8 @@ use jix_syntax::Span;
 
 use crate::bytecode::{
     AttrKeyStep, CaptureSource, Chunk, ChunkId, CompiledProgram, Constant, DynAttrEntry,
-    FlatCompiledChunks, FormalDefault, FormalMatchEntry, FormalSpec, Op, ParamSpec,
+    FlatCompiledChunks, FormalDefault, FormalMatchEntry, FormalSpec, LazyAttrTemplate, Op,
+    ParamSpec,
 };
 
 const MAGIC: &[u8; 4] = b"JIXB";
@@ -17,7 +18,7 @@ const MAGIC: &[u8; 4] = b"JIXB";
 /// L1.5 cache entries for `/nix/store/` paths are keyed strictly on store path + this
 /// codec version (not `jix` patch versions or local repo edits), so compiled `nixpkgs`
 /// bytecode remains shareable across patch releases and CI runners.
-pub const BYTECODE_CODEC_VERSION: u32 = 7;
+pub const BYTECODE_CODEC_VERSION: u32 = 9;
 const VERSION: u32 = BYTECODE_CODEC_VERSION;
 
 #[inline]
@@ -635,6 +636,34 @@ impl<'a> Encoder<'a> {
                 self.w_u16(set);
                 self.w_sym(key);
             }
+            Op::MakeLazyAttrSet {
+                dst,
+                keys_const,
+                template_const,
+            } => {
+                self.w_u8(68);
+                self.w_u16(dst);
+                self.w_u32(keys_const);
+                self.w_u32(template_const);
+            }
+            Op::JumpIfNotHasAttr { set, key, offset } => {
+                self.w_u8(69);
+                self.w_u16(set);
+                self.w_sym(key);
+                self.w_i32(offset);
+            }
+            Op::JumpIfNeqStr { lhs, rhs, offset } => {
+                self.w_u8(70);
+                self.w_u16(lhs);
+                self.w_sym(rhs);
+                self.w_i32(offset);
+            }
+            Op::JumpIfNotTag { src, tag, offset } => {
+                self.w_u8(71);
+                self.w_u16(src);
+                self.w_u8(tag);
+                self.w_i32(offset);
+            }
         }
     }
 
@@ -671,7 +700,7 @@ impl<'a> Encoder<'a> {
             Constant::DynAttrPlan(entries) => {
                 self.w_u8(6);
                 self.w_u32(entries.len() as u32);
-                for e in entries {
+                for e in entries.iter() {
                     self.w_u32(e.path.len() as u32);
                     for step in &e.path {
                         match *step {
@@ -692,7 +721,7 @@ impl<'a> Encoder<'a> {
             Constant::FormalTable(entries) => {
                 self.w_u8(7);
                 self.w_u32(entries.len() as u32);
-                for e in entries {
+                for e in entries.iter() {
                     self.w_sym(e.name);
                     self.w_u16(e.dst_reg);
                     match e.default {
@@ -723,6 +752,24 @@ impl<'a> Encoder<'a> {
                 self.w_u8(8);
                 self.w_u32(sources.len() as u32);
                 for &src in sources {
+                    match src {
+                        CaptureSource::Local(reg) => {
+                            self.w_u8(0);
+                            self.w_u16(reg);
+                        }
+                        CaptureSource::Upvalue(idx) => {
+                            self.w_u8(1);
+                            self.w_u16(idx);
+                        }
+                    }
+                }
+            }
+            Constant::LazyAttrTemplate(tmpl) => {
+                self.w_u8(9);
+                self.w_rel_chunk(tmpl.base_chunk_id);
+                self.w_u32(tmpl.len);
+                self.w_u32(tmpl.env_plan.len() as u32);
+                for &src in &tmpl.env_plan {
                     match src {
                         CaptureSource::Local(reg) => {
                             self.w_u8(0);
@@ -1253,6 +1300,26 @@ impl<'a> Decoder<'a> {
                 set: self.r_u16()?,
                 key: self.r_sym()?,
             }),
+            68 => Some(Op::MakeLazyAttrSet {
+                dst: self.r_u16()?,
+                keys_const: self.r_u32()?,
+                template_const: self.r_u32()?,
+            }),
+            69 => Some(Op::JumpIfNotHasAttr {
+                set: self.r_u16()?,
+                key: self.r_sym()?,
+                offset: self.r_i32()?,
+            }),
+            70 => Some(Op::JumpIfNeqStr {
+                lhs: self.r_u16()?,
+                rhs: self.r_sym()?,
+                offset: self.r_i32()?,
+            }),
+            71 => Some(Op::JumpIfNotTag {
+                src: self.r_u16()?,
+                tag: self.r_u8()?,
+                offset: self.r_i32()?,
+            }),
             _ => None,
         }
     }
@@ -1301,7 +1368,7 @@ impl<'a> Decoder<'a> {
                         span,
                     });
                 }
-                Some(Constant::DynAttrPlan(entries))
+                Some(Constant::DynAttrPlan(std::sync::Arc::from(entries)))
             }
             7 => {
                 let n = self.r_u32()? as usize;
@@ -1343,6 +1410,27 @@ impl<'a> Decoder<'a> {
                     sources.push(src);
                 }
                 Some(Constant::CapturePlan(sources))
+            }
+            9 => {
+                let base_chunk_id = self.r_chunk()?;
+                let len = self.r_u32()?;
+                let n = self.r_u32()? as usize;
+                let mut env_plan = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let src = match self.r_u8()? {
+                        0 => CaptureSource::Local(self.r_u16()?),
+                        1 => CaptureSource::Upvalue(self.r_u16()?),
+                        _ => return None,
+                    };
+                    env_plan.push(src);
+                }
+                Some(Constant::LazyAttrTemplate(std::sync::Arc::new(
+                    LazyAttrTemplate {
+                        base_chunk_id,
+                        len,
+                        env_plan,
+                    },
+                )))
             }
             _ => None,
         }
@@ -1783,10 +1871,11 @@ mod tests {
               a = 1 + 2;
               b = a + 3;
               c = b + 4;
-              s = { x = 10; y = 20; };
+              s = { x = 10; y = 20; k = "hi"; };
+              h = s ? y;
               f = u: v:
                 let
-                  g = w: if s ? x && isAttrs s then (mapAttrs (_: n: n + u + v + w + c) s).x + s.x else 0;
+                  g = w: if s ? x && isAttrs s && s.k == "hi" then (mapAttrs (_: n: n + u + v + w + c) s).x + s.x + (if h then 1 else 0) else 0;
                 in g (builtins.stringLength (substring 0 2 "hello"));
             in f 1 2
         "#;
@@ -1798,6 +1887,9 @@ mod tests {
         let mut saw_b2 = false;
         let mut saw_b3 = false;
         let mut saw_has_attr = false;
+        let mut saw_jmp_not_has = false;
+        let mut saw_jmp_neq_str = false;
+        let mut saw_jmp_not_tag = false;
         let mut saw_uv_sel = false;
         let mut saw_sel_force = false;
         let mut saw_captures = false;
@@ -1809,6 +1901,9 @@ mod tests {
                     Op::CallBuiltin2 { .. } => saw_b2 = true,
                     Op::CallBuiltin3 { .. } => saw_b3 = true,
                     Op::HasAttr { .. } => saw_has_attr = true,
+                    Op::JumpIfNotHasAttr { .. } => saw_jmp_not_has = true,
+                    Op::JumpIfNeqStr { .. } => saw_jmp_neq_str = true,
+                    Op::JumpIfNotTag { .. } => saw_jmp_not_tag = true,
                     Op::LoadUpvalueAttrSelect { .. } => saw_uv_sel = true,
                     Op::AttrSelectForce { .. } => saw_sel_force = true,
                     Op::MakeThunkCaptures { .. }
@@ -1826,6 +1921,9 @@ mod tests {
         assert!(saw_b2, "expected Op::CallBuiltin2");
         assert!(saw_b3, "expected Op::CallBuiltin3");
         assert!(saw_has_attr, "expected Op::HasAttr");
+        assert!(saw_jmp_not_has, "expected Op::JumpIfNotHasAttr");
+        assert!(saw_jmp_neq_str, "expected Op::JumpIfNeqStr");
+        assert!(saw_jmp_not_tag, "expected Op::JumpIfNotTag");
         assert!(saw_uv_sel, "expected Op::LoadUpvalueAttrSelect");
         assert!(saw_sel_force, "expected Op::AttrSelectForce");
         assert!(saw_captures, "expected fused capture superinstruction");

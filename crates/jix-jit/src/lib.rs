@@ -1,5 +1,13 @@
 // Audited unsafe crate — optional Tier 1 Cranelift JIT backend
 
+pub mod value_jit;
+
+pub use value_jit::{
+    CompiledValueFn, JIT_OP_ADD, JIT_OP_ATTR_UPDATE, JIT_OP_DIV, JIT_OP_GE, JIT_OP_GT, JIT_OP_LE,
+    JIT_OP_LIST_CONCAT, JIT_OP_LT, JIT_OP_MUL, JIT_OP_NEG, JIT_OP_SUB, JitValueFn, ValueJitEngine,
+    ValueJitHost,
+};
+
 use std::collections::{BTreeSet, HashMap};
 
 use cranelift_codegen::ir::condcodes::IntCC;

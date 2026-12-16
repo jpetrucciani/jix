@@ -21,8 +21,8 @@ hero:
 
 features:
   - icon: ⚡
-    title: 3–8× Faster Cold, ~3 ms Cached
-    details: Register bytecode VM, optional Cranelift JIT, persistent redb L1.5 bytecode cache, zero-write L2 eval cache, and an optional resident warm daemon (jixd).
+    title: 5–12× Faster Cold, ~2 ms Cached
+    details: Multi-core parallel bytecode VM, Cranelift Value-JIT with inline shape PICs, zero-copy TOML, native builtins.jix.* extensions, auto-GC'd redb L1.5 cache, zero-write L2 eval cache, and resident warm daemon (jixd).
     link: /eval-and-daemon
     linkText: Eval, daemon & caches
   - icon: 📦

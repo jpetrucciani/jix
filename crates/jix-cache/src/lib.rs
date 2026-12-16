@@ -16,7 +16,19 @@ use thiserror::Error;
 
 const BYTECODE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("bytecode_l15_v1");
 const READDIR_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("readdir_l15_v1");
+const ROOT_LAST_USED_TABLE: TableDefinition<&str, u64> = TableDefinition::new("root_lru_l15_v1");
 const L15_BUNDLE_MAGIC: &[u8; 8] = b"JIXL15\x00\x01";
+
+/// Default upper size bound for persistent `eval.redb` before automatic dead-root,
+/// stale-codec, and store-root LRU eviction triggers (512 MiB).
+pub const DEFAULT_L15_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// Collapse any path inside an immutable content-addressed Nix store object
 /// (`/nix/store/<32-char-nix32>-<name>/...`) to its top-level store root
@@ -466,6 +478,7 @@ impl EvalCache {
             .begin_write()
             .map_err(|e| CacheError::Db(e.to_string()))?;
         write_txn.set_quick_repair(true);
+        let mut touched_roots: BTreeSet<String> = BTreeSet::new();
         if !bytecodes.is_empty() {
             let mut table = write_txn
                 .open_table(BYTECODE_TABLE)
@@ -474,6 +487,9 @@ impl EvalCache {
                 table
                     .insert(k.as_str(), blob.as_slice())
                     .map_err(|e| CacheError::Db(e.to_string()))?;
+                if let Some(root) = immutable_store_root(Path::new(k)) {
+                    touched_roots.insert(root);
+                }
             }
         }
         if !readdirs.is_empty() {
@@ -486,12 +502,53 @@ impl EvalCache {
                 table
                     .insert(k.as_str(), buf.as_slice())
                     .map_err(|e| CacheError::Db(e.to_string()))?;
+                if let Some(root) = immutable_store_root(Path::new(k)) {
+                    touched_roots.insert(root);
+                }
+            }
+        }
+        if !touched_roots.is_empty() {
+            let now = now_unix_secs();
+            let mut lru_table = write_txn
+                .open_table(ROOT_LAST_USED_TABLE)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            for root in &touched_roots {
+                lru_table
+                    .insert(root.as_str(), now)
+                    .map_err(|e| CacheError::Db(e.to_string()))?;
             }
         }
         write_txn
             .commit()
             .map_err(|e| CacheError::Db(e.to_string()))?;
         Ok(())
+    }
+
+    /// Opportunistically enforce `max_bytes` on `eval.redb` after an L1.5 batch commit:
+    /// checks file size in O(1) (~2 µs) and only runs dead-root / stale-codec / store-root
+    /// LRU pruning when the DB exceeds `max_bytes`.
+    pub fn maybe_auto_gc_l15(
+        &self,
+        current_codec_version: u32,
+        max_bytes: u64,
+        protect_roots: &BTreeSet<String>,
+    ) -> Result<Option<CacheGcStats>, CacheError> {
+        if max_bytes == 0 {
+            return Ok(None);
+        }
+        let db_len = std::fs::metadata(&self.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if db_len <= max_bytes {
+            return Ok(None);
+        }
+        let stats = self.gc_l15_and_l2_with_policy(
+            false,
+            Some(current_codec_version),
+            Some(max_bytes),
+            protect_roots,
+        )?;
+        Ok(Some(stats))
     }
 
     /// Inspect L1.5 + L2 + `flake-sources` cache statistics without mutating `eval.redb`.
@@ -775,52 +832,157 @@ impl EvalCache {
     }
 
     /// Prune L1.5 bytecode/`readDir` entries and L2 JSON files referencing `/nix/store/` roots
-    /// that no longer exist on disk (or in `<cache_dir>/flake-sources/`), compacting `eval.redb`.
+    /// that no longer exist on disk (or in `<cache_dir>/flake-sources/`).
     pub fn gc_l15_and_l2(&self, dry_run: bool) -> Result<CacheGcStats, CacheError> {
+        self.gc_l15_and_l2_with_policy(dry_run, None, None, &BTreeSet::new())
+    }
+
+    /// Policy-driven GC for L1.5 + L2:
+    /// 1. Removes entries referencing dead `/nix/store/` roots no longer on disk.
+    /// 2. When `current_codec_version` is `Some(v)`, removes bytecode blobs encoded with an
+    ///    older/mismatched IR codec version.
+    /// 3. When `max_bytes` is `Some(limit)` and live L1.5 payload exceeds `limit` (or `eval.redb`
+    ///    exceeds `limit` with evictable roots), LRU-evicts oldest store roots (by
+    ///    `ROOT_LAST_USED_TABLE`, skipping `protect_roots`) down to 70% of `limit`.
+    pub fn gc_l15_and_l2_with_policy(
+        &self,
+        dry_run: bool,
+        current_codec_version: Option<u32>,
+        max_bytes: Option<u64>,
+        protect_roots: &BTreeSet<String>,
+    ) -> Result<CacheGcStats, CacheError> {
         let db_size_before = std::fs::metadata(&self.db_path)
             .map(|m| m.len())
             .unwrap_or(0);
         let mut dead_roots = BTreeSet::new();
         let mut dead_bc_keys: Vec<String> = Vec::new();
         let mut dead_rd_keys: Vec<String> = Vec::new();
+        let mut stale_codec_removed = 0usize;
+        let mut lru_roots_evicted = 0usize;
+        let mut evicted_roots: BTreeSet<String> = BTreeSet::new();
         let mut root_alive_cache: BTreeMap<String, bool> = BTreeMap::new();
 
         if self.db_path.exists() {
             let db = self.l15_db()?;
             let txn = db.begin_read().map_err(|e| CacheError::Db(e.to_string()))?;
+
+            let mut root_lru: BTreeMap<String, u64> = BTreeMap::new();
+            if let Ok(lru_tbl) = txn.open_table(ROOT_LAST_USED_TABLE) {
+                for item in lru_tbl.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+                    let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                    root_lru.insert(k.value().to_owned(), v.value());
+                }
+            }
+
+            // Per-live-root inventory for optional LRU eviction
+            #[derive(Default)]
+            struct RootBucket {
+                bytes: u64,
+                bc_keys: Vec<String>,
+                rd_keys: Vec<String>,
+            }
+            let mut live_buckets: BTreeMap<String, RootBucket> = BTreeMap::new();
+            let mut total_live_bytes = 0u64;
+
             if let Ok(table) = txn.open_table(BYTECODE_TABLE) {
                 for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
-                    let (k, _) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                    let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
                     let ks = k.value();
-                    if let Some(root) = immutable_store_root(Path::new(ks)) {
+                    let blob = v.value();
+                    let root_opt = immutable_store_root(Path::new(ks));
+                    if let Some(ref root) = root_opt {
                         let alive = *root_alive_cache
                             .entry(root.clone())
-                            .or_insert_with(|| self.path_exists_with_virtual_store(&root));
+                            .or_insert_with(|| self.path_exists_with_virtual_store(root));
                         if !alive {
-                            dead_roots.insert(root);
+                            dead_roots.insert(root.clone());
                             dead_bc_keys.push(ks.to_owned());
+                            continue;
                         }
+                    }
+                    if let Some(cur_ver) = current_codec_version {
+                        let blob_ver = if blob.len() >= 8 {
+                            Some(u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]))
+                        } else {
+                            None
+                        };
+                        if blob_ver != Some(cur_ver) {
+                            stale_codec_removed += 1;
+                            dead_bc_keys.push(ks.to_owned());
+                            continue;
+                        }
+                    }
+                    let sz = blob.len() as u64 + ks.len() as u64;
+                    total_live_bytes += sz;
+                    if let Some(root) = root_opt
+                        && max_bytes.is_some()
+                    {
+                        let b = live_buckets.entry(root).or_default();
+                        b.bytes += sz;
+                        b.bc_keys.push(ks.to_owned());
                     }
                 }
             }
             if let Ok(table) = txn.open_table(READDIR_TABLE) {
                 for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
-                    let (k, _) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                    let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
                     let ks = k.value();
-                    if let Some(root) = immutable_store_root(Path::new(ks)) {
+                    let blob = v.value();
+                    let root_opt = immutable_store_root(Path::new(ks));
+                    if let Some(ref root) = root_opt {
                         let alive = *root_alive_cache
                             .entry(root.clone())
-                            .or_insert_with(|| self.path_exists_with_virtual_store(&root));
+                            .or_insert_with(|| self.path_exists_with_virtual_store(root));
                         if !alive {
-                            dead_roots.insert(root);
+                            dead_roots.insert(root.clone());
                             dead_rd_keys.push(ks.to_owned());
+                            continue;
                         }
+                    }
+                    let sz = blob.len() as u64 + ks.len() as u64;
+                    total_live_bytes += sz;
+                    if let Some(root) = root_opt
+                        && max_bytes.is_some()
+                    {
+                        let b = live_buckets.entry(root).or_default();
+                        b.bytes += sz;
+                        b.rd_keys.push(ks.to_owned());
                     }
                 }
             }
             drop(txn);
 
-            if !dry_run && (!dead_bc_keys.is_empty() || !dead_rd_keys.is_empty()) {
+            // Store-root LRU eviction when over budget
+            if let Some(limit) = max_bytes
+                && total_live_bytes > limit
+            {
+                let target = (limit * 7) / 10;
+                let mut candidates: Vec<(u64, String)> = live_buckets
+                    .keys()
+                    .filter(|r| !protect_roots.contains(*r))
+                    .map(|r| (root_lru.get(r).copied().unwrap_or(0), r.clone()))
+                    .collect();
+                candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, root) in candidates {
+                    if total_live_bytes <= target {
+                        break;
+                    }
+                    if let Some(bucket) = live_buckets.remove(&root) {
+                        total_live_bytes = total_live_bytes.saturating_sub(bucket.bytes);
+                        dead_bc_keys.extend(bucket.bc_keys);
+                        dead_rd_keys.extend(bucket.rd_keys);
+                        evicted_roots.insert(root);
+                        lru_roots_evicted += 1;
+                    }
+                }
+            }
+
+            if !dry_run
+                && (!dead_bc_keys.is_empty()
+                    || !dead_rd_keys.is_empty()
+                    || !dead_roots.is_empty()
+                    || !evicted_roots.is_empty())
+            {
                 let mut write_txn = db
                     .begin_write()
                     .map_err(|e| CacheError::Db(e.to_string()))?;
@@ -841,10 +1003,17 @@ impl EvalCache {
                         let _ = table.remove(k.as_str());
                     }
                 }
+                if !dead_roots.is_empty() || !evicted_roots.is_empty() {
+                    let mut lru_table = write_txn
+                        .open_table(ROOT_LAST_USED_TABLE)
+                        .map_err(|e| CacheError::Db(e.to_string()))?;
+                    for r in dead_roots.iter().chain(evicted_roots.iter()) {
+                        let _ = lru_table.remove(r.as_str());
+                    }
+                }
                 write_txn
                     .commit()
                     .map_err(|e| CacheError::Db(e.to_string()))?;
-                // Compact `eval.redb` via a separate mutable open or note redb's `compact()` requires `&mut Database`
             }
         }
 
@@ -890,6 +1059,8 @@ impl EvalCache {
             db_size_before_bytes: db_size_before,
             db_size_after_bytes: db_size_after,
             dead_store_roots: dead_roots.len(),
+            stale_codec_removed,
+            lru_roots_evicted,
             bytecode_removed: dead_bc_keys.len(),
             readdir_removed: dead_rd_keys.len(),
             l2_removed,
@@ -919,6 +1090,8 @@ pub struct CacheGcStats {
     pub db_size_before_bytes: u64,
     pub db_size_after_bytes: u64,
     pub dead_store_roots: usize,
+    pub stale_codec_removed: usize,
+    pub lru_roots_evicted: usize,
     pub bytecode_removed: usize,
     pub readdir_removed: usize,
     pub l2_removed: usize,
@@ -1419,6 +1592,83 @@ mod tests {
         drop(reader2);
         drop(cache2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_gc_prunes_stale_codec_and_evicts_lru_roots() {
+        let dir =
+            std::env::temp_dir().join(format!("jix-cache-lru-gc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let flake_sources = dir.join("flake-sources");
+        let root_old_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-old-root";
+        let root_mid_name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-mid-root";
+        let root_new_name = "cccccccccccccccccccccccccccccccc-new-root";
+        for r in [root_old_name, root_mid_name, root_new_name] {
+            std::fs::create_dir_all(flake_sources.join(r)).unwrap();
+        }
+
+        let db_path = dir.join("eval.redb");
+        let cache = EvalCache::open(&db_path).unwrap();
+
+        let make_blob = |ver: u32, payload_len: usize| {
+            let mut b = Vec::with_capacity(8 + payload_len);
+            b.extend_from_slice(b"JIXB");
+            b.extend_from_slice(&ver.to_le_bytes());
+            b.resize(8 + payload_len, 0xAB);
+            b
+        };
+
+        let old_k = format!("/nix/store/{root_old_name}/a.nix");
+        let mid_k = format!("/nix/store/{root_mid_name}/b.nix");
+        let new_k = format!("/nix/store/{root_new_name}/c.nix");
+        let stale_k = format!("/nix/store/{root_new_name}/stale.nix");
+
+        // Commit old root first, then mid, then new (with distinct timestamps via explicit LRU table)
+        cache
+            .commit_l15_batch(
+                &[
+                    (old_k.clone(), make_blob(9, 4000)),
+                    (mid_k.clone(), make_blob(9, 4000)),
+                    (new_k.clone(), make_blob(9, 4000)),
+                    (stale_k.clone(), make_blob(8, 2000)),
+                ],
+                &[],
+            )
+            .unwrap();
+        // Set deterministic distinct LRU timestamps: old=100, mid=200, new=300
+        {
+            let db = cache.l15_db().unwrap();
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut t = wtxn.open_table(ROOT_LAST_USED_TABLE).unwrap();
+                t.insert(format!("/nix/store/{root_old_name}").as_str(), 100u64)
+                    .unwrap();
+                t.insert(format!("/nix/store/{root_mid_name}").as_str(), 200u64)
+                    .unwrap();
+                t.insert(format!("/nix/store/{root_new_name}").as_str(), 300u64)
+                    .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        // Policy: codec v9, budget 8000 bytes (target 70% = 5600 bytes) ->
+        // removes stale_k (v8) + evicts old & mid roots, keeping newest root `new_k`!
+        let stats = cache
+            .gc_l15_and_l2_with_policy(false, Some(9), Some(8000), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(stats.stale_codec_removed, 1);
+        assert_eq!(stats.lru_roots_evicted, 2);
+        assert_eq!(stats.bytecode_removed, 3);
+
+        let reader = cache.open_l15_reader().unwrap();
+        assert_eq!(reader.get_bytecode(&stale_k), None);
+        assert_eq!(reader.get_bytecode(&old_k), None);
+        assert_eq!(reader.get_bytecode(&mid_k), None);
+        assert!(reader.get_bytecode(&new_k).is_some());
+        drop(reader);
+
+        let _ = cache.compact_db().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

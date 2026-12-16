@@ -130,6 +130,29 @@ pub enum BuiltinId {
     FlakeRefToString = 118,
     /// Internal-only builtin backing lazy `flake.lock` input thunks (never exposed in `builtins`).
     LazyFlakeInput = 120,
+
+    // Native `builtins.jix.*` extensions (never pollute top-level `builtins` or `__*` globals)
+    JixToYAML = 128,
+    JixToYAMLDoc = 129,
+    JixToYAMLDocs = 130,
+    JixFromYAML = 131,
+    JixFromYAMLDocs = 132,
+    JixToTOML = 133,
+    JixToJSONPretty = 134,
+    JixFromCSV = 135,
+    JixFromCSVRows = 136,
+    JixToCSV = 137,
+    JixFromINI = 138,
+    JixToINI = 139,
+    JixFromEnv = 140,
+    JixToBase64 = 141,
+    JixFromBase64 = 142,
+    JixToHex = 143,
+    JixFromHex = 144,
+    JixUrlEncode = 145,
+    JixUrlDecode = 146,
+    JixDeepMerge = 147,
+    JixGlobMatch = 148,
 }
 
 impl BuiltinId {
@@ -242,6 +265,31 @@ impl BuiltinId {
         Self::FlakeRefToString,
     ];
 
+    /// Pure deterministic `jix` extensions exposed exclusively under `builtins.jix.*`.
+    pub const JIX_ALL: &'static [BuiltinId] = &[
+        Self::JixToYAML,
+        Self::JixToYAMLDoc,
+        Self::JixToYAMLDocs,
+        Self::JixFromYAML,
+        Self::JixFromYAMLDocs,
+        Self::JixToTOML,
+        Self::JixToJSONPretty,
+        Self::JixFromCSV,
+        Self::JixFromCSVRows,
+        Self::JixToCSV,
+        Self::JixFromINI,
+        Self::JixToINI,
+        Self::JixFromEnv,
+        Self::JixToBase64,
+        Self::JixFromBase64,
+        Self::JixToHex,
+        Self::JixFromHex,
+        Self::JixUrlEncode,
+        Self::JixUrlDecode,
+        Self::JixDeepMerge,
+        Self::JixGlobMatch,
+    ];
+
     pub fn from_u16(raw: u16) -> Option<Self> {
         if raw == Self::Derivation as u16 {
             return Some(Self::Derivation);
@@ -249,7 +297,11 @@ impl BuiltinId {
         if raw == Self::LazyFlakeInput as u16 {
             return Some(Self::LazyFlakeInput);
         }
-        Self::ALL.iter().copied().find(|&b| b as u16 == raw)
+        Self::ALL
+            .iter()
+            .chain(Self::JIX_ALL.iter())
+            .copied()
+            .find(|&b| b as u16 == raw)
     }
 
     pub const fn name(self) -> &'static str {
@@ -362,6 +414,27 @@ impl BuiltinId {
             Self::ParseFlakeRef => "parseFlakeRef",
             Self::FlakeRefToString => "flakeRefToString",
             Self::LazyFlakeInput => "<lazy-flake-input>",
+            Self::JixToYAML => "toYAML",
+            Self::JixToYAMLDoc => "toYAMLDoc",
+            Self::JixToYAMLDocs => "toYAMLDocs",
+            Self::JixFromYAML => "fromYAML",
+            Self::JixFromYAMLDocs => "fromYAMLDocs",
+            Self::JixToTOML => "toTOML",
+            Self::JixToJSONPretty => "toJSONPretty",
+            Self::JixFromCSV => "fromCSV",
+            Self::JixFromCSVRows => "fromCSVRows",
+            Self::JixToCSV => "toCSV",
+            Self::JixFromINI => "fromINI",
+            Self::JixToINI => "toINI",
+            Self::JixFromEnv => "fromEnv",
+            Self::JixToBase64 => "toBase64",
+            Self::JixFromBase64 => "fromBase64",
+            Self::JixToHex => "toHex",
+            Self::JixFromHex => "fromHex",
+            Self::JixUrlEncode => "urlEncode",
+            Self::JixUrlDecode => "urlDecode",
+            Self::JixDeepMerge => "deepMerge",
+            Self::JixGlobMatch => "globMatch",
         }
     }
 
@@ -427,7 +500,26 @@ impl BuiltinId {
             | Self::FetchUrl
             | Self::ParseFlakeRef
             | Self::FlakeRefToString
-            | Self::LazyFlakeInput => 1,
+            | Self::LazyFlakeInput
+            | Self::JixToYAML
+            | Self::JixToYAMLDoc
+            | Self::JixToYAMLDocs
+            | Self::JixFromYAML
+            | Self::JixFromYAMLDocs
+            | Self::JixToTOML
+            | Self::JixToJSONPretty
+            | Self::JixFromCSV
+            | Self::JixFromCSVRows
+            | Self::JixToCSV
+            | Self::JixFromINI
+            | Self::JixToINI
+            | Self::JixFromEnv
+            | Self::JixToBase64
+            | Self::JixFromBase64
+            | Self::JixToHex
+            | Self::JixFromHex
+            | Self::JixUrlEncode
+            | Self::JixUrlDecode => 1,
 
             Self::Add
             | Self::Sub
@@ -472,7 +564,9 @@ impl BuiltinId {
             | Self::ScopedImport
             | Self::FindFile
             | Self::ToFile
-            | Self::FilterSource => 2,
+            | Self::FilterSource
+            | Self::JixDeepMerge
+            | Self::JixGlobMatch => 2,
 
             Self::FoldlStrict | Self::Substring | Self::ReplaceStrings => 3,
         }

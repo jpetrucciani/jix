@@ -509,6 +509,7 @@ fn visit_undef_expr<'a>(
                 }
             }
         }
+        Expr::LazySource(_) => {}
     }
 }
 

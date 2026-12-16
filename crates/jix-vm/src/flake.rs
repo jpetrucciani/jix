@@ -1893,7 +1893,7 @@ fn prefetch_flake_url(
     Ok(info)
 }
 
-fn format_last_modified_date(secs: i64) -> String {
+pub(crate) fn format_last_modified_date(secs: i64) -> String {
     if secs <= 0 {
         return "19700101000000".to_owned();
     }
@@ -2019,6 +2019,66 @@ impl FlakeLockState {
             node_indices,
             node_cache: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn cached_node_value(&self, node_idx: usize) -> Option<Value> {
+        let name = self.node_names.get(node_idx)?;
+        self.node_cache.get(name).copied()
+    }
+
+    pub(crate) fn node_name(&self, node_idx: usize) -> Option<&str> {
+        self.node_names.get(node_idx).map(String::as_str)
+    }
+
+    pub(crate) fn insert_cached_node(&mut self, name: String, val: Value) {
+        self.node_cache.entry(name).or_insert(val);
+    }
+
+    /// Read-only resolution for non-flake (`flake = false`) locked inputs whose store path
+    /// already exists natively in `/nix/store/` or is already mounted in `virtual_store_mounts`.
+    pub(crate) fn resolve_non_flake_local_node(
+        &self,
+        node_idx: usize,
+        virtual_store_mounts: &jix_arena::FxHashMap<String, crate::vm::VirtualStoreMount>,
+    ) -> Option<(String, FlakeSourceInfo)> {
+        let node_name = self.node_names.get(node_idx)?;
+        let node = self.lock.nodes.get(node_name)?;
+        if node.flake != Some(false) {
+            return None;
+        }
+        let locked = node.locked.as_ref()?;
+        let (store_path, _) = locked.expected_store_path_and_hex()?;
+        let logical_base = PathBuf::from(&store_path);
+        let logical_path = match &locked.dir {
+            Some(sub) if !sub.is_empty() => logical_base.join(sub),
+            _ => logical_base.clone(),
+        };
+        let available = if !no_nix_mode() && logical_base.exists() && logical_path.exists() {
+            true
+        } else if let Some(mount) = virtual_store_mounts.get(&store_path) {
+            let host_check = match &locked.dir {
+                Some(sub) if !sub.is_empty() => mount.host_root.join(sub),
+                _ => mount.host_root.clone(),
+            };
+            mount.host_root.exists() && host_check.exists()
+        } else {
+            false
+        };
+        if !available {
+            return None;
+        }
+        Some((
+            node_name.clone(),
+            FlakeSourceInfo {
+                path: logical_path,
+                original_ref: locked.to_flake_url().unwrap_or_default(),
+                locked_url: locked.to_locked_flake_url(),
+                rev: locked.rev.clone(),
+                dirty_rev: None,
+                nar_hash: locked.nar_hash.clone(),
+                last_modified: locked.last_modified.unwrap_or(0),
+            },
+        ))
     }
 }
 
@@ -2879,7 +2939,7 @@ fn try_eval_string_attr(vm: &mut Vm, aid: jix_value::AttrSetId, name: &str) -> O
     let sym = vm.interner.intern(name);
     let raw = vm.heap.attrset_get(aid, sym)?;
     let v = vm.force(raw).ok()?;
-    let (sid, _) = vm.heap.get_string(v)?;
+    let (sid, _) = vm.heap.get_string(v, &vm.interner)?;
     Some(vm.interner.resolve(sid).to_owned())
 }
 

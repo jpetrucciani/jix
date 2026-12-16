@@ -10,6 +10,7 @@ mod exec_builtin;
 mod flake;
 mod format;
 pub mod http;
+mod jix_builtins;
 pub mod nar;
 mod parallel;
 pub mod profiler;

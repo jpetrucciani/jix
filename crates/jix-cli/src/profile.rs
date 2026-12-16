@@ -1134,7 +1134,7 @@ fn extract_derivation_profile_meta(vm: &mut Vm, val: Value) -> (Option<i64>, Opt
                 let mut names = Vec::with_capacity(items.len());
                 for item in items {
                     let forced = vm.force(item).ok()?;
-                    let (sid, _) = vm.heap.get_string(forced)?;
+                    let (sid, _) = vm.heap.get_string(forced, &vm.interner)?;
                     names.push(vm.interner.resolve(sid).to_owned());
                 }
                 (!names.is_empty()).then_some(names)

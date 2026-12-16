@@ -406,6 +406,7 @@ fn visit_expr(ast: &Ast, src: &str, id: ExprId, findings: &mut Vec<LintFinding>)
             }
             visit_bindings(ast, src, bindings, findings);
         }
+        Expr::LazySource(_) => {}
     }
 }
 
@@ -978,6 +979,7 @@ fn collect_free_vars<'a>(
                 }
             }
         }
+        Expr::LazySource(_) => {}
     }
 }
 

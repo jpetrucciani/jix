@@ -539,7 +539,7 @@ pub mod unix {
                         },
                         Ok(val) => {
                             if raw {
-                                if let Some((sid, _)) = vm.heap.get_string(val) {
+                                if let Some((sid, _)) = vm.heap.get_string(val, &vm.interner) {
                                     DaemonResponse::EvalResult {
                                         ok: true,
                                         stdout: vm.interner.resolve(sid).to_owned(),
@@ -734,7 +734,7 @@ pub mod unix {
                         },
                         Ok(val) => {
                             if raw {
-                                if let Some((sid, _)) = vm.heap.get_string(val) {
+                                if let Some((sid, _)) = vm.heap.get_string(val, &vm.interner) {
                                     DaemonResponse::WatchEvalResult {
                                         ok: true,
                                         stdout: vm.interner.resolve(sid).to_owned(),

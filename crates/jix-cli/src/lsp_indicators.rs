@@ -583,6 +583,7 @@ fn visit_shadow_expr<'a>(
                 }
             }
         }
+        Expr::LazySource(_) => {}
     }
 }
 
@@ -777,6 +778,7 @@ fn visit_safety_expr(
             }
             visit_safety_bindings(uri, ast, src, bindings, in_flake_repo, outer_withs, out);
         }
+        Expr::LazySource(_) => {}
     }
 }
 

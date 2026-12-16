@@ -67,6 +67,7 @@ pub struct JixConfig {
     // --- `jix`-specific options (from `/etc/nix/jix.conf` & `~/.config/jix/jix.conf`) ---
     pub enable_cache: bool,
     pub enable_l15_cache: bool,
+    pub l15_max_bytes: u64,
     pub l15_cache_url: Option<String>,
     pub use_daemon: bool,
     pub build_progress: BuildProgressMode,
@@ -97,6 +98,7 @@ impl Default for JixConfig {
             raw_nix_settings: BTreeMap::new(),
             enable_cache: false,
             enable_l15_cache: true,
+            l15_max_bytes: jix_cache::DEFAULT_L15_MAX_BYTES,
             l15_cache_url: None,
             use_daemon: false,
             build_progress: BuildProgressMode::Auto,
@@ -212,6 +214,11 @@ impl JixConfig {
             }
             "l15-cache" | "bytecode-cache" => {
                 self.enable_l15_cache = matches!(v, "true" | "1" | "yes");
+            }
+            "l15-max-size-mb" => {
+                if let Ok(mb) = v.parse::<u64>() {
+                    self.l15_max_bytes = mb.saturating_mul(1024 * 1024);
+                }
             }
             "l15-cache-url" => {
                 self.l15_cache_url = if v.trim().is_empty() {
@@ -367,6 +374,11 @@ impl JixConfig {
                 "cache" | "l2-cache" => self.enable_cache = matches!(v, "true" | "1" | "yes"),
                 "l15-cache" | "bytecode-cache" => {
                     self.enable_l15_cache = matches!(v, "true" | "1" | "yes")
+                }
+                "l15-max-size-mb" => {
+                    if let Ok(mb) = v.parse::<u64>() {
+                        self.l15_max_bytes = mb.saturating_mul(1024 * 1024);
+                    }
                 }
                 "l15-cache-url" => self.l15_cache_url = Some(v.to_owned()),
                 "daemon" | "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
