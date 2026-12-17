@@ -134,9 +134,16 @@
             ];
           };
         }) // {
-      overlays.default = _final: prev: {
-        jix = mkJix prev;
-        jix-pgo = mkJixPgo prev;
+      overlays = {
+        default = _final: prev: {
+          jix = mkJix prev;
+          jix-pgo = mkJixPgo prev;
+        };
+        jix-builtins = import ./nix/jix-builtins-overlay.nix;
+      };
+
+      lib = {
+        jixOverlay = import ./nix/jix-builtins-overlay.nix;
       };
 
       nixosModules = {

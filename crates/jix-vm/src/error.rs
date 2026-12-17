@@ -96,6 +96,17 @@ impl EvalError {
         )
     }
 
+    /// True if IFD attempted to realize a `.drv` not yet in `/nix/store` while `record_drvs == false`.
+    pub fn is_needs_drv_recording(&self) -> bool {
+        matches!(
+            self,
+            EvalError::Runtime {
+                kind: RuntimeErrorKind::NeedsDrvRecording,
+                ..
+            }
+        )
+    }
+
     pub fn span_and_source(&self) -> (SourceId, Span) {
         match self {
             EvalError::Parse { err, source_id } => (*source_id, err.span),

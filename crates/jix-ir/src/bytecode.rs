@@ -967,6 +967,14 @@ pub const DIRECT_BUILTINS: &[(&str, DirectBuiltinSpec)] = &[
             strict_mask: 0b001,
         },
     ),
+    (
+        "fetchClosure",
+        DirectBuiltinSpec {
+            id: 121,
+            arity: 1,
+            strict_mask: 0b001,
+        },
+    ),
 ];
 
 /// Look up a builtin by its `builtins.<name>` attribute name.
@@ -1505,6 +1513,11 @@ pub fn lookup_direct_builtin(name: &str) -> Option<DirectBuiltinSpec> {
         }),
         "flakeRefToString" => Some(DirectBuiltinSpec {
             id: 118,
+            arity: 1,
+            strict_mask: 0b001,
+        }),
+        "fetchClosure" => Some(DirectBuiltinSpec {
+            id: 121,
             arity: 1,
             strict_mask: 0b001,
         }),

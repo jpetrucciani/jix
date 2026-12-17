@@ -11,7 +11,7 @@ pub use value_jit::{
 use std::collections::{BTreeSet, HashMap};
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, types};
+use cranelift_codegen::ir::{AbiParam, ArgumentExtension, ArgumentPurpose, InstBuilder, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -531,7 +531,11 @@ impl JitEngine {
         sig.params.push(AbiParam::new(types::I64)); // arg
         sig.params.push(AbiParam::new(ptr_ty)); // upvals
         sig.params.push(AbiParam::new(ptr_ty)); // out_ptr
-        sig.returns.push(AbiParam::new(types::I8)); // ok (1 = ok, 0 = deopt)
+        sig.returns.push(AbiParam {
+            value_type: types::I8,
+            purpose: ArgumentPurpose::Normal,
+            extension: ArgumentExtension::Uext,
+        }); // ok (1 = ok, 0 = deopt), zero-extended for aarch64-apple-darwin C ABI
 
         let fname = format!("jix_jit_chunk_{}", chunk.id);
         let func_id = self

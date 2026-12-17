@@ -31,9 +31,9 @@ use crate::exec_builtin::{
 };
 use crate::source::{SourceId, SourceMap, compute_ascii_line_starts, line_col_from_starts};
 use crate::vm::{
-    AttrSetOrigin, KeySliceEntry, PrecompiledFile, VirtualStoreMount, Vm, WellKnownSyms,
-    builtin_from_u16_fast, is_clean_abs_path, is_immutable_store_path, normalize_path_str,
-    read_dir_entries_filtered, relocate_precompiled_ops,
+    AttrSetOrigin, ChunkIdiom, KeySliceEntry, PrecompiledFile, VirtualStoreMount, Vm,
+    WellKnownSyms, builtin_from_u16_fast, is_clean_abs_path, is_immutable_store_path,
+    normalize_path_str, read_dir_entries_filtered, relocate_precompiled_ops,
 };
 
 /// Dedicated bounded Rayon thread pool for `jix-vm` evaluation, precompilation, and store
@@ -391,6 +391,7 @@ pub(crate) struct ParContext<'a> {
     pub chunk_code_range: &'a [(u32, u32)],
     pub chunk_regs_source: &'a [(u16, SourceId)],
     pub chunk_curried2: &'a [Option<crate::vm::Curried2Plan>],
+    pub chunk_idioms: &'a [ChunkIdiom],
     pub key_slice_cache: &'a [KeySliceEntry],
     pub chunk_const_base: &'a [usize],
     pub sources: &'a SourceMap,
@@ -426,6 +427,8 @@ pub(crate) struct ParContext<'a> {
     pub l15_reader: Option<&'a jix_cache::L15Reader>,
     #[cfg(feature = "jit")]
     pub jit: Option<&'a jix_jit::JitEngine>,
+    #[cfg(feature = "jit")]
+    pub val_jit: Option<&'a jix_jit::ValueJitEngine>,
 }
 
 fn relocate_deferred_sub_ops(code: &mut [Op], sentinel: ChunkId, base_sub_chunk_id: ChunkId) {
@@ -822,6 +825,10 @@ struct ParWorker<'a> {
     local_traced_local_dirs: Vec<PathBuf>,
     local_l15_rd_hits: usize,
     depth: u32,
+    #[cfg(feature = "jit")]
+    val_jit_depth: u32,
+    #[cfg(feature = "jit")]
+    val_jit_cur_source_id: SourceId,
     bailed_on_contention: bool,
     debug: bool,
     last_bail: String,
@@ -888,6 +895,10 @@ impl<'a> ParWorker<'a> {
             local_traced_local_dirs: Vec::new(),
             local_l15_rd_hits: 0,
             depth: 0,
+            #[cfg(feature = "jit")]
+            val_jit_depth: 0,
+            #[cfg(feature = "jit")]
+            val_jit_cur_source_id: 0,
             bailed_on_contention: false,
             debug,
             last_bail: String::new(),
@@ -1862,6 +1873,356 @@ impl<'a> ParWorker<'a> {
         }
     }
 
+    #[inline]
+    fn is_builtin_val(&self, mut val: Value, expected: BuiltinId) -> bool {
+        let target_id = expected as u16;
+        for _ in 0..4 {
+            if let Some((bid, None)) = self.heap.resolve_builtin(val) {
+                return bid == target_id;
+            }
+            let Some(tid) = val.as_thunk() else {
+                return false;
+            };
+            if let Some(ev) = self.heap.thunk_evaluated_value(tid) {
+                val = ev;
+                continue;
+            }
+            if let Some((set_v, key_sid)) = self.heap.thunk_select_attr(tid) {
+                let Some(aid) = set_v.as_attrset() else {
+                    return false;
+                };
+                let Some(attr_v) = self.heap.attrset_get(aid, key_sid) else {
+                    return false;
+                };
+                val = attr_v;
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    #[inline]
+    fn try_exec_chunk_idiom_raw(
+        &mut self,
+        idiom: ChunkIdiom,
+        uvs: &[Value],
+        arg: Value,
+    ) -> Option<Value> {
+        match idiom {
+            ChunkIdiom::None => None,
+            ChunkIdiom::HasPrefix {
+                pat_uv,
+                sl_uv,
+                ss_uv,
+            } => {
+                if let Some(u) = sl_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::StringLength)
+                {
+                    return None;
+                }
+                if let Some(u) = ss_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::Substring)
+                {
+                    return None;
+                }
+                let pat_raw = *uvs.get(pat_uv as usize)?;
+                let pat = if pat_raw.is_thunk() {
+                    self.force(pat_raw)?
+                } else {
+                    pat_raw
+                };
+                if pat.tag() != ValueTag::String {
+                    return None;
+                }
+                let s_val = if arg.is_thunk() {
+                    self.force(arg)?
+                } else {
+                    arg
+                };
+                if s_val.tag() != ValueTag::String {
+                    return None;
+                }
+                let (ps, _) = self.heap.get_str(pat, self.ctx.interner)?;
+                let (ss, _) = self.heap.get_str(s_val, self.ctx.interner)?;
+                Some(Value::bool(ss.as_bytes().starts_with(ps.as_bytes())))
+            }
+            ChunkIdiom::HasSuffix {
+                pat_uv,
+                sl_uv,
+                ss_uv,
+            } => {
+                if let Some(u) = sl_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::StringLength)
+                {
+                    return None;
+                }
+                if let Some(u) = ss_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::Substring)
+                {
+                    return None;
+                }
+                let pat_raw = *uvs.get(pat_uv as usize)?;
+                let s_val = if arg.is_thunk() {
+                    self.force(arg)?
+                } else {
+                    arg
+                };
+                if s_val.tag() != ValueTag::String {
+                    return None;
+                }
+                let pat = if pat_raw.is_thunk() {
+                    self.force(pat_raw)?
+                } else {
+                    pat_raw
+                };
+                if pat.tag() != ValueTag::String {
+                    return None;
+                }
+                let (ps, _) = self.heap.get_str(pat, self.ctx.interner)?;
+                let (ss, _) = self.heap.get_str(s_val, self.ctx.interner)?;
+                Some(Value::bool(ss.as_bytes().ends_with(ps.as_bytes())))
+            }
+            ChunkIdiom::HasPrefixPartial { getter_uv, pat_uv } => {
+                let getter_raw = *uvs.get(getter_uv as usize)?;
+                let getter = if getter_raw.is_thunk() {
+                    self.force(getter_raw)?
+                } else {
+                    getter_raw
+                };
+                if getter.tag() != ValueTag::Builtin {
+                    return None;
+                }
+                let (raw_id, Some(pid)) = self.heap.resolve_builtin(getter)? else {
+                    return None;
+                };
+                if raw_id != BuiltinId::Substring as u16 {
+                    return None;
+                }
+                let (start_raw, len_raw) = {
+                    let prev = self.heap.partial_builtin_args(pid);
+                    if prev.len() != 2 {
+                        return None;
+                    }
+                    (prev[0], prev[1])
+                };
+                let start_v = if start_raw.is_thunk() {
+                    self.force(start_raw)?
+                } else {
+                    start_raw
+                };
+                if self.heap.get_int(start_v) != Some(0) {
+                    return None;
+                }
+                let len_v = if len_raw.is_thunk() {
+                    self.force(len_raw)?
+                } else {
+                    len_raw
+                };
+                let expected_len = self.heap.get_int(len_v)?;
+                let pat_raw = *uvs.get(pat_uv as usize)?;
+                let pat = if pat_raw.is_thunk() {
+                    self.force(pat_raw)?
+                } else {
+                    pat_raw
+                };
+                if pat.tag() != ValueTag::String {
+                    return None;
+                }
+                let s_val = if arg.is_thunk() {
+                    self.force(arg)?
+                } else {
+                    arg
+                };
+                if s_val.tag() != ValueTag::String {
+                    return None;
+                }
+                let (ps, _) = self.heap.get_str(pat, self.ctx.interner)?;
+                if ps.len() as i64 != expected_len {
+                    return None;
+                }
+                let (ss, _) = self.heap.get_str(s_val, self.ctx.interner)?;
+                Some(Value::bool(ss.as_bytes().starts_with(ps.as_bytes())))
+            }
+            ChunkIdiom::HasSuffixPrecomputedLen {
+                len_uv,
+                pat_uv,
+                sl_uv,
+                ss_uv,
+            } => {
+                if let Some(u) = sl_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::StringLength)
+                {
+                    return None;
+                }
+                if let Some(u) = ss_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::Substring)
+                {
+                    return None;
+                }
+                let len_raw = *uvs.get(len_uv as usize)?;
+                let pat_raw = *uvs.get(pat_uv as usize)?;
+                let s_val = if arg.is_thunk() {
+                    self.force(arg)?
+                } else {
+                    arg
+                };
+                if s_val.tag() != ValueTag::String {
+                    return None;
+                }
+                let len_v = if len_raw.is_thunk() {
+                    self.force(len_raw)?
+                } else {
+                    len_raw
+                };
+                let expected_len = self.heap.get_int(len_v)?;
+                let pat = if pat_raw.is_thunk() {
+                    self.force(pat_raw)?
+                } else {
+                    pat_raw
+                };
+                if pat.tag() != ValueTag::String {
+                    return None;
+                }
+                let (ps, _) = self.heap.get_str(pat, self.ctx.interner)?;
+                if ps.len() as i64 != expected_len {
+                    return None;
+                }
+                let (ss, _) = self.heap.get_str(s_val, self.ctx.interner)?;
+                Some(Value::bool(ss.as_bytes().ends_with(ps.as_bytes())))
+            }
+            ChunkIdiom::OuterHasPrefix { .. } | ChunkIdiom::OuterHasSuffix { .. } => None,
+        }
+    }
+
+    #[inline]
+    fn try_exec_outer2_idiom(
+        &mut self,
+        cid: ClosureId,
+        outer_chunk: ChunkId,
+        arg1: Value,
+        arg2: Value,
+    ) -> Option<Value> {
+        let idiom = *self.ctx.chunk_idioms.get(outer_chunk as usize)?;
+        let (is_prefix, ss_uv, sl_uv) = match idiom {
+            ChunkIdiom::OuterHasPrefix { ss_uv, sl_uv } => (true, ss_uv, sl_uv),
+            ChunkIdiom::OuterHasSuffix { ss_uv, sl_uv } => (false, ss_uv, sl_uv),
+            _ => return None,
+        };
+        if !self.heap.closure_with_stack(cid).is_empty()
+            || self.ctx.scoped_chunks.contains(&outer_chunk)
+        {
+            return None;
+        }
+        let uv_slice = self.heap.closure_upvalues(cid);
+        if let Some(u) = sl_uv
+            && !self.is_builtin_val(*uv_slice.get(u as usize)?, BuiltinId::StringLength)
+        {
+            return None;
+        }
+        if let Some(u) = ss_uv
+            && !self.is_builtin_val(*uv_slice.get(u as usize)?, BuiltinId::Substring)
+        {
+            return None;
+        }
+        let pat = if arg1.is_thunk() {
+            self.force(arg1)?
+        } else {
+            arg1
+        };
+        if pat.tag() != ValueTag::String {
+            return None;
+        }
+        let s_val = if arg2.is_thunk() {
+            self.force(arg2)?
+        } else {
+            arg2
+        };
+        if s_val.tag() != ValueTag::String {
+            return None;
+        }
+        let (ps, _) = self.heap.get_str(pat, self.ctx.interner)?;
+        let (ss, _) = self.heap.get_str(s_val, self.ctx.interner)?;
+        Some(Value::bool(if is_prefix {
+            ss.as_bytes().starts_with(ps.as_bytes())
+        } else {
+            ss.as_bytes().ends_with(ps.as_bytes())
+        }))
+    }
+
+    #[inline]
+    fn try_exec_chunk_idiom(
+        &mut self,
+        cid: ClosureId,
+        chunk_id: ChunkId,
+        arg: Value,
+    ) -> Option<Value> {
+        let idiom = *self.ctx.chunk_idioms.get(chunk_id as usize)?;
+        if !idiom.is_unary()
+            || !self.heap.closure_with_stack(cid).is_empty()
+            || self.ctx.scoped_chunks.contains(&chunk_id)
+        {
+            return None;
+        }
+        let uv_slice = self.heap.closure_upvalues(cid);
+        let uv_len = uv_slice.len();
+        if uv_len > 8 {
+            return None;
+        }
+        let mut uv_buf = [Value::null(); 8];
+        uv_buf[..uv_len].copy_from_slice(uv_slice);
+        self.try_exec_chunk_idiom_raw(idiom, &uv_buf[..uv_len], arg)
+    }
+
+    #[cfg(feature = "jit")]
+    fn try_call_value_jit_raw(
+        &mut self,
+        chunk_id: ChunkId,
+        uvs: &[Value],
+        arg: Value,
+    ) -> Option<Value> {
+        if self.val_jit_depth >= 32 || self.ctx.scoped_chunks.contains(&chunk_id) {
+            return None;
+        }
+        let vfn = self.ctx.val_jit?.get(chunk_id)?;
+        let prev_source = self.val_jit_cur_source_id;
+        self.val_jit_cur_source_id = self
+            .ctx
+            .chunk_regs_source
+            .get(chunk_id as usize)
+            .map(|&(_, sid)| sid)
+            .unwrap_or(0);
+        self.val_jit_depth += 1;
+        let res = jix_jit::ValueJitEngine::call_value_fn_readonly(vfn, self, uvs, arg);
+        self.val_jit_depth -= 1;
+        self.val_jit_cur_source_id = prev_source;
+        res
+    }
+
+    #[cfg(feature = "jit")]
+    fn try_call_value_jit(
+        &mut self,
+        cid: ClosureId,
+        chunk_id: ChunkId,
+        arg: Value,
+    ) -> Option<Value> {
+        if !self.heap.closure_with_stack(cid).is_empty() {
+            return None;
+        }
+        let uv_slice = self.heap.closure_upvalues(cid);
+        let uv_len = uv_slice.len();
+        let mut uv_stack = [Value::null(); 16];
+        let mut uv_heap = Vec::new();
+        let uvs: &[Value] = if uv_len <= uv_stack.len() {
+            uv_stack[..uv_len].copy_from_slice(uv_slice);
+            &uv_stack[..uv_len]
+        } else {
+            uv_heap.extend_from_slice(uv_slice);
+            &uv_heap
+        };
+        self.try_call_value_jit_raw(chunk_id, uvs, arg)
+    }
+
     fn call_value(&mut self, callee: Value, arg: Value) -> Option<Value> {
         if self.depth >= MAX_PAR_DEPTH {
             return None;
@@ -1875,8 +2236,15 @@ impl<'a> ParWorker<'a> {
             ValueTag::Closure => {
                 let cid = callee.as_closure()?;
                 let next_chunk = self.heap.closure_chunk(cid);
+                if let Some(val) = self.try_exec_chunk_idiom(cid, next_chunk, arg) {
+                    return Some(val);
+                }
                 #[cfg(feature = "jit")]
                 if let Some(jit_val) = self.try_call_jit(cid, next_chunk, arg) {
+                    return Some(jit_val);
+                }
+                #[cfg(feature = "jit")]
+                if let Some(jit_val) = self.try_call_value_jit(cid, next_chunk, arg) {
                     return Some(jit_val);
                 }
                 self.depth += 1;
@@ -1943,10 +2311,73 @@ impl<'a> ParWorker<'a> {
         }
         if let Some(outer_cid) = callee.as_closure() {
             let outer_chunk = self.heap.closure_chunk(outer_cid) as usize;
+            if let Some(val) =
+                self.try_exec_outer2_idiom(outer_cid, outer_chunk as ChunkId, arg1, arg2)
+            {
+                return Some(val);
+            }
             if let Some(Some(plan)) = self.ctx.chunk_curried2.get(outer_chunk) {
+                let inner_chunk = plan.inner_chunk;
+                let uv_len = plan.sources.len();
+                let empty_ws = self.heap.closure_with_stack(outer_cid).is_empty();
+                if empty_ws
+                    && let Some(&idiom) = self.ctx.chunk_idioms.get(inner_chunk as usize)
+                    && idiom.is_unary()
+                    && uv_len <= 8
+                    && !self.ctx.scoped_chunks.contains(&inner_chunk)
+                {
+                    let outer_uvs = self.heap.closure_upvalues(outer_cid);
+                    let mut uv_buf = [Value::null(); 8];
+                    for (i, &src) in plan.sources.iter().enumerate() {
+                        uv_buf[i] = if (src & 0x8000) != 0 {
+                            outer_uvs[(src & 0x7FFF) as usize]
+                        } else {
+                            arg1
+                        };
+                    }
+                    if let Some(val) = self.try_exec_chunk_idiom_raw(idiom, &uv_buf[..uv_len], arg2)
+                    {
+                        return Some(val);
+                    }
+                }
+                #[cfg(feature = "jit")]
+                if empty_ws
+                    && self.val_jit_depth < 32
+                    && !self.ctx.scoped_chunks.contains(&inner_chunk)
+                    && self
+                        .ctx
+                        .val_jit
+                        .is_some_and(|j| j.get(inner_chunk).is_some())
+                {
+                    let outer_uvs = self.heap.closure_upvalues(outer_cid);
+                    let mut uv_stack = [Value::null(); 16];
+                    let mut uv_heap = Vec::new();
+                    let uvs: &[Value] = if uv_len <= uv_stack.len() {
+                        for (i, &src) in plan.sources.iter().enumerate() {
+                            uv_stack[i] = if (src & 0x8000) != 0 {
+                                outer_uvs[(src & 0x7FFF) as usize]
+                            } else {
+                                arg1
+                            };
+                        }
+                        &uv_stack[..uv_len]
+                    } else {
+                        uv_heap.reserve(uv_len);
+                        for &src in plan.sources.iter() {
+                            uv_heap.push(if (src & 0x8000) != 0 {
+                                outer_uvs[(src & 0x7FFF) as usize]
+                            } else {
+                                arg1
+                            });
+                        }
+                        &uv_heap
+                    };
+                    if let Some(val) = self.try_call_value_jit_raw(inner_chunk, uvs, arg2) {
+                        return Some(val);
+                    }
+                }
                 let outer_uvs = self.heap.closure_upvalues(outer_cid);
                 let uv_base = self.fused_uv_stack.len();
-                let uv_len = plan.sources.len();
                 self.fused_uv_stack.reserve(uv_len);
                 for &src in plan.sources.iter() {
                     let v = if (src & 0x8000) != 0 {
@@ -1958,7 +2389,7 @@ impl<'a> ParWorker<'a> {
                 }
                 self.depth += 1;
                 let res = self.run_chunk(
-                    plan.inner_chunk,
+                    inner_chunk,
                     ParUpvalues::Fused {
                         outer_cid,
                         uv_base: uv_base as u32,
@@ -4779,6 +5210,26 @@ impl<'a> ParWorker<'a> {
                 }
                 Op::CallBuiltin1 { dst, builtin, arg } => {
                     let a = self.reg_stack[base + arg as usize];
+                    if !a.is_thunk() {
+                        if builtin <= 7 {
+                            self.reg_stack[base + dst as usize] =
+                                Value::bool((a.tag() as u16) == builtin);
+                            continue;
+                        } else if builtin == 8 {
+                            self.reg_stack[base + dst as usize] = Value::bool(a.is_function());
+                            continue;
+                        } else if builtin == 9 {
+                            self.reg_stack[base + dst as usize] =
+                                Value::string_plain(self.ctx.syms.type_name_sym(a.tag()));
+                            continue;
+                        } else if builtin == 32
+                            && let Some(lid) = a.as_list()
+                        {
+                            self.reg_stack[base + dst as usize] =
+                                Value::int_inline(self.heap.list(lid).len() as i64);
+                            continue;
+                        }
+                    }
                     let Some(bid) = builtin_from_u16_fast(builtin) else {
                         break None;
                     };
@@ -4795,6 +5246,16 @@ impl<'a> ParWorker<'a> {
                 } => {
                     let a1 = self.reg_stack[base + arg1 as usize];
                     let a2 = self.reg_stack[base + arg2 as usize];
+                    if builtin == 53
+                        && let (Some(key), Some(aid)) = (a1.as_plain_string(), a2.as_attrset())
+                    {
+                        self.reg_stack[base + dst as usize] =
+                            Value::bool(self.heap.attrset_get(aid, key).is_some());
+                        continue;
+                    } else if builtin == 23 && !a1.is_thunk() && !a2.is_thunk() {
+                        self.reg_stack[base + dst as usize] = a2;
+                        continue;
+                    }
                     let Some(bid) = builtin_from_u16_fast(builtin) else {
                         break None;
                     };
@@ -4979,9 +5440,21 @@ impl<'a> ParWorker<'a> {
                                 break None;
                             }
                         }
+                        if next_ref.is_base()
+                            && let Some(val) = self.try_exec_chunk_idiom(cid, next_chunk, a)
+                        {
+                            break Some(val);
+                        }
                         #[cfg(feature = "jit")]
                         if next_ref.is_base()
                             && let Some(jit_val) = self.try_call_jit(cid, next_chunk, a)
+                        {
+                            break Some(jit_val);
+                        }
+                        #[cfg(feature = "jit")]
+                        if next_ref.is_base()
+                            && next_chunk != chunk_id
+                            && let Some(jit_val) = self.try_call_value_jit(cid, next_chunk, a)
                         {
                             break Some(jit_val);
                         }
@@ -7118,5 +7591,472 @@ impl<'a> ParWorker<'a> {
             },
         ];
         Value::attrset(self.heap.alloc_attrset(entries))
+    }
+}
+
+#[cfg(feature = "jit")]
+impl jix_jit::ValueJitHost for ParWorker<'_> {
+    #[inline]
+    fn jit_force(&mut self, val: Value) -> Option<Value> {
+        self.force(val)
+    }
+
+    #[inline]
+    fn jit_eq(&mut self, a: Value, b: Value) -> Option<bool> {
+        self.values_equal(a, b)
+    }
+
+    #[inline]
+    fn jit_eq_str(&mut self, a: Value, rhs: StringId) -> Option<bool> {
+        if let Some(sid) = a.as_plain_string() {
+            return Some(sid == rhs);
+        }
+        Some(
+            self.heap
+                .get_str(a, self.ctx.interner)
+                .is_some_and(|(s, _)| s == self.ctx.interner.resolve(rhs)),
+        )
+    }
+
+    fn jit_binop(&mut self, op_kind: u8, a: Value, b: Value) -> Option<Value> {
+        match op_kind {
+            jix_jit::JIT_OP_ADD => {
+                if let (Some(x), Some(y)) = (self.heap.get_int(a), self.heap.get_int(b)) {
+                    Some(self.heap.make_int(x.checked_add(y)?))
+                } else if let (Some(x), Some(y)) = (a.as_float(), b.as_float()) {
+                    Some(Value::float(x + y))
+                } else if let (Some(x), Some(y)) = (self.heap.get_int(a), b.as_float()) {
+                    Some(Value::float((x as f64) + y))
+                } else if let (Some(x), Some(y)) = (a.as_float(), self.heap.get_int(b)) {
+                    Some(Value::float(x + (y as f64)))
+                } else if let (Some((sa, ca)), Some((sb, cb))) = (
+                    self.heap.get_str(a, self.ctx.interner),
+                    self.heap.get_str(b, self.ctx.interner),
+                ) {
+                    let mut buf = std::mem::take(&mut self.str_scratch);
+                    buf.clear();
+                    buf.push_str(sa);
+                    buf.push_str(sb);
+                    let ctx = self.ctx_merge(ca, cb);
+                    let res = self.heap.make_str(&buf, ctx, self.ctx.interner);
+                    if buf.capacity() <= 4096 {
+                        self.str_scratch = buf;
+                    }
+                    Some(res)
+                } else {
+                    None
+                }
+            }
+            jix_jit::JIT_OP_SUB => {
+                let (x, y) = (self.heap.get_int(a)?, self.heap.get_int(b)?);
+                Some(self.heap.make_int(x.checked_sub(y)?))
+            }
+            jix_jit::JIT_OP_MUL => {
+                let (x, y) = (self.heap.get_int(a)?, self.heap.get_int(b)?);
+                Some(self.heap.make_int(x.checked_mul(y)?))
+            }
+            jix_jit::JIT_OP_DIV => {
+                let (x, y) = (self.heap.get_int(a)?, self.heap.get_int(b)?);
+                if y == 0 {
+                    return None;
+                }
+                Some(self.heap.make_int(x.checked_div(y)?))
+            }
+            jix_jit::JIT_OP_LT => self
+                .compare_values(a, b)
+                .map(|o| Value::bool(o == Ordering::Less)),
+            jix_jit::JIT_OP_LE => self
+                .compare_values(a, b)
+                .map(|o| Value::bool(o != Ordering::Greater)),
+            jix_jit::JIT_OP_GT => self
+                .compare_values(a, b)
+                .map(|o| Value::bool(o == Ordering::Greater)),
+            jix_jit::JIT_OP_GE => self
+                .compare_values(a, b)
+                .map(|o| Value::bool(o != Ordering::Less)),
+            jix_jit::JIT_OP_ATTR_UPDATE => {
+                let lv = if a.is_thunk() { self.force(a)? } else { a };
+                let rv = if b.is_thunk() { self.force(b)? } else { b };
+                let (l, r) = (lv.as_attrset()?, rv.as_attrset()?);
+                let merged = self.heap.attrset_update(l, r);
+                if merged != l && merged != r {
+                    self.record_origin(merged, AttrSetOrigin::update(l, r));
+                }
+                Some(Value::attrset(merged))
+            }
+            jix_jit::JIT_OP_LIST_CONCAT => {
+                let lv = if a.is_thunk() { self.force(a)? } else { a };
+                let rv = if b.is_thunk() { self.force(b)? } else { b };
+                let (l1, l2) = (lv.as_list()?, rv.as_list()?);
+                Some(Value::list(self.heap.alloc_list_concat(l1, l2)))
+            }
+            jix_jit::JIT_OP_NEG => match a.tag() {
+                ValueTag::Int => {
+                    let n = self.heap.get_int(a)?;
+                    Some(self.heap.make_int(n.checked_neg()?))
+                }
+                ValueTag::Float => Some(Value::float(-a.as_float()?)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn jit_has_attr(&mut self, set: Value, key: StringId) -> Option<bool> {
+        Some(
+            set.as_attrset()
+                .is_some_and(|aid| self.heap.attrset_get(aid, key).is_some()),
+        )
+    }
+
+    #[inline]
+    fn jit_select_attr(&mut self, set: Value, key: StringId, force: bool) -> Option<Value> {
+        let aid = set.as_attrset()?;
+        let val = self.heap.attrset_get(aid, key)?;
+        if force && val.is_thunk() {
+            self.force(val)
+        } else {
+            Some(val)
+        }
+    }
+
+    #[inline]
+    fn jit_try_select_attr(&mut self, set: Value, key: StringId) -> Option<Option<Value>> {
+        match set.as_attrset() {
+            Some(aid) => Some(self.heap.attrset_get(aid, key)),
+            None => Some(None),
+        }
+    }
+
+    #[inline]
+    fn jit_attrset_flat_shape(&self, _set: Value, _key: StringId) -> Option<(u64, u32, u32)> {
+        // Unused in `call_value_fn_readonly` mode (never mutates shared `ShapePicEntry`).
+        None
+    }
+
+    #[inline]
+    fn jit_load_global(&mut self, name: StringId) -> Option<Value> {
+        self.ctx.globals.get(&name).copied()
+    }
+
+    #[inline]
+    fn jit_call1(&mut self, callee: Value, arg: Value) -> Option<Value> {
+        self.call_value(callee, arg)
+    }
+
+    #[inline]
+    fn jit_call2(&mut self, callee: Value, arg1: Value, arg2: Value) -> Option<Value> {
+        self.call_value2(callee, arg1, arg2)
+    }
+
+    #[inline]
+    fn jit_call_builtin1(&mut self, builtin: u16, arg: Value) -> Option<Value> {
+        let bid = builtin_from_u16_fast(builtin)?;
+        self.exec_builtin(bid, &[arg])
+    }
+
+    #[inline]
+    fn jit_call_builtin2(&mut self, builtin: u16, arg1: Value, arg2: Value) -> Option<Value> {
+        let bid = builtin_from_u16_fast(builtin)?;
+        self.exec_builtin(bid, &[arg1, arg2])
+    }
+
+    #[inline]
+    fn jit_call_builtin3(
+        &mut self,
+        builtin: u16,
+        arg1: Value,
+        arg2: Value,
+        arg3: Value,
+    ) -> Option<Value> {
+        let bid = builtin_from_u16_fast(builtin)?;
+        self.exec_builtin(bid, &[arg1, arg2, arg3])
+    }
+
+    fn jit_make_static_attrset(
+        &mut self,
+        chunk_id: ChunkId,
+        keys_const: u32,
+        vals: &[Value],
+    ) -> Option<Value> {
+        if vals.is_empty() {
+            return Some(self.ctx.empty_attrset);
+        }
+        let cached_aid = if (chunk_id as usize) < self.ctx.chunk_const_base.len() {
+            let cache_idx = self.ctx.chunk_const_base[chunk_id as usize] + keys_const as usize;
+            match &self.ctx.key_slice_cache[cache_idx] {
+                KeySliceEntry::Sorted(ks) => Some(self.heap.alloc_attrset_with_keys(*ks, vals)),
+                KeySliceEntry::Permuted { keys, perm } => Some(
+                    self.heap
+                        .alloc_attrset_with_keys_permuted(*keys, vals, perm),
+                ),
+                KeySliceEntry::Uninit | KeySliceEntry::Path(_) => None,
+            }
+        } else {
+            None
+        };
+        let aid = if let Some(aid) = cached_aid {
+            aid
+        } else {
+            let cref = self.resolve_chunk(chunk_id);
+            let ch = cref.chunk(self.ctx);
+            let Constant::KeyList(ks) = ch.constants.get(keys_const as usize)? else {
+                return None;
+            };
+            let keys = ks.as_slice();
+            if keys.windows(2).all(|w| w[0] < w[1]) {
+                self.heap.alloc_attrset_soa(keys, vals)
+            } else {
+                let entries: Vec<AttrEntry> = keys
+                    .iter()
+                    .copied()
+                    .zip(vals.iter().copied())
+                    .map(|(key, value)| AttrEntry { key, value })
+                    .collect();
+                self.heap.alloc_attrset(entries)
+            }
+        };
+        if self.source_has_path(self.val_jit_cur_source_id) {
+            self.record_origin(aid, AttrSetOrigin::static_lit(chunk_id, keys_const));
+        }
+        Some(Value::attrset(aid))
+    }
+
+    #[inline]
+    fn jit_make_list(&mut self, vals: &[Value]) -> Value {
+        if vals.is_empty() {
+            self.ctx.empty_list
+        } else {
+            Value::list(self.heap.alloc_list(vals))
+        }
+    }
+
+    fn jit_concat_strings(&mut self, vals: &[Value]) -> Option<Value> {
+        let mut buf = std::mem::take(&mut self.str_scratch);
+        buf.clear();
+        let mut ctx = 0u32;
+        for &raw in vals {
+            if let Some(sid) = raw.as_plain_string() {
+                buf.push_str(self.ctx.interner.resolve(sid));
+                continue;
+            }
+            let v = if raw.is_thunk() {
+                match self.force(raw) {
+                    Some(v) => v,
+                    None => {
+                        if buf.capacity() <= 4096 {
+                            self.str_scratch = buf;
+                        }
+                        return None;
+                    }
+                }
+            } else {
+                raw
+            };
+            if let Some((s, pctx)) = self.heap.get_str(v, self.ctx.interner) {
+                buf.push_str(s);
+                ctx = self.ctx_merge(ctx, pctx);
+            } else if let Some((part, pctx)) = self.par_coerce_to_string_opts(v, false, true) {
+                buf.push_str(&part);
+                ctx = self.ctx_merge(ctx, pctx);
+            } else {
+                if buf.capacity() <= 4096 {
+                    self.str_scratch = buf;
+                }
+                return None;
+            }
+        }
+        let res = self.heap.make_str(&buf, ctx, self.ctx.interner);
+        if buf.capacity() <= 4096 {
+            self.str_scratch = buf;
+        }
+        Some(res)
+    }
+
+    #[inline]
+    fn jit_make_closure(&mut self, chunk: ChunkId, uvs: &[Value]) -> Value {
+        Value::closure(
+            self.heap
+                .alloc_closure_with_slice(chunk, uvs, ArenaSlice::empty()),
+        )
+    }
+
+    #[inline]
+    fn jit_make_thunk(&mut self, chunk: ChunkId, uvs: &[Value]) -> Value {
+        Value::thunk(
+            self.heap
+                .alloc_thunk_with_slice(chunk, uvs, ArenaSlice::empty()),
+        )
+    }
+
+    #[inline]
+    fn jit_make_select_thunk(&mut self, set: Value, key: StringId) -> Value {
+        Value::thunk(
+            self.heap
+                .alloc_select_attr_thunk(self.ctx.select_attr_thunk_chunk, set, key),
+        )
+    }
+
+    #[inline]
+    fn jit_alloc_thunk(&mut self) -> Value {
+        Value::thunk(self.heap.alloc_placeholder_thunk())
+    }
+
+    #[inline]
+    fn jit_init_thunk(&mut self, thunk: Value, chunk: ChunkId, uvs: &[Value]) {
+        if let Some(tid) = thunk.as_thunk() {
+            self.heap
+                .init_thunk_with_slice(tid, chunk, uvs, ArenaSlice::empty());
+        }
+    }
+
+    #[inline]
+    fn jit_init_select_thunk(&mut self, thunk: Value, set: Value, key: StringId) {
+        if let Some(tid) = thunk.as_thunk() {
+            self.heap
+                .init_select_attr_thunk(tid, self.ctx.select_attr_thunk_chunk, set, key);
+        }
+    }
+
+    fn jit_make_dyn_attrset(
+        &mut self,
+        chunk_id: ChunkId,
+        plan_const: u32,
+        regs: &[Value],
+    ) -> Option<Value> {
+        let base = self.reg_top;
+        let needed = base + regs.len();
+        if needed > self.reg_stack.len() {
+            let cap = needed.max(self.reg_stack.len().saturating_mul(2));
+            self.reg_stack.resize(cap, Value::null());
+        }
+        self.reg_stack[base..needed].copy_from_slice(regs);
+        self.reg_top = needed;
+        let res = self
+            .exec_make_dyn_attrset(chunk_id, base, plan_const, 0, regs.len() as u16)
+            .map(Value::attrset);
+        self.reg_top = base;
+        res
+    }
+
+    fn jit_select_attr_dyn(&mut self, set: Value, key: Value) -> Option<Value> {
+        let sv = if set.is_thunk() {
+            self.force(set)?
+        } else {
+            set
+        };
+        let aid = sv.as_attrset()?;
+        let kv = if key.is_thunk() {
+            self.force(key)?
+        } else {
+            key
+        };
+        let (ks, _) = self.heap.get_string(kv, self.ctx.interner)?;
+        self.heap.attrset_get(aid, ks)
+    }
+
+    fn jit_try_select_attr_dyn(&mut self, set: Value, key: Value) -> Option<Option<Value>> {
+        let sv = if set.is_thunk() {
+            self.force(set)?
+        } else {
+            set
+        };
+        let kv = if key.is_thunk() {
+            self.force(key)?
+        } else {
+            key
+        };
+        let (ks, _) = self.heap.get_string(kv, self.ctx.interner)?;
+        match sv.as_attrset() {
+            Some(aid) => Some(self.heap.attrset_get(aid, ks)),
+            None => Some(None),
+        }
+    }
+
+    fn jit_check_no_extra_attrs(
+        &mut self,
+        chunk_id: ChunkId,
+        allowed_const: u32,
+        set: Value,
+    ) -> bool {
+        let Some(aid) = set.as_attrset() else {
+            return false;
+        };
+        let cref = self.resolve_chunk(chunk_id);
+        let ch = cref.chunk(self.ctx);
+        let Some(Constant::KeyList(allowed)) = ch.constants.get(allowed_const as usize) else {
+            return false;
+        };
+        let keys = self.heap.attrset_keys_readonly(aid);
+        keys.iter().all(|k| allowed.contains(k))
+    }
+
+    fn jit_match_formals(
+        &mut self,
+        chunk_id: ChunkId,
+        table_const: u32,
+        ellipsis: bool,
+        set: Value,
+        regs_out: &mut [Value],
+    ) -> bool {
+        let Some(aid) = set.as_attrset() else {
+            return false;
+        };
+        let cref = self.resolve_chunk(chunk_id);
+        let ch = cref.chunk(self.ctx);
+        let Some(Constant::FormalTable(table)) = ch.constants.get(table_const as usize) else {
+            return false;
+        };
+        let mut matched = 0usize;
+        for entry in table.as_slice() {
+            let r = entry.dst_reg as usize;
+            if r >= regs_out.len() {
+                return false;
+            }
+            if let Some(val) = self.heap.attrset_get(aid, entry.name) {
+                regs_out[r] = val;
+                if let FormalDefault::Thunk(flag_reg) = entry.default {
+                    let fr = flag_reg as usize;
+                    if fr >= regs_out.len() {
+                        return false;
+                    }
+                    regs_out[fr] = Value::bool(false);
+                }
+                matched += 1;
+            } else {
+                match entry.default {
+                    FormalDefault::Required => return false,
+                    FormalDefault::Thunk(flag_reg) => {
+                        let fr = flag_reg as usize;
+                        if fr >= regs_out.len() {
+                            return false;
+                        }
+                        regs_out[fr] = Value::bool(true);
+                        let tid = self.heap.alloc_placeholder_thunk();
+                        regs_out[r] = Value::thunk(tid);
+                    }
+                    FormalDefault::Null => regs_out[r] = Value::null(),
+                    FormalDefault::Bool(b) => regs_out[r] = Value::bool(b),
+                    FormalDefault::Int(n) => regs_out[r] = Value::int_inline(n as i64),
+                    FormalDefault::String(s) => regs_out[r] = Value::string_plain(s),
+                    FormalDefault::EmptyList => regs_out[r] = self.ctx.empty_list,
+                    FormalDefault::EmptyAttrSet => regs_out[r] = self.ctx.empty_attrset,
+                }
+            }
+        }
+        ellipsis || matched == self.heap.attrset_len(aid)
+    }
+
+    #[inline]
+    fn jit_assert_bool(&mut self, val: Value) -> bool {
+        let Some(v) = (if val.is_thunk() {
+            self.force(val)
+        } else {
+            Some(val)
+        }) else {
+            return false;
+        };
+        v.as_bool() == Some(true)
     }
 }

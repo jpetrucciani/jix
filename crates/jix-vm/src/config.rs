@@ -53,6 +53,8 @@ pub struct JixConfig {
     pub nix_path: Vec<String>,
     pub substituters: Vec<String>,
     pub extra_substituters: Vec<String>,
+    pub trusted_public_keys: Vec<String>,
+    pub extra_trusted_public_keys: Vec<String>,
     pub max_jobs: Option<u64>,
     pub cores: Option<u64>,
     pub keep_going: bool,
@@ -70,6 +72,7 @@ pub struct JixConfig {
     pub l15_max_bytes: u64,
     pub l15_cache_url: Option<String>,
     pub use_daemon: bool,
+    pub metrics_listen: Option<String>,
     pub build_progress: BuildProgressMode,
     pub cache_dir: Option<PathBuf>,
     pub default_nixpkgs: Option<PathBuf>,
@@ -86,6 +89,8 @@ impl Default for JixConfig {
             nix_path: Vec::new(),
             substituters: Vec::new(),
             extra_substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            extra_trusted_public_keys: Vec::new(),
             max_jobs: None,
             cores: None,
             keep_going: false,
@@ -101,6 +106,7 @@ impl Default for JixConfig {
             l15_max_bytes: jix_cache::DEFAULT_L15_MAX_BYTES,
             l15_cache_url: None,
             use_daemon: false,
+            metrics_listen: None,
             build_progress: BuildProgressMode::Auto,
             cache_dir: None,
             default_nixpkgs: None,
@@ -175,6 +181,11 @@ impl JixConfig {
         {
             cfg.build_progress = mode;
         }
+        if let Ok(ml) = std::env::var("JIX_METRICS_LISTEN")
+            && !ml.trim().is_empty()
+        {
+            cfg.metrics_listen = Some(ml.trim().to_owned());
+        }
 
         cfg
     }
@@ -204,6 +215,13 @@ impl JixConfig {
                 }
             }
             "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
+            "metrics-listen" | "metrics_listen" => {
+                self.metrics_listen = if v.trim().is_empty() {
+                    None
+                } else {
+                    Some(v.trim().to_owned())
+                };
+            }
             "build-progress" | "build_progress" => {
                 if let Some(mode) = BuildProgressMode::parse(v) {
                     self.build_progress = mode;
@@ -234,6 +252,13 @@ impl JixConfig {
             "substituters" => {
                 self.substituters = v.split_whitespace().map(str::to_owned).collect();
             }
+            "trusted-public-keys" => {
+                self.trusted_public_keys = v.split_whitespace().map(str::to_owned).collect();
+            }
+            "extra-trusted-public-keys" => {
+                self.extra_trusted_public_keys
+                    .extend(v.split_whitespace().map(str::to_owned));
+            }
             _ => {
                 self.raw_nix_settings.insert(k.to_owned(), v.to_owned());
             }
@@ -246,6 +271,22 @@ impl JixConfig {
             .clone()
             .unwrap_or_else(jix_cache::EvalCache::default_cache_dir)
             .join("flake-sources")
+    }
+
+    /// Return all effective `trusted-public-keys` from `nix.conf` / `NIX_CONFIG` / `--option`,
+    /// defaulting to `cache.nixos.org-1` when `trusted-public-keys` was not explicitly overridden.
+    pub fn effective_trusted_public_keys(&self) -> Vec<String> {
+        let mut keys = if self.trusted_public_keys.is_empty() {
+            vec!["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_owned()]
+        } else {
+            self.trusted_public_keys.clone()
+        };
+        for extra in &self.extra_trusted_public_keys {
+            if !keys.contains(extra) {
+                keys.push(extra.clone());
+            }
+        }
+        keys
     }
 
     /// Look up an HTTP access token for `host` (e.g. `"github.com"`, `"gitlab.com"`) from
@@ -339,6 +380,13 @@ impl JixConfig {
                     self.extra_substituters
                         .extend(v.split_whitespace().map(str::to_owned));
                 }
+                "trusted-public-keys" => {
+                    self.trusted_public_keys = v.split_whitespace().map(str::to_owned).collect();
+                }
+                "extra-trusted-public-keys" => {
+                    self.extra_trusted_public_keys
+                        .extend(v.split_whitespace().map(str::to_owned));
+                }
                 "max-jobs" => {
                     if let Ok(n) = v.parse::<u64>() {
                         self.max_jobs = Some(n);
@@ -382,6 +430,13 @@ impl JixConfig {
                 }
                 "l15-cache-url" => self.l15_cache_url = Some(v.to_owned()),
                 "daemon" | "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),
+                "metrics-listen" | "metrics_listen" => {
+                    self.metrics_listen = if v.trim().is_empty() {
+                        None
+                    } else {
+                        Some(v.trim().to_owned())
+                    };
+                }
                 "build-progress" | "build_progress" => {
                     if let Some(mode) = BuildProgressMode::parse(v) {
                         self.build_progress = mode;
@@ -471,5 +526,13 @@ mod tests {
             BuildProgressMode::parse("verbose"),
             Some(BuildProgressMode::Verbose)
         );
+
+        assert_eq!(cfg.metrics_listen, None);
+        cfg.parse_jix_conf_str("metrics-listen = 127.0.0.1:9191\n");
+        assert_eq!(cfg.metrics_listen.as_deref(), Some("127.0.0.1:9191"));
+        cfg.apply_option("metrics-listen", "0.0.0.0:9292");
+        assert_eq!(cfg.metrics_listen.as_deref(), Some("0.0.0.0:9292"));
+        cfg.apply_option("metrics-listen", "");
+        assert_eq!(cfg.metrics_listen, None);
     }
 }

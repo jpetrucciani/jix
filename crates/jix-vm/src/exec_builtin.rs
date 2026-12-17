@@ -11,8 +11,8 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use crate::builtins::{
-    BuiltinId, compare_versions, compute_placeholder, make_store_path, md5_hex, parse_drv_name,
-    sha1_hex, sha256_hex, sha512_hex, split_version,
+    BuiltinId, compare_versions, compute_ca_placeholder, compute_placeholder, make_store_path,
+    md5_hex, parse_drv_name, sha1_hex, sha256_hex, sha512_hex, split_version,
 };
 use crate::error::{EvalError, RuntimeErrorKind, StackFrameInfo};
 use crate::format::{json_to_value, value_to_json, value_to_xml};
@@ -140,6 +140,7 @@ impl Vm {
             | BuiltinId::FetchUrl
             | BuiltinId::ParseFlakeRef
             | BuiltinId::FlakeRefToString
+            | BuiltinId::FetchClosure
             | BuiltinId::LazyFlakeInput => {
                 self.exec_builtin_io_and_flakes(id, args, span, source_id)
             }
@@ -2101,10 +2102,12 @@ impl Vm {
                 {
                     return Ok(Value::bool(false));
                 }
+                self.record_local_dep(&path, Some(source_id));
                 Ok(Value::bool(self.vfs_path_exists(&path)))
             }
             BuiltinId::ReadFile => {
                 let path = self.extract_fs_path(args[0], span, source_id)?;
+                self.record_local_dep(&path, Some(source_id));
                 let text = self.vfs_read_to_string(&path).map_err(|e| {
                     EvalError::runtime(
                         RuntimeErrorKind::IoError,
@@ -2118,6 +2121,7 @@ impl Vm {
             BuiltinId::ReadDir => {
                 let t_rd = std::time::Instant::now();
                 let path = self.extract_fs_path(args[0], span, source_id)?;
+                self.record_local_dep(&path, Some(source_id));
                 let path_str = path.to_string_lossy();
                 let is_store_dir = path_str.starts_with("/nix/store/");
 
@@ -2715,6 +2719,7 @@ impl Vm {
             BuiltinId::FetchUrl => self.exec_fetch_url(args[0], span, source_id),
             BuiltinId::ParseFlakeRef => self.exec_parse_flake_ref(args[0], span, source_id),
             BuiltinId::FlakeRefToString => self.exec_flake_ref_to_string(args[0], span, source_id),
+            BuiltinId::FetchClosure => self.exec_fetch_closure(args[0], span, source_id),
             BuiltinId::LazyFlakeInput => {
                 let encoded = self.expect_int(args[0], span, source_id)?;
                 let lock_id = ((encoded as u64) >> 24) as usize;
@@ -4279,6 +4284,396 @@ impl Vm {
         Ok(self.heap.make_string(sid, ctx))
     }
 
+    fn exec_fetch_closure(
+        &mut self,
+        arg: Value,
+        span: Span,
+        source_id: SourceId,
+    ) -> Result<Value, EvalError> {
+        let aid = self.expect_attrset(arg, span, source_id)?;
+
+        let from_store_sym = self.interner.intern("fromStore");
+        let from_store_v = self.heap.attrset_get(aid, from_store_sym).ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::MissingAttribute,
+                "attribute 'fromStore' missing in builtins.fetchClosure",
+                source_id,
+                span,
+            )
+        })?;
+        let (from_store, _) = self.expect_string_owned(from_store_v, span, source_id)?;
+        let from_store = from_store.trim().trim_end_matches('/').to_owned();
+        if !(from_store.starts_with("https://")
+            || from_store.starts_with("http://")
+            || from_store.starts_with("file://"))
+        {
+            return Err(EvalError::runtime(
+                RuntimeErrorKind::Other,
+                format!(
+                    "builtins.fetchClosure: unsupported fromStore URI '{from_store}' (expected https://, http://, or file://)"
+                ),
+                source_id,
+                span,
+            ));
+        }
+
+        let from_path_sym = self.interner.intern("fromPath");
+        let from_path_v = self.heap.attrset_get(aid, from_path_sym).ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::MissingAttribute,
+                "attribute 'fromPath' missing in builtins.fetchClosure",
+                source_id,
+                span,
+            )
+        })?;
+        let (from_path, _) = self.expect_string_owned(from_path_v, span, source_id)?;
+        if crate::nar::extract_store_hash(&from_path).is_none() {
+            return Err(EvalError::runtime(
+                RuntimeErrorKind::Other,
+                format!("builtins.fetchClosure: invalid store path '{from_path}'"),
+                source_id,
+                span,
+            ));
+        }
+
+        let to_path_sym = self.interner.intern("toPath");
+        let to_path_opt = if let Some(tp_v) = self.heap.attrset_get(aid, to_path_sym) {
+            let (tp, _) = self.expect_string_owned(tp_v, span, source_id)?;
+            if tp.is_empty() {
+                None
+            } else {
+                if crate::nar::extract_store_hash(&tp).is_none() {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!("builtins.fetchClosure: invalid toPath '{tp}'"),
+                        source_id,
+                        span,
+                    ));
+                }
+                Some(tp)
+            }
+        } else {
+            None
+        };
+
+        let input_addressed_sym = self.interner.intern("inputAddressed");
+        let input_addressed = if let Some(ia_v) = self.heap.attrset_get(aid, input_addressed_sym) {
+            self.expect_bool(ia_v, span, source_id)?
+        } else {
+            false
+        };
+
+        let target_path = to_path_opt.as_deref().unwrap_or(&from_path).to_owned();
+
+        // Fast path 1: already present in local `/nix/store` (zero network!).
+        if !crate::flake::no_nix_mode() && Path::new(&target_path).exists() {
+            if let Some(ref mut vfs) = self.vfs_trace {
+                vfs.record_immutable_store_file(Path::new(&target_path));
+            }
+            let sid = self.interner.intern(&target_path);
+            let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+            return Ok(self.heap.make_string(sid, ctx));
+        }
+
+        // Fast path 2: already cached in virtual store `<cache_dir>/flake-sources/<base>`.
+        let sources_dir = self.config.flake_sources_dir();
+        let target_base = target_path
+            .strip_prefix("/nix/store/")
+            .unwrap_or(&target_path);
+        let cached_target = sources_dir.join(target_base);
+        if cached_target.exists() {
+            self.mount_virtual_store_path(target_path.clone(), cached_target, None);
+            if let Some(ref mut vfs) = self.vfs_trace {
+                vfs.record_immutable_store_file(Path::new(&target_path));
+            }
+            let sid = self.interner.intern(&target_path);
+            let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+            return Ok(self.heap.make_string(sid, ctx));
+        }
+
+        let is_file_store = from_store.starts_with("file://");
+        if !is_file_store && self.config.offline {
+            return Err(EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!(
+                    "builtins.fetchClosure: cannot fetch '{from_path}' from '{from_store}' in --offline mode"
+                ),
+                source_id,
+                span,
+            ));
+        }
+
+        let fetch_rel_bytes = |rel: &str| -> Result<Vec<u8>, EvalError> {
+            let rel = rel.trim_start_matches('/');
+            if rel.split('/').any(|seg| seg == "..") {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("builtins.fetchClosure: invalid relative cache path '{rel}'"),
+                    source_id,
+                    span,
+                ));
+            }
+            if let Some(rest) = from_store.strip_prefix("file://") {
+                let root = rest.strip_prefix("localhost").unwrap_or(rest);
+                let full = Path::new(root).join(rel);
+                std::fs::read(&full).map_err(|e| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!(
+                            "builtins.fetchClosure: failed reading '{}': {e}",
+                            full.display()
+                        ),
+                        source_id,
+                        span,
+                    )
+                })
+            } else {
+                let url = format!("{from_store}/{rel}");
+                let resp =
+                    crate::http::get_bytes(&url, &[], Some(std::time::Duration::from_secs(60)))
+                        .map_err(|e| {
+                            EvalError::runtime(
+                                RuntimeErrorKind::IoError,
+                                format!(
+                                    "builtins.fetchClosure: HTTP request failed for '{url}': {e}"
+                                ),
+                                source_id,
+                                span,
+                            )
+                        })?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!(
+                            "builtins.fetchClosure: HTTP {} fetching '{url}'",
+                            resp.status
+                        ),
+                        source_id,
+                        span,
+                    ));
+                }
+                Ok(resp.body)
+            }
+        };
+
+        let t0 = std::time::Instant::now();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut visited: FxHashSet<String> = FxHashSet::default();
+        let mut fetched: Vec<(crate::nar::ParsedNarInfo, Vec<u8>)> = Vec::new();
+        queue.push_back(from_path.clone());
+        visited.insert(from_path.clone());
+
+        while let Some(cur_path) = queue.pop_front() {
+            if cur_path != from_path
+                && !crate::flake::no_nix_mode()
+                && Path::new(&cur_path).exists()
+            {
+                continue;
+            }
+            let Some(hash) = crate::nar::extract_store_hash(&cur_path) else {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::Other,
+                    format!("builtins.fetchClosure: invalid referenced store path '{cur_path}'"),
+                    source_id,
+                    span,
+                ));
+            };
+            let narinfo_bytes = fetch_rel_bytes(&format!("{hash}.narinfo"))?;
+            let narinfo_text = String::from_utf8(narinfo_bytes).map_err(|e| {
+                EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("builtins.fetchClosure: invalid UTF-8 in {hash}.narinfo: {e}"),
+                    source_id,
+                    span,
+                )
+            })?;
+            let narinfo = crate::nar::parse_narinfo(&narinfo_text).map_err(|msg| {
+                EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!("builtins.fetchClosure: malformed {hash}.narinfo: {msg}"),
+                    source_id,
+                    span,
+                )
+            })?;
+            if narinfo.store_path != cur_path {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!(
+                        "builtins.fetchClosure: .narinfo StorePath mismatch (expected '{cur_path}', got '{}')",
+                        narinfo.store_path
+                    ),
+                    source_id,
+                    span,
+                ));
+            }
+            let compressed = fetch_rel_bytes(&narinfo.url)?;
+            if let Some(ref exp_file_hex) = narinfo.file_hash_hex {
+                let actual_file_hex = sha256_hex(&compressed);
+                if !actual_file_hex.eq_ignore_ascii_case(exp_file_hex) {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!(
+                            "builtins.fetchClosure: FileHash mismatch for '{cur_path}' (expected {exp_file_hex}, got {actual_file_hex})"
+                        ),
+                        source_id,
+                        span,
+                    ));
+                }
+            }
+            let nar =
+                crate::nar::decompress_nar(&narinfo.compression, &compressed).map_err(|msg| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!("builtins.fetchClosure: failed decompressing '{cur_path}': {msg}"),
+                        source_id,
+                        span,
+                    )
+                })?;
+            crate::nar::verify_nar_sha256(&nar, &narinfo.nar_hash_hex, Some(narinfo.nar_size))
+                .map_err(|msg| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::IoError,
+                        format!(
+                            "builtins.fetchClosure: NAR integrity check failed for '{cur_path}': {msg}"
+                        ),
+                        source_id,
+                        span,
+                    )
+                })?;
+
+            for r in &narinfo.references {
+                if r != &cur_path && visited.insert(r.clone()) {
+                    queue.push_back(r.clone());
+                }
+            }
+            fetched.push((narinfo, nar));
+        }
+
+        self.profile.fetch_ns += t0.elapsed().as_nanos() as u64;
+        self.profile.fetch_calls += 1;
+
+        let (root_info, root_nar) = fetched.first().ok_or_else(|| {
+            EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!("builtins.fetchClosure: failed to fetch '{from_path}'"),
+                source_id,
+                span,
+            )
+        })?;
+
+        // When rewriting a reference-free path to a content-addressed `toPath`, verify that
+        // `toPath` matches the verified NAR's exact content-addressed Nix store path.
+        if !input_addressed
+            && let Some(ref tp) = to_path_opt
+            && tp != &from_path
+            && root_info.references.is_empty()
+            && let Some(tp_rest) = tp.strip_prefix("/nix/store/")
+            && tp_rest.len() > 33
+        {
+            let tp_name = &tp_rest[33..];
+            let expected_ca =
+                make_store_path("/nix/store", "source", &root_info.nar_hash_hex, tp_name);
+            if expected_ca != *tp {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::IoError,
+                    format!(
+                        "builtins.fetchClosure: rewritten toPath '{tp}' does not match content-addressed path '{expected_ca}'"
+                    ),
+                    source_id,
+                    span,
+                ));
+            }
+        }
+
+        // Unpack the verified root NAR into `<cache_dir>/flake-sources/<target_base>` and mount
+        // virtually so `builtins.readFile` / `import` / `readDir` work seamlessly even without
+        // a running `nix-daemon` or root privileges.
+        std::fs::create_dir_all(&sources_dir).map_err(|e| {
+            EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!(
+                    "builtins.fetchClosure: cannot create cache dir '{}': {e}",
+                    sources_dir.display()
+                ),
+                source_id,
+                span,
+            )
+        })?;
+        let tmp_unpack = sources_dir.join(format!(
+            ".fetch-closure-{}-{}.tmp",
+            std::process::id(),
+            target_base
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_unpack);
+        let _ = std::fs::remove_file(&tmp_unpack);
+        crate::nar::unpack_nar_to_path(root_nar, &tmp_unpack).map_err(|msg| {
+            let _ = std::fs::remove_dir_all(&tmp_unpack);
+            let _ = std::fs::remove_file(&tmp_unpack);
+            EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!("builtins.fetchClosure: failed unpacking NAR for '{from_path}': {msg}"),
+                source_id,
+                span,
+            )
+        })?;
+        if !cached_target.exists()
+            && let Err(e) = std::fs::rename(&tmp_unpack, &cached_target)
+            && !cached_target.exists()
+        {
+            let _ = std::fs::remove_dir_all(&tmp_unpack);
+            let _ = std::fs::remove_file(&tmp_unpack);
+            return Err(EvalError::runtime(
+                RuntimeErrorKind::IoError,
+                format!(
+                    "builtins.fetchClosure: failed committing unpacked closure to '{}': {e}",
+                    cached_target.display()
+                ),
+                source_id,
+                span,
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&tmp_unpack);
+        let _ = std::fs::remove_file(&tmp_unpack);
+
+        let root_nar_hex = root_info.nar_hash_hex.clone();
+
+        // Best-effort registration in `nix-daemon` when all fetched paths are signed or CA and
+        // `target_path == from_path`.
+        if !crate::flake::no_nix_mode()
+            && target_path == from_path
+            && fetched
+                .iter()
+                .all(|(info, _)| !info.sigs.is_empty() || info.ca.is_some())
+            && let Ok(mut daemon) =
+                crate::daemon::NixDaemonClient::connect_configured(None, &self.config)
+        {
+            let items: Vec<crate::daemon::BatchStoreUploadItem> = fetched
+                .into_iter()
+                .rev()
+                .map(|(info, nar)| crate::daemon::BatchStoreUploadItem {
+                    store_path: info.store_path,
+                    deriver: info.deriver.unwrap_or_default(),
+                    references: info.references,
+                    registration_time: 0,
+                    ultimate: false,
+                    sigs: info.sigs,
+                    nar,
+                    nar_hash_hex: info.nar_hash_hex,
+                    ca: info.ca.unwrap_or_default(),
+                })
+                .collect();
+            let _ = daemon.add_multiple_to_store(&items);
+        }
+
+        self.mount_virtual_store_path(target_path.clone(), cached_target, Some(root_nar_hex));
+        if let Some(ref mut vfs) = self.vfs_trace {
+            vfs.record_immutable_store_file(Path::new(&target_path));
+        }
+        let sid = self.interner.intern(&target_path);
+        let ctx = self.heap.contexts.single(ContextElement::Plain(sid));
+        Ok(self.heap.make_string(sid, ctx))
+    }
+
     fn exec_fetch_git(
         &mut self,
         arg: Value,
@@ -4885,6 +5280,13 @@ impl Vm {
                 false
             };
 
+        let content_addressed =
+            if let Some(v) = self.heap.attrset_get(aid, self.syms.content_addressed) {
+                self.expect_bool(v, span, source_id)?
+            } else {
+                false
+            };
+
         let n_attrs = self.heap.attrset_len(aid);
         // Speculatively evaluate independent top-level derivation attrs in parallel for the
         // outermost 1–2 plain-env derivations (e.g. `nixos-system-voyager`'s `activationScript`,
@@ -4911,7 +5313,10 @@ impl Vm {
 
         for idx in 0..n_attrs {
             let entry_key = self.heap.attrset_keys(aid)[idx];
-            if entry_key == self.syms.ignore_nulls || entry_key == self.syms.dunder_ignore_nulls {
+            if entry_key == self.syms.ignore_nulls
+                || entry_key == self.syms.dunder_ignore_nulls
+                || entry_key == self.syms.content_addressed
+            {
                 continue;
             }
             let entry_val = self.heap.attrset_values(aid)[idx];
@@ -5134,8 +5539,17 @@ impl Vm {
         let mut fods_modulo: Option<String> = None;
         let mut fod_aterm_algo: Option<String> = None;
         let mut fod_aterm_hex: Option<String> = None;
+        let mut ca_aterm_algo: Option<String> = None;
+        let mut is_ca_or_deferred = false;
 
-        if let Some(ref oh) = output_hash {
+        let non_empty_output_hash = output_hash
+            .as_ref()
+            .filter(|oh| !oh.as_str(interner).is_empty());
+        let has_ca_input = input_drvs
+            .iter()
+            .any(|(child_drv, _)| self.ca_drvs.contains(*child_drv));
+
+        if let Some(oh) = non_empty_output_hash {
             // Fixed-output derivation: normalize SRI / Nix-base32 / hex into lowercase hex!
             let oh_str = oh.as_str(interner);
             let algo_opt = output_hash_algo.as_ref().map(|a| a.as_str(interner));
@@ -5158,6 +5572,102 @@ impl Vm {
             let out_sym = self.syms.out;
             out_paths.push((out_sym, out_path.clone()));
             env_set(&mut env_entries, out_sym, DrvStr::Owned(out_path));
+        } else if content_addressed {
+            // Floating content-addressed derivation (`__contentAddressed = true` with empty/absent
+            // `outputHash`): ATerm outputs carry `("<out>", "", "<mode><algo>", "")`, ATerm `env`
+            // holds `builtins.placeholder <out>`, and returned output paths are downstream
+            // placeholders (`/<nixbase32(sha256("nix-upstream-output:<drv_hash>:<out_name>"))>`).
+            let algo = output_hash_algo
+                .as_ref()
+                .map(|a| a.as_str(interner))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    EvalError::runtime(
+                        RuntimeErrorKind::MissingAttribute,
+                        "required attribute 'outputHashAlgo' missing in content-addressed derivation",
+                        source_id,
+                        span,
+                    )
+                })?;
+            if !matches!(algo, "md5" | "sha1" | "sha256" | "sha512") {
+                return Err(EvalError::runtime(
+                    RuntimeErrorKind::Other,
+                    format!("unsupported outputHashAlgo '{algo}' in content-addressed derivation"),
+                    source_id,
+                    span,
+                ));
+            }
+            let mode_str = output_hash_mode.as_str(interner);
+            let mode_prefix = match mode_str {
+                "recursive" => "r:",
+                "flat" | "" => "",
+                other => {
+                    return Err(EvalError::runtime(
+                        RuntimeErrorKind::Other,
+                        format!(
+                            "unsupported outputHashMode '{other}' in content-addressed derivation (expected 'flat' or 'recursive')"
+                        ),
+                        source_id,
+                        span,
+                    ));
+                }
+            };
+            ca_aterm_algo = Some(format!("{mode_prefix}{algo}"));
+            is_ca_or_deferred = true;
+            for &o_sid in &sorted_outputs {
+                let o = interner.resolve(o_sid);
+                env_set(
+                    &mut env_entries,
+                    o_sid,
+                    DrvStr::Owned(compute_placeholder(o)),
+                );
+            }
+            if !input_drvs.is_empty() {
+                let mut mod_map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+                for (child_drv, outs) in &input_drvs {
+                    let key: &str = self
+                        .drv_modulo_cache
+                        .get(*child_drv)
+                        .map(String::as_str)
+                        .or_else(|| {
+                            self.pending_drvs
+                                .get(*child_drv)
+                                .map(|d| d.modulo_hash.as_str())
+                        })
+                        .unwrap_or(*child_drv);
+                    mod_map.entry(key).or_default().extend(outs.iter().copied());
+                }
+                modulo_input_drvs = mod_map
+                    .into_iter()
+                    .map(|(k, s)| (k, s.into_iter().collect()))
+                    .collect();
+            }
+        } else if has_ca_input {
+            // Deferred derivation: depends on a floating CA / deferred `inputDrv`, so its ATerm
+            // outputs and env output variables remain empty (`""`) and its returned output paths
+            // are downstream placeholders derived from its `.drv` hash.
+            is_ca_or_deferred = true;
+            for &o_sid in &sorted_outputs {
+                env_set(&mut env_entries, o_sid, DrvStr::Static(""));
+            }
+            let mut mod_map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+            for (child_drv, outs) in &input_drvs {
+                let key: &str = self
+                    .drv_modulo_cache
+                    .get(*child_drv)
+                    .map(String::as_str)
+                    .or_else(|| {
+                        self.pending_drvs
+                            .get(*child_drv)
+                            .map(|d| d.modulo_hash.as_str())
+                    })
+                    .unwrap_or(*child_drv);
+                mod_map.entry(key).or_default().extend(outs.iter().copied());
+            }
+            modulo_input_drvs = mod_map
+                .into_iter()
+                .map(|(k, s)| (k, s.into_iter().collect()))
+                .collect();
         } else {
             // Input-addressed derivation: Nix `hashDerivationModulo` replaces every child
             // `input_drv` path key with its `modulo_hash` before hashing the empty-output ATerm!
@@ -5219,15 +5729,21 @@ impl Vm {
             .iter()
             .map(|&o_sid| {
                 let o = interner.resolve(o_sid);
-                let p = out_paths
-                    .iter()
-                    .find(|(k, _)| *k == o_sid)
-                    .map(|(_, v)| v.as_str())
-                    .unwrap_or("");
-                if let (Some(algo), Some(hex)) = (&fod_aterm_algo, &fod_aterm_hex) {
-                    (o, p, algo.as_str(), hex.as_str())
+                if let Some(ref ca_algo) = ca_aterm_algo {
+                    (o, "", ca_algo.as_str(), "")
+                } else if is_ca_or_deferred {
+                    (o, "", "", "")
                 } else {
-                    (o, p, "", "")
+                    let p = out_paths
+                        .iter()
+                        .find(|(k, _)| *k == o_sid)
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("");
+                    if let (Some(algo), Some(hex)) = (&fod_aterm_algo, &fod_aterm_hex) {
+                        (o, p, algo.as_str(), hex.as_str())
+                    } else {
+                        (o, p, "", "")
+                    }
                 }
             })
             .collect();
@@ -5314,6 +5830,22 @@ impl Vm {
         };
         let suffix = format!("{name}.drv");
         let drv_path = make_store_path(store_dir, &text_kind, &drv_text_hash, &suffix);
+        if is_ca_or_deferred {
+            let drv_hash_part = drv_path
+                .strip_prefix("/nix/store/")
+                .and_then(|rest| rest.get(..32))
+                .unwrap_or("");
+            for &o_sid in &sorted_outputs {
+                let o = interner.resolve(o_sid);
+                let out_name = if o == "out" {
+                    Cow::Borrowed(name)
+                } else {
+                    Cow::Owned(format!("{name}-{o}"))
+                };
+                out_paths.push((o_sid, compute_ca_placeholder(drv_hash_part, &out_name)));
+            }
+            self.ca_drvs.insert(drv_path.clone());
+        }
         self.drv_modulo_cache
             .insert(drv_path.clone(), modulo_hash.clone());
         if let Some(final_aterm) = final_aterm_opt {

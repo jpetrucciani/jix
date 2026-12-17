@@ -3423,20 +3423,38 @@ pub fn write_eval_value_to_dir(
     vm: &mut Vm,
     val: jix_value::Value,
     dest: &Path,
-) -> Result<(), String> {
-    let v = vm.force(val).map_err(|e| e.to_string())?;
+) -> Result<(), jix_vm::EvalError> {
+    let v = vm.force(val)?;
     if let Some((sid, _)) = vm.heap.get_string(v, &vm.interner) {
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create '{}': {e}", parent.display()))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                jix_vm::EvalError::runtime(
+                    jix_vm::RuntimeErrorKind::IoError,
+                    format!("cannot create '{}': {e}", parent.display()),
+                    0,
+                    jix_syntax::Span::default(),
+                )
+            })?;
         }
-        std::fs::write(dest, vm.interner.resolve(sid).as_bytes())
-            .map_err(|e| format!("cannot write '{}': {e}", dest.display()))?;
+        std::fs::write(dest, vm.interner.resolve(sid).as_bytes()).map_err(|e| {
+            jix_vm::EvalError::runtime(
+                jix_vm::RuntimeErrorKind::IoError,
+                format!("cannot write '{}': {e}", dest.display()),
+                0,
+                jix_syntax::Span::default(),
+            )
+        })?;
         return Ok(());
     }
     if let Some(aid) = v.as_attrset() {
-        std::fs::create_dir_all(dest)
-            .map_err(|e| format!("cannot create directory '{}': {e}", dest.display()))?;
+        std::fs::create_dir_all(dest).map_err(|e| {
+            jix_vm::EvalError::runtime(
+                jix_vm::RuntimeErrorKind::IoError,
+                format!("cannot create directory '{}': {e}", dest.display()),
+                0,
+                jix_syntax::Span::default(),
+            )
+        })?;
         let entries: Vec<(String, jix_value::Value)> = {
             let keys = vm.heap.attrset_keys(aid);
             let vals = vm.heap.attrset_values(aid);
@@ -3447,15 +3465,25 @@ pub fn write_eval_value_to_dir(
         };
         for (name, child) in entries {
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-                return Err(format!("invalid filename '{name}' for `--write-to`"));
+                return Err(jix_vm::EvalError::runtime(
+                    jix_vm::RuntimeErrorKind::Other,
+                    format!("invalid filename '{name}' for `--write-to`"),
+                    0,
+                    jix_syntax::Span::default(),
+                ));
             }
             write_eval_value_to_dir(vm, child, &dest.join(name))?;
         }
         return Ok(());
     }
-    Err(format!(
-        "`--write-to` expects a string or nested attribute set of strings, got {}",
-        v.type_name()
+    Err(jix_vm::EvalError::runtime(
+        jix_vm::RuntimeErrorKind::TypeError,
+        format!(
+            "`--write-to` expects a string or nested attribute set of strings, got {}",
+            v.type_name()
+        ),
+        0,
+        jix_syntax::Span::default(),
     ))
 }
 

@@ -1029,10 +1029,52 @@ const BUILTIN_DOCS: &[BuiltinDoc] = &[
         top_level: false,
         is_constant: false,
     },
+    BuiltinDoc {
+        name: "jix",
+        signature: "builtins.jix :: AttrSet",
+        description: "Native jix-only fast extensions (`toYAML`, `fromYAMLDocs`, `toTOML`, `fromCSV`, `toCSV`, `base64Encode`, `base64Decode`, `semverCompare`, `glob`, `hashString`, `urlEncode`, etc.). Guard with `builtins.jix.<fn> or <fallback>` for upstream Nix compatibility.",
+        example: "(builtins.jix.toYAML or (lib.generators.toYAML { })) { hello = \"world\"; }",
+        top_level: false,
+        is_constant: true,
+    },
 ];
 
 fn lookup_builtin_doc(name: &str) -> Option<&'static BuiltinDoc> {
     BUILTIN_DOCS.iter().find(|b| b.name == name)
+}
+
+fn lookup_jix_builtin_doc(
+    name: &str,
+) -> Option<&'static (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+)> {
+    crate::doc_cmd::JIX_BUILTIN_DOCS
+        .iter()
+        .find(|(n, ..)| *n == name)
+}
+
+fn format_jix_builtin_markdown(
+    (name, signature, summary, example, fallback): &(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ),
+) -> String {
+    let mut md = format!(
+        "**`builtins.jix.{name}`** *(jix native extension)*\n\n```nix\nbuiltins.jix.{name} :: {signature}\n```\n\n{summary}\n\n**Example:**\n```nix\n{example}\n```"
+    );
+    if !fallback.is_empty() {
+        md.push_str(&format!(
+            "\n\n**Upstream Nix fallback:**\n```nix\n{fallback}\n```"
+        ));
+    }
+    md
 }
 
 fn format_builtin_markdown(doc: &BuiltinDoc, qualified: bool) -> String {
@@ -1630,7 +1672,13 @@ impl LspServerState {
                                 "resolveProvider": false
                             },
                             "executeCommandProvider": {
-                                "commands": ["jix.fixHash", "jix.evalTarget", "jix.buildTarget"]
+                                "commands": [
+                                    "jix.fixHash",
+                                    "jix.evalTarget",
+                                    "jix.buildTarget",
+                                    "jix.profileTarget",
+                                    "jix.whyRebuildTarget"
+                                ]
                             },
                             "renameProvider": {
                                 "prepareProvider": true
@@ -2162,6 +2210,8 @@ impl LspServerState {
                         "jix.fixHash" => Some("jix fix-hash: computing hash…"),
                         "jix.evalTarget" => Some("jix eval: evaluating target…"),
                         "jix.buildTarget" => Some("jix build: building target…"),
+                        "jix.profileTarget" => Some("jix eval --profile: profiling target…"),
+                        "jix.whyRebuildTarget" => Some("jix why-rebuild: analyzing rebuild cause…"),
                         _ => None,
                     };
                     let progress_token = format!("jix-cmd-{cmd}");
@@ -2190,6 +2240,12 @@ impl LspServerState {
                         "jix.buildTarget" => Some(indicators::execute_build_target_command(
                             args.map(Vec::as_slice),
                         )),
+                        "jix.profileTarget" => Some(indicators::execute_profile_target_command(
+                            args.map(Vec::as_slice),
+                        )),
+                        "jix.whyRebuildTarget" => Some(
+                            indicators::execute_why_rebuild_target_command(args.map(Vec::as_slice)),
+                        ),
                         _ => None,
                     };
                     if progress_title.is_some() && self.client_supports_progress {
@@ -5665,6 +5721,45 @@ fn parse_jixd_position_json(json_val: &Json) -> Option<Json> {
 
 // --- Completions ---
 
+fn is_after_builtins_jix_dot(text: &str, offset: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut pos = offset.min(bytes.len());
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'\'';
+    while pos > 0 && is_id(bytes[pos - 1]) {
+        pos -= 1;
+    }
+    let prefix = &text[..pos];
+    let Some(before) = prefix.strip_suffix("builtins.jix.") else {
+        return false;
+    };
+    before
+        .as_bytes()
+        .last()
+        .is_none_or(|&b| !is_id(b) && b != b'.')
+}
+
+fn jix_builtin_completion_item(
+    doc: &(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ),
+) -> Json {
+    let (name, signature, ..) = *doc;
+    let is_const = !signature.contains("->");
+    json!({
+        "label": name,
+        "kind": if is_const { 21 } else { 3 },
+        "detail": format!("builtins.jix.{name} :: {signature}"),
+        "documentation": {
+            "kind": "markdown",
+            "value": format_jix_builtin_markdown(doc)
+        }
+    })
+}
+
 fn is_after_builtins_dot(text: &str, offset: usize) -> bool {
     let bytes = text.as_bytes();
     let mut pos = offset.min(bytes.len());
@@ -5735,6 +5830,12 @@ fn build_completions_for_doc_with_settings(
     let mut with_items: Vec<Json> = Vec::new();
     if let (Some(src), Some(l), Some(c)) = (text, line, col) {
         let off = line_col_to_offset(src, l, c);
+        if is_after_builtins_jix_dot(src, off) {
+            return crate::doc_cmd::JIX_BUILTIN_DOCS
+                .iter()
+                .map(jix_builtin_completion_item)
+                .collect();
+        }
         if is_after_builtins_dot(src, off) {
             return BUILTIN_DOCS
                 .iter()
@@ -7313,17 +7414,28 @@ fn compute_hover_with_docs(
     let dotted = dotted_expr_at(text, off);
     let word = word_at(text, off);
 
-    // 1. Qualified `builtins.<name>` documentation
-    if let Some(expr_chain) = dotted
-        && let Some(builtin_name) = expr_chain.strip_prefix("builtins.")
-        && let Some(doc) = lookup_builtin_doc(builtin_name)
-    {
-        return Some(json!({
-            "contents": {
-                "kind": "markdown",
-                "value": format_builtin_markdown(doc, true)
-            }
-        }));
+    // 1. Qualified `builtins.jix.<name>` and `builtins.<name>` documentation
+    if let Some(expr_chain) = dotted {
+        if let Some(jix_name) = expr_chain.strip_prefix("builtins.jix.")
+            && let Some(doc) = lookup_jix_builtin_doc(jix_name)
+        {
+            return Some(json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": format_jix_builtin_markdown(doc)
+                }
+            }));
+        }
+        if let Some(builtin_name) = expr_chain.strip_prefix("builtins.")
+            && let Some(doc) = lookup_builtin_doc(builtin_name)
+        {
+            return Some(json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": format_builtin_markdown(doc, true)
+                }
+            }));
+        }
     }
 
     let file_path = uri_to_path(uri);
@@ -11120,6 +11232,47 @@ mod tests {
                 .and_then(Json::as_str)
                 .unwrap()
                 .contains("AttrSet -> AttrSet")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|it| it.get("label").and_then(Json::as_str) == Some("jix")),
+            "expected `jix` attrset in builtins. completions"
+        );
+
+        // Hover & completions on `builtins.jix.*` native extensions
+        let jix_hover = compute_hover(
+            "file:///tmp/test.nix",
+            "builtins.jix.fromYAMLDocs \"a: 1\\n---\\nb: 2\"",
+            0,
+            16,
+        )
+        .expect("expected hover on builtins.jix.fromYAMLDocs");
+        let jix_md = jix_hover
+            .pointer("/contents/value")
+            .and_then(Json::as_str)
+            .unwrap();
+        assert!(
+            jix_md.contains("builtins.jix.fromYAMLDocs"),
+            "got: {jix_md}"
+        );
+        assert!(jix_md.contains("Upstream Nix fallback"), "got: {jix_md}");
+
+        let jix_items = build_completions_at(Some("builtins.jix."), Some(0), Some(13));
+        assert!(
+            jix_items.len() >= 20,
+            "expected all builtins.jix.* extensions, got {}",
+            jix_items.len()
+        );
+        assert!(
+            jix_items
+                .iter()
+                .any(|it| it.get("label").and_then(Json::as_str) == Some("toYAML"))
+        );
+        assert!(
+            jix_items
+                .iter()
+                .any(|it| it.get("label").and_then(Json::as_str) == Some("fromTOML"))
         );
         assert!(
             map_item

@@ -130,6 +130,7 @@ pub enum BuiltinId {
     FlakeRefToString = 118,
     /// Internal-only builtin backing lazy `flake.lock` input thunks (never exposed in `builtins`).
     LazyFlakeInput = 120,
+    FetchClosure = 121,
 
     // Native `builtins.jix.*` extensions (never pollute top-level `builtins` or `__*` globals)
     JixToYAML = 128,
@@ -263,6 +264,7 @@ impl BuiltinId {
         Self::FetchUrl,
         Self::ParseFlakeRef,
         Self::FlakeRefToString,
+        Self::FetchClosure,
     ];
 
     /// Pure deterministic `jix` extensions exposed exclusively under `builtins.jix.*`.
@@ -413,6 +415,7 @@ impl BuiltinId {
             Self::FetchUrl => "fetchurl",
             Self::ParseFlakeRef => "parseFlakeRef",
             Self::FlakeRefToString => "flakeRefToString",
+            Self::FetchClosure => "fetchClosure",
             Self::LazyFlakeInput => "<lazy-flake-input>",
             Self::JixToYAML => "toYAML",
             Self::JixToYAMLDoc => "toYAMLDoc",
@@ -500,6 +503,7 @@ impl BuiltinId {
             | Self::FetchUrl
             | Self::ParseFlakeRef
             | Self::FlakeRefToString
+            | Self::FetchClosure
             | Self::LazyFlakeInput
             | Self::JixToYAML
             | Self::JixToYAMLDoc
@@ -700,6 +704,15 @@ pub fn make_store_path(store_dir: &str, kind: &str, sha256_hex_digest: &str, nam
 /// Compute `builtins.placeholder outputName` (exact Nix formula).
 pub fn compute_placeholder(output_name: &str) -> String {
     let s = format!("nix-output:{output_name}");
+    let digest = Sha256::digest(s.as_bytes());
+    format!("/{}", to_nix_base32(&digest))
+}
+
+/// Compute a downstream content-addressed derivation output placeholder matching upstream Nix
+/// (`DownstreamPlaceholder::fromSingleDerivedPathBuilt`):
+/// `format!("/{}", to_nix_base32(sha256("nix-upstream-output:<drv_hash_part>:<output_path_name>")))`.
+pub fn compute_ca_placeholder(drv_hash_part: &str, output_path_name: &str) -> String {
+    let s = format!("nix-upstream-output:{drv_hash_part}:{output_path_name}");
     let digest = Sha256::digest(s.as_bytes());
     format!("/{}", to_nix_base32(&digest))
 }

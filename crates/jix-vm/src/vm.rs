@@ -247,6 +247,1278 @@ fn detect_curried2_plan(ch: &Chunk, code: &[Op]) -> Option<Curried2Plan> {
     }
 }
 
+/// Recognized pure `nixpkgs` `lib` inner-chunk idiom for zero-allocation fast-path execution
+/// (detected once at chunk load time; O(1) lookup on `ChunkId`, 100% semantically identical
+/// to upstream Nix — falls back cleanly to normal bytecode on any non-string arg or error).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ChunkIdiom {
+    #[default]
+    None,
+    /// `pref: str: substring 0 (stringLength pref) str == pref`
+    HasPrefix {
+        pat_uv: u16,
+        sl_uv: Option<u16>,
+        ss_uv: Option<u16>,
+    },
+    /// `suffix: content: let lenContent = stringLength content; lenSuffix = stringLength suffix;
+    ///  in lenContent >= lenSuffix && substring (lenContent - lenSuffix) lenContent content == suffix`
+    HasSuffix {
+        pat_uv: u16,
+        sl_uv: Option<u16>,
+        ss_uv: Option<u16>,
+    },
+    /// Modern nixpkgs `hasPrefix` inner lambda: `str: getGivenPrefix str == pref`
+    HasPrefixPartial { getter_uv: u16, pat_uv: u16 },
+    /// Modern nixpkgs `hasSuffix` inner lambda with hoisted `lenSuffix = stringLength suffix`
+    HasSuffixPrecomputedLen {
+        len_uv: u16,
+        pat_uv: u16,
+        sl_uv: Option<u16>,
+        ss_uv: Option<u16>,
+    },
+    /// Modern nixpkgs `hasPrefix` outer 2-arg wrapper (`if isPath pref then throw ... else str: ...`)
+    OuterHasPrefix {
+        ss_uv: Option<u16>,
+        sl_uv: Option<u16>,
+    },
+    /// Modern nixpkgs `hasSuffix` outer 2-arg wrapper (`if isPath suffix then throw ... else content: ...`)
+    OuterHasSuffix {
+        ss_uv: Option<u16>,
+        sl_uv: Option<u16>,
+    },
+}
+
+impl ChunkIdiom {
+    #[inline]
+    pub(crate) fn is_unary(self) -> bool {
+        matches!(
+            self,
+            Self::HasPrefix { .. }
+                | Self::HasSuffix { .. }
+                | Self::HasPrefixPartial { .. }
+                | Self::HasSuffixPrecomputedLen { .. }
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdiomSubStart {
+    Zero,
+    Diff { pat_uv: u16, sl_uv: Option<u16> },
+    DiffPreLen { len_uv: u16, sl_uv: Option<u16> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdiomSubLen {
+    Pat { pat_uv: u16, sl_uv: Option<u16> },
+    ArgLen { sl_uv: Option<u16> },
+    PreLen { len_uv: u16 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdiomSym {
+    Unknown,
+    Arg,
+    Upval(u16),
+    Zero,
+    StrLenArg {
+        sl_uv: Option<u16>,
+    },
+    StrLenUv {
+        uv: u16,
+        sl_uv: Option<u16>,
+    },
+    SubLen {
+        pat_uv: u16,
+        sl_uv: Option<u16>,
+    },
+    SubPreLen {
+        len_uv: u16,
+        sl_uv: Option<u16>,
+    },
+    GeLen {
+        pat_uv: u16,
+        sl_uv: Option<u16>,
+    },
+    GePreLen {
+        len_uv: u16,
+        sl_uv: Option<u16>,
+    },
+    Substr1 {
+        ss_uv: Option<u16>,
+        start: IdiomSubStart,
+    },
+    Substr2 {
+        ss_uv: Option<u16>,
+        start: IdiomSubStart,
+        len: IdiomSubLen,
+    },
+    SubstrPrefix {
+        pat_uv: u16,
+        sl_uv: Option<u16>,
+        ss_uv: Option<u16>,
+    },
+    SubstrSuffix {
+        pat_uv: u16,
+        sl_uv: Option<u16>,
+        ss_uv: Option<u16>,
+    },
+    SubstrSuffixPreLen {
+        len_uv: u16,
+        sl_uv: Option<u16>,
+        ss_uv: Option<u16>,
+    },
+    EqPrefix {
+        pat_uv: u16,
+        sl_uv: Option<u16>,
+        ss_uv: Option<u16>,
+    },
+    EqSuffix {
+        pat_uv: u16,
+        sl_uv: Option<u16>,
+        ss_uv: Option<u16>,
+    },
+    EqSuffixPreLen {
+        len_uv: u16,
+        pat_uv: u16,
+        sl_uv: Option<u16>,
+        ss_uv: Option<u16>,
+    },
+}
+
+fn idiom_step_call(callee: IdiomSym, arg: IdiomSym) -> IdiomSym {
+    match (callee, arg) {
+        (IdiomSym::Upval(u), IdiomSym::Arg) => IdiomSym::StrLenArg { sl_uv: Some(u) },
+        (IdiomSym::Upval(u), IdiomSym::Upval(p)) if p != u => IdiomSym::StrLenUv {
+            uv: p,
+            sl_uv: Some(u),
+        },
+        (IdiomSym::Upval(u), IdiomSym::Zero) => IdiomSym::Substr1 {
+            ss_uv: Some(u),
+            start: IdiomSubStart::Zero,
+        },
+        (IdiomSym::Upval(u), IdiomSym::SubLen { pat_uv, sl_uv }) if u != pat_uv => {
+            IdiomSym::Substr1 {
+                ss_uv: Some(u),
+                start: IdiomSubStart::Diff { pat_uv, sl_uv },
+            }
+        }
+        (IdiomSym::Upval(u), IdiomSym::SubPreLen { len_uv, sl_uv }) if u != len_uv => {
+            IdiomSym::Substr1 {
+                ss_uv: Some(u),
+                start: IdiomSubStart::DiffPreLen { len_uv, sl_uv },
+            }
+        }
+        (
+            IdiomSym::Substr1 {
+                ss_uv,
+                start: IdiomSubStart::Zero,
+            },
+            IdiomSym::StrLenUv { uv, sl_uv },
+        ) if ss_uv != Some(uv) => IdiomSym::Substr2 {
+            ss_uv,
+            start: IdiomSubStart::Zero,
+            len: IdiomSubLen::Pat { pat_uv: uv, sl_uv },
+        },
+        (
+            IdiomSym::Substr1 {
+                ss_uv,
+                start: IdiomSubStart::Diff { pat_uv, sl_uv },
+            },
+            IdiomSym::StrLenArg { sl_uv: sl2 },
+        ) if sl_uv == sl2 => IdiomSym::Substr2 {
+            ss_uv,
+            start: IdiomSubStart::Diff { pat_uv, sl_uv },
+            len: IdiomSubLen::ArgLen { sl_uv },
+        },
+        (
+            IdiomSym::Substr1 {
+                ss_uv,
+                start: IdiomSubStart::Diff { pat_uv, sl_uv },
+            },
+            IdiomSym::StrLenUv { uv, sl_uv: sl2 },
+        ) if uv == pat_uv && sl_uv == sl2 => IdiomSym::Substr2 {
+            ss_uv,
+            start: IdiomSubStart::Diff { pat_uv, sl_uv },
+            len: IdiomSubLen::Pat { pat_uv, sl_uv },
+        },
+        (
+            IdiomSym::Substr1 {
+                ss_uv,
+                start: IdiomSubStart::DiffPreLen { len_uv, sl_uv },
+            },
+            IdiomSym::StrLenArg { sl_uv: sl2 },
+        ) if sl_uv == sl2 => IdiomSym::Substr2 {
+            ss_uv,
+            start: IdiomSubStart::DiffPreLen { len_uv, sl_uv },
+            len: IdiomSubLen::ArgLen { sl_uv },
+        },
+        (
+            IdiomSym::Substr1 {
+                ss_uv,
+                start: IdiomSubStart::DiffPreLen { len_uv, sl_uv },
+            },
+            IdiomSym::Upval(u),
+        ) if u == len_uv => IdiomSym::Substr2 {
+            ss_uv,
+            start: IdiomSubStart::DiffPreLen { len_uv, sl_uv },
+            len: IdiomSubLen::PreLen { len_uv },
+        },
+        (
+            IdiomSym::Substr2 {
+                ss_uv,
+                start: IdiomSubStart::Zero,
+                len: IdiomSubLen::Pat { pat_uv, sl_uv },
+            },
+            IdiomSym::Arg,
+        ) => IdiomSym::SubstrPrefix {
+            pat_uv,
+            sl_uv,
+            ss_uv,
+        },
+        (
+            IdiomSym::Substr2 {
+                ss_uv,
+                start: IdiomSubStart::Diff { pat_uv, sl_uv },
+                len: IdiomSubLen::ArgLen { .. } | IdiomSubLen::Pat { .. },
+            },
+            IdiomSym::Arg,
+        ) => IdiomSym::SubstrSuffix {
+            pat_uv,
+            sl_uv,
+            ss_uv,
+        },
+        (
+            IdiomSym::Substr2 {
+                ss_uv,
+                start: IdiomSubStart::DiffPreLen { len_uv, sl_uv },
+                len: IdiomSubLen::ArgLen { .. } | IdiomSubLen::PreLen { .. },
+            },
+            IdiomSym::Arg,
+        ) => IdiomSym::SubstrSuffixPreLen {
+            len_uv,
+            sl_uv,
+            ss_uv,
+        },
+        _ => IdiomSym::Unknown,
+    }
+}
+
+fn eval_pure_thunk_idiom_sym(
+    chunks: &[Chunk],
+    code_pool: &[Op],
+    chunk_code_range: &[(u32, u32)],
+    thunk_cid: ChunkId,
+    captured: &[IdiomSym],
+) -> IdiomSym {
+    let Some(ch) = chunks.get(thunk_cid as usize) else {
+        return IdiomSym::Unknown;
+    };
+    if ch.param.is_some() || ch.num_regs > 16 {
+        return IdiomSym::Unknown;
+    }
+    let &(cs, ce) = match chunk_code_range.get(thunk_cid as usize) {
+        Some(r) => r,
+        None => return IdiomSym::Unknown,
+    };
+    let code = &code_pool[cs as usize..ce as usize];
+    if code.is_empty() || code.len() > 8 {
+        return IdiomSym::Unknown;
+    }
+    let sl_id = BuiltinId::StringLength as u16;
+    let mut regs = [IdiomSym::Unknown; 16];
+    for &op in code {
+        match op {
+            Op::LoadUpvalue { dst, idx } => {
+                regs[dst as usize] = captured
+                    .get(idx as usize)
+                    .copied()
+                    .unwrap_or(IdiomSym::Unknown);
+            }
+            Op::Move { dst, src } | Op::Force { dst, src } => {
+                regs[dst as usize] = regs[src as usize];
+            }
+            Op::CallBuiltin1 { dst, builtin, arg } if builtin == sl_id => {
+                regs[dst as usize] = match regs[arg as usize] {
+                    IdiomSym::Arg => IdiomSym::StrLenArg { sl_uv: None },
+                    IdiomSym::Upval(u) => IdiomSym::StrLenUv { uv: u, sl_uv: None },
+                    _ => IdiomSym::Unknown,
+                };
+            }
+            Op::Call { dst, callee, arg } => {
+                regs[dst as usize] = idiom_step_call(regs[callee as usize], regs[arg as usize]);
+            }
+            Op::TailCall { callee, arg } => {
+                return idiom_step_call(regs[callee as usize], regs[arg as usize]);
+            }
+            Op::Return { src } => return regs[src as usize],
+            _ => return IdiomSym::Unknown,
+        }
+    }
+    IdiomSym::Unknown
+}
+
+/// Check whether a small thunk chunk evaluates `stringLength arg0` given its captured outer symbols.
+/// Returns `Some(sl_uv)` (`None` for direct `CallBuiltin1(StringLength)`, `Some(u)` for captured `stringLength` upvalue).
+fn match_strlen_arg_thunk(
+    chunks: &[Chunk],
+    code_pool: &[Op],
+    chunk_code_range: &[(u32, u32)],
+    thunk_cid: ChunkId,
+    captured: &[IdiomSym],
+) -> Option<Option<u16>> {
+    match eval_pure_thunk_idiom_sym(chunks, code_pool, chunk_code_range, thunk_cid, captured) {
+        IdiomSym::StrLenArg { sl_uv } => Some(sl_uv),
+        _ => None,
+    }
+}
+
+/// Check whether a small thunk chunk evaluates `substring 0 (stringLength arg0)` (modern nixpkgs `getGivenPrefix`).
+/// Returns `Some((ss_uv, sl_uv))` in the outer chunk's upvalue coordinates.
+fn match_prefix_getter_thunk(
+    chunks: &[Chunk],
+    code_pool: &[Op],
+    chunk_code_range: &[(u32, u32)],
+    thunk_cid: ChunkId,
+    captured: &[IdiomSym],
+) -> Option<(Option<u16>, Option<u16>)> {
+    let ch = chunks.get(thunk_cid as usize)?;
+    if ch.param.is_some() || ch.num_regs > 16 {
+        return None;
+    }
+    let &(cs, ce) = chunk_code_range.get(thunk_cid as usize)?;
+    let code = &code_pool[cs as usize..ce as usize];
+    if code.len() < 3 || code.len() > 8 {
+        return None;
+    }
+    let mut regs = [IdiomSym::Unknown; 16];
+    let mut len_sym: Option<Option<u16>> = None;
+    let mut len_reg: Option<u16> = None;
+    let mut zero_reg: Option<u16> = None;
+    for &op in code {
+        match op {
+            Op::LoadUpvalue { dst, idx } => {
+                regs[dst as usize] = captured
+                    .get(idx as usize)
+                    .copied()
+                    .unwrap_or(IdiomSym::Unknown);
+            }
+            Op::LoadInt { dst, val: 0 } => {
+                regs[dst as usize] = IdiomSym::Zero;
+                zero_reg = Some(dst);
+            }
+            Op::LoadConst { dst, idx } => {
+                if matches!(ch.constants.get(idx as usize), Some(Constant::Int(0))) {
+                    regs[dst as usize] = IdiomSym::Zero;
+                    zero_reg = Some(dst);
+                } else {
+                    return None;
+                }
+            }
+            Op::Move { dst, src } | Op::Force { dst, src } => {
+                regs[dst as usize] = regs[src as usize];
+            }
+            Op::MakeThunk12 {
+                dst,
+                chunk: tc,
+                cap0,
+                cap1,
+            } => {
+                let cap_sym = |c: u16| -> IdiomSym {
+                    if (c & 0x8000) != 0 {
+                        captured
+                            .get((c & 0x7FFF) as usize)
+                            .copied()
+                            .unwrap_or(IdiomSym::Unknown)
+                    } else {
+                        regs.get(c as usize).copied().unwrap_or(IdiomSym::Unknown)
+                    }
+                };
+                let s0 = cap_sym(cap0);
+                let sl = if cap1 == 0xFFFF {
+                    match_strlen_arg_thunk(chunks, code_pool, chunk_code_range, tc, &[s0])?
+                } else {
+                    let s1 = cap_sym(cap1);
+                    match_strlen_arg_thunk(chunks, code_pool, chunk_code_range, tc, &[s0, s1])?
+                };
+                len_sym = Some(sl);
+                len_reg = Some(dst);
+            }
+            Op::CallBuiltin1 { dst, builtin, arg }
+                if builtin == BuiltinId::StringLength as u16
+                    && regs[arg as usize] == IdiomSym::Arg =>
+            {
+                len_sym = Some(None);
+                len_reg = Some(dst);
+            }
+            Op::TailCall2 { callee, arg1, arg2 } => {
+                if zero_reg == Some(arg1)
+                    && len_reg == Some(arg2)
+                    && let IdiomSym::Upval(ss_u) = regs[callee as usize]
+                {
+                    return Some((Some(ss_u), len_sym?));
+                }
+                return None;
+            }
+            Op::Call2 {
+                dst,
+                callee,
+                arg1,
+                arg2,
+            } => {
+                if zero_reg == Some(arg1)
+                    && len_reg == Some(arg2)
+                    && let IdiomSym::Upval(ss_u) = regs[callee as usize]
+                {
+                    regs[dst as usize] = IdiomSym::Substr1 {
+                        ss_uv: Some(ss_u),
+                        start: IdiomSubStart::Zero,
+                    };
+                } else {
+                    return None;
+                }
+            }
+            Op::Return { src } => {
+                if let IdiomSym::Substr1 { ss_uv, .. } = regs[src as usize] {
+                    return Some((ss_uv, len_sym?));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Detect modern nixpkgs 23.05+ outer `hasPrefix`/`hasSuffix` wrappers:
+/// `pref: let helper = ...; in if isPath pref then throw ... else (inner_lambda)`
+fn detect_outer_has_prefix_or_suffix(
+    chunks: &[Chunk],
+    code_pool: &[Op],
+    chunk_code_range: &[(u32, u32)],
+    ch: &Chunk,
+    code: &[Op],
+) -> ChunkIdiom {
+    if code.len() < 6 {
+        return ChunkIdiom::None;
+    }
+    let Op::AllocThunk { dst: t } = code[0] else {
+        return ChunkIdiom::None;
+    };
+    let Op::JumpIfNotTag {
+        src: 0,
+        tag,
+        offset,
+    } = code[2]
+    else {
+        return ChunkIdiom::None;
+    };
+    if tag != ValueTag::Path as u8 {
+        return ChunkIdiom::None;
+    }
+    let else_pc = 3isize + offset as isize;
+    if else_pc < 3 || (else_pc as usize) + 2 != code.len() {
+        return ChunkIdiom::None;
+    }
+    let else_pc = else_pc as usize;
+    let Op::Return { src: ret_reg } = code[else_pc + 1] else {
+        return ChunkIdiom::None;
+    };
+    let inner_cid = match code[else_pc] {
+        Op::MakeClosure12 {
+            dst,
+            chunk,
+            cap0,
+            cap1,
+        } if dst == ret_reg && cap0 == t && cap1 == 0 => chunk,
+        Op::MakeClosureCaptures {
+            dst,
+            chunk,
+            plan_const,
+        } if dst == ret_reg => {
+            if let Some(Constant::CapturePlan(plan)) = ch.constants.get(plan_const as usize)
+                && plan.as_slice() == [CaptureSource::Local(t), CaptureSource::Local(0)]
+            {
+                chunk
+            } else {
+                return ChunkIdiom::None;
+            }
+        }
+        _ => return ChunkIdiom::None,
+    };
+
+    // Extract helper thunk chunk & captured outer symbols from `code[1]`
+    let mut helper_caps = [IdiomSym::Unknown; 4];
+    let (helper_cid, helper_cap_len) = match code[1] {
+        Op::InitThunk12 {
+            thunk,
+            chunk,
+            cap0,
+            cap1,
+        } if thunk == t => {
+            let map_cap = |c: u16| -> IdiomSym {
+                if (c & 0x8000) != 0 {
+                    IdiomSym::Upval(c & 0x7FFF)
+                } else if c == 0 {
+                    IdiomSym::Arg
+                } else {
+                    IdiomSym::Unknown
+                }
+            };
+            helper_caps[0] = map_cap(cap0);
+            if cap1 == 0xFFFF {
+                (chunk, 1)
+            } else {
+                helper_caps[1] = map_cap(cap1);
+                (chunk, 2)
+            }
+        }
+        Op::InitThunk {
+            thunk,
+            chunk,
+            upvalues_start: 0,
+            upvalues_len: 1,
+        } if thunk == t => {
+            helper_caps[0] = IdiomSym::Arg;
+            (chunk, 1)
+        }
+        Op::InitThunkCaptures {
+            thunk,
+            chunk,
+            plan_const,
+        } if thunk == t => {
+            let Some(Constant::CapturePlan(plan)) = ch.constants.get(plan_const as usize) else {
+                return ChunkIdiom::None;
+            };
+            if plan.is_empty() || plan.len() > helper_caps.len() {
+                return ChunkIdiom::None;
+            }
+            for (i, &src) in plan.iter().enumerate() {
+                helper_caps[i] = match src {
+                    CaptureSource::Local(0) => IdiomSym::Arg,
+                    CaptureSource::Upvalue(u) => IdiomSym::Upval(u),
+                    CaptureSource::Local(_) => IdiomSym::Unknown,
+                };
+            }
+            (chunk, plan.len())
+        }
+        _ => return ChunkIdiom::None,
+    };
+
+    let inner_idiom = detect_chunk_idiom(chunks, code_pool, chunk_code_range, inner_cid);
+    match inner_idiom {
+        ChunkIdiom::HasPrefixPartial {
+            getter_uv: 0,
+            pat_uv: 1,
+        } => {
+            if let Some((ss_uv, sl_uv)) = match_prefix_getter_thunk(
+                chunks,
+                code_pool,
+                chunk_code_range,
+                helper_cid,
+                &helper_caps[..helper_cap_len],
+            ) {
+                return ChunkIdiom::OuterHasPrefix { ss_uv, sl_uv };
+            }
+        }
+        ChunkIdiom::HasSuffixPrecomputedLen {
+            len_uv: 0,
+            pat_uv: 1,
+            sl_uv: None,
+            ss_uv: None,
+        } => {
+            if let Some(outer_sl_uv) = match_strlen_arg_thunk(
+                chunks,
+                code_pool,
+                chunk_code_range,
+                helper_cid,
+                &helper_caps[..helper_cap_len],
+            ) {
+                return ChunkIdiom::OuterHasSuffix {
+                    ss_uv: None,
+                    sl_uv: outer_sl_uv,
+                };
+            }
+        }
+        _ => {}
+    }
+    ChunkIdiom::None
+}
+
+fn detect_chunk_idiom(
+    chunks: &[Chunk],
+    code_pool: &[Op],
+    chunk_code_range: &[(u32, u32)],
+    chunk_id: ChunkId,
+) -> ChunkIdiom {
+    let Some(ch) = chunks.get(chunk_id as usize) else {
+        return ChunkIdiom::None;
+    };
+    if !matches!(ch.param, Some(jix_ir::ParamSpec::Simple(_))) || ch.num_regs > 32 {
+        return ChunkIdiom::None;
+    }
+    let (cs, ce) = chunk_code_range[chunk_id as usize];
+    let code = &code_pool[cs as usize..ce as usize];
+    if code.len() < 4 || code.len() > 36 {
+        return ChunkIdiom::None;
+    }
+
+    // Fast pattern A: modern nixpkgs `hasPrefix` inner lambda `str: getGivenPrefix str == pref` (5 ops)
+    if let [
+        Op::LoadUpvalue {
+            dst: r_g,
+            idx: getter_uv,
+        },
+        Op::Call {
+            dst: r_res,
+            callee: r_g2,
+            arg: 0,
+        },
+        Op::LoadUpvalue {
+            dst: r_p,
+            idx: pat_uv,
+        },
+        Op::Eq {
+            dst: r_eq,
+            lhs,
+            rhs,
+        },
+        Op::Return { src: r_ret },
+    ] = code
+        && r_g == r_g2
+        && r_eq == r_ret
+        && getter_uv != pat_uv
+        && ((*lhs == *r_res && *rhs == *r_p) || (*lhs == *r_p && *rhs == *r_res))
+    {
+        return ChunkIdiom::HasPrefixPartial {
+            getter_uv: *getter_uv,
+            pat_uv: *pat_uv,
+        };
+    }
+
+    // Fast pattern B: modern nixpkgs outer 2-arg `hasPrefix`/`hasSuffix` with `if isPath pref then throw ... else ...`
+    if matches!(code[0], Op::AllocThunk { .. })
+        && matches!(code.get(2), Some(Op::JumpIfNotTag { src: 0, .. }))
+    {
+        let outer =
+            detect_outer_has_prefix_or_suffix(chunks, code_pool, chunk_code_range, ch, code);
+        if outer != ChunkIdiom::None {
+            return outer;
+        }
+    }
+
+    let sl_id = BuiltinId::StringLength as u16;
+    let ss_id = BuiltinId::Substring as u16;
+    let mut regs = [IdiomSym::Unknown; 32];
+    regs[0] = IdiomSym::Arg;
+
+    #[derive(Clone, Copy)]
+    struct SuffixGuard {
+        false_pc: usize,
+        pat_or_len_uv: u16,
+        precomputed_len: bool,
+        sl_uv: Option<u16>,
+        join_info: Option<(u16, usize)>,
+    }
+
+    // Optional `&&` short-circuit guard for `hasSuffix`.
+    let mut suffix_guard: Option<SuffixGuard> = None;
+
+    let mut pc = 0usize;
+    while pc < code.len() {
+        if let Some(SuffixGuard {
+            false_pc,
+            pat_or_len_uv,
+            precomputed_len,
+            sl_uv,
+            join_info,
+        }) = suffix_guard
+            && pc == false_pc
+        {
+            if let Some((join_reg, join_pc)) = join_info
+                && join_pc == false_pc
+            {
+                match regs[join_reg as usize] {
+                    IdiomSym::EqSuffix {
+                        pat_uv: ep,
+                        sl_uv: esl,
+                        ss_uv,
+                    } if !precomputed_len
+                        && ep == pat_or_len_uv
+                        && esl == sl_uv
+                        && ss_uv != Some(ep)
+                        && sl_uv != Some(ep)
+                        && (ss_uv.is_none() || ss_uv != sl_uv) =>
+                    {
+                        return ChunkIdiom::HasSuffix {
+                            pat_uv: ep,
+                            sl_uv,
+                            ss_uv,
+                        };
+                    }
+                    IdiomSym::EqSuffixPreLen {
+                        len_uv,
+                        pat_uv,
+                        sl_uv: esl,
+                        ss_uv,
+                    } if precomputed_len
+                        && len_uv == pat_or_len_uv
+                        && esl == sl_uv
+                        && len_uv != pat_uv
+                        && ss_uv != Some(pat_uv)
+                        && ss_uv != Some(len_uv)
+                        && sl_uv != Some(pat_uv)
+                        && sl_uv != Some(len_uv)
+                        && (ss_uv.is_none() || ss_uv != sl_uv) =>
+                    {
+                        return ChunkIdiom::HasSuffixPrecomputedLen {
+                            len_uv,
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            return ChunkIdiom::None;
+        }
+        let op = code[pc];
+        match op {
+            Op::LoadInt { dst, val: 0 } => {
+                regs[dst as usize] = IdiomSym::Zero;
+            }
+            Op::LoadConst { dst, idx } => {
+                if matches!(ch.constants.get(idx as usize), Some(Constant::Int(0))) {
+                    regs[dst as usize] = IdiomSym::Zero;
+                } else {
+                    return ChunkIdiom::None;
+                }
+            }
+            Op::LoadUpvalue { dst, idx } => {
+                regs[dst as usize] = IdiomSym::Upval(idx);
+            }
+            Op::Move { dst, src } | Op::Force { dst, src } => {
+                regs[dst as usize] = regs[src as usize];
+            }
+            Op::AllocThunk { dst } => {
+                regs[dst as usize] = IdiomSym::Unknown;
+            }
+            Op::AllocThunks { start, len } => {
+                for r in start as usize..(start as usize + len as usize).min(regs.len()) {
+                    regs[r] = IdiomSym::Unknown;
+                }
+            }
+            Op::MakeThunk12 {
+                dst,
+                chunk: tc,
+                cap0,
+                cap1,
+            }
+            | Op::InitThunk12 {
+                thunk: dst,
+                chunk: tc,
+                cap0,
+                cap1,
+            } => {
+                let cap_sym = |c: u16| -> IdiomSym {
+                    if (c & 0x8000) != 0 {
+                        IdiomSym::Upval(c & 0x7FFF)
+                    } else {
+                        regs.get(c as usize).copied().unwrap_or(IdiomSym::Unknown)
+                    }
+                };
+                let s0 = cap_sym(cap0);
+                let sym = if cap1 == 0xFFFF {
+                    eval_pure_thunk_idiom_sym(chunks, code_pool, chunk_code_range, tc, &[s0])
+                } else {
+                    let s1 = cap_sym(cap1);
+                    eval_pure_thunk_idiom_sym(chunks, code_pool, chunk_code_range, tc, &[s0, s1])
+                };
+                regs[dst as usize] = sym;
+            }
+            Op::MakeThunk {
+                dst,
+                chunk: tc,
+                upvalues_start,
+                upvalues_len,
+            }
+            | Op::InitThunk {
+                thunk: dst,
+                chunk: tc,
+                upvalues_start,
+                upvalues_len,
+            } => {
+                let s = upvalues_start as usize;
+                let e = (s + upvalues_len as usize).min(regs.len());
+                regs[dst as usize] =
+                    eval_pure_thunk_idiom_sym(chunks, code_pool, chunk_code_range, tc, &regs[s..e]);
+            }
+            Op::MakeThunkCaptures {
+                dst,
+                chunk: tc,
+                plan_const,
+            }
+            | Op::InitThunkCaptures {
+                thunk: dst,
+                chunk: tc,
+                plan_const,
+            } => {
+                let Some(Constant::CapturePlan(plan)) = ch.constants.get(plan_const as usize)
+                else {
+                    return ChunkIdiom::None;
+                };
+                if plan.len() > 8 {
+                    return ChunkIdiom::None;
+                }
+                let mut caps = [IdiomSym::Unknown; 8];
+                for (i, &src) in plan.iter().enumerate() {
+                    caps[i] = match src {
+                        CaptureSource::Local(r) => {
+                            regs.get(r as usize).copied().unwrap_or(IdiomSym::Unknown)
+                        }
+                        CaptureSource::Upvalue(u) => IdiomSym::Upval(u),
+                    };
+                }
+                regs[dst as usize] = eval_pure_thunk_idiom_sym(
+                    chunks,
+                    code_pool,
+                    chunk_code_range,
+                    tc,
+                    &caps[..plan.len()],
+                );
+            }
+            Op::CallBuiltin1 { dst, builtin, arg } if builtin == sl_id => {
+                regs[dst as usize] = match regs[arg as usize] {
+                    IdiomSym::Arg => IdiomSym::StrLenArg { sl_uv: None },
+                    IdiomSym::Upval(u) => IdiomSym::StrLenUv { uv: u, sl_uv: None },
+                    _ => return ChunkIdiom::None,
+                };
+            }
+            Op::CallBuiltin3 {
+                dst,
+                builtin,
+                arg1,
+                arg2,
+                arg3,
+            } if builtin == ss_id => {
+                if regs[arg3 as usize] != IdiomSym::Arg {
+                    return ChunkIdiom::None;
+                }
+                regs[dst as usize] = match (regs[arg1 as usize], regs[arg2 as usize]) {
+                    (IdiomSym::Zero, IdiomSym::StrLenUv { uv, sl_uv }) => IdiomSym::SubstrPrefix {
+                        pat_uv: uv,
+                        sl_uv,
+                        ss_uv: None,
+                    },
+                    (IdiomSym::SubLen { pat_uv, sl_uv }, IdiomSym::StrLenArg { sl_uv: sl2 })
+                        if sl_uv == sl2 =>
+                    {
+                        IdiomSym::SubstrSuffix {
+                            pat_uv,
+                            sl_uv,
+                            ss_uv: None,
+                        }
+                    }
+                    (IdiomSym::SubLen { pat_uv, sl_uv }, IdiomSym::StrLenUv { uv, sl_uv: sl2 })
+                        if uv == pat_uv && sl_uv == sl2 =>
+                    {
+                        IdiomSym::SubstrSuffix {
+                            pat_uv,
+                            sl_uv,
+                            ss_uv: None,
+                        }
+                    }
+                    (IdiomSym::SubPreLen { len_uv, sl_uv }, IdiomSym::StrLenArg { sl_uv: sl2 })
+                        if sl_uv == sl2 =>
+                    {
+                        IdiomSym::SubstrSuffixPreLen {
+                            len_uv,
+                            sl_uv,
+                            ss_uv: None,
+                        }
+                    }
+                    (IdiomSym::SubPreLen { len_uv, sl_uv }, IdiomSym::Upval(u)) if u == len_uv => {
+                        IdiomSym::SubstrSuffixPreLen {
+                            len_uv,
+                            sl_uv,
+                            ss_uv: None,
+                        }
+                    }
+                    _ => return ChunkIdiom::None,
+                };
+            }
+            Op::Call { dst, callee, arg } => {
+                let res = idiom_step_call(regs[callee as usize], regs[arg as usize]);
+                if res == IdiomSym::Unknown {
+                    return ChunkIdiom::None;
+                }
+                regs[dst as usize] = res;
+            }
+            Op::Call2 {
+                dst,
+                callee,
+                arg1,
+                arg2,
+            } => {
+                let mid = idiom_step_call(regs[callee as usize], regs[arg1 as usize]);
+                let res = idiom_step_call(mid, regs[arg2 as usize]);
+                if res == IdiomSym::Unknown {
+                    return ChunkIdiom::None;
+                }
+                regs[dst as usize] = res;
+            }
+            Op::Sub { dst, lhs, rhs } => {
+                regs[dst as usize] = match (regs[lhs as usize], regs[rhs as usize]) {
+                    (IdiomSym::StrLenArg { sl_uv: s1 }, IdiomSym::StrLenUv { uv, sl_uv: s2 })
+                        if s1 == s2 =>
+                    {
+                        IdiomSym::SubLen {
+                            pat_uv: uv,
+                            sl_uv: s1,
+                        }
+                    }
+                    (IdiomSym::StrLenArg { sl_uv }, IdiomSym::Upval(len_uv)) => {
+                        IdiomSym::SubPreLen { len_uv, sl_uv }
+                    }
+                    _ => return ChunkIdiom::None,
+                };
+            }
+            Op::Ge { dst, lhs, rhs } => {
+                regs[dst as usize] = match (regs[lhs as usize], regs[rhs as usize]) {
+                    (IdiomSym::StrLenArg { sl_uv: s1 }, IdiomSym::StrLenUv { uv, sl_uv: s2 })
+                        if s1 == s2 =>
+                    {
+                        IdiomSym::GeLen {
+                            pat_uv: uv,
+                            sl_uv: s1,
+                        }
+                    }
+                    (IdiomSym::StrLenArg { sl_uv }, IdiomSym::Upval(len_uv)) => {
+                        IdiomSym::GePreLen { len_uv, sl_uv }
+                    }
+                    _ => return ChunkIdiom::None,
+                };
+            }
+            Op::Le { dst, lhs, rhs } => {
+                regs[dst as usize] = match (regs[lhs as usize], regs[rhs as usize]) {
+                    (IdiomSym::StrLenUv { uv, sl_uv: s1 }, IdiomSym::StrLenArg { sl_uv: s2 })
+                        if s1 == s2 =>
+                    {
+                        IdiomSym::GeLen {
+                            pat_uv: uv,
+                            sl_uv: s1,
+                        }
+                    }
+                    (IdiomSym::Upval(len_uv), IdiomSym::StrLenArg { sl_uv }) => {
+                        IdiomSym::GePreLen { len_uv, sl_uv }
+                    }
+                    _ => return ChunkIdiom::None,
+                };
+            }
+            Op::Eq { dst, lhs, rhs } => {
+                let l = regs[lhs as usize];
+                let r = regs[rhs as usize];
+                regs[dst as usize] = match (l, r) {
+                    (
+                        IdiomSym::SubstrPrefix {
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        },
+                        IdiomSym::Upval(u),
+                    )
+                    | (
+                        IdiomSym::Upval(u),
+                        IdiomSym::SubstrPrefix {
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        },
+                    ) if u == pat_uv => IdiomSym::EqPrefix {
+                        pat_uv,
+                        sl_uv,
+                        ss_uv,
+                    },
+                    (
+                        IdiomSym::SubstrSuffix {
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        },
+                        IdiomSym::Upval(u),
+                    )
+                    | (
+                        IdiomSym::Upval(u),
+                        IdiomSym::SubstrSuffix {
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        },
+                    ) if u == pat_uv => IdiomSym::EqSuffix {
+                        pat_uv,
+                        sl_uv,
+                        ss_uv,
+                    },
+                    (
+                        IdiomSym::SubstrSuffixPreLen {
+                            len_uv,
+                            sl_uv,
+                            ss_uv,
+                        },
+                        IdiomSym::Upval(pat_uv),
+                    )
+                    | (
+                        IdiomSym::Upval(pat_uv),
+                        IdiomSym::SubstrSuffixPreLen {
+                            len_uv,
+                            sl_uv,
+                            ss_uv,
+                        },
+                    ) if pat_uv != len_uv => IdiomSym::EqSuffixPreLen {
+                        len_uv,
+                        pat_uv,
+                        sl_uv,
+                        ss_uv,
+                    },
+                    _ => return ChunkIdiom::None,
+                };
+            }
+            Op::JumpIfFalse { cond, offset } => {
+                let target = pc as isize + 1 + offset as isize;
+                if target <= pc as isize || target as usize >= code.len() {
+                    return ChunkIdiom::None;
+                }
+                let false_pc = target as usize;
+                if let Some(SuffixGuard {
+                    false_pc: g_false_pc,
+                    pat_or_len_uv: g_uv,
+                    precomputed_len,
+                    sl_uv: g_sl,
+                    join_info: Some((join_reg, _)),
+                }) = suffix_guard
+                {
+                    if false_pc == g_false_pc
+                        && matches!(
+                            &code[pc + 1..false_pc],
+                            [
+                                Op::LoadBool {
+                                    dst: r_t,
+                                    val: true
+                                },
+                                Op::Jump { offset: 1 }
+                            ] if *r_t == join_reg
+                        )
+                    {
+                        match regs[cond as usize] {
+                            IdiomSym::EqSuffix {
+                                pat_uv,
+                                sl_uv,
+                                ss_uv,
+                            } if !precomputed_len
+                                && pat_uv == g_uv
+                                && sl_uv == g_sl
+                                && ss_uv != Some(pat_uv)
+                                && sl_uv != Some(pat_uv)
+                                && (ss_uv.is_none() || ss_uv != sl_uv) =>
+                            {
+                                return ChunkIdiom::HasSuffix {
+                                    pat_uv,
+                                    sl_uv,
+                                    ss_uv,
+                                };
+                            }
+                            IdiomSym::EqSuffixPreLen {
+                                len_uv,
+                                pat_uv,
+                                sl_uv,
+                                ss_uv,
+                            } if precomputed_len
+                                && len_uv == g_uv
+                                && sl_uv == g_sl
+                                && len_uv != pat_uv
+                                && ss_uv != Some(pat_uv)
+                                && ss_uv != Some(len_uv)
+                                && sl_uv != Some(pat_uv)
+                                && sl_uv != Some(len_uv)
+                                && (ss_uv.is_none() || ss_uv != sl_uv) =>
+                            {
+                                return ChunkIdiom::HasSuffixPrecomputedLen {
+                                    len_uv,
+                                    pat_uv,
+                                    sl_uv,
+                                    ss_uv,
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                    return ChunkIdiom::None;
+                }
+                let (pat_or_len_uv, precomputed_len, sl_uv) = match regs[cond as usize] {
+                    IdiomSym::GeLen { pat_uv, sl_uv } => (pat_uv, false, sl_uv),
+                    IdiomSym::GePreLen { len_uv, sl_uv } => (len_uv, true, sl_uv),
+                    _ => return ChunkIdiom::None,
+                };
+                let join_info = match &code[false_pc..] {
+                    [Op::Return { src }] if *src == cond => Some((cond, false_pc)),
+                    [
+                        Op::LoadBool {
+                            dst: r_f,
+                            val: false,
+                        },
+                        Op::Return { src: r_ret },
+                    ] if r_f == r_ret => Some((*r_f, false_pc + 1)),
+                    _ => return ChunkIdiom::None,
+                };
+                suffix_guard = Some(SuffixGuard {
+                    false_pc,
+                    pat_or_len_uv,
+                    precomputed_len,
+                    sl_uv,
+                    join_info,
+                });
+            }
+            Op::Jump { offset } => {
+                let Some(SuffixGuard {
+                    pat_or_len_uv,
+                    precomputed_len,
+                    sl_uv,
+                    join_info: Some((join_reg, join_pc)),
+                    ..
+                }) = suffix_guard
+                else {
+                    return ChunkIdiom::None;
+                };
+                let target = pc as isize + 1 + offset as isize;
+                if target as usize != join_pc {
+                    return ChunkIdiom::None;
+                }
+                match regs[join_reg as usize] {
+                    IdiomSym::EqSuffix {
+                        pat_uv: ep,
+                        sl_uv: esl,
+                        ss_uv,
+                    } if !precomputed_len
+                        && ep == pat_or_len_uv
+                        && esl == sl_uv
+                        && ss_uv != Some(ep)
+                        && sl_uv != Some(ep)
+                        && (ss_uv.is_none() || ss_uv != sl_uv) =>
+                    {
+                        return ChunkIdiom::HasSuffix {
+                            pat_uv: ep,
+                            sl_uv,
+                            ss_uv,
+                        };
+                    }
+                    IdiomSym::EqSuffixPreLen {
+                        len_uv,
+                        pat_uv,
+                        sl_uv: esl,
+                        ss_uv,
+                    } if precomputed_len
+                        && len_uv == pat_or_len_uv
+                        && esl == sl_uv
+                        && len_uv != pat_uv
+                        && ss_uv != Some(pat_uv)
+                        && ss_uv != Some(len_uv)
+                        && sl_uv != Some(pat_uv)
+                        && sl_uv != Some(len_uv)
+                        && (ss_uv.is_none() || ss_uv != sl_uv) =>
+                    {
+                        return ChunkIdiom::HasSuffixPrecomputedLen {
+                            len_uv,
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        };
+                    }
+                    _ => return ChunkIdiom::None,
+                }
+            }
+            Op::Return { src } => {
+                return match (suffix_guard, regs[src as usize]) {
+                    (
+                        None,
+                        IdiomSym::EqPrefix {
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        },
+                    ) if ss_uv != Some(pat_uv)
+                        && sl_uv != Some(pat_uv)
+                        && (ss_uv.is_none() || ss_uv != sl_uv) =>
+                    {
+                        ChunkIdiom::HasPrefix {
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        }
+                    }
+                    (
+                        Some(SuffixGuard {
+                            pat_or_len_uv: g_pat,
+                            precomputed_len: false,
+                            sl_uv: g_sl,
+                            ..
+                        }),
+                        IdiomSym::EqSuffix {
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        },
+                    ) if pat_uv == g_pat
+                        && sl_uv == g_sl
+                        && ss_uv != Some(pat_uv)
+                        && sl_uv != Some(pat_uv)
+                        && (ss_uv.is_none() || ss_uv != sl_uv) =>
+                    {
+                        ChunkIdiom::HasSuffix {
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        }
+                    }
+                    (
+                        Some(SuffixGuard {
+                            pat_or_len_uv: g_len,
+                            precomputed_len: true,
+                            sl_uv: g_sl,
+                            ..
+                        }),
+                        IdiomSym::EqSuffixPreLen {
+                            len_uv,
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        },
+                    ) if len_uv == g_len
+                        && sl_uv == g_sl
+                        && len_uv != pat_uv
+                        && ss_uv != Some(pat_uv)
+                        && ss_uv != Some(len_uv)
+                        && sl_uv != Some(pat_uv)
+                        && sl_uv != Some(len_uv)
+                        && (ss_uv.is_none() || ss_uv != sl_uv) =>
+                    {
+                        ChunkIdiom::HasSuffixPrecomputedLen {
+                            len_uv,
+                            pat_uv,
+                            sl_uv,
+                            ss_uv,
+                        }
+                    }
+                    _ => ChunkIdiom::None,
+                };
+            }
+            _ => return ChunkIdiom::None,
+        }
+        pc += 1;
+    }
+    ChunkIdiom::None
+}
+
 /// Provenance of an `AttrSet` for `builtins.unsafeGetAttrPos`, stored in `Vm::attrset_origins`
 /// and referenced via the inline `u32` `origin_slot` field on `AttrSet` (`0` = `None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,6 +1637,7 @@ pub(crate) struct WellKnownSyms {
     pub ignore_nulls: StringId,
     pub dunder_ignore_nulls: StringId,
     pub structured_attrs: StringId,
+    pub content_addressed: StringId,
     pub r#type: StringId,
     pub derivation: StringId,
     pub outputs: StringId,
@@ -407,6 +1680,7 @@ impl WellKnownSyms {
             ignore_nulls: interner.intern("ignoreNulls"),
             dunder_ignore_nulls: interner.intern("__ignoreNulls"),
             structured_attrs: interner.intern("__structuredAttrs"),
+            content_addressed: interner.intern("__contentAddressed"),
             r#type: interner.intern("type"),
             derivation: interner.intern("derivation"),
             outputs: interner.intern("outputs"),
@@ -487,6 +1761,8 @@ pub struct Vm {
     chunk_regs_source: Vec<(u16, SourceId)>,
     /// Per-chunk precomputed curried-2 fusion plan (`a: b: body`) for zero-closure `call_value2`.
     chunk_curried2: Vec<Option<Curried2Plan>>,
+    /// Per-chunk recognized pure `nixpkgs` `lib` idiom (`hasPrefix`, `hasSuffix`) for zero-alloc dispatch.
+    chunk_idioms: Vec<ChunkIdiom>,
     /// Reusable stack of fused upvalues backing `FrameUpvalues::Fused(start, outer_cid)`.
     fused_upvalues: Vec<Value>,
     /// Deferred lazily-compiled chunks inside giant static attrsets (`all-packages.nix`,
@@ -548,6 +1824,14 @@ pub struct Vm {
     import_cache: FxHashMap<PathBuf, Value>,
     /// Zero-syscall cache of imported file evaluations by raw input path (checked BEFORE `canonicalize()`).
     raw_import_cache: FxHashMap<PathBuf, Value>,
+    /// For mutable (non-`/nix/store/`) `raw_import_cache` entries, maps raw path -> canonical target path
+    /// so selective local-file invalidation can evict exact raw aliases without wiping unrelated locals.
+    raw_import_targets: FxHashMap<PathBuf, PathBuf>,
+    /// Stack of mutable canonical file paths currently being evaluated in `import_file`.
+    local_import_stack: Vec<PathBuf>,
+    /// Mutable dependency graph: maps a cached local canonical `.nix` file -> mutable files/dirs it
+    /// imported or read (directly or via lazy thunks), enabling sound transitive selective eviction.
+    local_import_deps: FxHashMap<PathBuf, FxHashSet<PathBuf>>,
     /// Cache of canonicalized paths and `is_dir` flags (parent-cached to avoid repeated `lstat` walks).
     canon_path_cache: FxHashMap<PathBuf, (PathBuf, bool)>,
     /// Reusable compiler scratch pools shared across all compiled files in this VM session.
@@ -601,6 +1885,8 @@ pub struct Vm {
     /// Content-addressed immutable `drv_path -> modulo_hash` cache preserved across `jixd`
     /// requests so derivations depending on already-forced cached derivations compute exact hashes.
     pub(crate) drv_modulo_cache: FxHashMap<String, String>,
+    /// Floating content-addressed and deferred derivation `.drv` paths evaluated in this VM.
+    pub(crate) ca_drvs: FxHashSet<String>,
     /// Recorded `builtins.toFile` artifacts (for `jix build` via `nix-daemon`).
     pub pending_text_files: FxHashMap<String, PendingTextFile>,
     /// Cache of NAR-hashed `(fs_path, custom_name) -> /nix/store/...` paths (avoids re-hashing
@@ -688,6 +1974,7 @@ impl Vm {
             chunk_code_range: Vec::new(),
             chunk_regs_source: Vec::new(),
             chunk_curried2: Vec::new(),
+            chunk_idioms: Vec::new(),
             fused_upvalues: Vec::with_capacity(64),
             deferred_chunks: FxHashMap::default(),
             precompiled_files: FxHashMap::default(),
@@ -723,6 +2010,9 @@ impl Vm {
             select_attr_thunk_chunk: 0,
             import_cache: FxHashMap::default(),
             raw_import_cache: FxHashMap::default(),
+            raw_import_targets: FxHashMap::default(),
+            local_import_stack: Vec::new(),
+            local_import_deps: FxHashMap::default(),
             canon_path_cache: FxHashMap::default(),
             compiler_scratch: CompilerScratch::new(),
             flake_cache: FxHashMap::default(),
@@ -746,6 +2036,7 @@ impl Vm {
             aterm_tail_scratch: String::new(),
             pending_drvs: FxHashMap::default(),
             drv_modulo_cache: FxHashMap::default(),
+            ca_drvs: FxHashSet::default(),
             pending_text_files: FxHashMap::default(),
             nar_path_cache: FxHashMap::default(),
             pending_store_paths: FxHashMap::default(),
@@ -937,11 +2228,177 @@ impl Vm {
         self.raw_import_cache.retain(|p, _| {
             is_immutable_store_path(p) || p.to_str().is_some_and(|s| s.starts_with("<nix/"))
         });
+        self.raw_import_targets.clear();
+        self.local_import_deps.clear();
         self.canon_path_cache
             .retain(|k, (v, _)| is_immutable_store_path(k) && is_immutable_store_path(v));
         self.flake_cache.retain(|p, _| is_immutable_store_path(p));
         self.nar_path_cache
             .retain(|(p, _), _| is_immutable_store_path(p));
+    }
+
+    /// Selectively evict ONLY mutable local cache entries overlapping `changed_paths` (plus any
+    /// transitive local imports that depended on them, and enclosing flake/NAR roots), while
+    /// preserving all immutable `/nix/store/` entries AND all unaffected local imports warm in RAM.
+    ///
+    /// Returns the number of mutable cache entries evicted.
+    pub fn reset_for_next_request_evict_paths(
+        &mut self,
+        cwd: PathBuf,
+        changed_paths: &[PathBuf],
+    ) -> usize {
+        self.reset_for_next_request_keep_mutable(cwd);
+        if changed_paths.is_empty() {
+            return 0;
+        }
+        let paths_overlap = |a: &Path, b: &Path| a == b || a.starts_with(b) || b.starts_with(a);
+
+        let mut invalidated: Vec<PathBuf> = Vec::with_capacity(changed_paths.len() * 2);
+        let mut invalidated_set: FxHashSet<PathBuf> = FxHashSet::default();
+        let mut push_inv = |p: PathBuf| {
+            if !is_immutable_store_path(&p) && invalidated_set.insert(p.clone()) {
+                invalidated.push(p);
+            }
+        };
+        for p in changed_paths {
+            push_inv(p.clone());
+            if let Some((canon, _)) = self.canon_path_cache.get(p) {
+                push_inv(canon.clone());
+            }
+            if let Some(canon) = self.raw_import_targets.get(p) {
+                push_inv(canon.clone());
+            }
+        }
+        if invalidated.is_empty() {
+            return 0;
+        }
+
+        // Fixed-point transitive closure over `local_import_deps`: if local file A imported or
+        // read any path overlapping an invalidated path, evict A as well.
+        loop {
+            let mut newly_added: Vec<PathBuf> = Vec::new();
+            for (parent, deps) in &self.local_import_deps {
+                if invalidated_set.contains(parent) {
+                    continue;
+                }
+                if deps
+                    .iter()
+                    .any(|dep| invalidated.iter().any(|inv| paths_overlap(dep, inv)))
+                {
+                    newly_added.push(parent.clone());
+                }
+            }
+            if newly_added.is_empty() {
+                break;
+            }
+            for p in newly_added {
+                if invalidated_set.insert(p.clone()) {
+                    invalidated.push(p);
+                }
+            }
+        }
+
+        let is_affected = |p: &Path| {
+            !is_immutable_store_path(p)
+                && !p.to_str().is_some_and(|s| s.starts_with("<nix/"))
+                && invalidated.iter().any(|inv| paths_overlap(p, inv))
+        };
+
+        let mut evicted = 0usize;
+        let before = self.import_cache.len();
+        self.import_cache.retain(|p, _| !is_affected(p));
+        evicted += before - self.import_cache.len();
+
+        let before = self.raw_import_cache.len();
+        let raw_targets = &self.raw_import_targets;
+        self.raw_import_cache.retain(|p, _| {
+            if is_immutable_store_path(p) || p.to_str().is_some_and(|s| s.starts_with("<nix/")) {
+                return true;
+            }
+            if invalidated.iter().any(|inv| paths_overlap(p, inv)) {
+                return false;
+            }
+            match raw_targets.get(p) {
+                Some(canon) => !invalidated.iter().any(|inv| paths_overlap(canon, inv)),
+                None => false,
+            }
+        });
+        evicted += before - self.raw_import_cache.len();
+
+        let raw_cache = &self.raw_import_cache;
+        self.raw_import_targets
+            .retain(|k, _| raw_cache.contains_key(k));
+        let imp_cache = &self.import_cache;
+        self.local_import_deps
+            .retain(|k, _| imp_cache.contains_key(k));
+
+        let before = self.canon_path_cache.len();
+        self.canon_path_cache.retain(|k, (v, _)| {
+            if is_immutable_store_path(k) && is_immutable_store_path(v) {
+                return true;
+            }
+            !invalidated
+                .iter()
+                .any(|inv| paths_overlap(k, inv) || paths_overlap(v, inv))
+        });
+        evicted += before - self.canon_path_cache.len();
+
+        let before = self.flake_cache.len();
+        self.flake_cache.retain(|p, _| !is_affected(p));
+        evicted += before - self.flake_cache.len();
+
+        let before = self.nar_path_cache.len();
+        self.nar_path_cache.retain(|(p, _), _| !is_affected(p));
+        evicted += before - self.nar_path_cache.len();
+
+        evicted
+    }
+
+    /// Record that the currently evaluating mutable local import (or caller source) depended on
+    /// mutable path `dep`, for sound transitive invalidation in `reset_for_next_request_evict_paths`.
+    pub(crate) fn record_local_dep(&mut self, dep: &Path, caller_source_id: Option<SourceId>) {
+        if is_immutable_store_path(dep) || dep.as_os_str().is_empty() {
+            return;
+        }
+        let mut recorded_any = false;
+        for ancestor in &self.local_import_stack {
+            if ancestor != dep {
+                self.local_import_deps
+                    .entry(ancestor.clone())
+                    .or_default()
+                    .insert(dep.to_path_buf());
+                recorded_any = true;
+            }
+        }
+        if let Some(sid) = caller_source_id
+            && let Some(sf) = self.sources.get(sid)
+            && let Some(ref caller_path) = sf.path
+            && !is_immutable_store_path(caller_path)
+            && caller_path != dep
+        {
+            self.local_import_deps
+                .entry(caller_path.clone())
+                .or_default()
+                .insert(dep.to_path_buf());
+            recorded_any = true;
+        }
+        if !recorded_any {
+            // Catch lazy thunks calling through `/nix/store/` helpers (e.g. `lib.importJSON ./data.txt`)
+            // by walking the live call frames for any enclosing mutable local `.nix` source.
+            for frame in self.frames.iter().rev() {
+                if let Some(sf) = self.sources.get(frame.source_id)
+                    && let Some(ref p) = sf.path
+                    && !is_immutable_store_path(p)
+                    && p != dep
+                {
+                    self.local_import_deps
+                        .entry(p.clone())
+                        .or_default()
+                        .insert(dep.to_path_buf());
+                    break;
+                }
+            }
+        }
     }
 
     /// Reset transient per-request execution stacks/config while ALSO preserving mutable
@@ -954,6 +2411,7 @@ impl Vm {
         self.reg_top = 0;
         self.frames.clear();
         self.fused_upvalues.clear();
+        self.local_import_stack.clear();
         self.with_stack.clear();
         self.with_base = 0;
         self.with_slice_cache = None;
@@ -1424,10 +2882,14 @@ impl Vm {
                 vfs.record_immutable_store_file(path);
             }
             Ok(text)
-        } else if let Some(ref mut vfs) = self.vfs_trace {
-            vfs.read_to_string(&target)
         } else {
-            std::fs::read_to_string(&*target)
+            let target_owned = target.into_owned();
+            self.record_local_dep(&target_owned, None);
+            if let Some(ref mut vfs) = self.vfs_trace {
+                vfs.read_to_string(&target_owned)
+            } else {
+                std::fs::read_to_string(&target_owned)
+            }
         }
     }
 
@@ -1449,10 +2911,14 @@ impl Vm {
                 vfs.record_immutable_store_file(path);
             }
             Ok(bytes)
-        } else if let Some(ref mut vfs) = self.vfs_trace {
-            vfs.read_bytes(&target)
         } else {
-            std::fs::read(&*target)
+            let target_owned = target.into_owned();
+            self.record_local_dep(&target_owned, None);
+            if let Some(ref mut vfs) = self.vfs_trace {
+                vfs.read_bytes(&target_owned)
+            } else {
+                std::fs::read(&target_owned)
+            }
         }
     }
 
@@ -1476,10 +2942,14 @@ impl Vm {
                 vfs.record_immutable_store_exists(path, exists);
             }
             exists
-        } else if let Some(ref mut vfs) = self.vfs_trace {
-            vfs.path_exists(&target)
         } else {
-            target.exists()
+            let target_owned = target.into_owned();
+            self.record_local_dep(&target_owned, None);
+            if let Some(ref mut vfs) = self.vfs_trace {
+                vfs.path_exists(&target_owned)
+            } else {
+                target_owned.exists()
+            }
         }
     }
 
@@ -1517,10 +2987,12 @@ impl Vm {
             }
             ReadDirAction::Filtered(entries) => Ok(entries),
             ReadDirAction::Host(p) => {
+                let owned = p.into_owned();
+                self.record_local_dep(&owned, None);
                 if let Some(ref mut vfs) = self.vfs_trace {
-                    vfs.read_dir_entries(&p)
+                    vfs.read_dir_entries(&owned)
                 } else {
-                    read_dir_entries_filtered(&p, None)
+                    read_dir_entries_filtered(&owned, None)
                 }
             }
         }
@@ -1563,6 +3035,7 @@ impl Vm {
         self.chunk_code_range.push((c1_start, c1_end));
         self.chunk_regs_source.push((c1.num_regs, c1.source_id));
         self.chunk_curried2.push(None);
+        self.chunk_idioms.push(ChunkIdiom::None);
         c1.code = Vec::new();
         c1.spans = Vec::new();
         self.chunks.push(c1);
@@ -1607,6 +3080,7 @@ impl Vm {
         self.chunk_code_range.push((c2_start, c2_end));
         self.chunk_regs_source.push((c2.num_regs, c2.source_id));
         self.chunk_curried2.push(None);
+        self.chunk_idioms.push(ChunkIdiom::None);
         c2.code = Vec::new();
         c2.spans = Vec::new();
         self.chunks.push(c2);
@@ -1626,6 +3100,7 @@ impl Vm {
         self.chunk_code_range.push((c3_pos, c3_pos));
         self.chunk_regs_source.push((0, c3.source_id));
         self.chunk_curried2.push(None);
+        self.chunk_idioms.push(ChunkIdiom::None);
         self.chunks.push(c3);
         self.chunk_ic_base.push(self.ic_table.len());
         self.chunk_const_base.push(self.key_slice_cache.len());
@@ -1879,6 +3354,14 @@ impl Vm {
         if extra_scope.is_empty()
             && let Some(&cached) = self.raw_import_cache.get(path)
         {
+            if !is_immutable_store_path(path) {
+                let target = self
+                    .raw_import_targets
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| path.to_path_buf());
+                self.record_local_dep(&target, Some(caller_source_id));
+            }
             return self.force(cached);
         }
 
@@ -1995,6 +3478,11 @@ impl Vm {
             && let Some(&cached) = self.import_cache.get(&canon)
         {
             self.raw_import_cache.insert(path.to_path_buf(), cached);
+            if !is_immutable_store_path(&canon) {
+                self.raw_import_targets
+                    .insert(path.to_path_buf(), canon.clone());
+                self.record_local_dep(&canon, Some(caller_source_id));
+            }
             return self.force(cached);
         }
 
@@ -2178,10 +3666,23 @@ impl Vm {
             }
         };
 
-        let val = self
+        let track_local_import = !is_immutable_store && !was_pending_remapped;
+        if track_local_import {
+            self.record_local_dep(&canon, Some(caller_source_id));
+            self.local_import_stack.push(canon.clone());
+        }
+        let val_res = self
             .run_chunk(chunk_id, FrameUpvalues::None, None)
-            .and_then(|v| self.force(v))?;
+            .and_then(|v| self.force(v));
+        if track_local_import {
+            self.local_import_stack.pop();
+        }
+        let val = val_res?;
         if extra_scope.is_empty() && !was_pending_remapped {
+            if !is_immutable_store {
+                self.raw_import_targets
+                    .insert(path.to_path_buf(), canon.clone());
+            }
             self.import_cache.insert(canon, val);
             self.raw_import_cache.insert(path.to_path_buf(), val);
         }
@@ -2381,12 +3882,14 @@ impl Vm {
         }
 
         // Append any nested sub-chunks compiled inside this attribute's expression.
+        let sub_base = self.chunks.len();
         for (ch, range) in chunks_iter.zip(ranges_iter) {
             let plan =
                 detect_curried2_plan(&ch, &self.code_pool[range.0 as usize..range.1 as usize]);
             self.chunk_code_range.push(range);
             self.chunk_regs_source.push((ch.num_regs, ch.source_id));
             self.chunk_curried2.push(plan);
+            self.chunk_idioms.push(ChunkIdiom::None);
 
             let ic_len = ch.num_ic_slots as usize;
             let ic_base = self.ic_table.len();
@@ -2406,6 +3909,20 @@ impl Vm {
             }
             self.chunks.push(ch);
         }
+        self.chunk_idioms[chunk_id as usize] = detect_chunk_idiom(
+            &self.chunks,
+            &self.code_pool,
+            &self.chunk_code_range,
+            chunk_id,
+        );
+        for i in sub_base..self.chunks.len() {
+            self.chunk_idioms[i] = detect_chunk_idiom(
+                &self.chunks,
+                &self.code_pool,
+                &self.chunk_code_range,
+                i as ChunkId,
+            );
+        }
         for sub_desc in flat.deferred {
             self.deferred_chunks.insert(sub_desc.chunk_id, sub_desc);
         }
@@ -2413,11 +3930,13 @@ impl Vm {
     }
 
     fn load_flat_chunks(&mut self, flat: FlatCompiledChunks) -> ChunkId {
+        let base_idx = self.chunks.len();
         let num_chunks = flat.chunks.len();
         self.chunks.reserve(num_chunks);
         self.chunk_code_range.reserve(num_chunks);
         self.chunk_regs_source.reserve(num_chunks);
         self.chunk_curried2.reserve(num_chunks);
+        self.chunk_idioms.reserve(num_chunks);
         self.chunk_ic_base.reserve(num_chunks);
         self.chunk_const_base.reserve(num_chunks);
         let mut total_ic = 0usize;
@@ -2434,6 +3953,7 @@ impl Vm {
             self.chunk_code_range.push(range);
             self.chunk_regs_source.push((ch.num_regs, ch.source_id));
             self.chunk_curried2.push(plan);
+            self.chunk_idioms.push(ChunkIdiom::None);
 
             let ic_len = ch.num_ic_slots as usize;
             let ic_base = self.ic_table.len();
@@ -2452,6 +3972,14 @@ impl Vm {
                 self.val_jit_fns.push(ValJitSlot::Pending);
             }
             self.chunks.push(ch);
+        }
+        for i in base_idx..self.chunks.len() {
+            self.chunk_idioms[i] = detect_chunk_idiom(
+                &self.chunks,
+                &self.code_pool,
+                &self.chunk_code_range,
+                i as ChunkId,
+            );
         }
         for desc in flat.deferred {
             self.deferred_chunks.insert(desc.chunk_id, desc);
@@ -3022,6 +4550,7 @@ impl Vm {
             chunk_code_range: &self.chunk_code_range,
             chunk_regs_source: &self.chunk_regs_source,
             chunk_curried2: &self.chunk_curried2,
+            chunk_idioms: &self.chunk_idioms,
             key_slice_cache: &self.key_slice_cache,
             chunk_const_base: &self.chunk_const_base,
             sources: &self.sources,
@@ -3057,6 +4586,8 @@ impl Vm {
             l15_reader: self.l15_reader.as_ref(),
             #[cfg(feature = "jit")]
             jit: self.jit.as_ref(),
+            #[cfg(feature = "jit")]
+            val_jit: self.val_jit.as_ref(),
         };
         let out = parallel_force_values(ctx, shared, reusable_arenas, vals, mode);
 
@@ -3169,6 +4700,7 @@ impl Vm {
                         chunks_iter.len() == 0
                             || self.chunks.len() as ChunkId == block.base_sub_chunk_id
                     );
+                    let sub_base = self.chunks.len();
                     for (ch, range) in chunks_iter.zip(ranges_iter) {
                         let plan = detect_curried2_plan(
                             &ch,
@@ -3177,6 +4709,7 @@ impl Vm {
                         self.chunk_code_range.push(range);
                         self.chunk_regs_source.push((ch.num_regs, ch.source_id));
                         self.chunk_curried2.push(plan);
+                        self.chunk_idioms.push(ChunkIdiom::None);
 
                         let ic_len = ch.num_ic_slots as usize;
                         let ic_base = self.ic_table.len();
@@ -3195,6 +4728,20 @@ impl Vm {
                             self.val_jit_fns.push(ValJitSlot::Pending);
                         }
                         self.chunks.push(ch);
+                    }
+                    self.chunk_idioms[block.target_chunk_id as usize] = detect_chunk_idiom(
+                        &self.chunks,
+                        &self.code_pool,
+                        &self.chunk_code_range,
+                        block.target_chunk_id,
+                    );
+                    for i in sub_base..self.chunks.len() {
+                        self.chunk_idioms[i] = detect_chunk_idiom(
+                            &self.chunks,
+                            &self.code_pool,
+                            &self.chunk_code_range,
+                            i as ChunkId,
+                        );
                     }
                 }
             }
@@ -4547,7 +6094,8 @@ impl Vm {
                     let a = self.reg_stack[base + arg as usize];
                     if fast_frames && let Some(cid) = f.as_closure() {
                         let next_chunk = self.heap.closure_chunk(cid);
-                        let delegate_jit = {
+                        let delegate_idiom = self.chunk_idioms[next_chunk as usize].is_unary();
+                        let delegate_jit = delegate_idiom || {
                             #[cfg(feature = "jit")]
                             {
                                 const VALUE_JIT_THRESHOLD: u32 = 3_000;
@@ -4641,31 +6189,34 @@ impl Vm {
                             ));
                         }
                         let next_chunk = self.heap.closure_chunk(cid);
-                        let delegate_val_jit = {
-                            #[cfg(feature = "jit")]
-                            {
-                                const VALUE_JIT_THRESHOLD: u32 = 3_000;
-                                if fast_frames && next_chunk != chunk_id && self.val_jit_depth < 64
+                        let delegate_val_jit =
+                            (fast_frames && self.chunk_idioms[next_chunk as usize].is_unary()) || {
+                                #[cfg(feature = "jit")]
                                 {
-                                    let c = &mut self.call_counts[next_chunk as usize];
-                                    *c = c.saturating_add(1);
-                                    matches!(
-                                        self.val_jit_fns[next_chunk as usize],
-                                        ValJitSlot::Compiled(_)
-                                    ) || (*c == VALUE_JIT_THRESHOLD
-                                        && matches!(
+                                    const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                                    if fast_frames
+                                        && next_chunk != chunk_id
+                                        && self.val_jit_depth < 64
+                                    {
+                                        let c = &mut self.call_counts[next_chunk as usize];
+                                        *c = c.saturating_add(1);
+                                        matches!(
                                             self.val_jit_fns[next_chunk as usize],
-                                            ValJitSlot::Pending
-                                        ))
-                                } else {
+                                            ValJitSlot::Compiled(_)
+                                        ) || (*c == VALUE_JIT_THRESHOLD
+                                            && matches!(
+                                                self.val_jit_fns[next_chunk as usize],
+                                                ValJitSlot::Pending
+                                            ))
+                                    } else {
+                                        false
+                                    }
+                                }
+                                #[cfg(not(feature = "jit"))]
+                                {
                                     false
                                 }
-                            }
-                            #[cfg(not(feature = "jit"))]
-                            {
-                                false
-                            }
-                        };
+                            };
                         if delegate_val_jit {
                             let span = self.span_pool[op_pc];
                             let res = self.call_value(f, a, span, source_id)?;
@@ -4726,7 +6277,7 @@ impl Vm {
                         && let Some(ref plan) = self.chunk_curried2[outer_chunk as usize]
                     {
                         let inner_chunk = plan.inner_chunk;
-                        let delegate_jit = {
+                        let delegate_jit = self.chunk_idioms[inner_chunk as usize].is_unary() || {
                             #[cfg(feature = "jit")]
                             {
                                 const VALUE_JIT_THRESHOLD: u32 = 3_000;
@@ -4824,6 +6375,7 @@ impl Vm {
                         && let Some(cid) = f.as_closure()
                         && let outer_chunk = self.heap.closure_chunk(cid)
                         && let Some(ref plan) = self.chunk_curried2[outer_chunk as usize]
+                        && !self.chunk_idioms[plan.inner_chunk as usize].is_unary()
                     {
                         tail_calls += 1;
                         if tail_calls > MAX_TAIL_CALLS {
@@ -6123,6 +7675,356 @@ impl Vm {
         )
     }
 
+    /// Check without side effects whether `val` resolves to the exact unapplied `expected` builtin
+    /// (unwrapping evaluated thunks and `inherit (builtins) ...` attr-select thunks).
+    #[inline]
+    pub(crate) fn is_builtin_val(&self, mut val: Value, expected: BuiltinId) -> bool {
+        let target_id = expected as u16;
+        for _ in 0..4 {
+            if let Some((bid, None)) = self.heap.resolve_builtin(val) {
+                return bid == target_id;
+            }
+            let Some(tid) = val.as_thunk() else {
+                return false;
+            };
+            if let Some(ev) = self.heap.thunk_evaluated_value(tid) {
+                val = ev;
+                continue;
+            }
+            if let Some((set_v, key_sid)) = self.heap.thunk_select_attr(tid) {
+                let Some(aid) = set_v.as_attrset() else {
+                    return false;
+                };
+                let Some(attr_v) = self.heap.attrset_get(aid, key_sid) else {
+                    return false;
+                };
+                val = attr_v;
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Execute a recognized pure `nixpkgs` `lib` idiom (`hasPrefix` / `hasSuffix`) directly in Rust
+    /// when both arguments force to Nix strings (zero allocation, zero interning, 100% exact Nix
+    /// evaluation order & semantics; returns `None` to fall back cleanly on any non-string/error).
+    #[inline]
+    fn try_exec_chunk_idiom_raw(
+        &mut self,
+        idiom: ChunkIdiom,
+        uvs: &[Value],
+        arg: Value,
+    ) -> Option<Value> {
+        match idiom {
+            ChunkIdiom::None => None,
+            ChunkIdiom::HasPrefix {
+                pat_uv,
+                sl_uv,
+                ss_uv,
+            } => {
+                if let Some(u) = sl_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::StringLength)
+                {
+                    return None;
+                }
+                if let Some(u) = ss_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::Substring)
+                {
+                    return None;
+                }
+                let pat_raw = *uvs.get(pat_uv as usize)?;
+                // Upstream `substring 0 (stringLength pref) str == pref` forces `pref` BEFORE `str`.
+                let pat = if pat_raw.is_thunk() {
+                    self.force(pat_raw).ok()?
+                } else {
+                    pat_raw
+                };
+                if pat.tag() != ValueTag::String {
+                    return None;
+                }
+                let s_val = if arg.is_thunk() {
+                    self.force(arg).ok()?
+                } else {
+                    arg
+                };
+                if s_val.tag() != ValueTag::String {
+                    return None;
+                }
+                let (ps, _) = self.heap.get_str(pat, &self.interner)?;
+                let (ss, _) = self.heap.get_str(s_val, &self.interner)?;
+                Some(Value::bool(ss.as_bytes().starts_with(ps.as_bytes())))
+            }
+            ChunkIdiom::HasSuffix {
+                pat_uv,
+                sl_uv,
+                ss_uv,
+            } => {
+                if let Some(u) = sl_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::StringLength)
+                {
+                    return None;
+                }
+                if let Some(u) = ss_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::Substring)
+                {
+                    return None;
+                }
+                let pat_raw = *uvs.get(pat_uv as usize)?;
+                // Upstream `lenContent >= lenSuffix && ...` forces `content` (`arg`) BEFORE `suffix` (`pat`).
+                let s_val = if arg.is_thunk() {
+                    self.force(arg).ok()?
+                } else {
+                    arg
+                };
+                if s_val.tag() != ValueTag::String {
+                    return None;
+                }
+                let pat = if pat_raw.is_thunk() {
+                    self.force(pat_raw).ok()?
+                } else {
+                    pat_raw
+                };
+                if pat.tag() != ValueTag::String {
+                    return None;
+                }
+                let (ps, _) = self.heap.get_str(pat, &self.interner)?;
+                let (ss, _) = self.heap.get_str(s_val, &self.interner)?;
+                Some(Value::bool(ss.as_bytes().ends_with(ps.as_bytes())))
+            }
+            ChunkIdiom::HasPrefixPartial { getter_uv, pat_uv } => {
+                let getter_raw = *uvs.get(getter_uv as usize)?;
+                let getter = if getter_raw.is_thunk() {
+                    self.force(getter_raw).ok()?
+                } else {
+                    getter_raw
+                };
+                if getter.tag() != ValueTag::Builtin {
+                    return None;
+                }
+                let (raw_id, Some(pid)) = self.heap.resolve_builtin(getter)? else {
+                    return None;
+                };
+                if raw_id != BuiltinId::Substring as u16 {
+                    return None;
+                }
+                let (start_raw, len_raw) = {
+                    let prev = self.heap.partial_builtin_args(pid);
+                    if prev.len() != 2 {
+                        return None;
+                    }
+                    (prev[0], prev[1])
+                };
+                let start_v = if start_raw.is_thunk() {
+                    self.force(start_raw).ok()?
+                } else {
+                    start_raw
+                };
+                if self.heap.get_int(start_v) != Some(0) {
+                    return None;
+                }
+                let len_v = if len_raw.is_thunk() {
+                    self.force(len_raw).ok()?
+                } else {
+                    len_raw
+                };
+                let expected_len = self.heap.get_int(len_v)?;
+                let pat_raw = *uvs.get(pat_uv as usize)?;
+                let pat = if pat_raw.is_thunk() {
+                    self.force(pat_raw).ok()?
+                } else {
+                    pat_raw
+                };
+                if pat.tag() != ValueTag::String {
+                    return None;
+                }
+                let s_val = if arg.is_thunk() {
+                    self.force(arg).ok()?
+                } else {
+                    arg
+                };
+                if s_val.tag() != ValueTag::String {
+                    return None;
+                }
+                let (ps, _) = self.heap.get_str(pat, &self.interner)?;
+                if ps.len() as i64 != expected_len {
+                    return None;
+                }
+                let (ss, _) = self.heap.get_str(s_val, &self.interner)?;
+                Some(Value::bool(ss.as_bytes().starts_with(ps.as_bytes())))
+            }
+            ChunkIdiom::HasSuffixPrecomputedLen {
+                len_uv,
+                pat_uv,
+                sl_uv,
+                ss_uv,
+            } => {
+                if let Some(u) = sl_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::StringLength)
+                {
+                    return None;
+                }
+                if let Some(u) = ss_uv
+                    && !self.is_builtin_val(*uvs.get(u as usize)?, BuiltinId::Substring)
+                {
+                    return None;
+                }
+                let len_raw = *uvs.get(len_uv as usize)?;
+                let pat_raw = *uvs.get(pat_uv as usize)?;
+                // Upstream `lenContent >= lenSuffix && ...` forces `content` (`arg`) BEFORE `lenSuffix`.
+                let s_val = if arg.is_thunk() {
+                    self.force(arg).ok()?
+                } else {
+                    arg
+                };
+                if s_val.tag() != ValueTag::String {
+                    return None;
+                }
+                let len_v = if len_raw.is_thunk() {
+                    self.force(len_raw).ok()?
+                } else {
+                    len_raw
+                };
+                let expected_len = self.heap.get_int(len_v)?;
+                let pat = if pat_raw.is_thunk() {
+                    self.force(pat_raw).ok()?
+                } else {
+                    pat_raw
+                };
+                if pat.tag() != ValueTag::String {
+                    return None;
+                }
+                let (ps, _) = self.heap.get_str(pat, &self.interner)?;
+                if ps.len() as i64 != expected_len {
+                    return None;
+                }
+                let (ss, _) = self.heap.get_str(s_val, &self.interner)?;
+                Some(Value::bool(ss.as_bytes().ends_with(ps.as_bytes())))
+            }
+            ChunkIdiom::OuterHasPrefix { .. } | ChunkIdiom::OuterHasSuffix { .. } => None,
+        }
+    }
+
+    #[inline]
+    fn try_exec_outer2_idiom(
+        &mut self,
+        cid: ClosureId,
+        outer_chunk: ChunkId,
+        arg1: Value,
+        arg2: Value,
+    ) -> Option<Value> {
+        let idiom = self.chunk_idioms[outer_chunk as usize];
+        let (is_prefix, ss_uv, sl_uv) = match idiom {
+            ChunkIdiom::OuterHasPrefix { ss_uv, sl_uv } => (true, ss_uv, sl_uv),
+            ChunkIdiom::OuterHasSuffix { ss_uv, sl_uv } => (false, ss_uv, sl_uv),
+            _ => return None,
+        };
+        if self.debug_mode
+            || self.profiler.is_some()
+            || !self.heap.closure_with_stack(cid).is_empty()
+            || self.scoped_chunks.contains(&outer_chunk)
+        {
+            return None;
+        }
+        let uv_slice = self.heap.closure_upvalues(cid);
+        if let Some(u) = sl_uv
+            && !self.is_builtin_val(*uv_slice.get(u as usize)?, BuiltinId::StringLength)
+        {
+            return None;
+        }
+        if let Some(u) = ss_uv
+            && !self.is_builtin_val(*uv_slice.get(u as usize)?, BuiltinId::Substring)
+        {
+            return None;
+        }
+        // Both `hasPrefix` & `hasSuffix` evaluate `if isPath arg1` first, forcing `arg1`.
+        // On Path or any non-string, return `None` so bytecode produces exact nixpkgs error!
+        let pat = if arg1.is_thunk() {
+            self.force(arg1).ok()?
+        } else {
+            arg1
+        };
+        if pat.tag() != ValueTag::String {
+            return None;
+        }
+        let s_val = if arg2.is_thunk() {
+            self.force(arg2).ok()?
+        } else {
+            arg2
+        };
+        if s_val.tag() != ValueTag::String {
+            return None;
+        }
+        let (ps, _) = self.heap.get_str(pat, &self.interner)?;
+        let (ss, _) = self.heap.get_str(s_val, &self.interner)?;
+        Some(Value::bool(if is_prefix {
+            ss.as_bytes().starts_with(ps.as_bytes())
+        } else {
+            ss.as_bytes().ends_with(ps.as_bytes())
+        }))
+    }
+
+    #[inline]
+    fn try_exec_chunk_idiom(
+        &mut self,
+        cid: ClosureId,
+        chunk_id: ChunkId,
+        arg: Value,
+    ) -> Option<Value> {
+        let idiom = self.chunk_idioms[chunk_id as usize];
+        if !idiom.is_unary()
+            || self.debug_mode
+            || self.profiler.is_some()
+            || !self.heap.closure_with_stack(cid).is_empty()
+            || self.scoped_chunks.contains(&chunk_id)
+        {
+            return None;
+        }
+        let uv_slice = self.heap.closure_upvalues(cid);
+        let uv_len = uv_slice.len();
+        if uv_len > 8 {
+            return None;
+        }
+        let mut uv_buf = [Value::null(); 8];
+        uv_buf[..uv_len].copy_from_slice(uv_slice);
+        self.try_exec_chunk_idiom_raw(idiom, &uv_buf[..uv_len], arg)
+    }
+
+    #[inline]
+    fn try_exec_curried2_idiom(
+        &mut self,
+        cid: ClosureId,
+        outer_chunk: ChunkId,
+        arg1: Value,
+        arg2: Value,
+    ) -> Option<Value> {
+        let plan = self.chunk_curried2[outer_chunk as usize].as_ref()?;
+        let inner_chunk = plan.inner_chunk;
+        let idiom = self.chunk_idioms[inner_chunk as usize];
+        if idiom == ChunkIdiom::None
+            || self.debug_mode
+            || self.profiler.is_some()
+            || !self.heap.closure_with_stack(cid).is_empty()
+            || self.scoped_chunks.contains(&inner_chunk)
+        {
+            return None;
+        }
+        let uv_len = plan.sources.len();
+        if uv_len > 8 {
+            return None;
+        }
+        let outer_uvs = self.heap.closure_upvalues(cid);
+        let mut uv_buf = [Value::null(); 8];
+        for (i, &src) in plan.sources.iter().enumerate() {
+            uv_buf[i] = if (src & 0x8000) != 0 {
+                outer_uvs[(src & 0x7FFF) as usize]
+            } else {
+                arg1
+            };
+        }
+        self.try_exec_chunk_idiom_raw(idiom, &uv_buf[..uv_len], arg2)
+    }
+
     pub(crate) fn call_value(
         &mut self,
         callee: Value,
@@ -6142,6 +8044,10 @@ impl Vm {
             ValueTag::Closure => {
                 let cid = callee.as_closure().unwrap();
                 let chunk_id = self.heap.closure_chunk(cid);
+
+                if let Some(val) = self.try_exec_chunk_idiom(cid, chunk_id, arg) {
+                    return Ok(val);
+                }
 
                 // Optional Tier 1 Cranelift JIT hot-path dispatch (pure-int1 + general Value-JIT!).
                 #[cfg(feature = "jit")]
@@ -6259,8 +8165,17 @@ impl Vm {
             ValueTag::Closure => {
                 let cid = callee.as_closure().unwrap();
                 let outer_chunk = self.heap.closure_chunk(cid);
-                if let Some(ref plan) = self.chunk_curried2[outer_chunk as usize] {
-                    let inner_chunk = plan.inner_chunk;
+                if let Some(val) = self.try_exec_outer2_idiom(cid, outer_chunk, arg1, arg2) {
+                    return Ok(val);
+                }
+                if self.chunk_curried2[outer_chunk as usize].is_some() {
+                    if let Some(val) = self.try_exec_curried2_idiom(cid, outer_chunk, arg1, arg2) {
+                        return Ok(val);
+                    }
+                    let inner_chunk = self.chunk_curried2[outer_chunk as usize]
+                        .as_ref()
+                        .unwrap()
+                        .inner_chunk;
                     #[cfg(feature = "jit")]
                     {
                         const VALUE_JIT_THRESHOLD: u32 = 3_000;
@@ -6603,6 +8518,11 @@ impl Vm {
                 span,
             )),
         }
+    }
+
+    /// Deep Nix structural equality (`==`), exposed for CLI tools such as `jix test`.
+    pub fn values_equal_public(&mut self, lhs: Value, rhs: Value) -> Result<bool, EvalError> {
+        self.values_equal_inner(lhs, rhs, false)
     }
 
     /// Deep Nix structural equality (`==`).
@@ -10105,5 +12025,621 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("fromYAMLDocs"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn content_addressed_derivations_match_upstream_nix_exact() {
+        let mut vm = Vm::new();
+        let expr = r#"
+            let
+              d = derivation {
+                name = "ca-test";
+                system = "x86_64-linux";
+                builder = "/bin/sh";
+                __contentAddressed = true;
+                outputHashMode = "recursive";
+                outputHashAlgo = "sha256";
+              };
+              d_empty_oh = derivation {
+                name = "ca-test";
+                system = "x86_64-linux";
+                builder = "/bin/sh";
+                __contentAddressed = true;
+                outputHash = "";
+                outputHashMode = "recursive";
+                outputHashAlgo = "sha256";
+              };
+              d2 = derivation {
+                name = "ca-multi";
+                system = "x86_64-linux";
+                builder = "/bin/sh";
+                outputs = [ "out" "dev" ];
+                __contentAddressed = true;
+                outputHashMode = "recursive";
+                outputHashAlgo = "sha256";
+              };
+              d3 = derivation {
+                name = "ca-consumer";
+                system = "x86_64-linux";
+                builder = "/bin/sh";
+                dep = d;
+              };
+            in {
+              d_drv = builtins.unsafeDiscardStringContext d.drvPath;
+              d_out = builtins.unsafeDiscardStringContext d.outPath;
+              d_empty_out = builtins.unsafeDiscardStringContext d_empty_oh.outPath;
+              d_ctx = builtins.getContext d.outPath;
+              d2_drv = builtins.unsafeDiscardStringContext d2.drvPath;
+              d2_out = builtins.unsafeDiscardStringContext d2.out.outPath;
+              d2_dev = builtins.unsafeDiscardStringContext d2.dev.outPath;
+              d3_drv = builtins.unsafeDiscardStringContext d3.drvPath;
+              d3_out = builtins.unsafeDiscardStringContext d3.outPath;
+            }
+        "#;
+        let val = vm.eval_str(expr).unwrap();
+        let json_str = vm.format_json(val).unwrap();
+        let j: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        // Ground-truth vectors verified directly against upstream `nix --extra-experimental-features ca-derivations`:
+        let expected_d_drv = concat!(
+            "/nix/store/",
+            "q214zzm4j2ndnrw8pkhchchz4a17vrp3-ca-test.drv"
+        );
+        let expected_d2_drv = concat!(
+            "/nix/store/",
+            "q3nynpgb4n6j539sl76xgzjjfq5qv826-ca-multi.drv"
+        );
+        let expected_d3_drv = concat!(
+            "/nix/store/",
+            "gj8q8s9xshjp52vppljvf9s7g4zv31m2-ca-consumer.drv"
+        );
+        assert_eq!(j["d_drv"].as_str(), Some(expected_d_drv));
+        assert_eq!(
+            j["d_out"].as_str(),
+            Some("/0lrik9c7ix3vvgvabpz0spy8lc1yr11hjwcbpsa8iijksxr81hzq")
+        );
+        assert_eq!(j["d2_drv"].as_str(), Some(expected_d2_drv));
+        assert_eq!(
+            j["d2_out"].as_str(),
+            Some("/0xv4rs5lvsdajhd59pf74h578dkr6asmqjvmbg601nxk68h2xg7f")
+        );
+        assert_eq!(
+            j["d2_dev"].as_str(),
+            Some("/1s8nxv70bwf8zqxa8yi4xicihpajhzb76ddgyk8bl4y9wn2zaiwf")
+        );
+        assert_eq!(j["d3_drv"].as_str(), Some(expected_d3_drv));
+        assert_eq!(
+            j["d3_out"].as_str(),
+            Some("/1z6cx906f0s1vdzhgfa2cdx5cwk1rxp6816cpzh67d3ziiiyzqkf")
+        );
+        // Empty `outputHash = ""` must also yield a floating CA placeholder (starts with `/`).
+        assert!(
+            j["d_empty_out"]
+                .as_str()
+                .is_some_and(|s| s.starts_with('/') && s.len() == 53)
+        );
+        // Verify recorded ATerm for `ca-test.drv` matches upstream Nix bit-for-bit!
+        let pending = vm
+            .pending_drvs
+            .get(expected_d_drv)
+            .expect("recorded ca-test.drv");
+        assert_eq!(
+            pending.aterm,
+            r#"Derive([("out","","r:sha256","")],[],[],"x86_64-linux","/bin/sh",[],[("builder","/bin/sh"),("name","ca-test"),("out","/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9"),("outputHashAlgo","sha256"),("outputHashMode","recursive"),("system","x86_64-linux")])"#
+        );
+        // Missing `outputHashAlgo` on a floating CA derivation must fail cleanly when forced.
+        let err = vm
+            .eval_str(
+                r#"(derivation { name = "bad-ca"; system = "x86_64-linux"; builder = "/bin/sh"; __contentAddressed = true; }).drvPath"#,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("outputHashAlgo"),
+            "expected missing outputHashAlgo error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn fetch_closure_file_cache_verifies_nar_and_preserves_plain_context() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+
+        let tmp =
+            std::env::temp_dir().join(format!("jix-fetch-closure-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cache_dir = tmp.join("binary-cache");
+        let eval_cache_dir = tmp.join("eval-cache");
+        let src_dir = tmp.join("payload");
+        std::fs::create_dir_all(cache_dir.join("nar")).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("hello.txt"), "hello from fetchClosure!\n").unwrap();
+
+        // Serialize `src_dir` as a real NAR and compress with gzip.
+        let mut nar_bytes = Vec::new();
+        crate::nar::write_nar_filtered(&mut nar_bytes, &src_dir, None).unwrap();
+        let nar_hex = crate::builtins::sha256_hex(&nar_bytes);
+        let nar_nix32 = crate::nar::convert_hash(&nar_hex, Some("sha256"), "nix32").unwrap();
+        let store_path =
+            crate::builtins::make_store_path("/nix/store", "source", &nar_hex, "closure-payload");
+        let store_hash = crate::nar::extract_store_hash(&store_path).unwrap();
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&nar_bytes).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let file_hex = crate::builtins::sha256_hex(&gz_bytes);
+        let file_nix32 = crate::nar::convert_hash(&file_hex, Some("sha256"), "nix32").unwrap();
+        let nar_rel = format!("nar/{file_nix32}.nar.gz");
+        std::fs::write(cache_dir.join(&nar_rel), &gz_bytes).unwrap();
+
+        let narinfo = format!(
+            "StorePath: {store_path}\n\
+             URL: {nar_rel}\n\
+             Compression: gzip\n\
+             FileHash: sha256:{file_nix32}\n\
+             FileSize: {}\n\
+             NarHash: sha256:{nar_nix32}\n\
+             NarSize: {}\n\
+             References:\n",
+            gz_bytes.len(),
+            nar_bytes.len(),
+        );
+        std::fs::write(cache_dir.join(format!("{store_hash}.narinfo")), &narinfo).unwrap();
+
+        let mut vm = Vm::new();
+        vm.config.cache_dir = Some(eval_cache_dir.clone());
+
+        let expr = format!(
+            r#"
+            let
+              p = builtins.fetchClosure {{
+                fromStore = "file://{}";
+                fromPath = "{store_path}";
+              }};
+            in {{
+              path = builtins.unsafeDiscardStringContext p;
+              hasCtx = builtins.hasContext p;
+              ctx = builtins.getContext p;
+              content = builtins.readFile (p + "/hello.txt");
+            }}
+            "#,
+            cache_dir.display()
+        );
+        let val = vm.eval_str(&expr).unwrap();
+        let json_str = vm.format_json(val).unwrap();
+        let j: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(j["path"].as_str(), Some(store_path.as_str()));
+        assert_eq!(j["hasCtx"].as_bool(), Some(true));
+        assert_eq!(j["ctx"][&store_path]["path"].as_bool(), Some(true));
+        assert_eq!(j["content"].as_str(), Some("hello from fetchClosure!\n"));
+
+        // Corrupt the NAR on disk and verify a fresh cache dir catches the integrity failure.
+        let mut vm2 = Vm::new();
+        vm2.config.cache_dir = Some(tmp.join("eval-cache-corrupt"));
+        std::fs::write(cache_dir.join(&nar_rel), b"not-a-valid-gzip-nar").unwrap();
+        let err = vm2
+            .eval_str(&format!(
+                r#"builtins.fetchClosure {{ fromStore = "file://{}"; fromPath = "{store_path}"; }}"#,
+                cache_dir.display()
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("FileHash mismatch") || err.contains("integrity"),
+            "expected hash mismatch error, got: {err}"
+        );
+
+        // Invalid store path must fail validation immediately.
+        let bad_err = vm2
+            .eval_str(
+                r#"builtins.fetchClosure { fromStore = "file:///tmp"; fromPath = "/not/a/store/path"; }"#,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bad_err.contains("invalid store path"),
+            "expected invalid store path error, got: {bad_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nixpkgs_lib_has_prefix_and_has_suffix_fast_paths_preserve_nix_semantics() {
+        let mut vm = Vm::new();
+        let expr = r#"
+            let
+              # Exact nixpkgs `lib/strings.nix` pattern (captured builtins via `rec`)
+              lib = rec {
+                inherit (builtins) substring stringLength;
+                hasPrefix = pref: str:
+                  substring 0 (stringLength pref) str == pref;
+                hasSuffix = suffix: content:
+                  let
+                    lenContent = stringLength content;
+                    lenSuffix = stringLength suffix;
+                  in
+                  lenContent >= lenSuffix
+                  && substring (lenContent - lenSuffix) lenContent content == suffix;
+              };
+              # Direct `builtins.*` variant
+              directHasPrefix = pref: str:
+                builtins.substring 0 (builtins.stringLength pref) str == pref;
+              directHasSuffix = suffix: content:
+                let
+                  lenContent = builtins.stringLength content;
+                  lenSuffix = builtins.stringLength suffix;
+                in
+                lenContent >= lenSuffix
+                && builtins.substring (lenContent - lenSuffix) lenContent content == suffix;
+
+              files = [ "foo.nix" "bar.rs" "baz.nix" "nix-shell" "" "é.nix" "héllo" ];
+              nixFiles = builtins.filter (lib.hasSuffix ".nix") files;
+              nixPrefixed = builtins.filter (lib.hasPrefix "nix") files;
+
+              # Non-string `pref` edge case: `stringLength` coerces `{ outPath = ...; }` to
+              # a string, while `==` compares the substring string against the attrset -> MUST be false!
+              attrPref = { outPath = "hello"; };
+              pathEdge = lib.hasPrefix attrPref "hello-world";
+              # Attrset with `__toString` coercion fallback as `str` argument
+              coerced = { __toString = self: "hello-world.nix"; };
+              coercedOk =
+                lib.hasPrefix "hello" coerced
+                && lib.hasSuffix ".nix" coerced
+                && !(lib.hasPrefix "world" coerced);
+
+              # Parallel execution via `toJSON` (exercises `ParWorker` idiom dispatch)
+              parJson = builtins.toJSON (builtins.genList (i:
+                let s = "item-${toString i}.nix"; in {
+                  p = lib.hasPrefix "item-" s;
+                  sf = lib.hasSuffix ".nix" s;
+                  neg = lib.hasSuffix ".rs" s;
+                }
+              ) 64);
+              parOk = builtins.length (builtins.fromJSON parJson) == 64;
+
+              # Exact laziness / error ordering:
+              # `hasPrefix (throw "p") (throw "s")` forces `pref` first (`"p"`).
+              # `hasSuffix (throw "s") (throw "c")` forces `content` first (`"c"`).
+              errPrefix = !(builtins.tryEval (lib.hasPrefix (throw "p") "abc")).success;
+              errSuffix = !(builtins.tryEval (lib.hasSuffix ".nix" (throw "c"))).success;
+            in {
+              p1 = lib.hasPrefix "foo" "foobar";
+              p2 = !(lib.hasPrefix "bar" "foobar");
+              p3 = lib.hasPrefix "" "foobar";
+              p4 = lib.hasPrefix "" "";
+              p5 = !(lib.hasPrefix "longer" "lo");
+              p6 = lib.hasPrefix "hé" "héllo";
+              p7 = directHasPrefix "abc" "abcdef";
+              s1 = lib.hasSuffix ".nix" "default.nix";
+              s2 = !(lib.hasSuffix ".rs" "default.nix");
+              s3 = lib.hasSuffix "" "default.nix";
+              s4 = lib.hasSuffix "" "";
+              s5 = !(lib.hasSuffix "longer" "lo");
+              s6 = lib.hasSuffix "é.nix" "test-é.nix";
+              s7 = directHasSuffix ".nix" "flake.nix";
+              filtSuffix = builtins.length nixFiles == 3;
+              filtPrefix = builtins.length nixPrefixed == 1;
+              pathEdgeFalse = !pathEdge;
+              inherit coercedOk parOk errPrefix errSuffix;
+            }
+        "#;
+        let val = vm.eval_str(expr).unwrap();
+        let has_prefix_detected = vm
+            .chunk_idioms
+            .iter()
+            .any(|i| matches!(i, ChunkIdiom::HasPrefix { .. }));
+        let has_suffix_detected = vm
+            .chunk_idioms
+            .iter()
+            .any(|i| matches!(i, ChunkIdiom::HasSuffix { .. }));
+        assert!(
+            has_prefix_detected,
+            "expected ChunkIdiom::HasPrefix to be detected"
+        );
+        assert!(
+            has_suffix_detected,
+            "expected ChunkIdiom::HasSuffix to be detected"
+        );
+
+        let aid = val.as_attrset().unwrap();
+        for key in [
+            "p1",
+            "p2",
+            "p3",
+            "p4",
+            "p5",
+            "p6",
+            "p7",
+            "s1",
+            "s2",
+            "s3",
+            "s4",
+            "s5",
+            "s6",
+            "s7",
+            "filtSuffix",
+            "filtPrefix",
+            "pathEdgeFalse",
+            "coercedOk",
+            "parOk",
+            "errPrefix",
+            "errSuffix",
+        ] {
+            let sym = vm.interner.intern(key);
+            let v = vm.heap.attrset_get(aid, sym).unwrap();
+            let fv = vm.force(v).unwrap();
+            assert_eq!(fv.as_bool(), Some(true), "expected {key} == true");
+        }
+    }
+
+    #[test]
+    fn selective_local_invalidation_evicts_transitive_deps_and_keeps_siblings() {
+        let dir = std::env::temp_dir().join(format!(
+            "jix_vm_selective_evict_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("a.nix");
+        let fb = dir.join("b.nix");
+        let fp = dir.join("parent.nix");
+        let fdata = dir.join("data.txt");
+        let freader = dir.join("reader.nix");
+        std::fs::write(&fa, "10\n").unwrap();
+        std::fs::write(&fb, "20\n").unwrap();
+        std::fs::write(&fp, "(import ./b.nix) + 5\n").unwrap();
+        std::fs::write(&fdata, "hello").unwrap();
+        std::fs::write(&freader, "{ text = builtins.readFile ./data.txt; }\n").unwrap();
+
+        let ca = std::fs::canonicalize(&fa).unwrap();
+        let cb = std::fs::canonicalize(&fb).unwrap();
+        let cp = std::fs::canonicalize(&fp).unwrap();
+        let cdata = std::fs::canonicalize(&fdata).unwrap();
+        let creader = std::fs::canonicalize(&freader).unwrap();
+
+        let mut vm = Vm::new();
+        let expr = format!(
+            "let a = import {}; p = import {}; r = import {}; in (toString (a + p)) + r.text",
+            fa.display(),
+            fp.display(),
+            freader.display()
+        );
+        let v1 = vm.eval_str(&expr).unwrap();
+        assert_eq!(vm.format_value(v1, true).unwrap(), "\"35hello\"");
+        assert!(vm.import_cache.contains_key(&ca));
+        assert!(vm.import_cache.contains_key(&cb));
+        assert!(vm.import_cache.contains_key(&cp));
+        assert!(vm.import_cache.contains_key(&creader));
+
+        // 1. Edit ONLY `b.nix`: must evict `b.nix` AND transitive `parent.nix`, keeping `a.nix` & `reader.nix`!
+        std::fs::write(&fb, "200\n").unwrap();
+        let evicted = vm.reset_for_next_request_evict_paths(dir.clone(), std::slice::from_ref(&cb));
+        assert!(evicted >= 2, "expected >=2 evictions, got {evicted}");
+        assert!(
+            vm.import_cache.contains_key(&ca),
+            "unchanged sibling a.nix must remain warm"
+        );
+        assert!(
+            vm.import_cache.contains_key(&creader),
+            "unchanged reader.nix must remain warm"
+        );
+        assert!(
+            !vm.import_cache.contains_key(&cb),
+            "changed b.nix must be evicted"
+        );
+        assert!(
+            !vm.import_cache.contains_key(&cp),
+            "dependent parent.nix must be transitively evicted"
+        );
+
+        let v2 = vm.eval_str(&expr).unwrap();
+        assert_eq!(vm.format_value(v2, true).unwrap(), "\"215hello\"");
+
+        // 2. Edit ONLY `data.txt`: must evict `reader.nix` (even though `readFile` was inside a lazy attr!), keeping `a.nix`!
+        std::fs::write(&fdata, "world!").unwrap();
+        let evicted2 =
+            vm.reset_for_next_request_evict_paths(dir.clone(), std::slice::from_ref(&cdata));
+        assert!(evicted2 >= 1, "expected reader.nix to be evicted");
+        assert!(
+            vm.import_cache.contains_key(&ca),
+            "unchanged a.nix must remain warm"
+        );
+        assert!(
+            !vm.import_cache.contains_key(&creader),
+            "reader.nix depending on data.txt must be evicted"
+        );
+
+        let v3 = vm.eval_str(&expr).unwrap();
+        assert_eq!(vm.format_value(v3, true).unwrap(), "\"215world!\"");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn par_worker_executes_value_jit_readonly_safely_across_threads() {
+        // Warm up a hot closure with attrset shape PICs (`>= 3000` calls), then invoke it
+        // concurrently across Rayon `ParWorker` threads via `toJSON` on varying attrset shapes.
+        let expr = r#"
+            let
+              score = item:
+                if item ? tag && item.tag == "special" then
+                  (item.val or 0) * 3 + 7
+                else if item ? bonus then
+                  (item.val or 0) + item.bonus
+                else
+                  (item.val or 0) + 1;
+              # Warm up Value-JIT + inline Shape PIC on the main thread
+              warmup = builtins.foldl'
+                (acc: i: acc + score { tag = if (i - (i / 2) * 2) == 0 then "special" else "norm"; val = i; })
+                0
+                (builtins.genList (i: i) 3200);
+              # Now force 256 independent items in parallel AFTER `warmup` (`builtins.seq`)
+              parResults = builtins.seq warmup (builtins.toJSON (builtins.genList (i:
+                let
+                  m = i - (i / 3) * 3;
+                  recItem =
+                    if m == 0 then { tag = "special"; val = i; extra = "a"; }
+                    else if m == 1 then { bonus = 10; val = i; }
+                    else { val = i; other = true; };
+                in
+                score recItem + score { tag = "special"; val = i + 1; }
+              ) 256));
+            in {
+              inherit warmup;
+              total = builtins.foldl' (a: b: a + b) 0 (builtins.fromJSON parResults);
+            }
+        "#;
+        let mut vm_jit = Vm::new();
+        let val_jit = vm_jit.eval_str(expr).unwrap();
+        let formatted_jit = vm_jit.format_value(val_jit, true).unwrap();
+        let compiled_cnt = vm_jit
+            .val_jit_fns
+            .iter()
+            .filter(|s| matches!(s, ValJitSlot::Compiled(_)))
+            .count();
+        assert!(
+            compiled_cnt >= 1,
+            "expected hot `score` closure to be compiled by Value-JIT"
+        );
+        // Compare against interpreter-only execution (`val_jit` disabled)
+        let mut vm_interp = Vm::new();
+        vm_interp.val_jit_init_attempted = true;
+        let val_interp = vm_interp.eval_str(expr).unwrap();
+        assert_eq!(
+            formatted_jit,
+            vm_interp.format_value(val_interp, true).unwrap()
+        );
+    }
+
+    #[test]
+    fn modern_nixpkgs_has_prefix_and_has_suffix_fast_paths_and_path_errors() {
+        let mut vm = Vm::new();
+        let expr = r#"
+            let
+              lib = rec {
+                inherit (builtins) substring stringLength isPath;
+                hasPrefix =
+                  pref:
+                  let
+                    getGivenPrefix = substring 0 (stringLength pref);
+                  in
+                  if isPath pref then
+                    throw "lib.strings.hasPrefix: path not supported"
+                  else
+                    str: getGivenPrefix str == pref;
+                hasSuffix =
+                  suffix:
+                  let
+                    lenSuffix = stringLength suffix;
+                  in
+                  if isPath suffix then
+                    throw "lib.strings.hasSuffix: path not supported"
+                  else
+                    content:
+                    let
+                      lenContent = stringLength content;
+                    in
+                    lenContent >= lenSuffix
+                    && substring (lenContent - lenSuffix) lenContent content == suffix;
+              };
+              xs = [ "pkg-1.nix" "pkg-2.rs" "pkg-10.nix" "other.nix" ];
+              p2 = lib.hasPrefix "pkg-" "pkg-1.nix";
+              p2False = !(lib.hasPrefix "foo-" "pkg-1.nix");
+              s2 = lib.hasSuffix ".nix" "pkg-1.nix";
+              s2False = !(lib.hasSuffix ".rs" "pkg-1.nix");
+              pFilt = builtins.length (builtins.filter (lib.hasPrefix "pkg-1") xs) == 2;
+              sFilt = builtins.length (builtins.filter (lib.hasSuffix ".nix") xs) == 3;
+              bothFilt = builtins.length (builtins.filter (s: lib.hasPrefix "pkg-1" s && lib.hasSuffix ".nix" s) xs) == 2;
+              pathPrefErr = !(builtins.tryEval (lib.hasPrefix /tmp "foobar")).success;
+              pathSuffErr = !(builtins.tryEval (lib.hasSuffix /tmp "foobar")).success;
+            in
+            { inherit p2 p2False s2 s2False pFilt sFilt bothFilt pathPrefErr pathSuffErr; }
+        "#;
+        let val = vm.eval_str(expr).unwrap();
+        assert!(
+            vm.chunk_idioms
+                .iter()
+                .any(|i| matches!(i, ChunkIdiom::HasPrefixPartial { .. })),
+            "expected HasPrefixPartial to be detected, got: {:?}",
+            vm.chunk_idioms
+        );
+        assert!(
+            vm.chunk_idioms
+                .iter()
+                .any(|i| matches!(i, ChunkIdiom::HasSuffixPrecomputedLen { .. })),
+            "expected HasSuffixPrecomputedLen to be detected"
+        );
+        assert!(
+            vm.chunk_idioms
+                .iter()
+                .any(|i| matches!(i, ChunkIdiom::OuterHasPrefix { .. })),
+            "expected OuterHasPrefix to be detected"
+        );
+        assert!(
+            vm.chunk_idioms
+                .iter()
+                .any(|i| matches!(i, ChunkIdiom::OuterHasSuffix { .. })),
+            "expected OuterHasSuffix to be detected"
+        );
+        let aid = val.as_attrset().unwrap();
+        for key in [
+            "p2",
+            "p2False",
+            "s2",
+            "s2False",
+            "pFilt",
+            "sFilt",
+            "bothFilt",
+            "pathPrefErr",
+            "pathSuffErr",
+        ] {
+            let sym = vm.interner.intern(key);
+            let fv = vm.force(vm.heap.attrset_get(aid, sym).unwrap()).unwrap();
+            assert_eq!(fv.as_bool(), Some(true), "expected `{key}` == true");
+        }
+    }
+
+    #[test]
+    fn lazy_attrset_ifd_during_strict_format_signals_needs_drv_recording() {
+        // Reproduces `{ baseBin = builtins.readFile profileDefault; }` evaluated with
+        // `record_drvs = false`: WHNF eval succeeds (returns an attrset), and IFD is
+        // only triggered when deep forcing during `format_value(_, true)` or `format_json`.
+        let unique = format!(
+            "jix-ifd-lazy-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let expr = format!(
+            r#"let
+              d = derivation {{
+                name = "{unique}";
+                system = builtins.currentSystem;
+                builder = "/bin/sh";
+                args = [ "-c" "echo ok > $out" ];
+              }};
+            in {{ nested = builtins.readFile d; }}"#
+        );
+        let mut vm = Vm::new();
+        vm.record_drvs = false;
+        let val = vm.eval_str(&expr).expect("WHNF attrset eval succeeds");
+        let err_strict = vm.format_value(val, true).unwrap_err();
+        assert!(
+            err_strict.is_needs_drv_recording(),
+            "expected NeedsDrvRecording during strict format, got: {err_strict}"
+        );
+        let err_json = vm.format_json(val).unwrap_err();
+        assert!(
+            err_json.is_needs_drv_recording(),
+            "expected NeedsDrvRecording during json format, got: {err_json}"
+        );
     }
 }

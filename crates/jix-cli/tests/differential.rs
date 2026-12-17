@@ -411,3 +411,123 @@ fn differential_filtered_builtins_path_repath_and_readdir() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn differential_lazy_attrset_ifd_strict_json_and_write_to() {
+    // End-to-end differential regression test for IFD inside a lazy attrset
+    // (e.g. `{ baseBin = "${builtins.readFile profileDefault}/bin"; }`) evaluated via
+    // `jix eval --strict`, `--json`, and `--write-to` when the `.drv` is not yet in `/nix/store`.
+    let nixpkgs = std::path::Path::new("/etc/nixpkgs-path");
+    let daemon_sock = std::path::Path::new("/nix/var/nix/daemon-socket/socket");
+    if !nixpkgs.exists() || !daemon_sock.exists() {
+        return;
+    }
+
+    let exe = env!("CARGO_BIN_EXE_jix");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("jix-diff-ifd-{}-{nonce}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let make_expr = |tag: &str, payload: &str| {
+        format!(
+            r#"let
+              pkgs = import /etc/nixpkgs-path {{}};
+              profileDefault = pkgs.runCommand "jix-ifd-{tag}-{pid}-{nonce}" {{}} ''
+                echo -n "{payload}" > $out
+              '';
+            in {{
+              baseBin = "${{builtins.readFile profileDefault}}/bin";
+            }}"#,
+            pid = std::process::id(),
+        )
+    };
+
+    // 1. `--strict` (brand-new never-built `.drv` realized on the fly by `jix eval`)
+    let expr_strict = make_expr("strict", "/nix/store/fake-profile-strict");
+    let jix_strict = Command::new(exe)
+        .args([
+            "eval",
+            "--option",
+            "cache",
+            "false",
+            "--strict",
+            "-E",
+            &expr_strict,
+        ])
+        .output()
+        .expect("run jix eval --strict");
+    assert!(
+        jix_strict.status.success(),
+        "jix eval --strict IFD failed: {}",
+        String::from_utf8_lossy(&jix_strict.stderr)
+    );
+    let nix_strict = Command::new("nix-instantiate")
+        .args([
+            "--eval",
+            "--strict",
+            "--read-write-mode",
+            "-E",
+            &expr_strict,
+        ])
+        .output()
+        .expect("run nix-instantiate --strict");
+    assert!(
+        nix_strict.status.success(),
+        "nix-instantiate failed: {}",
+        String::from_utf8_lossy(&nix_strict.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&jix_strict.stdout).trim(),
+        String::from_utf8_lossy(&nix_strict.stdout).trim(),
+        "jix eval --strict IFD parity mismatch"
+    );
+
+    // 2. `--json` (brand-new never-built `.drv` realized on the fly by `jix eval --json`)
+    let expr_json = make_expr("json", "/nix/store/fake-profile-json");
+    let jix_json = Command::new(exe)
+        .args([
+            "eval", "--option", "cache", "false", "--json", "-E", &expr_json,
+        ])
+        .output()
+        .expect("run jix eval --json");
+    assert!(
+        jix_json.status.success(),
+        "jix eval --json IFD failed: {}",
+        String::from_utf8_lossy(&jix_json.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&jix_json.stdout).trim(),
+        r#"{"baseBin":"/nix/store/fake-profile-json/bin"}"#,
+    );
+
+    // 3. `--write-to` (brand-new never-built `.drv` realized on the fly by `jix eval --write-to`)
+    let expr_write = make_expr("write", "/nix/store/fake-profile-write");
+    let out_dir = tmp.join("written");
+    let jix_write = Command::new(exe)
+        .args([
+            "eval",
+            "--option",
+            "cache",
+            "false",
+            "--write-to",
+            &out_dir.display().to_string(),
+            "-E",
+            &expr_write,
+        ])
+        .output()
+        .expect("run jix eval --write-to");
+    assert!(
+        jix_write.status.success(),
+        "jix eval --write-to IFD failed: {}",
+        String::from_utf8_lossy(&jix_write.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("baseBin")).unwrap(),
+        "/nix/store/fake-profile-write/bin",
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

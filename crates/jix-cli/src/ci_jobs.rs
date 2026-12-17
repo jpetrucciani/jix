@@ -661,7 +661,28 @@ pub fn run_flake_check(
     if let Some(ref c) = shared_cache {
         vm.attach_l15_cache(c);
     }
-    let fl = match eval_flake(&mut vm, flake_ref, jix_syntax::Span::default(), 0) {
+    let mut fl_res = eval_flake(&mut vm, flake_ref, jix_syntax::Span::default(), 0);
+    if fl_res
+        .as_ref()
+        .err()
+        .is_some_and(jix_vm::EvalError::is_needs_drv_recording)
+    {
+        let mut retry_vm = Vm::new();
+        retry_vm.record_drvs = true;
+        apply_cli_opts_simple(
+            &mut retry_vm,
+            store_override,
+            cli_options,
+            cli_override_inputs,
+        );
+        if let Some(ref c) = shared_cache {
+            retry_vm.attach_l15_cache(c);
+        }
+        fl_res = eval_flake(&mut retry_vm, flake_ref, jix_syntax::Span::default(), 0);
+        std::mem::forget(vm);
+        vm = retry_vm;
+    }
+    let fl = match fl_res {
         Ok(v) => v,
         Err(e) => {
             crate::diagnostics::render_error(&vm, &e);
@@ -797,7 +818,7 @@ pub fn run_flake_check(
                         }
                         let wt = Instant::now();
                         progress.on_start(&task.attr_path);
-                        let res = match wvm.as_mut() {
+                        let mut res = match wvm.as_mut() {
                             Some((vm_inst, Ok(fl_val))) => {
                                 vm_inst.clear_exec_stacks();
                                 select_attr_segments(vm_inst, *fl_val, &task.attr_segs).and_then(
@@ -807,6 +828,45 @@ pub fn run_flake_check(
                             Some((_, Err(e))) => Err(e.clone()),
                             None => Err("worker VM unavailable".to_owned()),
                         };
+                        if let Err(ref msg) = res
+                            && msg.contains("requires derivation recording")
+                            && wvm.as_ref().is_some_and(|(v, _)| !v.record_drvs)
+                        {
+                            // IFD triggered during `--no-build` check: upgrade this worker VM
+                            // to `record_drvs = true` and retry cleanly.
+                            let mut retry_vm = Vm::new();
+                            retry_vm.record_drvs = true;
+                            apply_cli_opts_simple(
+                                &mut retry_vm,
+                                store_override,
+                                cli_options,
+                                cli_override_inputs,
+                            );
+                            if let Some(ref c) = shared_cache {
+                                retry_vm.attach_l15_cache(c);
+                            }
+                            let fl_res = eval_flake(
+                                &mut retry_vm,
+                                flake_ref,
+                                jix_syntax::Span::default(),
+                                0,
+                            )
+                            .map_err(|e| e.to_string());
+                            if let Some((old_vm, _)) = wvm.replace((retry_vm, fl_res)) {
+                                std::mem::forget(old_vm);
+                            }
+                            res = match wvm.as_mut() {
+                                Some((vm_inst, Ok(fl_val))) => {
+                                    vm_inst.clear_exec_stacks();
+                                    select_attr_segments(vm_inst, *fl_val, &task.attr_segs)
+                                        .and_then(|val| {
+                                            validate_task_value(vm_inst, task, val, store_override)
+                                        })
+                                }
+                                Some((_, Err(e))) => Err(e.clone()),
+                                None => Err("worker VM unavailable".to_owned()),
+                            };
+                        }
                         let eval_ms = wt.elapsed().as_secs_f64() * 1000.0;
                         let item = match res {
                             Ok(detail) => FlakeCheckReportItem {

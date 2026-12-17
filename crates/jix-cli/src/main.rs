@@ -5,6 +5,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod bench_cmd;
 mod bloat;
 mod cache_status;
 mod ci_jobs;
@@ -15,6 +16,8 @@ mod deploy;
 mod devenv;
 mod diagnostics;
 mod diff;
+mod doc_cmd;
+mod doctor;
 mod edit;
 mod eval_daemon;
 mod fix_hash;
@@ -32,11 +35,13 @@ mod lsp;
 mod nix_compat;
 mod options_cmd;
 mod profile;
+mod pull;
 mod push;
 mod rebuild;
 mod repl;
 mod sbom;
 mod search;
+mod test_cmd;
 mod tui_explore;
 mod tui_views;
 mod watch;
@@ -779,6 +784,25 @@ enum Commands {
     /// Scan a Nix closure for known CVEs via OSV.dev (auto-resolves `./result`, flake, or `/run/current-system`)
     Audit(Box<AuditCliArgs>),
 
+    /// Parallel binary cache puller (`https://`, `s3://`, `file:///`, `cachix://`) with Ed25519 verification
+    Pull(Box<pull::PullArgs>),
+
+    /// Built-in parallel Nix unit-test runner with structural diffs, `expectedError`, `--watch`, `--json`, and `--junit`
+    Test(Box<TestCliArgs>),
+
+    /// Built-in Nix/flake evaluator benchmarker with `--compare-nix`, `--base <git-ref>`, `--profile-diff`, and CI regression gates
+    Bench(Box<BenchCliArgs>),
+
+    /// Instant offline documentation reader for `builtins.*`, `builtins.jix.*`, and `nixpkgs/lib` (RFC 145)
+    Doc(Box<DocCliArgs>),
+
+    /// One-command environment, `nix-daemon`, L1.5 cache, `jixd`, `flake.lock`, substituter, and `direnv` health check
+    Doctor {
+        /// Output machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Dump compiled register bytecode for an expression
     DumpBc {
         /// Inline Nix expression to compile and disassemble
@@ -810,6 +834,10 @@ enum DaemonCommands {
         /// Automatically exit after this many idle seconds with no requests (0 disables)
         #[arg(long, default_value_t = 0)]
         idle_timeout: u64,
+
+        /// Optional Prometheus `/metrics` & JSON `/stats` HTTP listen address (e.g. `127.0.0.1:9191`)
+        #[arg(long = "metrics-listen")]
+        metrics_listen: Option<String>,
 
         /// Custom Unix socket path
         #[arg(long)]
@@ -1976,6 +2004,100 @@ struct AuditCliArgs {
     include: Vec<String>,
 }
 
+#[derive(Args, Debug)]
+struct TestCliArgs {
+    /// Test file(s), directories, or flake installables (auto-discovers `tests.nix`, `*_test.nix`, `*.test.nix` if omitted)
+    targets: Vec<String>,
+    /// Inline Nix test suite expression (e.g. `{ testAdd = { expr = 1 + 1; expected = 2; }; }`)
+    #[arg(short = 'E', long)]
+    expr: Option<String>,
+    /// Regex filter matched against test case names
+    #[arg(short = 'k', long)]
+    filter: Option<String>,
+    /// Parallel worker threads (defaults to CPU count)
+    #[arg(short = 'j', long)]
+    jobs: Option<usize>,
+    /// Stop reporting after the first failing suite
+    #[arg(long)]
+    fail_fast: bool,
+    /// Re-run tests automatically when Nix files change
+    #[arg(short = 'w', long)]
+    watch: bool,
+    /// Output machine-readable JSON test report
+    #[arg(long)]
+    json: bool,
+    /// Write JUnit XML report to a file (for GitHub Actions / GitLab CI)
+    #[arg(long, value_name = "PATH")]
+    junit: Option<PathBuf>,
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct BenchCliArgs {
+    /// Flake installable or `.nix` file to benchmark
+    target: Option<String>,
+    /// Inline Nix expression to benchmark
+    #[arg(short = 'E', long)]
+    expr: Option<String>,
+    /// Number of measured runs
+    #[arg(short = 'n', long, default_value_t = 5)]
+    runs: usize,
+    /// Number of unmeasured warmup runs
+    #[arg(long, default_value_t = 1)]
+    warmup: usize,
+    /// Enable L2 + L1.5 cache during benchmark runs
+    #[arg(long)]
+    cache: bool,
+    /// Enable L1.5 immutable store bytecode cache (defaults to enabled unless disabled)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    l15_cache: bool,
+    /// Recursively force lists and attribute sets (`--strict`)
+    #[arg(long)]
+    strict: bool,
+    /// Benchmark side-by-side against upstream `nix` / `nix-instantiate` and verify output parity
+    #[arg(long = "compare-nix")]
+    compare_nix: bool,
+    /// Compare against a baseline Git ref (e.g. `main`, `HEAD~1`) via a temporary worktree
+    #[arg(long = "base", value_name = "GIT_REF")]
+    base_ref: Option<String>,
+    /// Diff per-file exclusive self-time profile against `--base`
+    #[arg(long = "profile-diff")]
+    profile_diff: bool,
+    /// Fail with non-zero exit code if median eval regresses by more than `<PCT>%` vs `--base`
+    #[arg(long = "max-regression", value_name = "PCT")]
+    max_regression_pct: Option<f64>,
+    /// Output machine-readable JSON benchmark report
+    #[arg(long)]
+    json: bool,
+    /// Add a Nix search path entry (`prefix=path` or `path`)
+    #[arg(short = 'I')]
+    include: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct DocCliArgs {
+    /// Function, builtin, or search query (e.g. `fromYAMLDocs`, `lib.recursiveUpdate`, `foldl'`, `yaml`)
+    #[arg(default_value = "")]
+    query: String,
+    /// Scan RFC 145 `/** ... */` docs from a specific `.nix` file
+    #[arg(short = 'f', long)]
+    file: Option<PathBuf>,
+    /// Scan RFC 145 `/** ... */` docs from a directory tree (defaults to `nixpkgs/lib`)
+    #[arg(short = 'd', long)]
+    dir: Option<PathBuf>,
+    /// Optional flake reference for option documentation lookup
+    #[arg(long)]
+    flake: Option<String>,
+    /// List all matching symbols (or all `builtins.jix.*` / `builtins.*` if query is empty)
+    #[arg(short = 'l', long)]
+    list: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
 pub(crate) fn cache_db_path(cfg: &JixConfig) -> PathBuf {
     if let Some(ref dir) = cfg.cache_dir {
         dir.join("eval.redb")
@@ -3037,8 +3159,14 @@ fn main() -> ExitCode {
             }
             apply_includes(&mut vm, include.clone());
 
-            let run_eval_once = |vm: &mut Vm| {
-                if let Some(ref e) = expr {
+            enum EvalRenderOut {
+                WrittenToDir,
+                Raw(String),
+                Formatted(String),
+            }
+
+            let run_eval_and_render = |vm: &mut Vm| -> Result<EvalRenderOut, jix_vm::EvalError> {
+                let val = if let Some(ref e) = expr {
                     vm.eval_str(e)
                 } else if let Some(ref t) = target {
                     if let Some(inst) = parse_installable(t) {
@@ -3057,18 +3185,41 @@ fn main() -> ExitCode {
                     } else {
                         Ok(v)
                     }
-                })
+                })?;
+
+                if let Some(ref dest) = write_to {
+                    nix_compat::write_eval_value_to_dir(vm, val, dest)?;
+                    return Ok(EvalRenderOut::WrittenToDir);
+                }
+                if raw {
+                    let forced = vm.force(val)?;
+                    if let Some((sid, _)) = vm.heap.get_string(forced, &vm.interner) {
+                        return Ok(EvalRenderOut::Raw(vm.interner.resolve(sid).to_owned()));
+                    }
+                    return Err(jix_vm::EvalError::runtime(
+                        jix_vm::RuntimeErrorKind::TypeError,
+                        "`--raw` requires a string result",
+                        0,
+                        jix_syntax::Span::default(),
+                    ));
+                }
+                let rendered = if json {
+                    vm.format_json(val)?
+                } else {
+                    vm.format_value(val, strict)?
+                };
+                Ok(EvalRenderOut::Formatted(rendered))
             };
 
-            let mut val_res = run_eval_once(&mut vm);
-            if matches!(
-                val_res,
-                Err(jix_vm::EvalError::Runtime {
-                    kind: jix_vm::RuntimeErrorKind::NeedsDrvRecording,
-                    ..
-                })
-            ) {
-                // Rare IFD fallback: re-run cleanly with full `.drv` ATerm recording enabled.
+            let mut render_res = run_eval_and_render(&mut vm);
+            if render_res
+                .as_ref()
+                .err()
+                .is_some_and(jix_vm::EvalError::is_needs_drv_recording)
+            {
+                // Rare IFD fallback (triggered either during WHNF eval OR during deep forcing
+                // in `--strict`, `--json`, `--raw`, or `--write-to`): re-run cleanly with full
+                // `.drv` ATerm recording enabled so IFD can upload and realize missing `.drv`s.
                 let mut retry_vm = Vm::new();
                 retry_vm.record_drvs = true;
                 apply_cli_overrides(
@@ -3092,40 +3243,21 @@ fn main() -> ExitCode {
                     retry_vm.attach_l15_cache(db);
                 }
                 apply_includes(&mut retry_vm, include);
-                val_res = run_eval_once(&mut retry_vm);
+                render_res = run_eval_and_render(&mut retry_vm);
                 std::mem::forget(vm);
                 vm = retry_vm;
             }
 
-            let val = match val_res {
-                Ok(v) => v,
-                Err(e) => {
-                    if debugger {
-                        debugger::run_debugger(&mut vm, &e, show_trace);
-                    } else {
-                        diagnostics::render_error_opts(&vm, &e, show_trace);
+            match render_res {
+                Ok(EvalRenderOut::WrittenToDir) => {
+                    finish_profiling(&mut vm, want_profile, tui, flamegraph.as_deref());
+                    if stats {
+                        print_eval_stats(&vm, t0);
                     }
-                    return ExitCode::FAILURE;
-                }
-            };
-
-            if let Some(ref dest) = write_to {
-                if let Err(e) = nix_compat::write_eval_value_to_dir(&mut vm, val, dest) {
-                    eprintln!("error: {e}");
                     std::mem::forget(vm);
-                    return ExitCode::FAILURE;
+                    ExitCode::SUCCESS
                 }
-                finish_profiling(&mut vm, want_profile, tui, flamegraph.as_deref());
-                if stats {
-                    print_eval_stats(&vm, t0);
-                }
-                std::mem::forget(vm);
-                return ExitCode::SUCCESS;
-            }
-
-            if raw {
-                if let Some((sid, _)) = vm.heap.get_string(val, &vm.interner) {
-                    let out = vm.interner.resolve(sid).to_owned();
+                Ok(EvalRenderOut::Raw(out)) => {
                     print!("{out}");
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                     if let Some((db, key)) = cache_handle {
@@ -3141,20 +3273,9 @@ fn main() -> ExitCode {
                         print_eval_stats(&vm, t0);
                     }
                     std::mem::forget(vm);
-                    return ExitCode::SUCCESS;
+                    ExitCode::SUCCESS
                 }
-                eprintln!("error: `--raw` requires a string result");
-                return ExitCode::FAILURE;
-            }
-
-            let out = if json {
-                vm.format_json(val)
-            } else {
-                vm.format_value(val, strict)
-            };
-
-            match out {
-                Ok(s) => {
+                Ok(EvalRenderOut::Formatted(s)) => {
                     println!("{s}");
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                     if let Some((db, key)) = cache_handle {
@@ -3848,16 +3969,20 @@ fn main() -> ExitCode {
                         prewarm_flake,
                         max_rss_mb,
                         idle_timeout,
+                        metrics_listen,
                         socket,
                     } => {
                         let sock = socket.unwrap_or_else(eval_daemon::default_socket_path);
+                        let effective_metrics =
+                            metrics_listen.or_else(|| cfg.metrics_listen.clone());
                         if foreground {
-                            match eval_daemon::unix::run_server(
+                            match eval_daemon::unix::run_server_with_metrics(
                                 &sock,
                                 prewarm,
                                 prewarm_flake,
                                 max_rss_mb,
                                 idle_timeout,
+                                effective_metrics,
                                 &cache_db_path(&cfg),
                                 apply_cli_overrides_pairs,
                                 apply_includes,
@@ -3895,6 +4020,9 @@ fn main() -> ExitCode {
                             }
                             if let Some(ref fref) = prewarm_flake {
                                 cmd.args(["--prewarm-flake", fref]);
+                            }
+                            if let Some(ref ml) = effective_metrics {
+                                cmd.args(["--metrics-listen", ml]);
                             }
                             cmd.stdin(std::process::Stdio::null())
                                 .stdout(std::process::Stdio::null())
@@ -3982,6 +4110,25 @@ fn main() -> ExitCode {
                                 println!("  cached imports: {cached_imports}");
                                 println!("  cached flakes:  {cached_flakes}");
                                 println!("  chunks in RAM:  {chunks_loaded}");
+                                if let Ok(eval_daemon::DaemonResponse::Metrics { snapshot }) =
+                                    eval_daemon::unix::send_request(
+                                        &sock,
+                                        &eval_daemon::DaemonRequest::Metrics,
+                                    )
+                                {
+                                    if let Some(url) = snapshot.metrics_url {
+                                        println!("  metrics:        {url}");
+                                    }
+                                    println!(
+                                        "  cache hits:     warm_ram={} l15_bc={} l15_rd={} l2={} (invalidations={}, compactions={})",
+                                        snapshot.cache_hits_total.warm_ram,
+                                        snapshot.cache_hits_total.l15_bc,
+                                        snapshot.cache_hits_total.l15_rd,
+                                        snapshot.cache_hits_total.l2,
+                                        snapshot.local_invalidations_total,
+                                        snapshot.l15_compactions_total,
+                                    );
+                                }
                                 ExitCode::SUCCESS
                             }
                             Ok(_) => ExitCode::SUCCESS,
@@ -6068,6 +6215,104 @@ fn main() -> ExitCode {
             code
         }
 
+        Commands::Pull(args) => pull::run_pull_cli(*args, store_override, global.quiet),
+
+        Commands::Test(t) => {
+            let TestCliArgs {
+                targets,
+                expr,
+                filter,
+                jobs,
+                fail_fast,
+                watch,
+                json,
+                junit,
+                include,
+            } = *t;
+            test_cmd::run_test_cmd(test_cmd::TestOptions {
+                targets,
+                expr,
+                filter,
+                jobs: jobs.unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                }),
+                fail_fast,
+                watch,
+                json,
+                junit,
+                include,
+                options: to_pairs(&cli_options),
+                override_inputs: to_pairs(&cli_override_inputs),
+            })
+        }
+
+        Commands::Bench(b) => {
+            let BenchCliArgs {
+                target,
+                expr,
+                runs,
+                warmup,
+                cache,
+                l15_cache,
+                strict,
+                compare_nix,
+                base_ref,
+                profile_diff,
+                max_regression_pct,
+                json,
+                include,
+            } = *b;
+            bench_cmd::run_bench_cmd(bench_cmd::BenchOptions {
+                target,
+                expr,
+                runs,
+                warmup,
+                cache,
+                l15_cache,
+                strict,
+                impure: cli_impure,
+                compare_nix,
+                base_ref,
+                profile_diff,
+                max_regression_pct,
+                json,
+                include,
+                options: to_pairs(&cli_options),
+            })
+        }
+
+        Commands::Doc(d) => {
+            let DocCliArgs {
+                query,
+                file,
+                dir,
+                flake,
+                list,
+                json,
+            } = *d;
+            doc_cmd::run_doc_cmd(doc_cmd::DocOptions {
+                query,
+                file,
+                dir,
+                flake,
+                list,
+                json,
+            })
+        }
+
+        Commands::Doctor { json } => {
+            let cfg = JixConfig::load();
+            doctor::run_doctor_cmd(
+                doctor::DoctorOptions {
+                    offline: cli_offline,
+                    json,
+                },
+                &cfg,
+            )
+        }
+
         Commands::DumpBc { expr } => {
             let ast = match parse(&expr) {
                 Ok(a) => a,
@@ -7487,5 +7732,75 @@ mod tests {
         assert_ne!(base, diff_ov, "different --override-input must not collide");
         assert_ne!(base, diff_impure, "--impure must not collide with pure");
         assert_ne!(base, diff_arg, "--arg must not collide");
+    }
+
+    #[test]
+    fn cli_parses_new_subcommands_test_bench_doc_doctor_pull_and_metrics() {
+        let cli_test = Cli::try_parse_from([
+            "jix",
+            "test",
+            "-E",
+            "{ testA = { expr = 1; expected = 1; }; }",
+            "--filter",
+            "testA",
+            "--json",
+        ])
+        .expect("parse jix test");
+        assert!(matches!(cli_test.command, Commands::Test(_)));
+
+        let cli_bench = Cli::try_parse_from([
+            "jix",
+            "bench",
+            "-E",
+            "1 + 1",
+            "--runs",
+            "3",
+            "--compare-nix",
+            "--max-regression",
+            "10",
+        ])
+        .expect("parse jix bench");
+        assert!(matches!(cli_bench.command, Commands::Bench(_)));
+
+        let cli_doc =
+            Cli::try_parse_from(["jix", "doc", "fromYAMLDocs", "--json"]).expect("parse jix doc");
+        assert!(matches!(cli_doc.command, Commands::Doc(_)));
+
+        let cli_doctor =
+            Cli::try_parse_from(["jix", "doctor", "--offline", "--json"]).expect("parse doctor");
+        assert!(matches!(
+            cli_doctor.command,
+            Commands::Doctor { json: true }
+        ));
+
+        let cli_pull = Cli::try_parse_from([
+            "jix",
+            "pull",
+            "--from",
+            "https://cache.nixos.org",
+            "--dry-run",
+            ".#default",
+        ])
+        .expect("parse jix pull");
+        assert!(matches!(cli_pull.command, Commands::Pull(_)));
+
+        let cli_daemon = Cli::try_parse_from([
+            "jix",
+            "daemon",
+            "start",
+            "--foreground",
+            "--metrics-listen",
+            "127.0.0.1:9191",
+        ])
+        .expect("parse jix daemon start --metrics-listen");
+        assert!(matches!(
+            cli_daemon.command,
+            Commands::Daemon {
+                action: DaemonCommands::Start {
+                    metrics_listen: Some(_),
+                    ..
+                }
+            }
+        ));
     }
 }

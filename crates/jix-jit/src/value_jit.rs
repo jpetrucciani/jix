@@ -15,7 +15,8 @@ use std::mem::offset_of;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    AbiParam, InstBuilder, MemFlags, StackSlot, StackSlotData, StackSlotKind, types,
+    AbiParam, ArgumentExtension, ArgumentPurpose, InstBuilder, MemFlags, StackSlot, StackSlotData,
+    StackSlotKind, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -48,9 +49,25 @@ struct ShapePicEntry {
 }
 
 const _: () = assert!(std::mem::size_of::<ShapePicEntry>() == 16);
+const _: () = assert!(THUNK_STATE_OFFSET == 0);
 const PIC_KEYS_OFFSET: i32 = offset_of!(ShapePicEntry, keys_ptr) as i32;
 const PIC_LEN_OFFSET: i32 = offset_of!(ShapePicEntry, len) as i32;
 const PIC_IDX_OFFSET: i32 = offset_of!(ShapePicEntry, idx) as i32;
+
+/// Construct an `AbiParam` with `ArgumentExtension::Uext` for narrow unsigned C-ABI integers
+/// (`u8` / `u16`), required by Apple Silicon (`aarch64-apple-darwin`) AAPCS64 calling conventions.
+#[inline]
+fn c_abi_param(ty: types::Type) -> AbiParam {
+    if ty == types::I8 || ty == types::I16 {
+        AbiParam {
+            value_type: ty,
+            purpose: ArgumentPurpose::Normal,
+            extension: ArgumentExtension::Uext,
+        }
+    } else {
+        AbiParam::new(ty)
+    }
+}
 
 /// Binary/unary slow-path operator tags passed to `ValueJitHost::jit_binop`.
 pub const JIT_OP_ADD: u8 = 0;
@@ -387,6 +404,40 @@ unsafe extern "C" fn tramp_try_select_attr_pic<H: ValueJitHost>(
             2
         }
     }
+}
+
+/// Read-only PIC trampolines used by `call_value_fn_readonly` during multi-threaded parallel
+/// evaluation: read already-warmed PIC entries inline, never mutate `ShapePicEntry` on miss
+/// (guaranteeing zero data races across concurrent `ParWorker` threads!).
+unsafe extern "C" fn tramp_has_attr_pic_ro<H: ValueJitHost>(
+    host: *mut c_void,
+    set: u64,
+    key: u32,
+    _pic: *mut ShapePicEntry,
+    out: *mut u64,
+) -> u8 {
+    unsafe { tramp_has_attr::<H>(host, set, key, out) }
+}
+
+unsafe extern "C" fn tramp_select_attr_pic_ro<H: ValueJitHost>(
+    host: *mut c_void,
+    set: u64,
+    key: u32,
+    force: u8,
+    _pic: *mut ShapePicEntry,
+    out: *mut u64,
+) -> u8 {
+    unsafe { tramp_select_attr::<H>(host, set, key, force, out) }
+}
+
+unsafe extern "C" fn tramp_try_select_attr_pic_ro<H: ValueJitHost>(
+    host: *mut c_void,
+    set: u64,
+    key: u32,
+    _pic: *mut ShapePicEntry,
+    out: *mut u64,
+) -> u8 {
+    unsafe { tramp_try_select_attr::<H>(host, set, key, out) }
 }
 
 unsafe extern "C" fn tramp_load_global<H: ValueJitHost>(
@@ -774,6 +825,14 @@ fn make_vtable<H: ValueJitHost>() -> JitHostVtable {
     }
 }
 
+fn make_vtable_readonly<H: ValueJitHost>() -> JitHostVtable {
+    let mut vt = make_vtable::<H>();
+    vt.has_attr_pic = tramp_has_attr_pic_ro::<H>;
+    vt.select_attr_pic = tramp_select_attr_pic_ro::<H>;
+    vt.try_select_attr_pic = tramp_try_select_attr_pic_ro::<H>;
+    vt
+}
+
 /// Native function signature for Value-level Tier-1 JIT compiled closures.
 pub type JitValueFn =
     unsafe extern "C" fn(*mut c_void, *const JitHostVtable, *const u64, u64, *mut u64) -> u8;
@@ -799,6 +858,9 @@ unsafe impl Sync for ValueJitEngine {}
 
 impl ValueJitEngine {
     pub fn new() -> Result<Self, String> {
+        if std::mem::size_of::<usize>() != 8 {
+            return Err("ValueJitEngine requires a 64-bit target".to_owned());
+        }
         let mut flag_builder = settings::builder();
         // `opt_level = "none"` compiles a 40-op closure in ~80 us while still generating clean
         // native x86-64/aarch64 code with register allocation (keeps total JIT time < 5 ms!).
@@ -834,7 +896,8 @@ impl ValueJitEngine {
         self.compiled.contains_key(&chunk_id)
     }
 
-    /// Invoke a compiled Value-level JIT closure on `host`.
+    /// Invoke a compiled Value-level JIT closure on an exclusive single-threaded `host`
+    /// (allows inline Shape PIC updates on cache misses).
     /// Returns `Some(val)` on success or `None` to fall back cleanly to the bytecode VM.
     #[inline]
     pub fn call_value_fn<H: ValueJitHost>(
@@ -843,17 +906,41 @@ impl ValueJitEngine {
         upvals: &[Value],
         arg: Value,
     ) -> Option<Value> {
+        Self::call_value_fn_with_vtable(compiled, host, &make_vtable::<H>(), upvals, arg)
+    }
+
+    /// Invoke a compiled Value-level JIT closure in **read-only PIC mode**, safe to call
+    /// concurrently across multiple `ParWorker` threads sharing `&ValueJitEngine`:
+    /// already-populated inline Shape PIC entries are still hit natively with zero overhead,
+    /// while cache misses never mutate `ShapePicEntry` (guaranteeing zero data races!).
+    #[inline]
+    pub fn call_value_fn_readonly<H: ValueJitHost>(
+        compiled: CompiledValueFn,
+        host: &mut H,
+        upvals: &[Value],
+        arg: Value,
+    ) -> Option<Value> {
+        Self::call_value_fn_with_vtable(compiled, host, &make_vtable_readonly::<H>(), upvals, arg)
+    }
+
+    #[inline]
+    fn call_value_fn_with_vtable<H: ValueJitHost>(
+        compiled: CompiledValueFn,
+        host: &mut H,
+        vtable: &JitHostVtable,
+        upvals: &[Value],
+        arg: Value,
+    ) -> Option<Value> {
         if upvals.len() < compiled.num_upvalues as usize {
             return None;
         }
-        let vtable = make_vtable::<H>();
         let mut out_bits: u64 = 0;
         // SAFETY: `compiled.func` was produced by Cranelift with exact `JitValueFn` ABI,
         // `Value` is `#[repr(transparent)]` over `u64`, and `upvals.len() >= num_upvalues`.
         let ok = unsafe {
             (compiled.func)(
                 host as *mut H as *mut c_void,
-                &vtable as *const JitHostVtable,
+                vtable as *const JitHostVtable,
                 upvals.as_ptr() as *const u64,
                 arg.to_bits(),
                 &mut out_bits as *mut u64,
@@ -1070,12 +1157,12 @@ impl ValueJitEngine {
         let mut pic_cursor = 0usize;
 
         let mut sig = self.module.make_signature();
-        sig.params.push(AbiParam::new(ptr_ty)); // host
-        sig.params.push(AbiParam::new(ptr_ty)); // vtable
-        sig.params.push(AbiParam::new(ptr_ty)); // upvals
-        sig.params.push(AbiParam::new(types::I64)); // arg
-        sig.params.push(AbiParam::new(ptr_ty)); // out_result
-        sig.returns.push(AbiParam::new(types::I8));
+        sig.params.push(c_abi_param(ptr_ty)); // host
+        sig.params.push(c_abi_param(ptr_ty)); // vtable
+        sig.params.push(c_abi_param(ptr_ty)); // upvals
+        sig.params.push(c_abi_param(types::I64)); // arg
+        sig.params.push(c_abi_param(ptr_ty)); // out_result
+        sig.returns.push(c_abi_param(types::I8));
 
         let fn_name = format!("jix_val_{}", chunk.id);
         let func_id = self
@@ -1092,15 +1179,15 @@ impl ValueJitEngine {
         let make_sig = |m: &JITModule, params: &[types::Type], ret: types::Type| {
             let mut s = m.make_signature();
             for &t in params {
-                s.params.push(AbiParam::new(t));
+                s.params.push(c_abi_param(t));
             }
-            s.returns.push(AbiParam::new(ret));
+            s.returns.push(c_abi_param(ret));
             s
         };
         let make_void_sig = |m: &JITModule, params: &[types::Type]| {
             let mut s = m.make_signature();
             for &t in params {
-                s.params.push(AbiParam::new(t));
+                s.params.push(c_abi_param(t));
             }
             s
         };
@@ -1285,10 +1372,12 @@ impl ValueJitEngine {
             builder.switch_to_block(check_thunk_blk);
             let payload = builder.ins().band_imm(val, VALUE_PAYLOAD_MASK as i64);
             let ptr = builder.ins().ishl_imm(payload, 3);
-            let state_word =
-                builder
-                    .ins()
-                    .load(types::I64, MemFlags::trusted(), ptr, THUNK_STATE_OFFSET);
+            // Acquire-ordered atomic load (`LDAR` on aarch64, plain `MOV` on x86-64):
+            // pairs with `Thunk::state_and_owner.store(..., Release)` so concurrent `ParWorker`
+            // threads on weakly-ordered ARM64 never observe `Evaluated` before `payload.result`!
+            let state_word = builder
+                .ins()
+                .atomic_load(types::I64, MemFlags::trusted(), ptr);
             let state = builder.ins().band_imm(state_word, 3);
             let is_eval = builder.ins().icmp_imm(IntCC::Equal, state, 2);
             let load_eval_blk = builder.create_block();
@@ -1856,9 +1945,7 @@ impl ValueJitEngine {
                         builder
                             .ins()
                             .load(types::I32, MemFlags::trusted(), pic_p, PIC_IDX_OFFSET);
-                    let exists = builder
-                        .ins()
-                        .icmp_imm(IntCC::NotEqual, pidx, u32::MAX as i64);
+                    let exists = builder.ins().icmp_imm(IntCC::NotEqual, pidx, -1);
                     let exists_i64 = builder.ins().uextend(types::I64, exists);
                     let bprefix = builder
                         .ins()
@@ -1960,9 +2047,7 @@ impl ValueJitEngine {
                             .load(types::I32, MemFlags::trusted(), pic_p, PIC_IDX_OFFSET);
                     let k_eq = builder.ins().icmp(IntCC::Equal, kptr, pk);
                     let l_eq = builder.ins().icmp(IntCC::Equal, alen, pl);
-                    let p_ok = builder
-                        .ins()
-                        .icmp_imm(IntCC::NotEqual, pidx, u32::MAX as i64);
+                    let p_ok = builder.ins().icmp_imm(IntCC::NotEqual, pidx, -1);
                     let kl = builder.ins().band(k_eq, l_eq);
                     let hit = builder.ins().band(kl, p_ok);
                     builder.ins().brif(hit, pic_hit_blk, &[], slow_blk, &[]);
@@ -2088,9 +2173,7 @@ impl ValueJitEngine {
                             .load(types::I32, MemFlags::trusted(), pic_p, PIC_IDX_OFFSET);
                     let k_eq = builder.ins().icmp(IntCC::Equal, kptr, pk);
                     let l_eq = builder.ins().icmp(IntCC::Equal, alen, pl);
-                    let p_ok = builder
-                        .ins()
-                        .icmp_imm(IntCC::NotEqual, pidx, u32::MAX as i64);
+                    let p_ok = builder.ins().icmp_imm(IntCC::NotEqual, pidx, -1);
                     let kl = builder.ins().band(k_eq, l_eq);
                     let hit = builder.ins().band(kl, p_ok);
                     builder.ins().brif(hit, pic_hit_blk, &[], slow_blk, &[]);
@@ -2222,9 +2305,7 @@ impl ValueJitEngine {
                         builder
                             .ins()
                             .load(types::I32, MemFlags::trusted(), pic_p, PIC_IDX_OFFSET);
-                    let exists = builder
-                        .ins()
-                        .icmp_imm(IntCC::NotEqual, pidx, u32::MAX as i64);
+                    let exists = builder.ins().icmp_imm(IntCC::NotEqual, pidx, -1);
                     builder
                         .ins()
                         .brif(exists, pic_val_blk, &[], pc_blocks[&miss_target], &[]);
@@ -2381,9 +2462,7 @@ impl ValueJitEngine {
                         builder
                             .ins()
                             .load(types::I32, MemFlags::trusted(), pic_p, PIC_IDX_OFFSET);
-                    let exists = builder
-                        .ins()
-                        .icmp_imm(IntCC::NotEqual, pidx, u32::MAX as i64);
+                    let exists = builder.ins().icmp_imm(IntCC::NotEqual, pidx, -1);
                     builder.ins().brif(
                         exists,
                         pc_blocks[&fallthrough],
@@ -3263,5 +3342,199 @@ impl ValueJitEngine {
             func,
             num_upvalues: chunk.num_upvalues,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jix_ir::ParamSpec;
+    use jix_syntax::Span;
+
+    struct DummyHost {
+        attr_hits: usize,
+    }
+
+    impl ValueJitHost for DummyHost {
+        fn jit_force(&mut self, val: Value) -> Option<Value> {
+            Some(val)
+        }
+        fn jit_eq(&mut self, a: Value, b: Value) -> Option<bool> {
+            Some(a.to_bits() == b.to_bits())
+        }
+        fn jit_eq_str(&mut self, _a: Value, _rhs: StringId) -> Option<bool> {
+            Some(false)
+        }
+        fn jit_binop(&mut self, _op_kind: u8, _a: Value, _b: Value) -> Option<Value> {
+            None
+        }
+        fn jit_has_attr(&mut self, _set: Value, _key: StringId) -> Option<bool> {
+            self.attr_hits += 1;
+            Some(false)
+        }
+        fn jit_select_attr(&mut self, _set: Value, _key: StringId, _force: bool) -> Option<Value> {
+            None
+        }
+        fn jit_try_select_attr(&mut self, _set: Value, _key: StringId) -> Option<Option<Value>> {
+            Some(None)
+        }
+        fn jit_attrset_flat_shape(&self, _set: Value, _key: StringId) -> Option<(u64, u32, u32)> {
+            None
+        }
+        fn jit_load_global(&mut self, _name: StringId) -> Option<Value> {
+            None
+        }
+        fn jit_call1(&mut self, _callee: Value, _arg: Value) -> Option<Value> {
+            None
+        }
+        fn jit_call2(&mut self, _callee: Value, _arg1: Value, _arg2: Value) -> Option<Value> {
+            None
+        }
+        fn jit_call_builtin1(&mut self, _builtin: u16, _arg: Value) -> Option<Value> {
+            None
+        }
+        fn jit_call_builtin2(
+            &mut self,
+            _builtin: u16,
+            _arg1: Value,
+            _arg2: Value,
+        ) -> Option<Value> {
+            None
+        }
+        fn jit_call_builtin3(
+            &mut self,
+            _builtin: u16,
+            _arg1: Value,
+            _arg2: Value,
+            _arg3: Value,
+        ) -> Option<Value> {
+            None
+        }
+        fn jit_make_static_attrset(
+            &mut self,
+            _chunk_id: ChunkId,
+            _keys_const: u32,
+            _vals: &[Value],
+        ) -> Option<Value> {
+            None
+        }
+        fn jit_make_list(&mut self, _vals: &[Value]) -> Value {
+            Value::null()
+        }
+        fn jit_concat_strings(&mut self, _vals: &[Value]) -> Option<Value> {
+            None
+        }
+        fn jit_make_closure(&mut self, _chunk: ChunkId, _uvs: &[Value]) -> Value {
+            Value::null()
+        }
+        fn jit_make_thunk(&mut self, _chunk: ChunkId, _uvs: &[Value]) -> Value {
+            Value::null()
+        }
+        fn jit_make_select_thunk(&mut self, _set: Value, _key: StringId) -> Value {
+            Value::null()
+        }
+        fn jit_alloc_thunk(&mut self) -> Value {
+            Value::null()
+        }
+        fn jit_init_thunk(&mut self, _thunk: Value, _chunk: ChunkId, _uvs: &[Value]) {}
+        fn jit_init_select_thunk(&mut self, _thunk: Value, _set: Value, _key: StringId) {}
+        fn jit_make_dyn_attrset(
+            &mut self,
+            _chunk_id: ChunkId,
+            _plan_const: u32,
+            _regs: &[Value],
+        ) -> Option<Value> {
+            None
+        }
+        fn jit_select_attr_dyn(&mut self, _set: Value, _key: Value) -> Option<Value> {
+            None
+        }
+        fn jit_try_select_attr_dyn(&mut self, _set: Value, _key: Value) -> Option<Option<Value>> {
+            Some(None)
+        }
+        fn jit_check_no_extra_attrs(
+            &mut self,
+            _chunk_id: ChunkId,
+            _allowed_const: u32,
+            _set: Value,
+        ) -> bool {
+            false
+        }
+        fn jit_match_formals(
+            &mut self,
+            _chunk_id: ChunkId,
+            _table_const: u32,
+            _ellipsis: bool,
+            _set: Value,
+            _regs_out: &mut [Value],
+        ) -> bool {
+            false
+        }
+        fn jit_assert_bool(&mut self, val: Value) -> bool {
+            val.as_bool() == Some(true)
+        }
+    }
+
+    #[test]
+    fn value_jit_c_abi_uext_and_readonly_call_parity() {
+        // Verify Apple Silicon AAPCS64 narrow integer zero-extension contract.
+        assert_eq!(c_abi_param(types::I8).extension, ArgumentExtension::Uext);
+        assert_eq!(c_abi_param(types::I16).extension, ArgumentExtension::Uext);
+        assert_eq!(c_abi_param(types::I32).extension, ArgumentExtension::None);
+        assert_eq!(c_abi_param(types::I64).extension, ArgumentExtension::None);
+
+        let mut chunk = Chunk::new(1, 0, Span::default());
+        chunk.param = Some(ParamSpec::Simple(StringId::from_u32(1).unwrap()));
+        chunk.num_regs = 4;
+        // x: (x + 10) - 3 + (if x < 5 then 1 else 2)
+        let code = vec![
+            Op::LoadInt { dst: 1, val: 10 },
+            Op::Add {
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            Op::LoadInt { dst: 1, val: 3 },
+            Op::Sub {
+                dst: 2,
+                lhs: 2,
+                rhs: 1,
+            },
+            Op::LoadInt { dst: 1, val: 5 },
+            Op::Lt {
+                dst: 3,
+                lhs: 0,
+                rhs: 1,
+            },
+            Op::JumpIfFalse { cond: 3, offset: 2 },
+            Op::LoadInt { dst: 1, val: 1 },
+            Op::Jump { offset: 1 },
+            Op::LoadInt { dst: 1, val: 2 },
+            Op::Add {
+                dst: 2,
+                lhs: 2,
+                rhs: 1,
+            },
+            Op::Return { src: 2 },
+        ];
+
+        let mut engine = ValueJitEngine::new().expect("ValueJitEngine::new");
+        let compiled = engine
+            .try_compile(&chunk, &code)
+            .expect("chunk should compile");
+
+        let mut host = DummyHost { attr_hits: 0 };
+        let r_rw = ValueJitEngine::call_value_fn(compiled, &mut host, &[], Value::int_inline(4))
+            .expect("rw call");
+        let r_ro =
+            ValueJitEngine::call_value_fn_readonly(compiled, &mut host, &[], Value::int_inline(4))
+                .expect("ro call");
+        assert_eq!(r_rw.as_inline_int(), Some(12));
+        assert_eq!(r_ro.as_inline_int(), Some(12));
+
+        let r2_ro =
+            ValueJitEngine::call_value_fn_readonly(compiled, &mut host, &[], Value::int_inline(10))
+                .expect("ro call 2");
+        assert_eq!(r2_ro.as_inline_int(), Some(19));
     }
 }

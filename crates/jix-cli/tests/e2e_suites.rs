@@ -409,3 +409,64 @@ fn copy_dir_simple(src: &Path, dst: &Path) {
         }
     }
 }
+
+#[test]
+fn cli_eval_lazy_attrset_ifd_retries_with_record_drvs() {
+    // Regression test for lazy attrset IFD (`{ baseBin = builtins.readFile d; }`) evaluated
+    // via `jix eval --strict`, `--json`, and `--write-to`: WHNF eval succeeds while
+    // `record_drvs == false`, and deep forcing triggers `NeedsDrvRecording` during rendering.
+    // The CLI must retry with `record_drvs = true` and NEVER surface
+    // "requires derivation recording" in any mode (runs in CI even without a live nix-daemon).
+    let exe = env!("CARGO_BIN_EXE_jix");
+    let tmp = std::env::temp_dir().join(format!(
+        "jix-ifd-cli-reg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+
+    for (mode_idx, extra_args) in [
+        vec!["--strict".to_owned()],
+        vec!["--json".to_owned()],
+        vec![
+            "--write-to".to_owned(),
+            tmp.join("out").display().to_string(),
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let uniq = format!(
+            "jix-ifd-reg-{}-{mode_idx}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let expr = format!(
+            r#"let d = derivation {{
+              name = "{uniq}";
+              system = builtins.currentSystem;
+              builder = "/bin/sh";
+              args = [ "-c" "echo ok > $out" ];
+            }}; in {{ "base.txt" = builtins.readFile d; }}"#
+        );
+        let out = std::process::Command::new(exe)
+            .args(["eval", "--option", "cache", "false"])
+            .args(&extra_args)
+            .args(["-E", &expr])
+            .output()
+            .expect("spawn jix eval");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("requires derivation recording"),
+            "jix eval {extra_args:?} leaked NeedsDrvRecording instead of retrying with record_drvs=true:\n{stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

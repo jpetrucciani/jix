@@ -41,6 +41,9 @@ pub(super) fn collect_indicator_diagnostics(
     // Nix safety warnings: nested `with`, impure `<...>` in flakes, legacy `let { body = ...; }`
     collect_nix_safety_findings(uri, ast, src, &mut out);
 
+    // Static eval-performance hints: accidental nixpkgs re-import in modules, IFD yq/python YAML shells
+    collect_eval_perf_hints(uri, ast, src, &mut out);
+
     if include_lint {
         collect_unused_and_dead_findings(uri, ast, src, &scopes, &mut out);
         collect_shadowed_variable_findings(uri, ast, src, &mut out);
@@ -1585,6 +1588,22 @@ fn push_eval_build_lenses(
             "arguments": [uri, installable]
         }
     }));
+    out.push(json!({
+        "range": range,
+        "command": {
+            "title": format!("📊 Profile {short_label}"),
+            "command": "jix.profileTarget",
+            "arguments": [uri, installable]
+        }
+    }));
+    out.push(json!({
+        "range": range,
+        "command": {
+            "title": format!("🔍 Why-Rebuild {short_label}"),
+            "command": "jix.whyRebuildTarget",
+            "arguments": [uri, installable]
+        }
+    }));
 }
 
 fn work_dir_for_uri(uri: &str) -> Option<PathBuf> {
@@ -1672,6 +1691,233 @@ pub(super) fn execute_build_target_command(args: Option<&[Json]>) -> (u8, String
         }
         Err(e) => (1, format!("jix build failed to start: {e}")),
     }
+}
+
+pub(super) fn execute_profile_target_command(args: Option<&[Json]>) -> (u8, String) {
+    let Some(uri) = args.and_then(|a| a.first()).and_then(Json::as_str) else {
+        return (1, "jix.profileTarget: missing document URI".to_owned());
+    };
+    let target = args
+        .and_then(|a| a.get(1))
+        .and_then(Json::as_str)
+        .unwrap_or(".#default");
+    let Ok(exe) = std::env::current_exe() else {
+        return (
+            1,
+            "jix.profileTarget: could not locate jix binary".to_owned(),
+        );
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["eval", "--profile", "--stats", target]);
+    if let Some(dir) = work_dir_for_uri(uri) {
+        cmd.current_dir(dir);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mut summary_lines: Vec<&str> = Vec::new();
+            let mut in_files = false;
+            for line in stderr.lines() {
+                let t = line.trim();
+                if t.starts_with("=== Top") && t.contains("Files") {
+                    in_files = true;
+                    continue;
+                }
+                if t.starts_with("=== ") {
+                    in_files = false;
+                }
+                if t.starts_with("wall_time")
+                    || t.starts_with("eval:")
+                    || (in_files && !t.is_empty() && summary_lines.len() < 6)
+                {
+                    summary_lines.push(t);
+                }
+            }
+            if summary_lines.is_empty() {
+                (3, format!("jix profile {target}: completed cleanly"))
+            } else {
+                (
+                    3,
+                    format!("jix profile {target}:\n{}", summary_lines.join("\n")),
+                )
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("profile failed");
+            (1, format!("jix profile {target} failed: {first}"))
+        }
+        Err(e) => (1, format!("jix profile failed to start: {e}")),
+    }
+}
+
+pub(super) fn execute_why_rebuild_target_command(args: Option<&[Json]>) -> (u8, String) {
+    let Some(uri) = args.and_then(|a| a.first()).and_then(Json::as_str) else {
+        return (1, "jix.whyRebuildTarget: missing document URI".to_owned());
+    };
+    let target = args
+        .and_then(|a| a.get(1))
+        .and_then(Json::as_str)
+        .unwrap_or(".#default");
+    let Ok(exe) = std::env::current_exe() else {
+        return (
+            1,
+            "jix.whyRebuildTarget: could not locate jix binary".to_owned(),
+        );
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["why-rebuild", target]);
+    if let Some(dir) = work_dir_for_uri(uri) {
+        cmd.current_dir(dir);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let top: Vec<&str> = stdout
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(8)
+                .collect();
+            if top.is_empty() {
+                (
+                    3,
+                    format!("jix why-rebuild {target}: no differences detected"),
+                )
+            } else {
+                (3, format!("jix why-rebuild {target}:\n{}", top.join("\n")))
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("why-rebuild failed");
+            (1, format!("jix why-rebuild {target} failed: {first}"))
+        }
+        Err(e) => (1, format!("jix why-rebuild failed to start: {e}")),
+    }
+}
+
+/// Static evaluation-performance hint diagnostics (Info severity = 3):
+/// - `reimport-nixpkgs`: `import nixpkgs { ... }` or `import <nixpkgs> { ... }` inside a module/overlay file
+/// - `ifd-yaml-shell`: `runCommand` shell invoking `yq` or `python` YAML parsing (suggests native `builtins.jix.*`)
+fn collect_eval_perf_hints(uri: &str, ast: &Ast, src: &str, out: &mut Vec<ExtraDiagFinding>) {
+    let file_name =
+        uri_to_path(uri).and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned));
+    let is_entry_file = matches!(
+        file_name.as_deref(),
+        Some("flake.nix" | "default.nix" | "shell.nix")
+    );
+    let is_module_like = !is_entry_file
+        && match ast.expr(ast.root) {
+            Expr::Lambda {
+                param: Param::Pattern { formals, .. },
+                ..
+            } => ast
+                .formal_params(formals)
+                .iter()
+                .any(|fp| matches!(fp.name.slice(src), "pkgs" | "lib" | "config" | "osConfig")),
+            Expr::Lambda {
+                param: Param::Ident(sp),
+                ..
+            } => matches!(sp.slice(src), "final" | "self"),
+            _ => false,
+        };
+
+    for (idx, expr) in ast.exprs.iter().enumerate() {
+        let span = ast.spans[idx];
+        let Expr::Apply { func, arg } = *expr else {
+            continue;
+        };
+
+        // 1. Re-importing nixpkgs inside a module/overlay: `(import nixpkgs) { ... }` or `(import <nixpkgs>) { ... }`
+        if is_module_like
+            && matches!(ast.expr(arg), Expr::AttrSet { .. })
+            && let Expr::Apply {
+                func: import_fn,
+                arg: import_target,
+            } = ast.expr(func)
+            && matches!(ast.expr(import_fn), Expr::Ident(sp) if sp.slice(src) == "import")
+        {
+            let target_is_nixpkgs = match ast.expr(import_target) {
+                Expr::Ident(sp) => sp.slice(src) == "nixpkgs",
+                Expr::SearchPath(sp) => sp.slice(src).trim() == "<nixpkgs>",
+                Expr::Select { path, .. } => {
+                    ast.attr_segments(path)
+                        .last()
+                        .and_then(|&s| attr_segment_static_name(ast, s, src))
+                        .as_deref()
+                        == Some("nixpkgs")
+                }
+                _ => false,
+            };
+            if target_is_nixpkgs {
+                out.push(ExtraDiagFinding {
+                    code: "reimport-nixpkgs",
+                    severity: 3, // Info
+                    span,
+                    message: "re-importing `nixpkgs` inside a module/overlay duplicates package-set evaluation — prefer reusing the existing `pkgs` argument".to_owned(),
+                    tags: Vec::new(),
+                    quickfix: None,
+                    related: Vec::new(),
+                });
+            }
+        }
+
+        // 2. `runCommand` / `pkgs.runCommand` shell invoking `yq` or `python` YAML parsing
+        if let Some(script) = static_string_literal(ast, arg) {
+            let lower = script.to_ascii_lowercase();
+            let looks_like_yaml_shell = lower.contains("yq ")
+                || lower.contains("/yq ")
+                || (lower.contains("python") && lower.contains("yaml"));
+            if looks_like_yaml_shell && is_run_command_call(ast, src, func) {
+                out.push(ExtraDiagFinding {
+                    code: "ifd-yaml-shell",
+                    severity: 3, // Info
+                    span,
+                    message: "shell YAML conversion via `runCommand` can trigger IFD or extra derivations — consider native `builtins.jix.fromYAMLDocs or ...` / `builtins.jix.toYAML or ...`".to_owned(),
+                    tags: Vec::new(),
+                    quickfix: None,
+                    related: Vec::new(),
+                });
+            }
+        }
+    }
+}
+
+fn is_run_command_call(ast: &Ast, src: &str, mut id: ExprId) -> bool {
+    // Walk up curried `runCommand name attrs script` / `pkgs.runCommandNoCC name attrs script`
+    for _ in 0..4 {
+        match ast.expr(id) {
+            Expr::Ident(sp) => {
+                let n = sp.slice(src);
+                return matches!(
+                    n,
+                    "runCommand" | "runCommandCC" | "runCommandLocal" | "runCommandNoCC"
+                );
+            }
+            Expr::Select { path, .. } => {
+                if let Some(last) = ast
+                    .attr_segments(path)
+                    .last()
+                    .and_then(|&s| attr_segment_static_name(ast, s, src))
+                {
+                    return matches!(
+                        last.as_str(),
+                        "runCommand" | "runCommandCC" | "runCommandLocal" | "runCommandNoCC"
+                    );
+                }
+                return false;
+            }
+            Expr::Apply { func, .. } => id = func,
+            _ => return false,
+        }
+    }
+    false
 }
 
 // --- 5. Nested-`with` Origin Inlay Hints & `inlayHint/resolve` ---
@@ -2294,5 +2540,40 @@ in [ x dup inner nested impure old ]
         assert!(tip.contains("sha256-testNarHash=="), "tip: {tip}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eval_perf_hints_and_profile_why_rebuild_lenses() {
+        let mod_src = r#"{ pkgs, lib, nixpkgs, ... }: {
+  badPkgs = import nixpkgs { system = "x86_64-linux"; };
+  manifest = pkgs.runCommand "manifest.json" {} "yq -o=json . input.yaml > $out";
+}"#;
+        let ast = parse(mod_src).unwrap();
+        let findings = collect_indicator_diagnostics("file:///tmp/module.nix", &ast, mod_src, true);
+        assert!(
+            findings.iter().any(|f| f.code == "reimport-nixpkgs"),
+            "expected reimport-nixpkgs finding, got: {findings:#?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.code == "ifd-yaml-shell"),
+            "expected ifd-yaml-shell finding, got: {findings:#?}"
+        );
+
+        let mut lenses = Vec::new();
+        push_eval_build_lenses(
+            "file:///tmp/flake.nix",
+            "packages.x86_64-linux.app = {};",
+            Span::new(0, 8),
+            ".#packages.x86_64-linux.app",
+            &mut lenses,
+        );
+        let cmds: Vec<&str> = lenses
+            .iter()
+            .filter_map(|l| l.pointer("/command/command").and_then(Json::as_str))
+            .collect();
+        assert!(cmds.contains(&"jix.evalTarget"), "cmds: {cmds:?}");
+        assert!(cmds.contains(&"jix.buildTarget"), "cmds: {cmds:?}");
+        assert!(cmds.contains(&"jix.profileTarget"), "cmds: {cmds:?}");
+        assert!(cmds.contains(&"jix.whyRebuildTarget"), "cmds: {cmds:?}");
     }
 }

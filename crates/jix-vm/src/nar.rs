@@ -470,6 +470,437 @@ pub fn convert_hash(
     }
 }
 
+/// Validate a top-level `/nix/store/<32-nix32-chars>-<name>` store path and return its 32-char hash.
+pub fn extract_store_hash(store_path: &str) -> Option<&str> {
+    let rest = store_path.strip_prefix("/nix/store/")?;
+    if rest.contains('/') || rest.len() <= 33 || rest.as_bytes()[32] != b'-' {
+        return None;
+    }
+    let hash = &rest[..32];
+    if hash.bytes().all(|b| NIX_B32_CHARS.contains(&b)) {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
+/// Parsed Nix binary cache `.narinfo` metadata record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedNarInfo {
+    pub store_path: String,
+    pub url: String,
+    pub compression: String,
+    pub file_hash_hex: Option<String>,
+    pub file_size: Option<u64>,
+    pub nar_hash_raw: String,
+    pub nar_hash_hex: String,
+    pub nar_hash_nix32: String,
+    pub nar_size: u64,
+    /// Full `/nix/store/<hash>-<name>` reference paths.
+    pub references: Vec<String>,
+    /// Full `/nix/store/<hash>-<name>.drv` deriver path (if present and known).
+    pub deriver: Option<String>,
+    /// All `Sig:` signature lines (`<key-name>:<base64-sig>`).
+    pub sigs: Vec<String>,
+    /// Optional content-address (`CA:`) assertion.
+    pub ca: Option<String>,
+}
+
+impl ParsedNarInfo {
+    /// Compute the canonical Nix binary cache signing fingerprint:
+    /// `1;<store_path>;sha256:<nar_hash_nix32>;<nar_size>;<comma-separated sorted full ref paths>`.
+    pub fn fingerprint(&self) -> String {
+        let sorted_refs: BTreeSet<&str> = self.references.iter().map(String::as_str).collect();
+        let refs_joined: Vec<&str> = sorted_refs.into_iter().collect();
+        format!(
+            "1;{};sha256:{};{};{}",
+            self.store_path,
+            self.nar_hash_nix32,
+            self.nar_size,
+            refs_joined.join(",")
+        )
+    }
+}
+
+/// Parse a Nix binary cache `.narinfo` document.
+pub fn parse_narinfo(text: &str) -> Result<ParsedNarInfo, String> {
+    let mut store_path: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut compression: Option<String> = None;
+    let mut file_hash_hex: Option<String> = None;
+    let mut file_size: Option<u64> = None;
+    let mut nar_hash_raw: Option<String> = None;
+    let mut nar_size: Option<u64> = None;
+    let mut references: Vec<String> = Vec::new();
+    let mut deriver: Option<String> = None;
+    let mut sigs: Vec<String> = Vec::new();
+    let mut ca: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "StorePath" => store_path = Some(val.to_owned()),
+            "URL" => url = Some(val.to_owned()),
+            "Compression" => compression = Some(val.to_ascii_lowercase()),
+            "FileHash" if !val.is_empty() => {
+                if let Ok((algo, hex)) = normalize_fod_hash(val, Some("sha256"))
+                    && algo == "sha256"
+                {
+                    file_hash_hex = Some(hex);
+                }
+            }
+            "FileSize" if !val.is_empty() => {
+                file_size = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid FileSize '{val}' in .narinfo"))?,
+                );
+            }
+            "NarHash" => nar_hash_raw = Some(val.to_owned()),
+            "NarSize" => {
+                nar_size = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid NarSize '{val}' in .narinfo"))?,
+                );
+            }
+            "References" => {
+                for r in val.split_whitespace() {
+                    let full = if r.starts_with('/') {
+                        r.to_owned()
+                    } else {
+                        format!("/nix/store/{r}")
+                    };
+                    if !references.contains(&full) {
+                        references.push(full);
+                    }
+                }
+            }
+            "Deriver" if !val.is_empty() && val != "unknown-deriver" => {
+                let full = if val.starts_with('/') {
+                    val.to_owned()
+                } else {
+                    format!("/nix/store/{val}")
+                };
+                deriver = Some(full);
+            }
+            "Sig" if !val.is_empty() => sigs.push(val.to_owned()),
+            "CA" if !val.is_empty() => ca = Some(val.to_owned()),
+            _ => {}
+        }
+    }
+
+    let store_path = store_path.ok_or_else(|| "missing StorePath in .narinfo".to_owned())?;
+    if extract_store_hash(&store_path).is_none() {
+        return Err(format!("invalid StorePath '{store_path}' in .narinfo"));
+    }
+    let url = url.ok_or_else(|| "missing URL in .narinfo".to_owned())?;
+    let nar_hash_raw = nar_hash_raw.ok_or_else(|| "missing NarHash in .narinfo".to_owned())?;
+    let (algo, nar_hash_hex) = normalize_fod_hash(&nar_hash_raw, Some("sha256"))?;
+    if algo != "sha256" {
+        return Err(format!(
+            "unsupported NarHash algorithm '{algo}' in .narinfo (expected sha256)"
+        ));
+    }
+    let hash_bytes = hex_to_bytes(&nar_hash_hex)
+        .ok_or_else(|| "internal error decoding normalized NarHash hex".to_owned())?;
+    let nar_hash_nix32 = encode_nix_base32(&hash_bytes);
+    let nar_size = nar_size.ok_or_else(|| "missing NarSize in .narinfo".to_owned())?;
+    // Per upstream Nix binary cache spec, omitted `Compression:` defaults to `"bzip2"`.
+    let compression = compression.unwrap_or_else(|| "bzip2".to_owned());
+
+    Ok(ParsedNarInfo {
+        store_path,
+        url,
+        compression,
+        file_hash_hex,
+        file_size,
+        nar_hash_raw,
+        nar_hash_hex,
+        nar_hash_nix32,
+        nar_size,
+        references,
+        deriver,
+        sigs,
+        ca,
+    })
+}
+
+/// Decompress a binary cache NAR payload (`none`, `zstd`, `gzip`, `xz`, `bzip2`).
+///
+/// Uses pure-Rust `ruzstd` for `zstd` and pure-Rust `flate2` for `gzip`; falls back to external
+/// `xz` / `bzip2` binaries only for legacy `.nar.xz` / `.nar.bz2` streams.
+pub fn decompress_nar(compression: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    match compression.trim().to_ascii_lowercase().as_str() {
+        "" | "none" => Ok(data.to_vec()),
+        "zstd" | "zst" => {
+            let mut dec = ruzstd::StreamingDecoder::new(data)
+                .map_err(|e| format!("failed initializing zstd NAR decoder: {e}"))?;
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)
+                .map_err(|e| format!("failed decompressing zstd NAR: {e}"))?;
+            Ok(out)
+        }
+        "gzip" | "gz" => {
+            let mut dec = flate2::read::MultiGzDecoder::new(data);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)
+                .map_err(|e| format!("failed decompressing gzip NAR: {e}"))?;
+            Ok(out)
+        }
+        "xz" | "bzip2" | "bz2" => {
+            let prog = if compression.eq_ignore_ascii_case("xz") {
+                "xz"
+            } else {
+                "bzip2"
+            };
+            let mut child = std::process::Command::new(prog)
+                .args(["-d", "-c"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("failed spawning '{prog}' to decompress NAR: {e}"))?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| format!("missing stdin pipe for '{prog}'"))?;
+            let write_res = std::thread::scope(|s| {
+                let handle = s.spawn(move || {
+                    let r = stdin.write_all(data);
+                    drop(stdin);
+                    r
+                });
+                let output = child.wait_with_output();
+                let w = handle.join().unwrap_or_else(|_| {
+                    Err(io::Error::other("decompressor stdin writer panicked"))
+                });
+                (w, output)
+            });
+            let output = write_res
+                .1
+                .map_err(|e| format!("failed waiting for '{prog}': {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("'{prog}' decompression failed: {}", stderr.trim()));
+            }
+            if let Err(e) = write_res.0 {
+                return Err(format!("failed piping NAR into '{prog}': {e}"));
+            }
+            Ok(output.stdout)
+        }
+        other => Err(format!("unsupported NAR compression '{other}'")),
+    }
+}
+
+/// Verify an uncompressed NAR payload's exact byte size (when given) and SHA-256 hex digest.
+pub fn verify_nar_sha256(
+    nar: &[u8],
+    expected_hex: &str,
+    expected_size: Option<u64>,
+) -> Result<String, String> {
+    if let Some(sz) = expected_size
+        && nar.len() as u64 != sz
+    {
+        return Err(format!(
+            "NAR size mismatch: expected {sz} bytes, got {} bytes",
+            nar.len()
+        ));
+    }
+    let actual = bytes_to_hex(&Sha256::digest(nar));
+    if !actual.eq_ignore_ascii_case(expected_hex) {
+        return Err(format!(
+            "NAR SHA-256 mismatch: expected {expected_hex}, got {actual}"
+        ));
+    }
+    Ok(actual)
+}
+
+struct NarReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> NarReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_u64(&mut self) -> Result<u64, String> {
+        let end = self
+            .pos
+            .checked_add(8)
+            .ok_or_else(|| "NAR offset overflow".to_owned())?;
+        if end > self.data.len() {
+            return Err("unexpected EOF reading NAR length".to_owned());
+        }
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&self.data[self.pos..end]);
+        self.pos = end;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn read_bytes(&mut self) -> Result<&'a [u8], String> {
+        let len = self.read_u64()? as usize;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "NAR slice overflow".to_owned())?;
+        let pad = (8 - (len % 8)) % 8;
+        let padded_end = end
+            .checked_add(pad)
+            .ok_or_else(|| "NAR padding overflow".to_owned())?;
+        if padded_end > self.data.len() {
+            return Err("unexpected EOF reading NAR bytes".to_owned());
+        }
+        let slice = &self.data[self.pos..end];
+        if self.data[end..padded_end].iter().any(|&b| b != 0) {
+            return Err("non-zero padding bytes in NAR".to_owned());
+        }
+        self.pos = padded_end;
+        Ok(slice)
+    }
+
+    fn read_str(&mut self) -> Result<&'a str, String> {
+        let b = self.read_bytes()?;
+        std::str::from_utf8(b).map_err(|e| format!("invalid UTF-8 token in NAR: {e}"))
+    }
+
+    fn expect_tok(&mut self, expected: &str) -> Result<(), String> {
+        let got = self.read_str()?;
+        if got != expected {
+            return Err(format!(
+                "NAR parse error: expected '{expected}', got '{got}'"
+            ));
+        }
+        Ok(())
+    }
+
+    fn unpack_node(&mut self, dst: &Path) -> Result<(), String> {
+        self.expect_tok("(")?;
+        self.expect_tok("type")?;
+        let kind = self.read_str()?;
+        match kind {
+            "regular" => {
+                let mut tok = self.read_str()?;
+                let mut executable = false;
+                if tok == "executable" {
+                    self.expect_tok("")?;
+                    executable = true;
+                    tok = self.read_str()?;
+                }
+                if tok != "contents" {
+                    return Err(format!(
+                        "NAR parse error: expected 'contents' for regular file, got '{tok}'"
+                    ));
+                }
+                let contents = self.read_bytes()?;
+                self.expect_tok(")")?;
+                std::fs::write(dst, contents).map_err(|e| {
+                    format!("failed writing unpacked file '{}': {e}", dst.display())
+                })?;
+                #[cfg(unix)]
+                if executable {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = std::fs::Permissions::from_mode(0o755);
+                    let _ = std::fs::set_permissions(dst, perms);
+                }
+                #[cfg(not(unix))]
+                let _ = executable;
+                Ok(())
+            }
+            "symlink" => {
+                self.expect_tok("target")?;
+                let target_bytes = self.read_bytes()?;
+                self.expect_tok(")")?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    let target = std::ffi::OsStr::from_bytes(target_bytes);
+                    std::os::unix::fs::symlink(target, dst).map_err(|e| {
+                        format!("failed creating unpacked symlink '{}': {e}", dst.display())
+                    })?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let target = String::from_utf8_lossy(target_bytes);
+                    std::fs::write(dst, target.as_bytes()).map_err(|e| {
+                        format!(
+                            "failed writing symlink placeholder '{}': {e}",
+                            dst.display()
+                        )
+                    })?;
+                }
+                Ok(())
+            }
+            "directory" => {
+                std::fs::create_dir_all(dst).map_err(|e| {
+                    format!(
+                        "failed creating unpacked directory '{}': {e}",
+                        dst.display()
+                    )
+                })?;
+                loop {
+                    let tok = self.read_str()?;
+                    if tok == ")" {
+                        break;
+                    }
+                    if tok != "entry" {
+                        return Err(format!(
+                            "NAR parse error: expected 'entry' or ')', got '{tok}'"
+                        ));
+                    }
+                    self.expect_tok("(")?;
+                    self.expect_tok("name")?;
+                    let name_bytes = self.read_bytes()?;
+                    if name_bytes.is_empty()
+                        || name_bytes == b"."
+                        || name_bytes == b".."
+                        || name_bytes.contains(&b'/')
+                        || name_bytes.contains(&0)
+                    {
+                        return Err("invalid directory entry name in NAR".to_owned());
+                    }
+                    #[cfg(unix)]
+                    let child = {
+                        use std::os::unix::ffi::OsStrExt;
+                        dst.join(std::ffi::OsStr::from_bytes(name_bytes))
+                    };
+                    #[cfg(not(unix))]
+                    let child = dst.join(String::from_utf8_lossy(name_bytes).as_ref());
+                    self.expect_tok("node")?;
+                    self.unpack_node(&child)?;
+                    self.expect_tok(")")?;
+                }
+                Ok(())
+            }
+            other => Err(format!("unsupported NAR node type '{other}'")),
+        }
+    }
+}
+
+/// Unpack a canonical Nix Archive (NAR) byte stream onto the filesystem at `dst`.
+pub fn unpack_nar_to_path(nar: &[u8], dst: &Path) -> Result<(), String> {
+    let mut reader = NarReader::new(nar);
+    reader.expect_tok("nix-archive-1")?;
+    reader.unpack_node(dst)?;
+    if reader.pos != nar.len() {
+        return Err(format!(
+            "trailing garbage at byte {} of {} in NAR",
+            reader.pos,
+            nar.len()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

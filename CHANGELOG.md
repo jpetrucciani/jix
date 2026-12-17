@@ -4,6 +4,46 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-16
+
+### Added
+
+- **`jixd` Prometheus `/metrics`, JSON `/stats`, Idle Compaction & Selective Local Invalidation** (`crates/jix-cli/src/eval_daemon.rs`, `crates/jix-vm/src/config.rs`, `crates/jix-vm/src/vm.rs`, `crates/jix-cli/src/main.rs`):
+  - Added `--metrics-listen <ADDR>` on `jix daemon start` (also configurable via `metrics-listen` in `jix.conf`, `--option metrics-listen`, or `JIX_METRICS_LISTEN`) serving Prometheus text exposition at `GET /metrics` (`jixd_requests_total`, `jixd_cache_hits_total{tier}`, `jixd_eval_duration_seconds` histogram, `jixd_rss_bytes`, `jixd_arena_bytes`, `jixd_chunks_loaded`, `jixd_vm_recycles_total`, `jixd_l15_compactions_total`, `jixd_local_invalidations_total`, `jixd_eval_drvs_total`), JSON at `GET /stats`, and `GET /healthz` using stdlib `TcpListener` (zero new deps).
+  - Upgraded `jix daemon status` to display the active Prometheus URL and live per-tier cache hit counters (`warm_ram`, `l15_bc`, `l15_rd`, `l2`, invalidations, compactions).
+  - Added automatic `eval.redb` compaction on `jixd` shutdown/VM recycle and selective transitive local-file invalidation so edits to local `.nix` files evict only affected mutable dependents while keeping `/nix/store/` and untouched local imports warm in RAM.
+- **Parallel Binary Cache Puller (`jix pull`)** (`crates/jix-cli/src/pull.rs`, `crates/jix-vm/src/nar.rs`, `crates/jix-vm/src/config.rs`):
+  - Added `jix pull --from <URI> [TARGETS...]` supporting `https://`, `http://`, `file:///`, `s3://`, and `cachix://`, `--dev`, `--dry-run`, `--json`, and `-j`/`--jobs`.
+  - Performs parallel `.narinfo` BFS closure discovery, RFC 8032 Ed25519 signature verification against `--trusted-public-keys` and `nix.conf` (`--no-verify` opt-out), parallel `.nar.{zst,gz,xz,bz2}` decompression, SHA-256 `FileHash`/`NarHash` verification, topological dependency ordering, and batched `nix-daemon` upload.
+- **Portable `jix-builtins` Nixpkgs Overlay** (`nix/jix-builtins-overlay.nix`, `flake.nix`):
+  - Exported `overlays.jix-builtins` and `lib.jixOverlay` in `flake.nix`, providing `pkgs.jixLib` across all `builtins.jix.*` extensions with pure-Nix fallbacks on upstream Nix and transparent `pkgs.lib.recursiveUpdate` acceleration under `jix`.
+- **`builtins.fetchClosure` & Content-Addressed Derivations** (`crates/jix-ir/src/bytecode.rs`, `crates/jix-vm/src/builtins.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-vm/src/vm.rs`):
+  - Implemented `builtins.fetchClosure` with local-store / virtual-mount fast paths, remote closure fetch + NAR SHA-256 verification, and `ContextElement::Plain`.
+  - Implemented floating CA derivations (`__contentAddressed = true`) and deferred downstream derivations with byte-for-byte ATerm, `drvPath`, and `outPath` parity against upstream Nix (`--extra-experimental-features ca-derivations`).
+- **Built-in Developer Experience Suite (`jix test`, `jix bench`, `jix doc`, `jix doctor`)** (`crates/jix-cli/src/test_cmd.rs`, `crates/jix-cli/src/bench_cmd.rs`, `crates/jix-cli/src/doc_cmd.rs`, `crates/jix-cli/src/doctor.rs`):
+  - **`jix test`:** Parallel `nix-unit` / `lib.debug.runTests`-compatible Nix unit-test runner with auto-discovery, `-E`/`--expr`, `{ expr; expected; }`, `{ expr; expectedError = { type?; msg?; }; }`, boolean `test*` assertions, colored recursive structural diffs, `--filter`, `--fail-fast`, `--watch`, `--json`, and `--junit <path>`.
+  - **`jix bench`:** Warmup + multi-run evaluator benchmarker (`median`, `min`, `max`, `stddev`) with `--compare-nix` (side-by-side upstream Nix speedup + `EXACT` parity check), `--base <git-ref>` worktree comparison, `--profile-diff`, `--max-regression <pct>` CI gate, and `--json`.
+  - **`jix doc <query>`:** Instant offline documentation reader for `builtins.*`, all 22 `builtins.jix.*` extensions (with upstream-Nix fallback snippets), RFC 145 `/** ... */` `nixpkgs/lib` comments (`--file`/`--dir`), and `--flake` option lookup.
+  - **`jix doctor`:** One-command health check for runtime/JIT/thread pool, `nix-daemon` latency, `eval.redb` size/dead roots/stale codecs, `jixd` status, `flake.lock` duplicate `nixpkgs` audit, binary cache substituter RTT (`--offline` supported), `direnv` integration, and signing-key permissions.
+- **`jix lsp` Extensions & Eval-Perf Hints** (`crates/jix-cli/src/lsp.rs`, `crates/jix-cli/src/lsp_indicators.rs`):
+  - Added hover & completion documentation for `builtins.jix` and all `builtins.jix.*` native extensions (including safe upstream-Nix `or` fallback snippets).
+  - Added clickable `📊 Profile` (`jix.profileTarget`) and `🔍 Why-Rebuild` (`jix.whyRebuildTarget`) Code Lenses & `workspace/executeCommand` handlers.
+  - Added static eval-performance hint diagnostics for `reimport-nixpkgs` (re-instantiating `nixpkgs` inside a module/overlay) and `ifd-yaml-shell` (`runCommand` invoking `yq` / Python YAML shells).
+
+### Performance
+
+- **Multi-Threaded Value-JIT (`ParWorker`) & `aarch64` Audit** (`crates/jix-jit/src/value_jit.rs`, `crates/jix-jit/src/lib.rs`, `crates/jix-vm/src/parallel.rs`):
+  - Added AAPCS64 `Uext` annotations on `i8`/`i16` C-ABI args/returns and acquire `atomic_load` (`LDAR`) for `Thunk::state_and_owner` for `aarch64` soundness.
+  - Enabled race-free read-only inline Shape PIC execution inside `ParWorker` threads (`−13.5%` to `−18.1%` on parallel Value-JIT compute fanout) and added inline WHNF fast paths for unary/binary builtins (`is*`, `typeOf`, `length`, `hasAttr`, `seq`).
+- **Transparent `nixpkgs` `lib.strings.hasPrefix` & `hasSuffix` Fast Paths** (`crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/parallel.rs`):
+  - Added load-time symbolic `ChunkIdiom` recognition for both classic and modern `nixpkgs` 23.05+ (`if isPath pref then throw ... else ...`) `hasPrefix` and `hasSuffix` definitions (2-arg direct calls and partial application), preserving exact Nix evaluation order and path error messages (**2.21× faster** on 100k 2-arg calls, **1.64× faster** on 200k partial calls, **−9.2%** on cold `hello.drvPath`).
+
+### Fixed
+
+- **Lazy-Attrset IFD Realization Failure under `record_drvs = false`** (`crates/jix-cli/src/main.rs`, `crates/jix-cli/src/nix_compat.rs`, `crates/jix-cli/src/ci_jobs.rs`, `crates/jix-cli/src/test_cmd.rs`, `crates/jix-cli/src/doc_cmd.rs`, `crates/jix-vm/src/error.rs`):
+  - Fixed `IFD realization of '/nix/store/...drv' requires derivation recording` when `jix eval --strict`, `--json`, `--raw`, or `--write-to` evaluated an attrset to WHNF under `record_drvs = false` and triggered IFD (`builtins.readFile` / `import` on a never-built `.drv`) during deep forcing/rendering.
+  - Moved evaluation and output rendering into a single retryable pass in `jix eval`, added the same automatic `record_drvs = true` fallback to `jix flake check --no-build` and `jix test`, and added VM, CI-safe CLI, and live differential regression tests.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
