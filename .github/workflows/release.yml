@@ -116,7 +116,7 @@ jobs:
           PGO_DIR="${RUNNER_TEMP}/jix-pgo-${TARGET}"
           BIN="target/${TARGET}/release/jix"
 
-          EXPECTED='{"closureLen":250,"curPosLine":true,"disabledModules":125,"drvCount":40,"enabledModules":175,"hasPos":true,"matchedCount":250,"pname":"pkg-0","topDrvLen":65,"topOutLen":61,"tryFailed":true}'
+          EXPECTED='{"closureLen":250,"curPosLine":true,"disabledModules":125,"drvCount":40,"enabledModules":175,"hasPos":true,"matchedCount":250,"optAttrCount":100,"optCount":500,"optStrLen":599,"pname":"pkg-0","prefixSuffixCount":1111,"topDrvLen":65,"topOutLen":61,"tryFailed":true}'
           for run in 1 2 3 4; do
             OUT="$(JIX_NO_NIX=1 LLVM_PROFILE_FILE="${PGO_DIR}/jix-json-${run}-%p-%m.profraw" "${BIN}" eval --json scripts/pgo-train.nix)"
             if [[ "${OUT}" != "${EXPECTED}" ]]; then
