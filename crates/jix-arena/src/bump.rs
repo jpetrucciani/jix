@@ -1,9 +1,19 @@
+use std::alloc::{self, Layout};
+use std::cell::{Cell, UnsafeCell};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::slice;
 
-use bumpalo::Bump;
+/// Initial chunk size for a fresh `BumpArena` (64 KiB).
+const MIN_CHUNK_BYTES: usize = 64 * 1024;
+/// Hard ceiling on normal bump chunk growth (4 MiB).
+///
+/// Prevents exponential chunk doubling (`64 MB -> 128 MB -> 256 MB`) across parallel worker
+/// arenas, slashing unused tail slack, peak RSS, and Linux `mmap_lock`/zero-page-fault `sys` time.
+const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Alignment used for bump chunk allocations (supports 16-byte SIMD/u128 types without extra padding).
+const CHUNK_ALIGN: usize = 16;
 
 /// Stable pointer to a single value allocated inside a `BumpArena`.
 ///
@@ -130,11 +140,32 @@ impl<T> ArenaSlice<T> {
 /// Region/bump allocator backing evaluation values, slices, and thunks.
 ///
 /// All allocations have stable addresses for the lifetime of the `BumpArena`
-/// and are freed in bulk when the arena is dropped. Because `bumpalo::Bump`
+/// and are freed in bulk when the arena is dropped. Because `BumpArena`
 /// does not run destructors on individual allocations, callers should only
 /// allocate types whose drop is a no-op (`!needs_drop::<T>()`).
+///
+/// Chunks grow from 64 KiB up to a hard cap of `MAX_CHUNK_BYTES` (4 MiB) so
+/// parallel worker arenas never over-allocate 64–256 MiB slabs.
 pub struct BumpArena {
-    bump: Bump,
+    cur: Cell<usize>,
+    end: Cell<usize>,
+    next_chunk_bytes: Cell<usize>,
+    allocated: Cell<usize>,
+    chunks: UnsafeCell<Vec<(*mut u8, Layout)>>,
+}
+
+// SAFETY: `BumpArena` owns all allocated heap chunks exclusively and is `!Sync`
+// (via `Cell`/`UnsafeCell`), so moving it across threads transfers sole ownership.
+unsafe impl Send for BumpArena {}
+
+impl Drop for BumpArena {
+    fn drop(&mut self) {
+        let chunks = self.chunks.get_mut();
+        for &(ptr, layout) in chunks.iter() {
+            // SAFETY: every `(ptr, layout)` was allocated via `alloc::alloc(layout)`.
+            unsafe { alloc::dealloc(ptr, layout) };
+        }
+    }
 }
 
 impl Default for BumpArena {
@@ -145,13 +176,100 @@ impl Default for BumpArena {
 
 impl BumpArena {
     pub fn new() -> Self {
-        Self { bump: Bump::new() }
+        Self {
+            cur: Cell::new(0),
+            end: Cell::new(0),
+            next_chunk_bytes: Cell::new(MIN_CHUNK_BYTES),
+            allocated: Cell::new(0),
+            chunks: UnsafeCell::new(Vec::new()),
+        }
     }
 
     pub fn with_capacity(bytes: usize) -> Self {
-        Self {
-            bump: Bump::with_capacity(bytes),
+        let initial = bytes.clamp(4096, MAX_CHUNK_BYTES);
+        let arena = Self {
+            cur: Cell::new(0),
+            end: Cell::new(0),
+            next_chunk_bytes: Cell::new(initial),
+            allocated: Cell::new(0),
+            chunks: UnsafeCell::new(Vec::new()),
+        };
+        if bytes > 0 {
+            let chunk_size = bytes.max(4096);
+            arena.alloc_new_active_chunk(chunk_size, CHUNK_ALIGN);
         }
+        arena
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_new_active_chunk(&self, size: usize, align: usize) -> *mut u8 {
+        let layout =
+            Layout::from_size_align(size, align.max(CHUNK_ALIGN)).expect("valid chunk layout");
+        // SAFETY: `size > 0` and `align` is a power of two.
+        let ptr = unsafe { alloc::alloc(layout) };
+        if ptr.is_null() {
+            alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: `BumpArena` is `!Sync`, so no concurrent mutable access to `self.chunks`.
+        unsafe { (*self.chunks.get()).push((ptr, layout)) };
+        self.allocated.set(self.allocated.get() + size);
+        let base = ptr as usize;
+        self.cur.set(base);
+        self.end.set(base + size);
+        ptr
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_slow(&self, layout: Layout) -> NonNull<u8> {
+        let size = layout.size();
+        let align = layout.align().max(CHUNK_ALIGN);
+        // Oversized single allocation: allocate a dedicated exact-sized chunk without
+        // throwing away the remaining capacity of the current active chunk.
+        if size > MAX_CHUNK_BYTES / 2 {
+            let exact_layout =
+                Layout::from_size_align(size, align).expect("valid oversized layout");
+            // SAFETY: `size > 0` and `align` is a power of two.
+            let ptr = unsafe { alloc::alloc(exact_layout) };
+            if ptr.is_null() {
+                alloc::handle_alloc_error(exact_layout);
+            }
+            // SAFETY: `BumpArena` is `!Sync`, exclusive access to `chunks`.
+            unsafe { (*self.chunks.get()).push((ptr, exact_layout)) };
+            self.allocated.set(self.allocated.get() + size);
+            // SAFETY: checked non-null above.
+            return unsafe { NonNull::new_unchecked(ptr) };
+        }
+
+        let want = self.next_chunk_bytes.get().max(size).min(MAX_CHUNK_BYTES);
+        self.next_chunk_bytes
+            .set(want.saturating_mul(2).min(MAX_CHUNK_BYTES));
+        let ptr = self.alloc_new_active_chunk(want, align);
+        self.cur.set(ptr as usize + size);
+        // SAFETY: `alloc_new_active_chunk` panics/aborts on null and aligns to `>= layout.align()`.
+        unsafe { NonNull::new_unchecked(ptr) }
+    }
+
+    #[inline(always)]
+    fn alloc_layout(&self, layout: Layout) -> NonNull<u8> {
+        let size = layout.size();
+        if size == 0 {
+            // SAFETY: `layout.align()` is always non-zero.
+            return unsafe { NonNull::new_unchecked(layout.align() as *mut u8) };
+        }
+        let align_mask = layout.align() - 1;
+        let cur = self.cur.get();
+        let aligned = cur.wrapping_add(align_mask) & !align_mask;
+        if let Some(next) = aligned.checked_add(size)
+            && next <= self.end.get()
+        {
+            self.cur.set(next);
+            // SAFETY: `aligned >= cur > 0` (since `self.end.get() == 0` initially forces slow path)
+            // and `[aligned, next)` lies inside the active allocated chunk.
+            return unsafe { NonNull::new_unchecked(aligned as *mut u8) };
+        }
+        self.alloc_slow(layout)
     }
 
     /// Allocate a single trivially-droppable value in the arena.
@@ -161,9 +279,11 @@ impl BumpArena {
             !std::mem::needs_drop::<T>(),
             "BumpArena::alloc requires types that do not need Drop"
         );
-        let r: &mut T = self.bump.alloc(val);
+        let ptr = self.alloc_layout(Layout::new::<T>()).cast::<T>();
+        // SAFETY: `ptr` is valid, properly aligned for `T`, and unaliased.
+        unsafe { ptr.as_ptr().write(val) };
         ArenaBox {
-            ptr: NonNull::from(r),
+            ptr,
             _marker: PhantomData,
         }
     }
@@ -175,9 +295,12 @@ impl BumpArena {
             return ArenaSlice::empty();
         }
         let len = u32::try_from(src.len()).expect("slice length exceeds u32::MAX");
-        let dst: &mut [T] = self.bump.alloc_slice_copy(src);
+        let layout = Layout::array::<T>(src.len()).expect("slice layout overflow");
+        let ptr = self.alloc_layout(layout).cast::<T>();
+        // SAFETY: `ptr` is freshly allocated and valid for `src.len()` elements of `T`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.as_ptr(), src.len()) };
         ArenaSlice {
-            ptr: NonNull::new(dst.as_mut_ptr()).expect("non-empty bump slice is non-null"),
+            ptr,
             len,
             _marker: PhantomData,
         }
@@ -195,10 +318,16 @@ impl BumpArena {
             return ArenaSlice::empty();
         }
         let len = u32::try_from(src.len()).expect("slice length exceeds u32::MAX");
-        let dst: &mut [T] = self.bump.alloc_slice_copy(src);
+        let layout = Layout::array::<T>(src.len()).expect("slice layout overflow");
+        let ptr = self.alloc_layout(layout).cast::<T>();
+        // SAFETY: `ptr` is freshly allocated and valid for `src.len()` elements of `T`.
+        let dst = unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.as_ptr(), src.len());
+            slice::from_raw_parts_mut(ptr.as_ptr(), src.len())
+        };
         f(dst);
         ArenaSlice {
-            ptr: NonNull::new(dst.as_mut_ptr()).expect("non-empty bump slice is non-null"),
+            ptr,
             len,
             _marker: PhantomData,
         }
@@ -217,10 +346,19 @@ impl BumpArena {
             return ArenaSlice::empty();
         }
         let len_u32 = u32::try_from(len).expect("slice length exceeds u32::MAX");
-        let dst: &mut [T] = self.bump.alloc_slice_fill_copy(len, fill);
+        let layout = Layout::array::<T>(len).expect("slice layout overflow");
+        let ptr = self.alloc_layout(layout).cast::<T>();
+        // SAFETY: `ptr` is freshly allocated for `len` elements; we initialize every slot before
+        // forming `&mut [T]`.
+        let dst = unsafe {
+            for i in 0..len {
+                ptr.as_ptr().add(i).write(fill);
+            }
+            slice::from_raw_parts_mut(ptr.as_ptr(), len)
+        };
         f(dst);
         ArenaSlice {
-            ptr: NonNull::new(dst.as_mut_ptr()).expect("non-empty bump slice is non-null"),
+            ptr,
             len: len_u32,
             _marker: PhantomData,
         }
@@ -235,10 +373,10 @@ impl BumpArena {
             return ArenaSlice::empty();
         }
         let len = u32::try_from(total).expect("slice length exceeds u32::MAX");
-        let layout = std::alloc::Layout::array::<T>(total).expect("slice layout overflow");
-        let ptr = self.bump.alloc_layout(layout).cast::<T>();
+        let layout = Layout::array::<T>(total).expect("slice layout overflow");
+        let ptr = self.alloc_layout(layout).cast::<T>();
         // SAFETY: `ptr` is valid and properly aligned for `total == a.len() + b.len()` elements of `T`,
-        // and does not overlap `a` or `b` because it was freshly allocated from `self.bump`.
+        // and does not overlap `a` or `b` because it was freshly allocated from `self`.
         unsafe {
             std::ptr::copy_nonoverlapping(a.as_ptr(), ptr.as_ptr(), a.len());
             std::ptr::copy_nonoverlapping(b.as_ptr(), ptr.as_ptr().add(a.len()), b.len());
@@ -265,8 +403,8 @@ impl BumpArena {
             return ArenaSlice::empty();
         }
         let len_u32 = u32::try_from(len).expect("slice length exceeds u32::MAX");
-        let layout = std::alloc::Layout::array::<T>(len).expect("slice layout overflow");
-        let ptr = self.bump.alloc_layout(layout).cast::<T>();
+        let layout = Layout::array::<T>(len).expect("slice layout overflow");
+        let ptr = self.alloc_layout(layout).cast::<T>();
         f(ptr.as_ptr());
         ArenaSlice {
             ptr,
@@ -287,7 +425,7 @@ impl BumpArena {
     /// `handle` must have been allocated from `self`.
     #[inline]
     pub unsafe fn get<T>(&self, handle: ArenaBox<T>) -> &T {
-        // SAFETY: Caller guarantees `handle` came from `self`, and `Bump`
+        // SAFETY: Caller guarantees `handle` came from `self`, and `BumpArena`
         // keeps all allocations live and immovable until `self` is dropped.
         unsafe { handle.ptr.as_ref() }
     }
@@ -302,7 +440,7 @@ impl BumpArena {
             return &[];
         }
         // SAFETY: Caller guarantees `handle` came from `self`, `ptr` is valid
-        // for `len` initialized elements, and `Bump` never moves allocations.
+        // for `len` initialized elements, and `BumpArena` never moves allocations.
         unsafe { slice::from_raw_parts(handle.ptr.as_ptr(), handle.len as usize) }
     }
 
@@ -319,7 +457,7 @@ impl BumpArena {
     /// Total bytes allocated by the underlying bump chunks.
     #[inline]
     pub fn allocated_bytes(&self) -> usize {
-        self.bump.allocated_bytes()
+        self.allocated.get()
     }
 }
 
@@ -347,5 +485,34 @@ mod tests {
             assert_eq!(arena.get_str(text), "/nix/store/abc-hello");
         }
         assert!(arena.allocated_bytes() > 0);
+    }
+
+    #[test]
+    fn bump_arena_caps_chunk_growth_and_handles_oversized_alloc() {
+        let arena = BumpArena::new();
+        // Allocate ~10 MiB in 1 KiB slices: chunks cap at 4 MiB (never 16/32/64 MiB slabs).
+        let buf = [7u8; 1024];
+        let mut handles = Vec::with_capacity(10_240);
+        for _ in 0..10_240 {
+            handles.push(arena.alloc_slice_copy(&buf));
+        }
+        // Oversized single allocation (> MAX_CHUNK_BYTES / 2) uses exact-sized chunk.
+        let big = arena.alloc_slice_fill_with(3 * 1024 * 1024, 42u8, |s| {
+            s[0] = 1;
+            s[s.len() - 1] = 99;
+        });
+        unsafe {
+            assert_eq!(arena.get_slice(handles[0])[0], 7);
+            assert_eq!(arena.get_slice(handles[10_239])[1023], 7);
+            let big_s = arena.get_slice(big);
+            assert_eq!(big_s[0], 1);
+            assert_eq!(big_s[big_s.len() - 1], 99);
+        }
+        // Total allocated should be close to ~13-17 MiB (nowhere near 32+ MiB doubling).
+        assert!(
+            arena.allocated_bytes() <= 20 * 1024 * 1024,
+            "allocated too much slack: {} bytes",
+            arena.allocated_bytes()
+        );
     }
 }

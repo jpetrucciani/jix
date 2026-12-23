@@ -332,6 +332,7 @@ pub struct FleetCommonArgs {
     pub host_maps: Vec<String>,
     pub include: Vec<String>,
     pub impure: bool,
+    pub no_forward_caches: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1939,6 +1940,9 @@ pub fn run_fleet_eval(
     let t0 = Instant::now();
     let mut vm = Vm::new();
     apply_overrides_fn(&mut vm, store_override, cli_options, cli_override_inputs);
+    if common.no_forward_caches {
+        vm.config.forward_substituters = false;
+    }
     apply_includes_fn(&mut vm, common.include.clone());
     let cache = EvalCache::open(&cache_db_path_fn(&vm.config)).ok();
     if let Some(ref c) = cache {
@@ -2034,6 +2038,9 @@ pub fn run_fleet_build(
     let selector = NodeSelector::parse(common.on.as_deref());
     let mut vm = Vm::new();
     apply_overrides_fn(&mut vm, store_override, cli_options, cli_override_inputs);
+    if common.no_forward_caches {
+        vm.config.forward_substituters = false;
+    }
     apply_includes_fn(&mut vm, common.include.clone());
     let cache = EvalCache::open(&cache_db_path_fn(&vm.config)).ok();
     if let Some(ref c) = cache {
@@ -2169,7 +2176,19 @@ fn build_fleet_nodes(vm: &Vm, nodes: &[FleetNode], store_override: Option<&str>)
                         return false;
                     }
                 };
-                let job = progress.start_job(&n.name, format!("connecting to {uri}..."));
+                let cache_note = if snap.cfg.forward_substituters
+                    && !snap.cfg.offline
+                    && snap.cfg.has_custom_substituters()
+                {
+                    format!(
+                        " (forwarding {} local cache(s))",
+                        snap.cfg.effective_substituters().len()
+                    )
+                } else {
+                    String::new()
+                };
+                let job =
+                    progress.start_job(&n.name, format!("connecting to {uri}{cache_note}..."));
                 let thread_vm = snap.to_thread_vm();
                 let res = build_derivation_with_store_progress(
                     &thread_vm,
@@ -2248,6 +2267,9 @@ pub fn run_fleet_apply(
     let selector = NodeSelector::parse(common.on.as_deref());
     let mut vm = Vm::new();
     apply_overrides_fn(&mut vm, store_override, cli_options, cli_override_inputs);
+    if common.no_forward_caches {
+        vm.config.forward_substituters = false;
+    }
     apply_includes_fn(&mut vm, common.include.clone());
     let cache = EvalCache::open(&cache_db_path_fn(&vm.config)).ok();
     if let Some(ref c) = cache {
@@ -2568,7 +2590,19 @@ fn deploy_single_fleet_host(
         } else {
             let drv_path = node.drv_path.as_deref().unwrap_or("");
             let uri = node.ssh_ng_uri();
-            let build_job = progress.start_job(&node.name, format!("connecting to {uri}..."));
+            let cache_note = if snap.cfg.forward_substituters
+                && !snap.cfg.offline
+                && snap.cfg.has_custom_substituters()
+            {
+                format!(
+                    " (forwarding {} local cache(s))",
+                    snap.cfg.effective_substituters().len()
+                )
+            } else {
+                String::new()
+            };
+            let build_job =
+                progress.start_job(&node.name, format!("connecting to {uri}{cache_note}..."));
             let thread_vm = snap.to_thread_vm();
             let res = build_derivation_with_store_progress(
                 &thread_vm,
@@ -2856,6 +2890,9 @@ pub fn run_fleet_exec(
     let selector = NodeSelector::parse(common.on.as_deref());
     let mut vm = Vm::new();
     apply_overrides_fn(&mut vm, store_override, cli_options, cli_override_inputs);
+    if common.no_forward_caches {
+        vm.config.forward_substituters = false;
+    }
     apply_includes_fn(&mut vm, common.include.clone());
     let cache = EvalCache::open(&cache_db_path_fn(&vm.config)).ok();
     if let Some(ref c) = cache {
@@ -3367,6 +3404,9 @@ pub fn run_fleet_status(
     let selector = NodeSelector::parse(common.on.as_deref());
     let mut vm = Vm::new();
     apply_overrides_fn(&mut vm, store_override, cli_options, cli_override_inputs);
+    if common.no_forward_caches {
+        vm.config.forward_substituters = false;
+    }
     apply_includes_fn(&mut vm, common.include.clone());
     let cache = EvalCache::open(&cache_db_path_fn(&vm.config)).ok();
     if let Some(ref c) = cache {

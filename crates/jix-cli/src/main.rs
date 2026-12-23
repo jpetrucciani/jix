@@ -1685,6 +1685,10 @@ struct FleetCommonCliArgs {
     #[arg(long)]
     impure: bool,
 
+    /// Do not forward locally configured binary caches & trusted public keys to remote `buildOnTarget` hosts
+    #[arg(long = "no-forward-caches")]
+    no_forward_caches: bool,
+
     /// Add a Nix search path entry (`prefix=path` or `path`)
     #[arg(short = 'I')]
     include: Vec<String>,
@@ -1699,6 +1703,7 @@ impl FleetCommonCliArgs {
             host_maps: self.host_maps,
             include: self.include,
             impure: self.impure,
+            no_forward_caches: self.no_forward_caches,
         }
     }
 }

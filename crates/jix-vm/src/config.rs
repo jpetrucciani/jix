@@ -73,6 +73,7 @@ pub struct JixConfig {
     pub l15_cache_url: Option<String>,
     pub use_daemon: bool,
     pub metrics_listen: Option<String>,
+    pub forward_substituters: bool,
     pub build_progress: BuildProgressMode,
     pub cache_dir: Option<PathBuf>,
     pub default_nixpkgs: Option<PathBuf>,
@@ -107,6 +108,7 @@ impl Default for JixConfig {
             l15_cache_url: None,
             use_daemon: false,
             metrics_listen: None,
+            forward_substituters: true,
             build_progress: BuildProgressMode::Auto,
             cache_dir: None,
             default_nixpkgs: None,
@@ -245,6 +247,9 @@ impl JixConfig {
                     Some(v.trim().to_owned())
                 };
             }
+            "forward-substituters" | "forward_substituters" | "forward-caches" => {
+                self.forward_substituters = matches!(v, "true" | "1" | "yes");
+            }
             "extra-substituters" => {
                 self.extra_substituters
                     .extend(v.split_whitespace().map(str::to_owned));
@@ -271,6 +276,40 @@ impl JixConfig {
             .clone()
             .unwrap_or_else(jix_cache::EvalCache::default_cache_dir)
             .join("flake-sources")
+    }
+
+    /// Return all effective `substituters` from `nix.conf` / `NIX_CONFIG` / `--option`
+    /// (deduped union of `substituters` and `extra-substituters`, skipping empty/`auto`).
+    pub fn effective_substituters(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in self
+            .substituters
+            .iter()
+            .chain(self.extra_substituters.iter())
+        {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "auto" {
+                continue;
+            }
+            if !out.iter().any(|x: &String| x == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    }
+
+    /// True if local config specifies any substituter beyond `https://cache.nixos.org`
+    /// or any extra trusted public key beyond `cache.nixos.org-1:...`.
+    pub fn has_custom_substituters(&self) -> bool {
+        let has_custom_sub = self.effective_substituters().iter().any(|u| {
+            let norm = u.trim_end_matches('/');
+            norm != "https://cache.nixos.org" && norm != "http://cache.nixos.org"
+        });
+        let has_custom_key = self
+            .effective_trusted_public_keys()
+            .iter()
+            .any(|k| !k.starts_with("cache.nixos.org-1:"));
+        has_custom_sub || has_custom_key
     }
 
     /// Return all effective `trusted-public-keys` from `nix.conf` / `NIX_CONFIG` / `--option`,
@@ -376,6 +415,9 @@ impl JixConfig {
                 "substituters" => {
                     self.substituters = v.split_whitespace().map(str::to_owned).collect();
                 }
+                "forward-substituters" | "forward_substituters" | "forward-caches" => {
+                    self.forward_substituters = matches!(v, "true" | "1" | "yes");
+                }
                 "extra-substituters" => {
                     self.extra_substituters
                         .extend(v.split_whitespace().map(str::to_owned));
@@ -427,6 +469,9 @@ impl JixConfig {
                     if let Ok(mb) = v.parse::<u64>() {
                         self.l15_max_bytes = mb.saturating_mul(1024 * 1024);
                     }
+                }
+                "forward-substituters" | "forward_substituters" | "forward-caches" => {
+                    self.forward_substituters = matches!(v, "true" | "1" | "yes");
                 }
                 "l15-cache-url" => self.l15_cache_url = Some(v.to_owned()),
                 "daemon" | "use-daemon" => self.use_daemon = matches!(v, "true" | "1" | "yes"),

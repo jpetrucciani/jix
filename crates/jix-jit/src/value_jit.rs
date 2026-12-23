@@ -956,7 +956,7 @@ impl ValueJitEngine {
     /// Zero-allocation eligibility filter BEFORE initializing `ValueJitEngine` or compiling.
     pub fn is_candidate(chunk: &Chunk, code: &[Op]) -> bool {
         if chunk.param.is_none()
-            || code.len() < 8
+            || code.len() < 5
             || code.len() > 512
             || chunk.num_regs == 0
             || chunk.num_regs > 96

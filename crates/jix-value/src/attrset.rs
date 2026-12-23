@@ -24,9 +24,9 @@ pub const LINEAR_SCAN_THRESHOLD: usize = 16;
 pub const HASH_INDEX_THRESHOLD: usize = 1024;
 
 /// Minimum base length and maximum patch length for O(1) lazy Overlay `AttrSet`s (`base // patch`).
-pub const OVERLAY_MIN_BASE: usize = 512;
-pub const OVERLAY_MAX_PATCH: usize = 1024;
-pub const MAX_OVERLAY_DEPTH: u16 = 24;
+pub const OVERLAY_MIN_BASE: usize = 128;
+pub const OVERLAY_MAX_PATCH: usize = 4096;
+pub const MAX_OVERLAY_DEPTH: u16 = 48;
 
 const OVERLAY_FLAG: u32 = 0x8000_0000;
 const LAZY_FLAG: u32 = 0x4000_0000;

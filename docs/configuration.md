@@ -29,6 +29,9 @@ l15-max-size-mb = 512
 # Auto-route evaluations through resident jixd daemon (default: false)
 use-daemon = false
 
+# Forward local substituters & trusted-public-keys to remote ssh-ng:// daemons (default: true)
+forward-substituters = true
+
 # Daemon build/fetch progress mode (default: auto)
 # auto | plain | summary | full-summary | quiet | verbose
 # build-progress = summary
@@ -54,7 +57,7 @@ use-daemon = false
 | Variable                   | Description                                                                   |
 | -------------------------- | ----------------------------------------------------------------------------- |
 | `JIX_CACHE_DIR`            | Override cache directory (default: `~/.cache/jix` or `$XDG_CACHE_HOME/jix`)   |
-| `JIX_THREADS`              | Override parallel evaluation thread pool size (default: `min(cores, 16)`)     |
+| `JIX_THREADS`              | Override parallel evaluation thread pool size (default: `min(cores, 8)`)      |
 | `JIX_L15_CACHE_URL`        | Remote `.jixl15.gz` URL for automatic one-time L1.5 cache bootstrap           |
 | `JIX_NO_NIX`               | Set to `1` for pure-Rust Nix-less locked-flake evaluation                     |
 | `JIX_OVERRIDE_DIRENV`      | Set to `1` so `use nix` and `use flake` delegate to `jix` with safe fallback  |
@@ -69,7 +72,7 @@ use-daemon = false
 
 ## Remote Nix Daemons (`ssh-ng://`)
 
-`jix` speaks Nix worker protocol 1.35 directly over local Unix sockets and remote SSH daemons:
+`jix` speaks Nix worker protocol 1.35 directly over local Unix sockets and remote SSH daemons, automatically forwarding your local `substituters` and `trusted-public-keys` (`forward-substituters = true`; disable via `--option forward-substituters false` or `jix fleet --no-forward-caches`):
 
 ```bash
 jix build --store ssh-ng://builder@remote-host .#default

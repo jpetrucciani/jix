@@ -4,6 +4,31 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-23
+
+### Added
+
+- **Local Binary-Cache & Key Forwarding for Remote `ssh-ng://` / `jix fleet` (`buildOnTarget`)** (`crates/jix-vm/src/config.rs`, `crates/jix-vm/src/daemon.rs`, `crates/jix-cli/src/fleet.rs`, `crates/jix-cli/src/main.rs`, `docs/fleet.md`, `docs/configuration.md`):
+  - Automatically forwards locally configured `substituters` and `trusted-public-keys` to remote `ssh-ng://` Nix daemons via `wopSetOptions` (`extra-substituters` / `extra-trusted-public-keys`) so `deployment.buildOnTarget = true` uses your local binary caches even on a brand-new NixOS box before its first apply.
+  - Detects untrusted non-root remote daemon handshakes (`remote_trusted == Some(false)`) when custom local caches are configured and automatically retries with non-interactive `sudo -n nix-daemon --stdio`, falling back cleanly with a stderr note if passwordless `sudo` is unavailable.
+  - Added `--no-forward-caches` across `jix fleet` commands, `forward-substituters` / `forward-caches` in `jix.conf` / `--option` (default `true`), and a `(forwarding N local cache(s))` progress indicator.
+
+### Performance
+
+- **Capped 4 MiB Inline `BumpArena` & 8-Thread Default `eval_pool()`** (`crates/jix-arena/src/bump.rs`, `crates/jix-vm/src/parallel.rs`, `Cargo.toml`):
+  - Replaced `bumpalo` (removing the dependency) with an audited inline `BumpArena` capping chunk growth at 4 MiB (64 KiB → 4 MiB, exact-sized chunks for > 2 MiB allocations), cutting RSS by up to **−500 MB** (`jix/default.nix` `1,090 MB → 590 MB`), arena memory by **−23% to −27%**, and kernel `sys` time by **−30% to −56%**.
+  - Lowered the default `eval_pool()` cap from 16 to 8 threads (`JIX_THREADS` / `RAYON_NUM_THREADS` still override) to avoid oversubscription contention.
+- **Relaxed Lazy-Aware Overlay AttrSets & Zero-Thunk Membership Checks** (`crates/jix-value/src/attrset.rs`, `crates/jix-value/src/heap.rs`, `crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-vm/src/parallel.rs`):
+  - Relaxed overlay attrset thresholds (`OVERLAY_MIN_BASE: 512 → 128`, `OVERLAY_MAX_PATCH: 1024 → 4096`, `MAX_OVERLAY_DEPTH: 24 → 48`) and extended `OverlayNode` to support `LazyAttrSet` patches.
+  - Added zero-materialization `attrset_contains_key` / `attrset_contains_key_pic` for `Op::HasAttr` and `builtins.hasAttr` so membership probes on lazy attrsets allocate zero thunks.
+- **Single-Scan L1.5 Store-Root `readDir` Preloading & `fromTOML`/`fromJSON` Memoization** (`crates/jix-cache/src/lib.rs`, `crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/exec_builtin.rs`, `crates/jix-vm/src/parallel.rs`):
+  - Added `L15Reader::preload_readdir_prefix` (one `redb` B-tree range scan per `/nix/store/<root>`) with persistent in-memory `Vm::readdir_cache` retention, and memoized pure `fromTOML`/`fromJSON` parses for strings ≥ 256 bytes.
+- **Parallel Sampling, `nixpkgs/lib` Combinator Idioms & Value-JIT Coverage** (`crates/jix-vm/src/exec_builtin.rs`, `crates/jix-vm/src/vm.rs`, `crates/jix-vm/src/parallel.rs`, `crates/jix-jit/src/value_jit.rs`, `scripts/pgo-train.nix`):
+  - Improved `ZipAttrsWith` and `CatAttrs` parallel work sampling (`i < 4 || (i & 7) == 0`) so leading stub modules don't suppress parallelizing heavier modules.
+  - Added load-time `ChunkIdiom` fast paths for `lib.id`, `lib.const`, `lib.optional`, `lib.optionalString`, and `lib.optionalAttrs` preserving exact Nix laziness and error semantics.
+  - Lowered Value-JIT thresholds (`VALUE_JIT_THRESHOLD: 3,000 → 1,500`, min chunk ops `8 → 5`) and expanded `scripts/pgo-train.nix`.
+  - Benchmarks vs `v0.5.1` (`--option cache false`, 100% exact Nix parity): NixOS `voyager` warm L1.5 **`3,038 ms → 2,110 ms` (−30.6%, 1.44×)**, cold **`3,138 ms → 2,674 ms` (−14.8%)**; `jix/default.nix` `buildEnv` **`1,389 ms → 1,189 ms` (−14.4%, −500 MB RSS)**; cold `hello.drvPath` **`181 ms → 162 ms` (−10.2%)**.
+
 ## [0.5.1] - 2026-12-16
 
 ### Added

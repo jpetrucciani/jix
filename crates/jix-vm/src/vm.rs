@@ -286,6 +286,16 @@ pub(crate) enum ChunkIdiom {
         ss_uv: Option<u16>,
         sl_uv: Option<u16>,
     },
+    /// `x: x` (`lib.trivial.id`)
+    Identity,
+    /// `x: y: x` (`lib.trivial.const`, inner chunk)
+    Const { uv: u16 },
+    /// `cond: elem: if cond then [ elem ] else []` (`lib.lists.optional`, inner chunk)
+    Optional { cond_uv: u16 },
+    /// `cond: s: if cond then s else ""` (`lib.strings.optionalString`, inner chunk)
+    OptionalString { cond_uv: u16 },
+    /// `cond: as: if cond then as else {}` (`lib.attrsets.optionalAttrs`, inner chunk)
+    OptionalAttrs { cond_uv: u16 },
 }
 
 impl ChunkIdiom {
@@ -297,6 +307,11 @@ impl ChunkIdiom {
                 | Self::HasSuffix { .. }
                 | Self::HasPrefixPartial { .. }
                 | Self::HasSuffixPrecomputedLen { .. }
+                | Self::Identity
+                | Self::Const { .. }
+                | Self::Optional { .. }
+                | Self::OptionalString { .. }
+                | Self::OptionalAttrs { .. }
         )
     }
 }
@@ -698,6 +713,7 @@ fn detect_outer_has_prefix_or_suffix(
     chunk_code_range: &[(u32, u32)],
     ch: &Chunk,
     code: &[Op],
+    empty_str: StringId,
 ) -> ChunkIdiom {
     if code.len() < 6 {
         return ChunkIdiom::None;
@@ -805,7 +821,7 @@ fn detect_outer_has_prefix_or_suffix(
         _ => return ChunkIdiom::None,
     };
 
-    let inner_idiom = detect_chunk_idiom(chunks, code_pool, chunk_code_range, inner_cid);
+    let inner_idiom = detect_chunk_idiom(chunks, code_pool, chunk_code_range, inner_cid, empty_str);
     match inner_idiom {
         ChunkIdiom::HasPrefixPartial {
             getter_uv: 0,
@@ -850,6 +866,7 @@ fn detect_chunk_idiom(
     code_pool: &[Op],
     chunk_code_range: &[(u32, u32)],
     chunk_id: ChunkId,
+    empty_str: StringId,
 ) -> ChunkIdiom {
     let Some(ch) = chunks.get(chunk_id as usize) else {
         return ChunkIdiom::None;
@@ -859,7 +876,68 @@ fn detect_chunk_idiom(
     }
     let (cs, ce) = chunk_code_range[chunk_id as usize];
     let code = &code_pool[cs as usize..ce as usize];
-    if code.len() < 4 || code.len() > 36 {
+    if code.is_empty() || code.len() > 36 {
+        return ChunkIdiom::None;
+    }
+
+    // Ultra-hot tiny `nixpkgs/lib` combinators (1–7 ops):
+    match code {
+        // `x: x` (`lib.id`)
+        [Op::Return { src: 0 }] => return ChunkIdiom::Identity,
+        // `y: x` (`lib.const`)
+        [Op::LoadUpvalue { dst, idx }, Op::Return { src }] if dst == src => {
+            return ChunkIdiom::Const { uv: *idx };
+        }
+        // `elem: if cond then [ elem ] else []` (`lib.optional`)
+        [
+            Op::LoadUpvalue { dst: r_c, idx },
+            Op::JumpIfFalse { cond, offset: 3 },
+            Op::Move { dst: r_m, src: 0 },
+            Op::MakeList {
+                dst: r_l1,
+                start,
+                len: 1,
+            },
+            Op::Return { src: r_ret1 },
+            Op::MakeList {
+                dst: r_l0, len: 0, ..
+            },
+            Op::Return { src: r_ret0 },
+        ] if cond == r_c && start == r_m && r_ret1 == r_l1 && r_ret0 == r_l0 => {
+            return ChunkIdiom::Optional { cond_uv: *idx };
+        }
+        // `s: if cond then s else ""` (`lib.optionalString`)
+        [
+            Op::LoadUpvalue { dst: r_c, idx },
+            Op::JumpIfFalse { cond, offset: 1 },
+            Op::Return { src: 0 },
+            Op::LoadConst {
+                dst: r_e,
+                idx: c_idx,
+            },
+            Op::Return { src: r_ret },
+        ] if cond == r_c
+            && r_ret == r_e
+            && matches!(ch.constants.get(*c_idx as usize), Some(Constant::String(s)) if *s == empty_str) =>
+        {
+            return ChunkIdiom::OptionalString { cond_uv: *idx };
+        }
+        // `as: if cond then as else {}` (`lib.optionalAttrs`)
+        [
+            Op::LoadUpvalue { dst: r_c, idx },
+            Op::JumpIfFalse { cond, offset: 1 },
+            Op::Return { src: 0 },
+            Op::MakeStaticAttrSet {
+                dst: r_e, len: 0, ..
+            },
+            Op::Return { src: r_ret },
+        ] if cond == r_c && r_ret == r_e => {
+            return ChunkIdiom::OptionalAttrs { cond_uv: *idx };
+        }
+        _ => {}
+    }
+
+    if code.len() < 4 {
         return ChunkIdiom::None;
     }
 
@@ -900,8 +978,14 @@ fn detect_chunk_idiom(
     if matches!(code[0], Op::AllocThunk { .. })
         && matches!(code.get(2), Some(Op::JumpIfNotTag { src: 0, .. }))
     {
-        let outer =
-            detect_outer_has_prefix_or_suffix(chunks, code_pool, chunk_code_range, ch, code);
+        let outer = detect_outer_has_prefix_or_suffix(
+            chunks,
+            code_pool,
+            chunk_code_range,
+            ch,
+            code,
+            empty_str,
+        );
         if outer != ChunkIdiom::None {
             return outer;
         }
@@ -1651,6 +1735,7 @@ pub(crate) struct WellKnownSyms {
     pub key: StringId,
     pub pat_nix_ident: StringId,
     pub pat_angle_placeholder: StringId,
+    pub empty_str: StringId,
 }
 
 impl WellKnownSyms {
@@ -1694,6 +1779,7 @@ impl WellKnownSyms {
             key: interner.intern("key"),
             pat_nix_ident: interner.intern("[a-zA-Z_][a-zA-Z0-9_'-]*"),
             pat_angle_placeholder: interner.intern("<(.*)>"),
+            empty_str: interner.intern(""),
         }
     }
 
@@ -1775,8 +1861,14 @@ pub struct Vm {
     /// `self.chunks` by parallel workers (avoids re-reading/re-compiling if evaluation bailed).
     compiled_root_chunks: FxHashMap<PathBuf, ChunkId>,
     /// In-memory cache of immutable `/nix/store/` `readDir` results (populated in parallel for
-    /// large shard trees like `pkgs/by-name`'s 767 subdirectories!).
+    /// large shard trees like `pkgs/by-name`'s 767 subdirectories and bulk-preloaded from L1.5!).
     pub(crate) readdir_cache: FxHashMap<PathBuf, Vec<(StringId, StringId)>>,
+    /// Immutable `/nix/store/<hash>-<name>` roots already bulk-preloaded from L1.5 `READDIR_TABLE`.
+    pub(crate) l15_preloaded_rd_roots: FxHashSet<String>,
+    /// Store directories already present in L1.5 `READDIR_TABLE` (avoid re-queuing on commit).
+    pub(crate) l15_known_rd_dirs: FxHashSet<PathBuf>,
+    /// In-process memoization cache for large pure `fromTOML` / `fromJSON` parses (`len >= 256`).
+    pub(crate) parsed_data_cache: FxHashMap<(u8, usize, u64), Value>,
     /// In-memory cache of immutable `/nix/store/` `pathExists` probes (avoids repeated `stat`).
     pub(crate) store_exists_cache: FxHashMap<PathBuf, bool>,
     /// Pre-allocated singleton empty list `[]` and empty attrset `{}` for zero-alloc fast paths.
@@ -1980,6 +2072,9 @@ impl Vm {
             precompiled_files: FxHashMap::default(),
             compiled_root_chunks: FxHashMap::default(),
             readdir_cache: FxHashMap::default(),
+            l15_preloaded_rd_roots: FxHashSet::default(),
+            l15_known_rd_dirs: FxHashSet::default(),
+            parsed_data_cache: FxHashMap::default(),
             store_exists_cache: FxHashMap::default(),
             empty_list,
             empty_attrset,
@@ -3914,6 +4009,7 @@ impl Vm {
             &self.code_pool,
             &self.chunk_code_range,
             chunk_id,
+            self.syms.empty_str,
         );
         for i in sub_base..self.chunks.len() {
             self.chunk_idioms[i] = detect_chunk_idiom(
@@ -3921,6 +4017,7 @@ impl Vm {
                 &self.code_pool,
                 &self.chunk_code_range,
                 i as ChunkId,
+                self.syms.empty_str,
             );
         }
         for sub_desc in flat.deferred {
@@ -3979,6 +4076,7 @@ impl Vm {
                 &self.code_pool,
                 &self.chunk_code_range,
                 i as ChunkId,
+                self.syms.empty_str,
             );
         }
         for desc in flat.deferred {
@@ -4734,6 +4832,7 @@ impl Vm {
                         &self.code_pool,
                         &self.chunk_code_range,
                         block.target_chunk_id,
+                        self.syms.empty_str,
                     );
                     for i in sub_base..self.chunks.len() {
                         self.chunk_idioms[i] = detect_chunk_idiom(
@@ -4741,6 +4840,7 @@ impl Vm {
                             &self.code_pool,
                             &self.chunk_code_range,
                             i as ChunkId,
+                            self.syms.empty_str,
                         );
                     }
                 }
@@ -6098,7 +6198,7 @@ impl Vm {
                         let delegate_jit = delegate_idiom || {
                             #[cfg(feature = "jit")]
                             {
-                                const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                                const VALUE_JIT_THRESHOLD: u32 = 1_500;
                                 let c = &mut self.call_counts[next_chunk as usize];
                                 *c = c.saturating_add(1);
                                 matches!(
@@ -6193,7 +6293,7 @@ impl Vm {
                             (fast_frames && self.chunk_idioms[next_chunk as usize].is_unary()) || {
                                 #[cfg(feature = "jit")]
                                 {
-                                    const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                                    const VALUE_JIT_THRESHOLD: u32 = 1_500;
                                     if fast_frames
                                         && next_chunk != chunk_id
                                         && self.val_jit_depth < 64
@@ -6280,7 +6380,7 @@ impl Vm {
                         let delegate_jit = self.chunk_idioms[inner_chunk as usize].is_unary() || {
                             #[cfg(feature = "jit")]
                             {
-                                const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                                const VALUE_JIT_THRESHOLD: u32 = 1_500;
                                 if self.val_jit_depth < 64
                                     && self.heap.closure_with_stack(cid).is_empty()
                                 {
@@ -6659,8 +6759,7 @@ impl Vm {
                     let has = if let Some(aid) = set_val.as_attrset() {
                         let ic_idx = self.chunk_ic_base[chunk_id as usize] + ic_slot as usize;
                         self.heap
-                            .attrset_get_pic(aid, key, &mut self.ic_table[ic_idx])
-                            .is_some()
+                            .attrset_contains_key_pic(aid, key, &mut self.ic_table[ic_idx])
                     } else {
                         false
                     };
@@ -7902,6 +8001,44 @@ impl Vm {
                 Some(Value::bool(ss.as_bytes().ends_with(ps.as_bytes())))
             }
             ChunkIdiom::OuterHasPrefix { .. } | ChunkIdiom::OuterHasSuffix { .. } => None,
+            ChunkIdiom::Identity => Some(arg),
+            ChunkIdiom::Const { uv } => uvs.get(uv as usize).copied(),
+            ChunkIdiom::Optional { cond_uv } => {
+                let c_raw = *uvs.get(cond_uv as usize)?;
+                let c = if c_raw.is_thunk() {
+                    self.force(c_raw).ok()?
+                } else {
+                    c_raw
+                };
+                match c.as_bool()? {
+                    true => Some(Value::list(self.heap.alloc_list(&[arg]))),
+                    false => Some(self.empty_list),
+                }
+            }
+            ChunkIdiom::OptionalString { cond_uv } => {
+                let c_raw = *uvs.get(cond_uv as usize)?;
+                let c = if c_raw.is_thunk() {
+                    self.force(c_raw).ok()?
+                } else {
+                    c_raw
+                };
+                match c.as_bool()? {
+                    true => Some(arg),
+                    false => Some(Value::string_plain(self.syms.empty_str)),
+                }
+            }
+            ChunkIdiom::OptionalAttrs { cond_uv } => {
+                let c_raw = *uvs.get(cond_uv as usize)?;
+                let c = if c_raw.is_thunk() {
+                    self.force(c_raw).ok()?
+                } else {
+                    c_raw
+                };
+                match c.as_bool()? {
+                    true => Some(arg),
+                    false => Some(self.empty_attrset),
+                }
+            }
         }
     }
 
@@ -8053,7 +8190,7 @@ impl Vm {
                 #[cfg(feature = "jit")]
                 if !self.debug_mode {
                     const HOT_JIT_THRESHOLD: u32 = 16;
-                    const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                    const VALUE_JIT_THRESHOLD: u32 = 1_500;
                     let cnt = {
                         let c = &mut self.call_counts[chunk_id as usize];
                         *c = c.saturating_add(1);
@@ -8178,7 +8315,7 @@ impl Vm {
                         .inner_chunk;
                     #[cfg(feature = "jit")]
                     {
-                        const VALUE_JIT_THRESHOLD: u32 = 3_000;
+                        const VALUE_JIT_THRESHOLD: u32 = 1_500;
                         if self.val_jit_depth < 64 && self.heap.closure_with_stack(cid).is_empty() {
                             let c = &mut self.call_counts[inner_chunk as usize];
                             *c = c.saturating_add(1);
@@ -12641,5 +12778,86 @@ mod tests {
             err_json.is_needs_drv_recording(),
             "expected NeedsDrvRecording during json format, got: {err_json}"
         );
+    }
+
+    #[test]
+    fn nixpkgs_lib_combinator_idioms_preserve_laziness_and_errors() {
+        let mut vm = Vm::new();
+        let expr = r#"
+            let
+              id = x: x;
+              const = x: y: x;
+              optional = cond: elem: if cond then [ elem ] else [ ];
+              optionalString = cond: s: if cond then s else "";
+              optionalAttrs = cond: as: if cond then as else { };
+              condThrow = builtins.tryEval (optional (throw "cond-err") "x");
+            in {
+              idOk = id 42 == 42;
+              constLazy = const 7 (throw "must not force") == 7;
+              optTrue = optional true 9 == [ 9 ];
+              optFalseLazy = optional false (throw "must not force") == [ ];
+              optStrTrue = optionalString true "hi" == "hi";
+              optStrFalseLazy = optionalString false (throw "must not force") == "";
+              optAttrTrue = (optionalAttrs true { a = 1; }).a == 1;
+              optAttrFalseLazy = optionalAttrs false (throw "must not force") == { };
+              errsPreserved = !condThrow.success;
+            }
+        "#;
+        let val = vm.eval_str(expr).unwrap();
+        assert!(vm.chunk_idioms.contains(&ChunkIdiom::Identity));
+        assert!(
+            vm.chunk_idioms
+                .iter()
+                .any(|i| matches!(i, ChunkIdiom::Const { .. }))
+        );
+        assert!(
+            vm.chunk_idioms
+                .iter()
+                .any(|i| matches!(i, ChunkIdiom::Optional { .. }))
+        );
+        assert!(
+            vm.chunk_idioms
+                .iter()
+                .any(|i| matches!(i, ChunkIdiom::OptionalString { .. }))
+        );
+        assert!(
+            vm.chunk_idioms
+                .iter()
+                .any(|i| matches!(i, ChunkIdiom::OptionalAttrs { .. }))
+        );
+        let aid = val.as_attrset().unwrap();
+        for k in [
+            "idOk",
+            "constLazy",
+            "optTrue",
+            "optFalseLazy",
+            "optStrTrue",
+            "optStrFalseLazy",
+            "optAttrTrue",
+            "optAttrFalseLazy",
+            "errsPreserved",
+        ] {
+            let sym = vm.interner.intern(k);
+            let fv = vm.force(vm.heap.attrset_get(aid, sym).unwrap()).unwrap();
+            assert_eq!(fv.as_bool(), Some(true), "expected {k} == true");
+        }
+        // Non-bool conditions must fall back to bytecode and raise exact Nix TypeError
+        for bad in [
+            "let optional = cond: elem: if cond then [ elem ] else [ ]; in optional 123 \"x\"",
+            "let optionalString = cond: s: if cond then s else \"\"; in optionalString \"yes\" \"x\"",
+            "let optionalAttrs = cond: as: if cond then as else { }; in optionalAttrs 0 { a = 1; }",
+        ] {
+            let err = vm.eval_str(bad).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    EvalError::Runtime {
+                        kind: RuntimeErrorKind::TypeError,
+                        ..
+                    }
+                ),
+                "expected TypeError for `{bad}`, got: {err}"
+            );
+        }
     }
 }

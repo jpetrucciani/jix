@@ -157,6 +157,7 @@ jix fleet build -f ./hive.nix --on avalon,estero
 jix fleet build -f ./hive.nix --dry-run
 jix fleet build -f ./hive.nix --local-build         # override buildOnTarget -> local
 jix fleet build -f ./hive.nix --build-on-target     # override -> remote ssh-ng://
+jix fleet build -f ./hive.nix --no-forward-caches   # skip forwarding local substituters/keys
 ```
 
 ### `jix fleet apply` (Terraform-Style Plan, Confirm & Live Stream)
@@ -233,6 +234,7 @@ jix fleet status -f ./hive.nix --tui
 
 - **Non-interactive SSH (`BatchMode=yes`):** All concurrent `jix fleet` SSH and `ssh-ng://` calls run with `-o BatchMode=yes` and honor your `~/.ssh/config` host-key policy without forcing `StrictHostKeyChecking=accept-new`. If a host key is unknown, `jix` fails fast with a copy-pasteable `ssh <user>@<host>` verification hint instead of hanging on `/dev/tty`.
 - **Fast Tailscale & WAN transfers:** Both `buildOnTarget = true` (`.drv` uploads) and `buildOnTarget = false` (local-build closure pushes) use 1-RTT `wopQueryValidPaths` + topologically batched `wopAddMultipleToStore` streaming, and `jix fleet status` / `apply` collects each host's live closure inside the single probe SSH round-trip.
+- **Local binary-cache forwarding (`buildOnTarget = true`):** By default (`forward-substituters = true`), `jix` forwards your locally configured `substituters` and `trusted-public-keys` to remote `ssh-ng://` daemons so even a freshly provisioned NixOS host can pull from your binary caches on its first apply. If the remote daemon reports your non-root SSH user as untrusted, `jix` automatically retries via non-interactive `sudo -n nix-daemon --stdio` and falls back cleanly if passwordless `sudo` is unavailable. Pass `--no-forward-caches` (or `--option forward-substituters false`) to opt out.
 - **Client-build + push (`buildOnTarget = false` / `--local-build`):** Pushing unsigned locally-built paths requires your SSH user to be in `nix.settings.trusted-users` on the target host (or signing with `--secret-key-file` / `JIX_PUSH_SECRET_KEY_FILE` paired with `trusted-public-keys`).
 - **Remote macOS (`nix-darwin`) targets:** `jix` automatically prepends `/run/current-system/sw/bin` and `/nix/var/nix/profiles/default/bin` to `PATH` for `ssh-ng://`, live probes, and remote `nix-env --set` so stock macOS `sshd` and `sudo` `secure_path` work without editing remote shell configs. For unattended remote activation under `BatchMode=yes`, grant passwordless `sudo` on the Mac (e.g. `/etc/sudoers.d/jix-fleet`, mode `0440`):
   ```text

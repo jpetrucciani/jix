@@ -270,6 +270,53 @@ let
   matchedKeys = builtins.filter (s: builtins.match "pkg-[0-9]+" s != null) (
     builtins.filter builtins.isString (builtins.split ";" labelsJoined)
   );
+
+  # 6. Modern nixpkgs `hasPrefix`/`hasSuffix` + `optional*` combinators + `zipAttrsWith` fanout
+  hasPrefix =
+    pref:
+    let
+      getGivenPrefix = builtins.substring 0 (builtins.stringLength pref);
+    in
+    if builtins.isPath pref then
+      throw "path"
+    else
+      str: getGivenPrefix str == pref;
+  hasSuffix =
+    suffix:
+    let
+      lenSuffix = builtins.stringLength suffix;
+    in
+    if builtins.isPath suffix then
+      throw "path"
+    else
+      content:
+      let
+        lenContent = builtins.stringLength content;
+      in
+      lenContent >= lenSuffix
+      && builtins.substring (lenContent - lenSuffix) lenContent content == suffix;
+  optional = cond: elem: if cond then [ elem ] else [ ];
+  optionalString = cond: s: if cond then s else "";
+  optionalAttrs = cond: as: if cond then as else { };
+  strSamples = builtins.genList (i: "pkg-${toString i}-mod.nix") 2000;
+  prefixSuffixCount = builtins.length (
+    builtins.filter (s: hasPrefix "pkg-1" s && hasSuffix ".nix" s) strSamples
+  );
+  optCount = builtins.length (
+    builtins.concatLists (builtins.genList (i: optional (i < 500) i) 1000)
+  );
+  optStrLen = builtins.stringLength (
+    builtins.concatStringsSep "," (
+      builtins.genList (i: optionalString (i < 200) "x") 400
+    )
+  );
+  optAttrCount = builtins.length (
+    builtins.attrNames (
+      builtins.foldl' (a: b: a // b) { } (
+        builtins.genList (i: optionalAttrs (i < 100) { "k${toString i}" = i; }) 200
+      )
+    )
+  );
 in
 builtins.fromJSON (
   builtins.toJSON {
@@ -281,6 +328,7 @@ builtins.fromJSON (
     topOutLen = builtins.stringLength topOutPath;
     matchedCount = builtins.length matchedKeys;
     tryFailed = !tryOk.success;
+    inherit prefixSuffixCount optCount optStrLen optAttrCount;
     inherit (posCheck) pname hasPos curPosLine;
   }
 )

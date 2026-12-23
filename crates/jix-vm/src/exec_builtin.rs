@@ -1089,8 +1089,11 @@ impl Vm {
                 let mut max_keys = 0usize;
                 let mut par_triggered = false;
                 for i in 0..num_sets {
-                    let t0 =
-                        (!par_triggered && i < 4 && num_sets >= 16).then(std::time::Instant::now);
+                    // Sample the first 4 sets AND every 8th set so fast leading stub modules
+                    // (e.g. NixOS `assertions.nix` / `meta.nix`) don't prevent parallelizing
+                    // the remaining 200+ heavy modules!
+                    let t0 = (!par_triggered && num_sets >= 8 && (i < 4 || (i & 7) == 0))
+                        .then(std::time::Instant::now);
                     let s = self.heap.list(lid)[i];
                     let aid = self.expect_attrset(s, span, source_id)?;
                     max_keys = max_keys.max(self.heap.attrset_len(aid));
@@ -1103,7 +1106,7 @@ impl Vm {
                     {
                         par_triggered = true;
                         let rest: Vec<Value> = self.heap.list(lid)[i + 1..].to_vec();
-                        self.speculative_parallel_force_values(&rest, 12);
+                        self.speculative_parallel_force_values(&rest, 8);
                     }
                 }
                 let mut by_key: FxHashMap<StringId, ZipBucket> =
@@ -1154,16 +1157,22 @@ impl Vm {
                 let lid = self.expect_list(args[1], span, source_id)?;
                 let sets: Vec<Value> = self.heap.list(lid).to_vec();
                 let mut out = Vec::new();
+                let mut par_triggered = false;
                 for (i, &s) in sets.iter().enumerate() {
-                    let t0 = (i == 0 && sets.len() >= 32).then(std::time::Instant::now);
+                    let t0 = (!par_triggered && sets.len() >= 16 && (i < 4 || (i & 7) == 0))
+                        .then(std::time::Instant::now);
                     let aid = self.expect_attrset(s, span, source_id)?;
                     if let Some(v) = self.heap.attrset_get(aid, key) {
                         out.push(v);
                     }
                     if let Some(start) = t0
-                        && Vm::should_parallel_force(sets.len(), start.elapsed().as_nanos() as u64)
+                        && Vm::should_parallel_force(
+                            sets.len() - i,
+                            start.elapsed().as_nanos() as u64,
+                        )
                     {
-                        self.speculative_parallel_force_values(&sets[1..], 16);
+                        par_triggered = true;
+                        self.speculative_parallel_force_values(&sets[i + 1..], 8);
                     }
                 }
                 Ok(Value::list(self.heap.alloc_list(&out)))
@@ -1359,7 +1368,7 @@ impl Vm {
             BuiltinId::HasAttr => {
                 let (key, _) = self.expect_string(args[0], span, source_id)?;
                 let aid = self.expect_attrset(args[1], span, source_id)?;
-                Ok(Value::bool(self.heap.attrset_get(aid, key).is_some()))
+                Ok(Value::bool(self.heap.attrset_contains_key(aid, key)))
             }
             BuiltinId::RemoveAttrs => {
                 let aid = self.expect_attrset(args[0], span, source_id)?;
@@ -2001,6 +2010,18 @@ impl Vm {
             }
             BuiltinId::FromJSON => {
                 let (s, _) = self.expect_string_owned(args[0], span, source_id)?;
+                let cache_key = if s.len() >= 256 {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = jix_arena::FxHasher::default();
+                    s.hash(&mut h);
+                    let k = (1u8, s.len(), h.finish());
+                    if let Some(&cached) = self.parsed_data_cache.get(&k) {
+                        return Ok(cached);
+                    }
+                    Some(k)
+                } else {
+                    None
+                };
                 let jv: serde_json::Value = serde_json::from_str(&s).map_err(|e| {
                     EvalError::runtime(
                         RuntimeErrorKind::Other,
@@ -2009,7 +2030,11 @@ impl Vm {
                         span,
                     )
                 })?;
-                Ok(json_to_value(self, &jv))
+                let val = json_to_value(self, &jv);
+                if let Some(k) = cache_key {
+                    self.parsed_data_cache.insert(k, val);
+                }
+                Ok(val)
             }
             BuiltinId::ToXML => {
                 let (xml, ctx) = value_to_xml(self, args[0], span, source_id)?;
@@ -2017,14 +2042,31 @@ impl Vm {
             }
             BuiltinId::FromTOML => {
                 let (s, _) = self.expect_string_owned(args[0], span, source_id)?;
-                crate::toml::parse_toml_to_value(&s, &mut self.heap, &self.interner).map_err(|e| {
-                    EvalError::runtime(
-                        RuntimeErrorKind::Other,
-                        format!("invalid TOML: {e}"),
-                        source_id,
-                        span,
-                    )
-                })
+                let cache_key = if s.len() >= 256 {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = jix_arena::FxHasher::default();
+                    s.hash(&mut h);
+                    let k = (2u8, s.len(), h.finish());
+                    if let Some(&cached) = self.parsed_data_cache.get(&k) {
+                        return Ok(cached);
+                    }
+                    Some(k)
+                } else {
+                    None
+                };
+                let val = crate::toml::parse_toml_to_value(&s, &mut self.heap, &self.interner)
+                    .map_err(|e| {
+                        EvalError::runtime(
+                            RuntimeErrorKind::Other,
+                            format!("invalid TOML: {e}"),
+                            source_id,
+                            span,
+                        )
+                    })?;
+                if let Some(k) = cache_key {
+                    self.parsed_data_cache.insert(k, val);
+                }
+                Ok(val)
             }
             BuiltinId::ConvertHash => {
                 let aid = self.expect_attrset(args[0], span, source_id)?;
@@ -2207,19 +2249,57 @@ impl Vm {
                         out
                     }
                     ReadDirMode::Regular(host_path) => {
-                        // In-memory parallel shard prefetch cache hit (e.g. `pkgs/by-name`'s 767 subdirs!).
-                        if is_store_dir && let Some(cached) = self.readdir_cache.remove(&path) {
+                        // Bulk-preload all cached L1.5 `readDir` entries for this `/nix/store/<root>`
+                        // in ONE B-tree range scan so 2,000+ `pkgs/by-name` queries hit RAM in ~30 ns!
+                        if is_store_dir
+                            && self.l15_reader.is_some()
+                            && !self.readdir_cache.contains_key(&path)
+                            && let Some(store_root) = jix_cache::immutable_store_root(&path)
+                            && self.l15_preloaded_rd_roots.insert(store_root.clone())
+                        {
+                            let bulk = self
+                                .l15_reader
+                                .as_ref()
+                                .unwrap()
+                                .preload_readdir_prefix(&store_root);
+                            for (dir_k, raw_entries) in bulk {
+                                let p = PathBuf::from(dir_k);
+                                self.l15_known_rd_dirs.insert(p.clone());
+                                if !self.readdir_cache.contains_key(&p) {
+                                    let mut interned = Vec::with_capacity(raw_entries.len());
+                                    for (name, kind_u8) in raw_entries {
+                                        let kind_sym = match kind_u8 {
+                                            jix_cache::DIR_KIND_DIRECTORY => {
+                                                self.syms.dir_directory
+                                            }
+                                            jix_cache::DIR_KIND_REGULAR => self.syms.dir_regular,
+                                            jix_cache::DIR_KIND_SYMLINK => self.syms.dir_symlink,
+                                            _ => self.syms.dir_unknown,
+                                        };
+                                        interned.push((self.interner.intern(&name), kind_sym));
+                                    }
+                                    self.readdir_cache.insert(p, interned);
+                                }
+                            }
+                        }
+
+                        // Persistent in-memory cache hit (populated by L1.5 bulk preload or parallel shard prefetch).
+                        if is_store_dir && let Some(cached) = self.readdir_cache.get(&path) {
                             if let Some(ref mut vfs) = self.vfs_trace {
                                 vfs.record_immutable_store_dir(&path);
                             }
-                            let record_l15 = self.l15_reader.is_some();
+                            let from_l15 = self.l15_known_rd_dirs.contains(&path);
+                            if from_l15 {
+                                self.profile.l15_rd_hits += 1;
+                            }
+                            let record_l15 = self.l15_reader.is_some() && !from_l15;
                             let mut l15_items = if record_l15 {
                                 Vec::with_capacity(cached.len())
                             } else {
                                 Vec::new()
                             };
                             let mut out = Vec::with_capacity(cached.len());
-                            for (key, kind_sym) in cached {
+                            for &(key, kind_sym) in cached {
                                 if record_l15 {
                                     let kind_u8 = if kind_sym == self.syms.dir_directory {
                                         jix_cache::DIR_KIND_DIRECTORY
@@ -2239,6 +2319,7 @@ impl Vm {
                                 });
                             }
                             if record_l15 {
+                                self.l15_known_rd_dirs.insert(path.clone());
                                 self.l15_pending_rd.push((path_str.into_owned(), l15_items));
                             }
                             out

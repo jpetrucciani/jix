@@ -52,7 +52,7 @@ pub(crate) fn eval_pool() -> &'static rayon::ThreadPool {
             std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                .min(16)
+                .min(8)
         });
         rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
@@ -2092,6 +2092,44 @@ impl<'a> ParWorker<'a> {
                 Some(Value::bool(ss.as_bytes().ends_with(ps.as_bytes())))
             }
             ChunkIdiom::OuterHasPrefix { .. } | ChunkIdiom::OuterHasSuffix { .. } => None,
+            ChunkIdiom::Identity => Some(arg),
+            ChunkIdiom::Const { uv } => uvs.get(uv as usize).copied(),
+            ChunkIdiom::Optional { cond_uv } => {
+                let c_raw = *uvs.get(cond_uv as usize)?;
+                let c = if c_raw.is_thunk() {
+                    self.force(c_raw)?
+                } else {
+                    c_raw
+                };
+                match c.as_bool()? {
+                    true => Some(Value::list(self.heap.alloc_list(&[arg]))),
+                    false => Some(self.ctx.empty_list),
+                }
+            }
+            ChunkIdiom::OptionalString { cond_uv } => {
+                let c_raw = *uvs.get(cond_uv as usize)?;
+                let c = if c_raw.is_thunk() {
+                    self.force(c_raw)?
+                } else {
+                    c_raw
+                };
+                match c.as_bool()? {
+                    true => Some(arg),
+                    false => Some(Value::string_plain(self.ctx.syms.empty_str)),
+                }
+            }
+            ChunkIdiom::OptionalAttrs { cond_uv } => {
+                let c_raw = *uvs.get(cond_uv as usize)?;
+                let c = if c_raw.is_thunk() {
+                    self.force(c_raw)?
+                } else {
+                    c_raw
+                };
+                match c.as_bool()? {
+                    true => Some(arg),
+                    false => Some(self.ctx.empty_attrset),
+                }
+            }
         }
     }
 
@@ -2642,7 +2680,7 @@ impl<'a> ParWorker<'a> {
                 let k_val = self.force(args[0])?;
                 let (key, _) = self.heap.get_string(k_val, self.ctx.interner)?;
                 let aid = self.force(args[1])?.as_attrset()?;
-                Some(Value::bool(self.heap.attrset_get(aid, key).is_some()))
+                Some(Value::bool(self.heap.attrset_contains_key(aid, key)))
             }
             BuiltinId::GetAttr => {
                 let k_val = self.force(args[0])?;
@@ -5164,7 +5202,7 @@ impl<'a> ParWorker<'a> {
                     };
                     let has = sv
                         .as_attrset()
-                        .is_some_and(|aid| self.heap.attrset_get(aid, key).is_some());
+                        .is_some_and(|aid| self.heap.attrset_contains_key(aid, key));
                     self.reg_stack[base + dst as usize] = Value::bool(has);
                 }
                 Op::CheckAttrSet { src } => {

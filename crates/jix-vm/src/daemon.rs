@@ -308,16 +308,17 @@ fn format_ssh_stderr_suffix(lines: &[String], ssh_target: Option<&str>) -> Strin
 /// bin paths appended to `PATH` so non-interactive SSH sessions on macOS (where `sshd` sets a
 /// minimal `/usr/bin:/bin:/usr/sbin:/sbin` `PATH`) and non-POSIX login shells (e.g. `fish`)
 /// locate `nix-daemon` without requiring manual remote shell edits.
-fn ssh_ng_remote_command(remote_store: Option<&str>) -> String {
+fn ssh_ng_remote_command(remote_store: Option<&str>, use_sudo: bool) -> String {
     const NIX_PATH: &str = "$PATH:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin";
+    let prefix = if use_sudo { "sudo -n " } else { "" };
     match remote_store {
         Some(rs) => {
             let escaped = rs.replace('\'', "'\\''");
             format!(
-                "sh -c 'PATH=\"{NIX_PATH}\" NIX_REMOTE=\"$1\" exec nix-daemon --stdio' _ '{escaped}'"
+                "sh -c 'PATH=\"{NIX_PATH}\" NIX_REMOTE=\"$1\" exec {prefix}nix-daemon --stdio' _ '{escaped}'"
             )
         }
-        None => format!("sh -c 'PATH=\"{NIX_PATH}\" exec nix-daemon --stdio'"),
+        None => format!("sh -c 'PATH=\"{NIX_PATH}\" exec {prefix}nix-daemon --stdio'"),
     }
 }
 
@@ -328,6 +329,8 @@ pub struct NixDaemonClient {
     child: Option<Child>,
     ssh_stderr: Option<Arc<Mutex<Vec<String>>>>,
     ssh_target: Option<String>,
+    is_remote: bool,
+    remote_trusted: Option<bool>,
     proto: u64,
     print_build_logs: bool,
     build_progress: BuildProgressMode,
@@ -349,6 +352,27 @@ impl NixDaemonClient {
         let raw = override_uri.or(cfg.store.as_deref()).unwrap_or("daemon");
         let uri = StoreUri::parse(raw)?;
         let mut client = Self::connect_uri(&uri)?;
+        // On remote `ssh-ng://` targets (e.g. `jix fleet` with `buildOnTarget = true` on a
+        // brand-new NixOS box before `trusted-users` has been applied), if the SSH user is
+        // untrusted by the remote daemon and we have local binary caches to forward, try
+        // non-interactive `sudo -n nix-daemon --stdio` so the daemon accepts our forwarded
+        // `extra-substituters` and `extra-trusted-public-keys`.
+        if let StoreUri::SshNg {
+            ref target,
+            port,
+            ref remote_store,
+        } = uri
+            && cfg.forward_substituters
+            && !cfg.offline
+            && client.remote_trusted == Some(false)
+            && cfg.has_custom_substituters()
+            && !target.starts_with("root@")
+            && let Ok(elevated) =
+                Self::connect_ssh_ng_with_sudo(target, port, remote_store.as_deref(), true)
+            && elevated.remote_trusted != Some(false)
+        {
+            client = elevated;
+        }
         client.print_build_logs = cfg.print_build_logs;
         client.build_progress = cfg.build_progress;
         client.apply_config_options(cfg)?;
@@ -399,6 +423,15 @@ impl NixDaemonClient {
         port: Option<u16>,
         remote_store: Option<&str>,
     ) -> Result<Self, String> {
+        Self::connect_ssh_ng_with_sudo(target, port, remote_store, false)
+    }
+
+    fn connect_ssh_ng_with_sudo(
+        target: &str,
+        port: Option<u16>,
+        remote_store: Option<&str>,
+        use_sudo: bool,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new("ssh");
         // BatchMode=yes prevents OpenSSH from opening `/dev/tty` for interactive prompts
         // (host keys, passphrases, passwords) while honoring `~/.ssh/config` host key policy.
@@ -415,7 +448,7 @@ impl NixDaemonClient {
             cmd.arg("-p").arg(p.to_string());
         }
         cmd.arg(target);
-        cmd.arg(ssh_ng_remote_command(remote_store));
+        cmd.arg(ssh_ng_remote_command(remote_store, use_sudo));
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -478,12 +511,15 @@ impl NixDaemonClient {
         ssh_stderr: Option<Arc<Mutex<Vec<String>>>>,
         ssh_target: Option<String>,
     ) -> Result<Self, String> {
+        let is_remote = ssh_target.is_some();
         let mut client = Self {
             reader: BufReader::new(reader),
             writer: BufWriter::new(writer),
             child,
             ssh_stderr,
             ssh_target,
+            is_remote,
+            remote_trusted: None,
             proto: TARGET_PROTOCOL,
             print_build_logs: false,
             build_progress: BuildProgressMode::Auto,
@@ -533,23 +569,64 @@ impl NixDaemonClient {
             self.daemon_nix_version = self.r_string()?;
         }
         if self.proto >= 0x0123 {
-            let _trust = self.r_u64()?;
+            let trust = self.r_u64()?;
+            self.remote_trusted = match trust {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            };
         }
         self.process_stderr(false)?;
         Ok(())
     }
 
-    /// Forward relevant `nix.conf` build options to the daemon via `wopSetOptions (19)`.
-    fn apply_config_options(&mut self, cfg: &JixConfig) -> Result<(), String> {
+    /// Build the `(key, value)` `wopSetOptions` override pairs for this daemon connection.
+    fn build_option_overrides(&self, cfg: &JixConfig) -> Vec<(String, String)> {
         let mut overrides: Vec<(String, String)> = Vec::new();
-        if !cfg.extra_substituters.is_empty() {
-            overrides.push((
-                "extra-substituters".to_owned(),
-                cfg.extra_substituters.join(" "),
-            ));
+        if self.is_remote && cfg.forward_substituters && !cfg.offline {
+            let subs = cfg.effective_substituters();
+            if !subs.is_empty() {
+                overrides.push(("extra-substituters".to_owned(), subs.join(" ")));
+            }
+            let keys = cfg.effective_trusted_public_keys();
+            if !keys.is_empty() {
+                overrides.push(("extra-trusted-public-keys".to_owned(), keys.join(" ")));
+            }
+        } else {
+            if !cfg.extra_substituters.is_empty() {
+                overrides.push((
+                    "extra-substituters".to_owned(),
+                    cfg.extra_substituters.join(" "),
+                ));
+            }
+            if !cfg.extra_trusted_public_keys.is_empty() {
+                overrides.push((
+                    "extra-trusted-public-keys".to_owned(),
+                    cfg.extra_trusted_public_keys.join(" "),
+                ));
+            }
         }
         if let Some(ref builders) = cfg.builders {
             overrides.push(("builders".to_owned(), builders.clone()));
+        }
+        overrides
+    }
+
+    /// Forward relevant `nix.conf` build options to the daemon via `wopSetOptions (19)`.
+    fn apply_config_options(&mut self, cfg: &JixConfig) -> Result<(), String> {
+        let overrides = self.build_option_overrides(cfg);
+        if self.is_remote
+            && cfg.forward_substituters
+            && !cfg.offline
+            && self.remote_trusted == Some(false)
+            && cfg.has_custom_substituters()
+        {
+            let tgt = self.ssh_target.as_deref().unwrap_or("remote host");
+            eprintln!(
+                "jix: note: remote nix-daemon on {tgt} does not trust this SSH user yet; \
+                 forwarded local binary caches may be ignored until 'trusted-users' includes this user \
+                 (or connect as root / enable passwordless sudo)"
+            );
         }
         if overrides.is_empty()
             && cfg.max_jobs.is_none()
@@ -4479,14 +4556,78 @@ mod tests {
 
     #[test]
     fn ssh_ng_remote_command_includes_macos_nix_paths() {
-        let plain = ssh_ng_remote_command(None);
+        let plain = ssh_ng_remote_command(None, false);
         assert!(plain.starts_with("sh -c '"));
         assert!(plain.contains("/run/current-system/sw/bin"));
         assert!(plain.contains("/nix/var/nix/profiles/default/bin"));
         assert!(plain.contains("exec nix-daemon --stdio"));
 
-        let custom = ssh_ng_remote_command(Some("local"));
+        let sudo = ssh_ng_remote_command(None, true);
+        assert!(sudo.contains("exec sudo -n nix-daemon --stdio"));
+
+        let custom = ssh_ng_remote_command(Some("local"), false);
         assert!(custom.contains("NIX_REMOTE=\"$1\""));
         assert!(custom.ends_with("_ 'local'"));
+    }
+
+    #[test]
+    fn remote_daemon_forwards_local_substituters_and_keys() {
+        let mut cfg = JixConfig {
+            substituters: vec![
+                "https://cache.nixos.org".into(),
+                "https://cache.g7c.us".into(),
+            ],
+            extra_substituters: vec!["https://cache.g7c.us".into(), "https://s3.example".into()],
+            trusted_public_keys: vec![
+                "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".into(),
+                "cache.g7c.us:dSWpE2B5zK/Fahd7npIQWM4izRnVL+a4LiCAnrjdoFY=".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(cfg.has_custom_substituters());
+
+        let make_client = |is_remote: bool| NixDaemonClient {
+            reader: BufReader::new(Box::new(std::io::empty())),
+            writer: BufWriter::new(Box::new(std::io::sink())),
+            child: None,
+            ssh_stderr: None,
+            ssh_target: is_remote.then(|| "root@newbox".into()),
+            is_remote,
+            remote_trusted: Some(true),
+            proto: TARGET_PROTOCOL,
+            print_build_logs: false,
+            build_progress: BuildProgressMode::Auto,
+            daemon_nix_version: String::new(),
+        };
+
+        let remote_ov = make_client(true).build_option_overrides(&cfg);
+        assert_eq!(
+            remote_ov,
+            vec![
+                (
+                    "extra-substituters".to_owned(),
+                    "https://cache.nixos.org https://cache.g7c.us https://s3.example".to_owned(),
+                ),
+                (
+                    "extra-trusted-public-keys".to_owned(),
+                    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= cache.g7c.us:dSWpE2B5zK/Fahd7npIQWM4izRnVL+a4LiCAnrjdoFY=".to_owned(),
+                ),
+            ]
+        );
+
+        // Local daemon only forwards explicit `extra-*`, not base `substituters`.
+        let local_ov = make_client(false).build_option_overrides(&cfg);
+        assert_eq!(
+            local_ov,
+            vec![(
+                "extra-substituters".to_owned(),
+                "https://cache.g7c.us https://s3.example".to_owned(),
+            )]
+        );
+
+        // Opt-out via `forward_substituters = false` disables forwarding base local caches.
+        cfg.forward_substituters = false;
+        let disabled_ov = make_client(true).build_option_overrides(&cfg);
+        assert_eq!(disabled_ov, local_ov);
     }
 }

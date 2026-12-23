@@ -39,7 +39,7 @@ fn now_unix_secs() -> u64 {
 /// is gone. Collapsing subpaths avoids SHA-256 hashing thousands of immutable files
 /// on cache miss and reduces L2 cache validation from thousands of `stat()` calls
 /// down to ~5-20 store-root checks.
-fn immutable_store_root(path: &Path) -> Option<String> {
+pub fn immutable_store_root(path: &Path) -> Option<String> {
     let s = path.to_str()?;
     let rest = s.strip_prefix("/nix/store/")?;
     let root_name = rest.split('/').next()?;
@@ -1209,6 +1209,31 @@ impl L15Reader {
         let table = self.ensure_inner()?.rd_table.as_ref()?;
         let guard = table.get(dir_key).ok()??;
         decode_readdir_entries(guard.value())
+    }
+
+    /// Bulk-load every cached `readDir` entry under an immutable `/nix/store/<hash>-<name>` root
+    /// in a single `redb` B-tree range scan (collapses 1,000–2,500 individual B-tree lookups
+    /// across `pkgs/by-name/{aa..zz}` into one sub-millisecond sequential scan).
+    pub fn preload_readdir_prefix(&self, store_root: &str) -> Vec<(String, Vec<(String, u8)>)> {
+        let Some(table) = self.ensure_inner().and_then(|i| i.rd_table.as_ref()) else {
+            return Vec::new();
+        };
+        let end_bound = format!("{store_root}\u{10FFFF}");
+        let Ok(iter) = table.range(store_root..end_bound.as_str()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in iter.flatten() {
+            let k = item.0.value();
+            let matches_root = k == store_root
+                || k.as_bytes()
+                    .get(store_root.len())
+                    .is_some_and(|&b| b == b'/');
+            if matches_root && let Some(entries) = decode_readdir_entries(item.1.value()) {
+                out.push((k.to_owned(), entries));
+            }
+        }
+        out
     }
 }
 

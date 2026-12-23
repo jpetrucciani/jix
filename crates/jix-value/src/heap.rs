@@ -414,9 +414,9 @@ impl ValueHeap {
         // Build deduplicated sorted patch list (newest patch wins on duplicate keys).
         let (pk_vec, pv_vec): (Vec<StringId>, Vec<Value>) = if npatches == 1 {
             let pset = self.attrset_ref(patches[0].unwrap());
-            debug_assert!(pset.is_flat());
-            let pk = unsafe { arena_slice(pset.flat_keys_slice()) };
-            let pv = unsafe { arena_slice(pset.flat_values_slice()) };
+            let pflat = self.ensure_flat(pset);
+            let pk = unsafe { arena_slice(pflat.keys) };
+            let pv = unsafe { arena_slice(pflat.values) };
             (pk.to_vec(), pv.to_vec())
         } else {
             let mut merged_patches: Vec<(StringId, u16, Value)> = Vec::new();
@@ -425,9 +425,9 @@ impl ValueHeap {
                 let pid = pid_opt.unwrap();
                 let layer = (npatches - idx) as u16;
                 let pset = self.attrset_ref(pid);
-                debug_assert!(pset.is_flat());
-                let pk = unsafe { arena_slice(pset.flat_keys_slice()) };
-                let pv = unsafe { arena_slice(pset.flat_values_slice()) };
+                let pflat = self.ensure_flat(pset);
+                let pk = unsafe { arena_slice(pflat.keys) };
+                let pv = unsafe { arena_slice(pflat.values) };
                 for (&k, &v) in pk.iter().zip(pv.iter()) {
                     merged_patches.push((k, layer, v));
                 }
@@ -724,14 +724,21 @@ impl ValueHeap {
         Some((idx, val))
     }
 
-    /// Lookup across an Overlay chain (supports Flat or Lazy base!).
+    /// Lookup across an Overlay chain (supports Flat or Lazy base and Flat or Lazy patches!).
     #[inline]
     fn overlay_get<'a>(&'a self, mut set: &'a AttrSet, key: StringId) -> Option<Value> {
         while set.is_overlay() {
             // SAFETY: `set.is_overlay()` is true and `node` is immutable for `base`/`patch`.
             let node = unsafe { set.overlay_node() };
             let patch = self.attrset_ref(node.patch);
-            if let Some((_, v)) = self.flat_get_with_idx(patch, key) {
+            let hit = if patch.is_flat() {
+                self.flat_get_with_idx(patch, key).map(|(_, v)| v)
+            } else if patch.is_lazy() {
+                self.lazy_get_with_idx(patch, key).map(|(_, v)| v)
+            } else {
+                self.overlay_get(patch, key)
+            };
+            if let Some(v) = hit {
                 return Some(v);
             }
             set = self.attrset_ref(node.base);
@@ -741,6 +748,23 @@ impl ValueHeap {
         } else {
             self.flat_get_with_idx(set, key).map(|(_, v)| v)
         }
+    }
+
+    /// Zero-materialization key membership test (never allocates thunks inside `LazyAttrSet`s!).
+    #[inline]
+    pub fn attrset_contains_key(&self, id: AttrSetId, key: StringId) -> bool {
+        let mut set = self.attrset_ref(id);
+        while set.is_overlay() {
+            let node = unsafe { set.overlay_node() };
+            if self.attrset_contains_key(node.patch, key) {
+                return true;
+            }
+            set = self.attrset_ref(node.base);
+        }
+        if set.is_lazy() {
+            return unsafe { set.lazy_node() }.lookup_idx(key).is_some();
+        }
+        self.flat_get_with_idx(set, key).is_some()
     }
 
     /// Cache-line linear scan (< 16), binary search (16..), or O(1) hash probe for large static sets.
@@ -824,6 +848,41 @@ impl ValueHeap {
         Some(val)
     }
 
+    /// Zero-materialization key membership test with 2-entry PIC for flat attrsets
+    /// (never allocates thunks inside `LazyAttrSet`s!).
+    #[inline]
+    pub fn attrset_contains_key_pic(
+        &self,
+        id: AttrSetId,
+        key: StringId,
+        ic: &mut (u16, u16),
+    ) -> bool {
+        let set = self.attrset_ref(id);
+        if !set.is_flat() {
+            return self.attrset_contains_key(id, key);
+        }
+        let keys = unsafe { arena_slice(set.flat_keys_slice()) };
+        let i0 = ic.0 as usize;
+        if keys.get(i0) == Some(&key) {
+            return true;
+        }
+        let i1 = ic.1 as usize;
+        if i1 != i0 && keys.get(i1) == Some(&key) {
+            ic.1 = ic.0;
+            ic.0 = i1 as u16;
+            return true;
+        }
+        if let Some((idx, _)) = self.flat_get_with_idx(set, key) {
+            if idx <= u16::MAX as usize {
+                ic.1 = ic.0;
+                ic.0 = idx as u16;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline]
     pub fn attrset_get(&self, id: AttrSetId, key: StringId) -> Option<Value> {
         let set = self.attrset_ref(id);
@@ -863,27 +922,40 @@ impl ValueHeap {
             return lhs;
         }
 
-        // O(1) Lazy Overlay fast path: `large_base // small_or_medium_patch`
-        // (e.g. nixpkgs overlays on 30k `pkgs`, gated by 8:1 base:patch ratio so small bases flatten).
-        if rset.is_flat()
+        // O(1) Lazy Overlay fast path: `large_base // patch` (supports BOTH flat and lazy patches!)
+        // Uses `attrset_contains_key` when either side is lazy so ZERO untouched thunks are materialized.
+        if (rset.is_flat() || rset.is_lazy())
             && rset.len() <= OVERLAY_MAX_PATCH
             && lset.len() >= OVERLAY_MIN_BASE
-            && lset.len() >= rset.len().saturating_mul(8)
+            && lset.len() >= rset.len().saturating_mul(2)
             && lset.overlay_depth() < MAX_OVERLAY_DEPTH
         {
-            let rk = unsafe { arena_slice(rset.flat_keys_slice()) };
-            let rv = unsafe { arena_slice(rset.flat_values_slice()) };
             let mut new_keys = 0u32;
-            let mut all_identical = true;
-            for (&k, &v) in rk.iter().zip(rv.iter()) {
-                match self.attrset_get(lhs, k) {
-                    Some(existing) => {
-                        if !existing.identical(v) {
+            let mut all_identical = rset.is_flat() && !lset.is_lazy();
+            if rset.is_flat() && !lset.is_lazy() {
+                let rk = unsafe { arena_slice(rset.flat_keys_slice()) };
+                let rv = unsafe { arena_slice(rset.flat_values_slice()) };
+                for (&k, &v) in rk.iter().zip(rv.iter()) {
+                    match self.attrset_get(lhs, k) {
+                        Some(existing) => {
+                            if !existing.identical(v) {
+                                all_identical = false;
+                            }
+                        }
+                        None => {
                             all_identical = false;
+                            new_keys += 1;
                         }
                     }
-                    None => {
-                        all_identical = false;
+                }
+            } else {
+                let rk = if rset.is_flat() {
+                    unsafe { arena_slice(rset.flat_keys_slice()) }
+                } else {
+                    unsafe { arena_slice(rset.lazy_node().key_table.keys) }
+                };
+                for &k in rk {
+                    if !self.attrset_contains_key(lhs, k) {
                         new_keys += 1;
                     }
                 }
@@ -1657,8 +1729,7 @@ impl<'a> FrozenHeap<'a> {
         let mut set = self.heap.attrset_ref(id);
         while set.is_overlay() {
             let node = unsafe { set.overlay_node() };
-            let patch = self.heap.attrset_ref(node.patch);
-            if let Some((_, v)) = self.heap.flat_get_with_idx(patch, key) {
+            if let Some(v) = self.attrset_get(node.patch, key) {
                 return Some(v);
             }
             set = self.heap.attrset_ref(node.base);
@@ -2003,8 +2074,7 @@ impl<'a> WorkerHeap<'a> {
         let mut set = self.attrset_ref(id);
         while set.is_overlay() {
             let node = unsafe { set.overlay_node() };
-            let patch = self.attrset_ref(node.patch);
-            if let Some((_, v)) = self.frozen.heap.flat_get_with_idx(patch, key) {
+            if let Some(v) = self.attrset_get(node.patch, key) {
                 return Some(v);
             }
             set = self.attrset_ref(node.base);
@@ -2019,6 +2089,22 @@ impl<'a> WorkerHeap<'a> {
             return Some(val);
         }
         self.frozen.heap.flat_get_with_idx(set, key).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn attrset_contains_key(&self, id: AttrSetId, key: StringId) -> bool {
+        let mut set = self.attrset_ref(id);
+        while set.is_overlay() {
+            let node = unsafe { set.overlay_node() };
+            if self.attrset_contains_key(node.patch, key) {
+                return true;
+            }
+            set = self.attrset_ref(node.base);
+        }
+        if set.is_lazy() {
+            return unsafe { set.lazy_node() }.lookup_idx(key).is_some();
+        }
+        self.frozen.heap.flat_get_with_idx(set, key).is_some()
     }
 
     /// Lock-free overlay materialization into THIS worker's `self.arena`, caching the result
@@ -2066,8 +2152,9 @@ impl<'a> WorkerHeap<'a> {
 
         let (pk_vec, pv_vec): (Vec<StringId>, Vec<Value>) = if npatches == 1 {
             let pset = self.attrset_ref(patches[0].unwrap());
-            let pk = unsafe { arena_slice(pset.flat_keys_slice()) };
-            let pv = unsafe { arena_slice(pset.flat_values_slice()) };
+            let pflat = self.ensure_flat_readonly(pset);
+            let pk = unsafe { arena_slice(pflat.keys) };
+            let pv = unsafe { arena_slice(pflat.values) };
             (pk.to_vec(), pv.to_vec())
         } else {
             let mut merged_patches: Vec<(StringId, u16, Value)> = Vec::new();
@@ -2075,8 +2162,9 @@ impl<'a> WorkerHeap<'a> {
                 let pid = pid_opt.unwrap();
                 let layer = (npatches - idx) as u16;
                 let pset = self.attrset_ref(pid);
-                let pk = unsafe { arena_slice(pset.flat_keys_slice()) };
-                let pv = unsafe { arena_slice(pset.flat_values_slice()) };
+                let pflat = self.ensure_flat_readonly(pset);
+                let pk = unsafe { arena_slice(pflat.keys) };
+                let pv = unsafe { arena_slice(pflat.values) };
                 for (&k, &v) in pk.iter().zip(pv.iter()) {
                     merged_patches.push((k, layer, v));
                 }
@@ -2316,25 +2404,38 @@ impl<'a> WorkerHeap<'a> {
         if rset.is_empty() {
             return lhs;
         }
-        if rset.is_flat()
+        if (rset.is_flat() || rset.is_lazy())
             && rset.len() <= OVERLAY_MAX_PATCH
             && lset.len() >= OVERLAY_MIN_BASE
-            && lset.len() >= rset.len().saturating_mul(8)
+            && lset.len() >= rset.len().saturating_mul(2)
             && lset.overlay_depth() < MAX_OVERLAY_DEPTH
         {
-            let rk = unsafe { arena_slice(rset.flat_keys_slice()) };
-            let rv = unsafe { arena_slice(rset.flat_values_slice()) };
             let mut new_keys = 0u32;
-            let mut all_identical = true;
-            for (&k, &v) in rk.iter().zip(rv.iter()) {
-                match self.attrset_get(lhs, k) {
-                    Some(existing) => {
-                        if !existing.identical(v) {
+            let mut all_identical = rset.is_flat() && !lset.is_lazy();
+            if rset.is_flat() && !lset.is_lazy() {
+                let rk = unsafe { arena_slice(rset.flat_keys_slice()) };
+                let rv = unsafe { arena_slice(rset.flat_values_slice()) };
+                for (&k, &v) in rk.iter().zip(rv.iter()) {
+                    match self.attrset_get(lhs, k) {
+                        Some(existing) => {
+                            if !existing.identical(v) {
+                                all_identical = false;
+                            }
+                        }
+                        None => {
                             all_identical = false;
+                            new_keys += 1;
                         }
                     }
-                    None => {
-                        all_identical = false;
+                }
+            } else {
+                let rk = if rset.is_flat() {
+                    unsafe { arena_slice(rset.flat_keys_slice()) }
+                } else {
+                    unsafe { arena_slice(rset.lazy_node().key_table.keys) }
+                };
+                for &k in rk {
+                    if !self.attrset_contains_key(lhs, k) {
                         new_keys += 1;
                     }
                 }
