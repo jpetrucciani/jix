@@ -4,6 +4,22 @@ All notable changes to `jix` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - 2026-12-27
+
+### Fixed
+
+- **Parallel Value-JIT `2^D` Bail Amplification & OOM (`ParWorker` & `Vm`)** (`crates/jix-vm/src/parallel.rs`, `crates/jix-vm/src/vm.rs`):
+  - Fixed a severe OOM bug where a `ParWorker` bail (e.g., `fetchurl`, `tryEval`, or thunk contention) at depth `D` inside a chain of nested Value-JIT frames caused every enclosing frame to fall back to `run_chunk`, amplifying a single bail into `O(2^D)` re-executions (previously exploding to 69 GB RSS on `customPackageDrvPaths` with `JIX_THREADS > 1`, now completing in ~3.3–3.7s under 2 GB).
+  - Replaced `Option<Value>` with a 3-state `ParValJitResult::{NotApplicable, Value, Bailed}` in `ParWorker` so Value-JIT bails propagate immediately in `O(D)` without re-executing via `run_chunk`, and added a `val_jit_in_fallback` guard on the main-thread `Vm` fallback path to prevent nested JIT re-entry during error unwinding.
+  - Switched `ValueJitHost::jit_has_attr` on both `Vm` and `ParWorker` to zero-thunk `attrset_contains_key`.
+- **Tier-1 Integer JIT Threshold Mismatch on `Op::Call`** (`crates/jix-vm/src/vm.rs`):
+  - Aligned `Op::Call`'s fast-frame delegation threshold from `64` to `HOT_JIT_THRESHOLD` (`16`) and accepted both `16` and `17` in `try_call_int_jit`, restoring Tier-1 integer JIT compilation on recursive numeric functions (`fib-30` **`56.8 ms → 6.93 ms`**, **37.2× faster than Nix**; `parallel-fanout` **`9.01 ms → 6.28 ms`**, **11.7× faster than Nix**).
+- **`jix lsp` UTF-8 Panic in `textDocument/documentColor` & Stuck `Warming flake in jixd` Progress** (`crates/jix-cli/src/lsp_indicators.rs`, `crates/jix-cli/src/lsp.rs`, `crates/jix-cli/src/eval_daemon.rs`):
+  - Fixed a char-boundary panic in `scan_colors_in_string_span` when any Nix string contained multi-byte UTF-8 characters (matching `http://`/`https://` URL prefixes on raw bytes and guarding string slices with `.get(...)`), which previously crashed `jix lsp` on startup and left editors like Zed stuck on `Warming flake in jixd`.
+  - Ignored incoming JSON-RPC client responses (e.g., replies to `window/workDoneProgress/create` and `client/registerCapability`) instead of echoing bogus `{"result": null}` responses back to the client.
+  - Moved background `jixd` autostart and `window/workDoneProgress/create` from `initialize` to `initialized` (per LSP 3.17), added `window/workDoneProgress/create` for `workspace/executeCommand` progress tokens, bounded `Ping` readiness polling with `send_request_with_timeout` so `$/progress` `end` is guaranteed within 30s, and reaped spawned `jixd` children to prevent `<defunct>` zombies.
+  - Fixed `**Live (jixd):**` hover previews on shadowed `let` bindings to evaluate the lexically resolved `sym.rhs_expr` instead of picking an earlier same-named attr inside a `with` attrset.
+
 ## [0.5.2] - 2026-12-23
 
 ### Added

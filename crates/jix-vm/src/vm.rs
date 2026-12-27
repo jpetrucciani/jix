@@ -2024,6 +2024,8 @@ pub struct Vm {
     #[cfg(feature = "jit")]
     val_jit_depth: u32,
     #[cfg(feature = "jit")]
+    val_jit_in_fallback: bool,
+    #[cfg(feature = "jit")]
     val_jit_cur_source_id: SourceId,
 }
 
@@ -2158,6 +2160,8 @@ impl Vm {
             val_jit_fns: Vec::new(),
             #[cfg(feature = "jit")]
             val_jit_depth: 0,
+            #[cfg(feature = "jit")]
+            val_jit_in_fallback: false,
             #[cfg(feature = "jit")]
             val_jit_cur_source_id: 0,
         };
@@ -6198,19 +6202,21 @@ impl Vm {
                         let delegate_jit = delegate_idiom || {
                             #[cfg(feature = "jit")]
                             {
+                                const HOT_JIT_THRESHOLD: u32 = 16;
                                 const VALUE_JIT_THRESHOLD: u32 = 1_500;
                                 let c = &mut self.call_counts[next_chunk as usize];
                                 *c = c.saturating_add(1);
-                                matches!(
-                                    self.val_jit_fns[next_chunk as usize],
-                                    ValJitSlot::Compiled(_)
-                                ) || (*c == VALUE_JIT_THRESHOLD
-                                    && matches!(
+                                (!self.val_jit_in_fallback
+                                    && (matches!(
                                         self.val_jit_fns[next_chunk as usize],
-                                        ValJitSlot::Pending
-                                    ))
-                                    || (*c == 64)
-                                    || (*c > 64
+                                        ValJitSlot::Compiled(_)
+                                    ) || (*c == VALUE_JIT_THRESHOLD
+                                        && matches!(
+                                            self.val_jit_fns[next_chunk as usize],
+                                            ValJitSlot::Pending
+                                        ))))
+                                    || (*c == HOT_JIT_THRESHOLD)
+                                    || (*c > HOT_JIT_THRESHOLD
                                         && self
                                             .jit
                                             .as_ref()
@@ -6296,6 +6302,7 @@ impl Vm {
                                     const VALUE_JIT_THRESHOLD: u32 = 1_500;
                                     if fast_frames
                                         && next_chunk != chunk_id
+                                        && !self.val_jit_in_fallback
                                         && self.val_jit_depth < 64
                                     {
                                         let c = &mut self.call_counts[next_chunk as usize];
@@ -6381,7 +6388,8 @@ impl Vm {
                             #[cfg(feature = "jit")]
                             {
                                 const VALUE_JIT_THRESHOLD: u32 = 1_500;
-                                if self.val_jit_depth < 64
+                                if !self.val_jit_in_fallback
+                                    && self.val_jit_depth < 64
                                     && self.heap.closure_with_stack(cid).is_empty()
                                 {
                                     let c = &mut self.call_counts[inner_chunk as usize];
@@ -7591,7 +7599,9 @@ impl Vm {
         cnt: u32,
     ) -> Result<Option<Value>, EvalError> {
         const HOT_JIT_THRESHOLD: u32 = 16;
-        let compiled = if cnt == HOT_JIT_THRESHOLD {
+        // `Op::Call` delegates at `*c == HOT_JIT_THRESHOLD` and `apply_inner` increments once more
+        // (`HOT_JIT_THRESHOLD + 1`), so accept both to ensure compilation triggers on either path.
+        let compiled = if cnt == HOT_JIT_THRESHOLD || cnt == HOT_JIT_THRESHOLD + 1 {
             let (cs, ce) = self.chunk_code_range[chunk_id as usize];
             let code = &self.code_pool[cs as usize..ce as usize];
             let ch = &self.chunks[chunk_id as usize];
@@ -8188,6 +8198,8 @@ impl Vm {
 
                 // Optional Tier 1 Cranelift JIT hot-path dispatch (pure-int1 + general Value-JIT!).
                 #[cfg(feature = "jit")]
+                let mut jit_bailed = false;
+                #[cfg(feature = "jit")]
                 if !self.debug_mode {
                     const HOT_JIT_THRESHOLD: u32 = 16;
                     const VALUE_JIT_THRESHOLD: u32 = 1_500;
@@ -8203,25 +8215,40 @@ impl Vm {
                         return Ok(val);
                     }
                     if self.profiler.is_none()
+                        && !self.val_jit_in_fallback
                         && cnt >= VALUE_JIT_THRESHOLD
                         && self.val_jit_depth < 64
                         && !matches!(self.val_jit_fns[chunk_id as usize], ValJitSlot::Ineligible)
                         && self.heap.closure_with_stack(cid).is_empty()
-                        && let Some(val) = self.try_call_value_jit(cid, chunk_id, arg)
                     {
-                        return Ok(val);
+                        if let Some(val) = self.try_call_value_jit(cid, chunk_id, arg) {
+                            return Ok(val);
+                        }
+                        if matches!(self.val_jit_fns[chunk_id as usize], ValJitSlot::Compiled(_)) {
+                            jit_bailed = true;
+                        }
                     }
                 }
 
-                self.run_chunk(chunk_id, FrameUpvalues::Closure(cid), Some(arg))
-                    .map_err(|mut e| {
-                        e.push_trace(StackFrameInfo {
-                            description: "while calling a function".into(),
-                            source_id,
-                            span,
-                        });
-                        e
-                    })
+                #[cfg(feature = "jit")]
+                let prev_fallback = self.val_jit_in_fallback;
+                #[cfg(feature = "jit")]
+                if jit_bailed {
+                    self.val_jit_in_fallback = true;
+                }
+                let run_res = self.run_chunk(chunk_id, FrameUpvalues::Closure(cid), Some(arg));
+                #[cfg(feature = "jit")]
+                {
+                    self.val_jit_in_fallback = prev_fallback;
+                }
+                run_res.map_err(|mut e| {
+                    e.push_trace(StackFrameInfo {
+                        description: "while calling a function".into(),
+                        source_id,
+                        span,
+                    });
+                    e
+                })
             }
             ValueTag::Builtin => {
                 let (raw_id, partial_opt) = self.heap.resolve_builtin(callee).unwrap();
@@ -8314,9 +8341,15 @@ impl Vm {
                         .unwrap()
                         .inner_chunk;
                     #[cfg(feature = "jit")]
+                    let mut curried_jit_bailed = false;
+                    #[cfg(feature = "jit")]
                     {
                         const VALUE_JIT_THRESHOLD: u32 = 1_500;
-                        if self.val_jit_depth < 64 && self.heap.closure_with_stack(cid).is_empty() {
+                        if self.profiler.is_none()
+                            && !self.val_jit_in_fallback
+                            && self.val_jit_depth < 64
+                            && self.heap.closure_with_stack(cid).is_empty()
+                        {
                             let c = &mut self.call_counts[inner_chunk as usize];
                             *c = c.saturating_add(1);
                             let try_jit = matches!(
@@ -8327,11 +8360,18 @@ impl Vm {
                                     self.val_jit_fns[inner_chunk as usize],
                                     ValJitSlot::Pending
                                 ));
-                            if try_jit
-                                && let Some(res) =
+                            if try_jit {
+                                if let Some(res) =
                                     self.try_call_curried2_value_jit(cid, outer_chunk, arg1, arg2)
-                            {
-                                return Ok(res);
+                                {
+                                    return Ok(res);
+                                }
+                                if matches!(
+                                    self.val_jit_fns[inner_chunk as usize],
+                                    ValJitSlot::Compiled(_)
+                                ) {
+                                    curried_jit_bailed = true;
+                                }
                             }
                         }
                     }
@@ -8348,20 +8388,29 @@ impl Vm {
                         self.fused_upvalues.push(v);
                     }
                     // `run_chunk` always truncates `self.fused_upvalues` back to `fused_base`.
-                    return self
-                        .run_chunk(
-                            inner_chunk,
-                            FrameUpvalues::Fused(fused_base, cid),
-                            Some(arg2),
-                        )
-                        .map_err(|mut e| {
-                            e.push_trace(StackFrameInfo {
-                                description: "while calling a function".into(),
-                                source_id,
-                                span,
-                            });
-                            e
+                    #[cfg(feature = "jit")]
+                    let prev_fallback = self.val_jit_in_fallback;
+                    #[cfg(feature = "jit")]
+                    if curried_jit_bailed {
+                        self.val_jit_in_fallback = true;
+                    }
+                    let run_res = self.run_chunk(
+                        inner_chunk,
+                        FrameUpvalues::Fused(fused_base, cid),
+                        Some(arg2),
+                    );
+                    #[cfg(feature = "jit")]
+                    {
+                        self.val_jit_in_fallback = prev_fallback;
+                    }
+                    return run_res.map_err(|mut e| {
+                        e.push_trace(StackFrameInfo {
+                            description: "while calling a function".into(),
+                            source_id,
+                            span,
                         });
+                        e
+                    });
                 }
                 let partial = self.call_value(callee, arg1, span, source_id)?;
                 self.call_value(partial, arg2, span, source_id)
@@ -9925,7 +9974,7 @@ impl jix_jit::ValueJitHost for Vm {
     fn jit_has_attr(&mut self, set: Value, key: StringId) -> Option<bool> {
         Some(
             set.as_attrset()
-                .is_some_and(|aid| self.heap.attrset_get(aid, key).is_some()),
+                .is_some_and(|aid| self.heap.attrset_contains_key(aid, key)),
         )
     }
 

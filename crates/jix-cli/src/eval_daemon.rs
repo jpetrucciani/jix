@@ -955,8 +955,28 @@ pub mod unix {
     }
 
     pub fn send_request(sock: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+        send_request_inner(sock, req, None)
+    }
+
+    pub fn send_request_with_timeout(
+        sock: &Path,
+        req: &DaemonRequest,
+        timeout: Duration,
+    ) -> Result<DaemonResponse, String> {
+        send_request_inner(sock, req, Some(timeout))
+    }
+
+    fn send_request_inner(
+        sock: &Path,
+        req: &DaemonRequest,
+        timeout: Option<Duration>,
+    ) -> Result<DaemonResponse, String> {
         let mut stream =
             UnixStream::connect(sock).map_err(|e| format!("cannot connect to jixd: {e}"))?;
+        if let Some(t) = timeout {
+            let _ = stream.set_read_timeout(Some(t));
+            let _ = stream.set_write_timeout(Some(t));
+        }
         let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
         stream
             .write_all(line.as_bytes())
@@ -1031,7 +1051,19 @@ pub mod unix {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        cmd.spawn().is_ok()
+        match cmd.spawn() {
+            Ok(mut child) => {
+                // Reap the child in the background so idle-exiting daemons never linger as
+                // `<defunct>` zombies while `jix lsp` stays open.
+                let _ = std::thread::Builder::new()
+                    .name("jixd-reaper".to_owned())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// Run the resident eval daemon loop in the foreground (backward-compatible entrypoint;

@@ -1199,7 +1199,9 @@ fn scan_colors_in_string_span(
     if raw_end <= raw_start + 1 {
         return;
     }
-    let raw = &text[raw_start..raw_end];
+    let Some(raw) = text.get(raw_start..raw_end) else {
+        return;
+    };
     let (inner_offset, inner) =
         if let Some(s) = raw.strip_prefix("''").and_then(|s| s.strip_suffix("''")) {
             (raw_start + 2, s)
@@ -1227,8 +1229,9 @@ fn scan_colors_in_string_span(
             continue;
         }
 
-        // Skip URLs (`http://...` / `https://...`) so `#anchor` fragments aren't matched as colors
-        if inner[i..].starts_with("http://") || inner[i..].starts_with("https://") {
+        // Skip URLs (`http://...` / `https://...`) so `#anchor` fragments aren't matched as colors.
+        // Match on raw bytes so multi-byte UTF-8 characters inside strings never panic.
+        if bytes[i..].starts_with(b"http://") || bytes[i..].starts_with(b"https://") {
             while i < bytes.len()
                 && !bytes[i].is_ascii_whitespace()
                 && bytes[i] != b'"'
@@ -1264,7 +1267,7 @@ fn scan_colors_in_string_span(
             }
         } else if (bytes[i] == b'r')
             && is_valid_color_prefix_boundary(prev)
-            && let Some((len, (r, g, b, a))) = parse_rgb_func(&inner[i..])
+            && let Some((len, (r, g, b, a))) = inner.get(i..).and_then(parse_rgb_func)
         {
             let abs_start = inner_offset + i;
             let abs_end = abs_start + len;
@@ -2575,5 +2578,24 @@ in [ x dup inner nested impure old ]
         assert!(cmds.contains(&"jix.buildTarget"), "cmds: {cmds:?}");
         assert!(cmds.contains(&"jix.profileTarget"), "cmds: {cmds:?}");
         assert!(cmds.contains(&"jix.whyRebuildTarget"), "cmds: {cmds:?}");
+    }
+
+    #[test]
+    fn document_colors_handles_multibyte_utf8_strings_without_panicking() {
+        let src = r##"{
+  prompt = "ᛗ — ready 🚀 #1e1e2e";
+  block = ''
+    icon = ᛗ;
+    url = https://example.com/#deadbeef;
+    fg = rgb(12, 34, 56);
+    note = "日本語 #ff00aa";
+  '';
+}"##;
+        let colors = compute_document_colors(src);
+        assert_eq!(
+            colors.len(),
+            3,
+            "expected 3 colors (#1e1e2e, rgb(12,34,56), #ff00aa), got: {colors:#?}"
+        );
     }
 }

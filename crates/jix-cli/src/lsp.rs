@@ -1278,22 +1278,35 @@ fn spawn_autostart_jixd_with_progress(
         );
 
         if client_supports_progress && let Some(ref w) = writer {
+            let mut ready = false;
             if spawned {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while Instant::now() < deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let step_timeout = remaining.min(Duration::from_secs(1));
+                    if step_timeout.is_zero() {
+                        break;
+                    }
                     if matches!(
-                        crate::eval_daemon::unix::send_request(
+                        crate::eval_daemon::unix::send_request_with_timeout(
                             &sock_bg,
                             &crate::eval_daemon::DaemonRequest::Ping,
+                            step_timeout,
                         ),
                         Ok(crate::eval_daemon::DaemonResponse::Pong { .. })
                     ) {
+                        ready = true;
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(150));
                 }
             }
             if let Ok(mut guard) = w.lock() {
+                let end_msg = if ready {
+                    "jixd ready"
+                } else {
+                    "jixd warming in background"
+                };
                 let _ = write_rpc_message(
                     &mut *guard,
                     &json!({
@@ -1303,7 +1316,7 @@ fn spawn_autostart_jixd_with_progress(
                             "token": token,
                             "value": {
                                 "kind": "end",
-                                "message": "jixd ready"
+                                "message": end_msg
                             }
                         }
                     }),
@@ -1504,6 +1517,7 @@ struct LspServerState {
     runtime_settings: extras::LspRuntimeSettings,
     jixd_cache: JixdEvalCache,
     shutdown_requested: bool,
+    autostart_triggered: bool,
     client_supports_progress: bool,
     client_supports_watched_files_reg: bool,
     shared_writer: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
@@ -1522,6 +1536,7 @@ impl LspServerState {
             runtime_settings: extras::LspRuntimeSettings::default(),
             jixd_cache: JixdEvalCache::with_default_ttl(),
             shutdown_requested: false,
+            autostart_triggered: false,
             client_supports_progress: false,
             client_supports_watched_files_reg: false,
             shared_writer: None,
@@ -1598,7 +1613,9 @@ impl LspServerState {
     }
 
     fn handle_message(&mut self, msg: &Json, writer: &mut dyn Write) -> Option<ExitCode> {
-        let method = msg.get("method").and_then(Json::as_str).unwrap_or("");
+        // Ignore incoming JSON-RPC responses from the client (e.g. replies to our
+        // `window/workDoneProgress/create` or `client/registerCapability` requests).
+        let method = msg.get("method").and_then(Json::as_str)?;
         let id = msg.get("id").cloned();
 
         // Respond immediately with LSP RequestCancelled (-32800) if cancelled in flight.
@@ -1698,24 +1715,6 @@ impl LspServerState {
                     }
                 });
                 let _ = write_rpc_message(writer, &resp);
-
-                let should_autostart = self.opts.auto_start_daemon
-                    && self.runtime_settings.auto_start_daemon != Some(false);
-                if should_autostart
-                    && let Some(log_msg) = spawn_autostart_jixd_with_progress(
-                        &self.workspace_roots,
-                        &self.runtime_settings,
-                        self.shared_writer.clone(),
-                        self.client_supports_progress,
-                    )
-                {
-                    let notif = json!({
-                        "jsonrpc": "2.0",
-                        "method": "window/logMessage",
-                        "params": { "type": 3, "message": log_msg }
-                    });
-                    let _ = write_rpc_message(writer, &notif);
-                }
             }
             "initialized" => {
                 if self.client_supports_watched_files_reg {
@@ -1723,6 +1722,25 @@ impl LspServerState {
                         writer,
                         &extras::make_watch_files_registration_request("jix-watch-files"),
                     );
+                }
+                let should_autostart = !self.autostart_triggered
+                    && self.opts.auto_start_daemon
+                    && self.runtime_settings.auto_start_daemon != Some(false);
+                if should_autostart {
+                    self.autostart_triggered = true;
+                    if let Some(log_msg) = spawn_autostart_jixd_with_progress(
+                        &self.workspace_roots,
+                        &self.runtime_settings,
+                        self.shared_writer.clone(),
+                        self.client_supports_progress,
+                    ) {
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "window/logMessage",
+                            "params": { "type": 3, "message": log_msg }
+                        });
+                        let _ = write_rpc_message(writer, &notif);
+                    }
                 }
             }
             "$/cancelRequest" => {
@@ -2214,10 +2232,19 @@ impl LspServerState {
                         "jix.whyRebuildTarget" => Some("jix why-rebuild: analyzing rebuild cause…"),
                         _ => None,
                     };
-                    let progress_token = format!("jix-cmd-{cmd}");
+                    let progress_token = format!("jix-cmd-{cmd}-{}", canonical_rpc_id(&req_id));
                     if let Some(title) = progress_title
                         && self.client_supports_progress
                     {
+                        let _ = write_rpc_message(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": format!("jix-progress-create-{progress_token}"),
+                                "method": "window/workDoneProgress/create",
+                                "params": { "token": progress_token }
+                            }),
+                        );
                         let _ = write_rpc_message(
                             writer,
                             &json!({
@@ -7669,7 +7696,11 @@ fn compute_hover_with_docs(
             if matches!(
                 sym.kind,
                 LocalBindingKind::LetAttr | LocalBindingKind::RecAttr
-            ) && let Some(rhs_expr) = find_binding_rhs_expr(&ast, text, &sym.name)
+            ) && let Some(rhs_expr) = sym
+                .rhs_expr
+                .map(|rhs_id| ast.span(rhs_id).slice(text).trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| find_binding_rhs_expr(&ast, text, &sym.name))
                 && let Some(preview) = try_jixd_eval_preview_cached(cache, uri, &rhs_expr, 1000)
             {
                 md.push_str(&format!("\n\n**Live (`jixd`):** {preview}"));
@@ -14115,5 +14146,85 @@ in
         assert!(!lsp_auto_daemon_enabled_from_val(Some("1")));
         assert!(!lsp_auto_daemon_enabled_from_val(Some("true")));
         assert!(!lsp_auto_daemon_enabled_from_val(Some("YES")));
+    }
+
+    #[test]
+    fn client_rpc_responses_are_ignored_and_utf8_document_color_succeeds() {
+        let frame = |v: Json| -> Vec<u8> {
+            let s = serde_json::to_string(&v).unwrap();
+            format!("Content-Length: {}\r\n\r\n{}", s.len(), s).into_bytes()
+        };
+        let uri = "file:///tmp/jix-utf8-color-test.nix";
+        let src = "{ rune = \"ᛗ #ff00aa\"; }";
+
+        let mut input = Vec::new();
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "capabilities": { "window": { "workDoneProgress": true } } }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {}
+        })));
+        // Client response to a server-to-client request (no `method` field) must not be echoed.
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": "jix-progress-create",
+            "result": null
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": uri, "languageId": "nix", "version": 1, "text": src }
+            }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentColor",
+            "params": { "textDocument": { "uri": uri } }
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "shutdown"
+        })));
+        input.extend(frame(json!({
+            "jsonrpc": "2.0",
+            "method": "exit"
+        })));
+
+        let mut reader = io::Cursor::new(input);
+        let mut output = Vec::new();
+        assert_eq!(run_lsp_io(&mut reader, &mut output), ExitCode::SUCCESS);
+
+        let mut out_reader = io::Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(msg) = read_rpc_message(&mut out_reader) {
+            messages.push(msg);
+        }
+
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.get("id").and_then(Json::as_str) == Some("jix-progress-create")),
+            "server must not echo responses to client replies: {messages:#?}"
+        );
+        let color_resp = messages
+            .iter()
+            .find(|m| m.get("id").and_then(Json::as_i64) == Some(2))
+            .expect("missing documentColor response");
+        assert_eq!(
+            color_resp
+                .pointer("/result")
+                .and_then(Json::as_array)
+                .map(Vec::len),
+            Some(1),
+            "expected 1 color in UTF-8 string: {color_resp}"
+        );
     }
 }

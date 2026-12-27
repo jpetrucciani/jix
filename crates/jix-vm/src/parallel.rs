@@ -840,6 +840,13 @@ const MAX_PAR_DEPTH: u32 = 32;
 const MAX_PAR_DEPTH: u32 = 384;
 const MAX_PAR_TAIL_CALLS: u32 = 50_000;
 
+#[cfg(feature = "jit")]
+enum ParValJitResult {
+    NotApplicable,
+    Value(Value),
+    Bailed,
+}
+
 impl<'a> ParWorker<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2218,11 +2225,13 @@ impl<'a> ParWorker<'a> {
         chunk_id: ChunkId,
         uvs: &[Value],
         arg: Value,
-    ) -> Option<Value> {
+    ) -> ParValJitResult {
         if self.val_jit_depth >= 32 || self.ctx.scoped_chunks.contains(&chunk_id) {
-            return None;
+            return ParValJitResult::NotApplicable;
         }
-        let vfn = self.ctx.val_jit?.get(chunk_id)?;
+        let Some(vfn) = self.ctx.val_jit.and_then(|j| j.get(chunk_id)) else {
+            return ParValJitResult::NotApplicable;
+        };
         let prev_source = self.val_jit_cur_source_id;
         self.val_jit_cur_source_id = self
             .ctx
@@ -2234,7 +2243,10 @@ impl<'a> ParWorker<'a> {
         let res = jix_jit::ValueJitEngine::call_value_fn_readonly(vfn, self, uvs, arg);
         self.val_jit_depth -= 1;
         self.val_jit_cur_source_id = prev_source;
-        res
+        match res {
+            Some(v) => ParValJitResult::Value(v),
+            None => ParValJitResult::Bailed,
+        }
     }
 
     #[cfg(feature = "jit")]
@@ -2243,9 +2255,9 @@ impl<'a> ParWorker<'a> {
         cid: ClosureId,
         chunk_id: ChunkId,
         arg: Value,
-    ) -> Option<Value> {
+    ) -> ParValJitResult {
         if !self.heap.closure_with_stack(cid).is_empty() {
-            return None;
+            return ParValJitResult::NotApplicable;
         }
         let uv_slice = self.heap.closure_upvalues(cid);
         let uv_len = uv_slice.len();
@@ -2282,8 +2294,12 @@ impl<'a> ParWorker<'a> {
                     return Some(jit_val);
                 }
                 #[cfg(feature = "jit")]
-                if let Some(jit_val) = self.try_call_value_jit(cid, next_chunk, arg) {
-                    return Some(jit_val);
+                match self.try_call_value_jit(cid, next_chunk, arg) {
+                    ParValJitResult::Value(jit_val) => return Some(jit_val),
+                    // Never fall back to `run_chunk` after a Value-JIT bail: nested JIT frames
+                    // would otherwise re-execute 2^D times on any leaf bail (e.g. FetchUrl/contention).
+                    ParValJitResult::Bailed => return None,
+                    ParValJitResult::NotApplicable => {}
                 }
                 self.depth += 1;
                 let res = self.run_chunk(next_chunk, ParUpvalues::Closure(cid), Some(arg));
@@ -2410,8 +2426,10 @@ impl<'a> ParWorker<'a> {
                         }
                         &uv_heap
                     };
-                    if let Some(val) = self.try_call_value_jit_raw(inner_chunk, uvs, arg2) {
-                        return Some(val);
+                    match self.try_call_value_jit_raw(inner_chunk, uvs, arg2) {
+                        ParValJitResult::Value(val) => return Some(val),
+                        ParValJitResult::Bailed => return None,
+                        ParValJitResult::NotApplicable => {}
                     }
                 }
                 let outer_uvs = self.heap.closure_upvalues(outer_cid);
@@ -5490,11 +5508,12 @@ impl<'a> ParWorker<'a> {
                             break Some(jit_val);
                         }
                         #[cfg(feature = "jit")]
-                        if next_ref.is_base()
-                            && next_chunk != chunk_id
-                            && let Some(jit_val) = self.try_call_value_jit(cid, next_chunk, a)
-                        {
-                            break Some(jit_val);
+                        if next_ref.is_base() && next_chunk != chunk_id {
+                            match self.try_call_value_jit(cid, next_chunk, a) {
+                                ParValJitResult::Value(jit_val) => break Some(jit_val),
+                                ParValJitResult::Bailed => break None,
+                                ParValJitResult::NotApplicable => {}
+                            }
                         }
                         let needed = base + next_regs_u16 as usize;
                         if needed > self.reg_stack.len() {
@@ -7744,7 +7763,7 @@ impl jix_jit::ValueJitHost for ParWorker<'_> {
     fn jit_has_attr(&mut self, set: Value, key: StringId) -> Option<bool> {
         Some(
             set.as_attrset()
-                .is_some_and(|aid| self.heap.attrset_get(aid, key).is_some()),
+                .is_some_and(|aid| self.heap.attrset_contains_key(aid, key)),
         )
     }
 
